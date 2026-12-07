@@ -67,7 +67,15 @@ export default function AdminPage() {
         });
 
         if (!response.ok) return;
-        const data = (await response.json()) as MonitoringResponse;
+        const raw = (await response.json()) as unknown;
+        const data = (
+          raw &&
+          typeof raw === "object" &&
+          "data" in raw &&
+          (raw as { data: unknown }).data
+            ? (raw as { data: MonitoringResponse }).data
+            : raw
+        ) as MonitoringResponse;
 
         setMetrics({
           cpuUsage: data.cpuUsage ?? 0,
@@ -98,7 +106,15 @@ export default function AdminPage() {
           return;
         }
 
-        const data = (await response.json()) as HealthCheckResponse;
+        const raw = (await response.json()) as unknown;
+        const data = (
+          raw &&
+          typeof raw === "object" &&
+          "data" in raw &&
+          (raw as { data: unknown }).data
+            ? (raw as { data: HealthCheckResponse }).data
+            : raw
+        ) as HealthCheckResponse;
 
         const dbStatus = data.services?.database?.status;
         const redisStatus = data.services?.redis?.status;
@@ -157,7 +173,7 @@ export default function AdminPage() {
     }
   };
 
-  const handleResetSystem = async () => {
+  const handleResetSystem = () => {
     setShowResetModal(true);
   };
 

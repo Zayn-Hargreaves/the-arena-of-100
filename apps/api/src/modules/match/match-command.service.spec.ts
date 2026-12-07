@@ -442,6 +442,75 @@ describe("MatchCommandService (B4a)", () => {
     expect(redis.xack).toHaveBeenCalledWith("match:cmd:m1", OWNER_GROUP, "7-0");
   });
 
+  it("claimIdlePage caps XAUTOCLAIM count to remaining sweep budget instead of slicing claimed entries", async () => {
+    const makeBatch = (count: number, prefix: string) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}-${idx + 1}`,
+        data: JSON.stringify(
+          submitEnv({ eventId: `${prefix}-evt-${idx + 1}` }),
+        ),
+      }));
+
+    // Simulate a multi-page sweep where page 1..3 process 128 + 128 + 128 = 384,
+    // page 4 processes 120 (total 504 -> remaining = 512 - 504 = 8 < BATCH=128).
+    // Page 5 must ask XAUTOCLAIM for COUNT=8 (not 128), and stop without
+    // making another XAUTOCLAIM call once remaining reaches 0.
+    redis.xautoclaim
+      .mockResolvedValueOnce({
+        nextCursor: "100-0",
+        claimed: makeBatch(128, "p1"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "200-0",
+        claimed: makeBatch(128, "p2"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "300-0",
+        claimed: makeBatch(128, "p3"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "400-0",
+        claimed: makeBatch(120, "p4"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "500-0",
+        claimed: makeBatch(8, "p5"),
+      });
+
+    service.setDispatcher(vi.fn().mockResolvedValue("APPLIED"));
+    const reg = {
+      server,
+      abort: new AbortController(),
+      lastClaimAt: 0,
+    };
+    (service as any).registered.set("m1", reg);
+
+    const processed = await service.pollOnce("m1", server);
+
+    expect(processed).toBe(512);
+    expect(redis.xautoclaim).toHaveBeenCalledTimes(5);
+    expect(redis.xautoclaim).toHaveBeenNthCalledWith(
+      1,
+      "match:cmd:m1",
+      OWNER_GROUP,
+      "node-a",
+      expect.any(Number),
+      "0-0",
+      128,
+    );
+    expect(redis.xautoclaim).toHaveBeenNthCalledWith(
+      5,
+      "match:cmd:m1",
+      OWNER_GROUP,
+      "node-a",
+      expect.any(Number),
+      "400-0",
+      8,
+    );
+    // Not drained because nextCursor was "500-0" when sweep budget hit 512
+    expect(reg.lastClaimAt).toBe(0);
+  });
+
   it("pollOnce does not stamp lastClaimAt if registration was deregistered mid-sweep", async () => {
     const reg = { server, abort: new AbortController(), lastClaimAt: 0 };
     (service as any).registered.set("m-dereg", reg);

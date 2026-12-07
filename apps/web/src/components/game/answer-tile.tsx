@@ -82,6 +82,31 @@ export const AnswerTile: React.FC<AnswerTileProps> = ({
     Boolean(onClick);
   const currentVariant = variant;
 
+  let badgeContent: React.ReactNode = option;
+  if (isLocked) {
+    badgeContent = (
+      <>
+        <CardGlyph
+          variant="lock"
+          size={16}
+          className="text-candy-orange animate-pulse"
+        />
+        <span className="sr-only">{option}</span>
+      </>
+    );
+  } else if (isFiftyFiftyDisabled) {
+    badgeContent = (
+      <>
+        <CardGlyph
+          variant="fiftyFifty"
+          size={16}
+          className="text-candy-red opacity-60"
+        />
+        <span className="sr-only">{option}</span>
+      </>
+    );
+  }
+
   return (
     <button
       type="button"
@@ -109,27 +134,7 @@ export const AnswerTile: React.FC<AnswerTileProps> = ({
             getBadgeStyles(currentVariant),
           )}
         >
-          {isLocked ? (
-            <>
-              <CardGlyph
-                variant="lock"
-                size={16}
-                className="text-candy-orange animate-pulse"
-              />
-              <span className="sr-only">{option}</span>
-            </>
-          ) : isFiftyFiftyDisabled ? (
-            <>
-              <CardGlyph
-                variant="fiftyFifty"
-                size={16}
-                className="text-candy-red opacity-60"
-              />
-              <span className="sr-only">{option}</span>
-            </>
-          ) : (
-            option
-          )}
+          {badgeContent}
         </span>
 
         {/* Answer Text Content */}

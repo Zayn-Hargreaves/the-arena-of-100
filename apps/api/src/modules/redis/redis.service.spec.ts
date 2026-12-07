@@ -31,6 +31,13 @@ type RedisClientMock = {
   sismember: ReturnType<typeof vi.fn>;
   exists: ReturnType<typeof vi.fn>;
   incr: ReturnType<typeof vi.fn>;
+  hget: ReturnType<typeof vi.fn>;
+  hgetall: ReturnType<typeof vi.fn>;
+  hset: ReturnType<typeof vi.fn>;
+  hsetnx: ReturnType<typeof vi.fn>;
+  hincrby: ReturnType<typeof vi.fn>;
+  hdel: ReturnType<typeof vi.fn>;
+  multi: ReturnType<typeof vi.fn>;
   publish: ReturnType<typeof vi.fn>;
   eval: ReturnType<typeof vi.fn>;
   defineCommand: ReturnType<typeof vi.fn>;
@@ -98,6 +105,22 @@ describe("RedisService", () => {
       sismember: vi.fn(),
       exists: vi.fn(),
       incr: vi.fn().mockResolvedValue(1),
+      hget: vi.fn(),
+      hgetall: vi.fn().mockResolvedValue({}),
+      hset: vi.fn().mockResolvedValue(1),
+      hsetnx: vi.fn().mockResolvedValue(1),
+      hincrby: vi.fn().mockResolvedValue(1),
+      hdel: vi.fn().mockResolvedValue(1),
+      multi: vi.fn(() => {
+        const chain: any = {};
+        chain.hset = vi.fn(() => chain);
+        chain.expire = vi.fn(() => chain);
+        chain.exec = vi.fn().mockResolvedValue([
+          [null, 1],
+          [null, 1],
+        ]);
+        return chain;
+      }),
       publish: vi.fn().mockResolvedValue(1),
       eval: vi.fn(),
       defineCommand: vi.fn(),
@@ -2243,6 +2266,103 @@ describe("RedisService", () => {
 
       expect(chainedSettled).toBe(true);
       expect(rebuildSub.subscribe).toHaveBeenCalledWith("ch-chained");
+    });
+  });
+
+  describe("hash operations", () => {
+    it("hget delegates to client.hget", async () => {
+      client.hget.mockResolvedValueOnce("WAITING");
+
+      await expect(service.hget("room:r1", "status")).resolves.toBe("WAITING");
+      expect(client.hget).toHaveBeenCalledWith("room:r1", "status");
+    });
+
+    it("hgetall delegates to client.hgetall", async () => {
+      client.hgetall.mockResolvedValueOnce({ id: "r1", status: "WAITING" });
+
+      await expect(service.hgetall("room:r1")).resolves.toEqual({
+        id: "r1",
+        status: "WAITING",
+      });
+      expect(client.hgetall).toHaveBeenCalledWith("room:r1");
+    });
+
+    it("hset without ttl calls client.hset directly", async () => {
+      await service.hset("room:r1", { status: "IN_GAME" });
+
+      expect(client.hset).toHaveBeenCalledWith("room:r1", {
+        status: "IN_GAME",
+      });
+      expect(client.multi).not.toHaveBeenCalled();
+    });
+
+    it("hset with ttl executes multi().hset().expire().exec() atomically", async () => {
+      const chain: any = {};
+      chain.hset = vi.fn(() => chain);
+      chain.expire = vi.fn(() => chain);
+      chain.exec = vi.fn().mockResolvedValue([
+        [null, 1],
+        [null, 1],
+      ]);
+      client.multi.mockReturnValueOnce(chain);
+
+      await service.hset("room:r1", { status: "WAITING" }, 3600);
+
+      expect(client.multi).toHaveBeenCalled();
+      expect(chain.hset).toHaveBeenCalledWith("room:r1", { status: "WAITING" });
+      expect(chain.expire).toHaveBeenCalledWith("room:r1", 3600);
+      expect(chain.exec).toHaveBeenCalled();
+    });
+
+    it("hset skips Redis call when fields object is empty", async () => {
+      await service.hset("room:r1", {}, 3600);
+
+      expect(client.hset).not.toHaveBeenCalled();
+      expect(client.multi).not.toHaveBeenCalled();
+    });
+
+    it("hset rethrows pipeline command errors", async () => {
+      const chain: any = {};
+      chain.hset = vi.fn(() => chain);
+      chain.expire = vi.fn(() => chain);
+      chain.exec = vi.fn().mockResolvedValue([
+        [null, 1],
+        [new Error("EXPIRE failed"), null],
+      ]);
+      client.multi.mockReturnValueOnce(chain);
+
+      await expect(
+        service.hset("room:r1", { status: "WAITING" }, 3600),
+      ).rejects.toThrow("EXPIRE failed");
+    });
+
+    it("hsetnx returns true when field was created and false when it already existed", async () => {
+      client.hsetnx.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+      await expect(service.hsetnx("room:r1", "playerCount", "2")).resolves.toBe(
+        true,
+      );
+      await expect(service.hsetnx("room:r1", "playerCount", "2")).resolves.toBe(
+        false,
+      );
+    });
+
+    it("hincrby delegates to client.hincrby", async () => {
+      client.hincrby.mockResolvedValueOnce(4);
+
+      await expect(service.hincrby("room:r1", "playerCount", 1)).resolves.toBe(
+        4,
+      );
+      expect(client.hincrby).toHaveBeenCalledWith("room:r1", "playerCount", 1);
+    });
+
+    it("hdel skips Redis call when no fields are given and delegates otherwise", async () => {
+      await expect(service.hdel("room:r1")).resolves.toBe(0);
+      expect(client.hdel).not.toHaveBeenCalled();
+
+      client.hdel.mockResolvedValueOnce(2);
+      await expect(service.hdel("room:r1", "a", "b")).resolves.toBe(2);
+      expect(client.hdel).toHaveBeenCalledWith("room:r1", "a", "b");
     });
   });
 });

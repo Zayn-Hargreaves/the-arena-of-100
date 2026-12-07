@@ -748,42 +748,16 @@ export class MatchRoundRunner {
     }> = [];
 
     for (const playerId of survivingPlayerIds) {
-      try {
-        const offerSeed = `${matchId}:offer:r${roundNo}:${playerId}`;
-        const offeredCards = stateMachine.pickOffer(
-          playerId,
-          roundNo,
-          offerSeed,
-        );
-        const offerSeqNo = stateMachine.getHeadSeqNo();
-
-        if (botIds.has(playerId)) {
-          botOfferSeqNos.set(playerId, offerSeqNo);
-        }
-
-        cardOffersToEmit.push({
-          playerId,
-          offeredCards,
-          offerSeqNo,
-          offerSeed,
-        });
-
-        // Phase 2 / Bot AI: If the player is a bot, auto-pick one offered card
-        if (botIds.has(playerId) && offeredCards.length > 0) {
-          const chosenCard =
-            offeredCards[Math.floor(Math.random() * offeredCards.length)];
-          try {
-            stateMachine.pickCard(playerId, chosenCard, offerSeqNo);
-          } catch (pickErr) {
-            this.logger.warn(
-              `Bot auto-pick failed for ${playerId}: ${pickErr}`,
-            );
-          }
-        }
-      } catch (err) {
-        this.logger.warn(
-          `triggerMilestoneCardOffers: failed to offer cards to player ${playerId} in match ${matchId} round ${roundNo}: ${err}`,
-        );
+      const offer = this.offerCardsToPlayer(
+        stateMachine,
+        matchId,
+        roundNo,
+        playerId,
+        botIds.has(playerId),
+        botOfferSeqNos,
+      );
+      if (offer) {
+        cardOffersToEmit.push(offer);
       }
     }
 
@@ -821,6 +795,48 @@ export class MatchRoundRunner {
       });
     }
     return botOfferSeqNos;
+  }
+
+  private offerCardsToPlayer(
+    stateMachine: MatchStateMachine,
+    matchId: string,
+    roundNo: number,
+    playerId: string,
+    isBot: boolean,
+    botOfferSeqNos: Map<string, number>,
+  ): {
+    playerId: string;
+    offeredCards: readonly [CardId, CardId, CardId];
+    offerSeqNo: number;
+    offerSeed: string;
+  } | null {
+    try {
+      const offerSeed = `${matchId}:offer:r${roundNo}:${playerId}`;
+      const offeredCards = stateMachine.pickOffer(playerId, roundNo, offerSeed);
+      const offerSeqNo = stateMachine.getHeadSeqNo();
+
+      if (isBot) {
+        botOfferSeqNos.set(playerId, offerSeqNo);
+        if (offeredCards.length > 0) {
+          const chosenCard =
+            offeredCards[Math.floor(Math.random() * offeredCards.length)];
+          try {
+            stateMachine.pickCard(playerId, chosenCard, offerSeqNo);
+          } catch (pickErr) {
+            this.logger.warn(
+              `Bot auto-pick failed for ${playerId}: ${pickErr}`,
+            );
+          }
+        }
+      }
+
+      return { playerId, offeredCards, offerSeqNo, offerSeed };
+    } catch (err) {
+      this.logger.warn(
+        `triggerMilestoneCardOffers: failed to offer cards to player ${playerId} in match ${matchId} round ${roundNo}: ${err}`,
+      );
+      return null;
+    }
   }
 
   /**
@@ -876,8 +892,7 @@ export class MatchRoundRunner {
           try {
             if (!(await this.ownership.assertOwnership(matchId))) return;
             const sm = await this.matchService.getStateMachine(matchId);
-            if (!sm || sm.getState().status !== MatchStatus.ROUND_ACTIVE)
-              return;
+            if (sm?.getState().status !== MatchStatus.ROUND_ACTIVE) return;
 
             const round = sm.getCurrentRound();
             if (!round) return;
@@ -975,8 +990,7 @@ export class MatchRoundRunner {
             try {
               if (!(await this.ownership.assertOwnership(matchId))) return;
               const sm = await this.matchService.getStateMachine(matchId);
-              if (!sm || sm.getState().status !== MatchStatus.ROUND_ACTIVE)
-                return;
+              if (sm?.getState().status !== MatchStatus.ROUND_ACTIVE) return;
 
               const round = sm.getCurrentRound();
               if (!round) return;
@@ -1119,45 +1133,14 @@ export class MatchRoundRunner {
         return;
       }
 
-      let roundEndContext: RoundEndContext | null = null;
-
-      switch (state.status) {
-        case MatchStatus.ROUND_ACTIVE:
-          if (round.status !== "ACTIVE") {
-            this.logger.warn(
-              `endRound bypassed for match ${matchId}: state.status is ${state.status}, round status is ${round.status}`,
-            );
-            return;
-          }
-          roundEndContext = await this.handleActiveRoundEnd(
-            matchId,
-            stateMachine,
-          );
-          break;
-        case MatchStatus.ROUND_EVALUATING:
-          if (round.status !== "COMPLETED") {
-            this.logger.warn(
-              `endRound bypassed for match ${matchId}: state.status is ${state.status}, round status is ${round.status}`,
-            );
-            return;
-          }
-          roundEndContext = await this.handleRecoveredRoundEnd(
-            matchId,
-            stateMachine,
-            state,
-            round,
-          );
-          break;
-        case MatchStatus.ROUND_RESULT:
-          await this.scheduleMatchEndCheck(matchId, roomId, server);
-          return;
-        default:
-          this.logger.warn(
-            `endRound bypassed for match ${matchId}: state.status is ${state.status}, round status is ${round.status}`,
-          );
-          return;
-      }
-
+      const roundEndContext = await this.resolveRoundEndContext(
+        matchId,
+        roomId,
+        server,
+        stateMachine,
+        state,
+        round,
+      );
       if (!roundEndContext) {
         return;
       }
@@ -1174,39 +1157,11 @@ export class MatchRoundRunner {
       // broadcast). Capture and validate every canonical persist result; a
       // non-APPLIED outcome means the lease was lost mid-flight, so we stop
       // before advancing state or broadcasting and let the new owner finalize.
-      let evalOutcome: PersistOutcome | undefined;
-      try {
-        // 4. Save the round row + all answers atomically. The single
-        //    $transaction means a failure on the answer batch rolls
-        //    back the round row too, so a retry after a process
-        //    restart does NOT hit @@unique([matchId, roundNo]).
-        const currentRoundForSave = stateMachine.getCurrentRound()!;
-        await this.matchService.saveRoundAndAnswers(
-          matchId,
-          state.currentRoundNo,
-          currentRoundForSave.question.id,
-          Array.from(currentRoundForSave.answers.entries()).map(
-            ([playerId, answer]) => ({
-              userId: playerId,
-              answer: answer.answer,
-              isCorrect: answer.isCorrect,
-              responseTimeMs: answer.responseTimeMs,
-            }),
-          ),
-        );
-
-        // 6. Persist state machine (now that DB writes succeeded).
-        evalOutcome = await this.matchService.persistStateMachine(matchId);
-      } catch (dbError) {
-        // H3 fix: a DB failure here must not silently advance the
-        // state machine. Log at error level and re-throw; the state
-        // machine remains in ROUND_EVALUATING for a retry.
-        this.logger.error(
-          `H3: endRound DB persistence failed for match ${matchId} round ${state.currentRoundNo}; state machine will NOT advance to ROUND_RESULT`,
-          dbError,
-        );
-        throw dbError;
-      }
+      const evalOutcome = await this.persistRoundEvaluation(
+        matchId,
+        stateMachine,
+        state.currentRoundNo,
+      );
 
       if (evalOutcome !== "APPLIED") {
         this.logger.warn(
@@ -1238,26 +1193,124 @@ export class MatchRoundRunner {
       });
 
       // 10. Per-player eliminated notification
-      for (const playerId of eliminatedIds) {
-        const player = state.players.get(playerId);
-        if (!player) continue;
-        emitPlayerEliminated({
-          server,
-          roomId,
-          matchId,
-          state,
-          playerId,
-          playerName: player.name,
-          answeredThisRound:
-            stateMachine.getCurrentRound()?.answers.has(playerId) ?? false,
-          wasOnline: player.isOnline,
-        });
-      }
+      this.notifyEliminatedPlayers(
+        server,
+        roomId,
+        matchId,
+        stateMachine,
+        state,
+        eliminatedIds,
+      );
 
       // 11. Set 3s timer → checkMatchEnd
-      await this.scheduleMatchEndCheck(matchId, roomId, server);
+      this.scheduleMatchEndCheck(matchId, roomId, server);
     } finally {
       this.timers.endEndRound(matchId);
+    }
+  }
+
+  private async resolveRoundEndContext(
+    matchId: string,
+    roomId: string,
+    server: Server,
+    stateMachine: MatchStateMachine,
+    state: ReturnType<MatchStateMachine["getState"]>,
+    round: NonNullable<ReturnType<MatchStateMachine["getCurrentRound"]>>,
+  ): Promise<RoundEndContext | null> {
+    switch (state.status) {
+      case MatchStatus.ROUND_ACTIVE:
+        if (round.status !== "ACTIVE") {
+          this.logger.warn(
+            `endRound bypassed for match ${matchId}: state.status is ${state.status}, round status is ${round.status}`,
+          );
+          return null;
+        }
+        return this.handleActiveRoundEnd(matchId, stateMachine);
+      case MatchStatus.ROUND_EVALUATING:
+        if (round.status !== "COMPLETED") {
+          this.logger.warn(
+            `endRound bypassed for match ${matchId}: state.status is ${state.status}, round status is ${round.status}`,
+          );
+          return null;
+        }
+        return this.handleRecoveredRoundEnd(
+          matchId,
+          stateMachine,
+          state,
+          round,
+        );
+      case MatchStatus.ROUND_RESULT:
+        this.scheduleMatchEndCheck(matchId, roomId, server);
+        return null;
+      default:
+        this.logger.warn(
+          `endRound bypassed for match ${matchId}: state.status is ${state.status}, round status is ${round.status}`,
+        );
+        return null;
+    }
+  }
+
+  private async persistRoundEvaluation(
+    matchId: string,
+    stateMachine: MatchStateMachine,
+    roundNo: number,
+  ): Promise<PersistOutcome> {
+    try {
+      // 4. Save the round row + all answers atomically. The single
+      //    $transaction means a failure on the answer batch rolls
+      //    back the round row too, so a retry after a process
+      //    restart does NOT hit @@unique([matchId, roundNo]).
+      const currentRoundForSave = stateMachine.getCurrentRound()!;
+      await this.matchService.saveRoundAndAnswers(
+        matchId,
+        roundNo,
+        currentRoundForSave.question.id,
+        Array.from(currentRoundForSave.answers.entries()).map(
+          ([playerId, answer]) => ({
+            userId: playerId,
+            answer: answer.answer,
+            isCorrect: answer.isCorrect,
+            responseTimeMs: answer.responseTimeMs,
+          }),
+        ),
+      );
+
+      // 6. Persist state machine (now that DB writes succeeded).
+      return await this.matchService.persistStateMachine(matchId);
+    } catch (dbError) {
+      // H3 fix: a DB failure here must not silently advance the
+      // state machine. Log at error level and re-throw; the state
+      // machine remains in ROUND_EVALUATING for a retry.
+      this.logger.error(
+        `H3: endRound DB persistence failed for match ${matchId} round ${roundNo}; state machine will NOT advance to ROUND_RESULT`,
+        dbError,
+      );
+      throw dbError;
+    }
+  }
+
+  private notifyEliminatedPlayers(
+    server: Server,
+    roomId: string,
+    matchId: string,
+    stateMachine: MatchStateMachine,
+    state: ReturnType<MatchStateMachine["getState"]>,
+    eliminatedIds: string[],
+  ): void {
+    const currentRound = stateMachine.getCurrentRound();
+    for (const playerId of eliminatedIds) {
+      const player = state.players.get(playerId);
+      if (!player) continue;
+      emitPlayerEliminated({
+        server,
+        roomId,
+        matchId,
+        state,
+        playerId,
+        playerName: player.name,
+        answeredThisRound: currentRound?.answers.has(playerId) ?? false,
+        wasOnline: player.isOnline,
+      });
     }
   }
 
@@ -1308,11 +1361,11 @@ export class MatchRoundRunner {
     );
   }
 
-  private async scheduleMatchEndCheck(
+  private scheduleMatchEndCheck(
     matchId: string,
     roomId: string,
     server: Server,
-  ): Promise<void> {
+  ): void {
     this.armPhaseTimer(
       matchId,
       this.matchEndCheckCallback(matchId, roomId, server),

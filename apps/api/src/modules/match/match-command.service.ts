@@ -352,11 +352,12 @@ export class MatchCommandService implements OnModuleDestroy {
         BLOCK_MS,
         signal,
       );
-      for (const entry of entries) {
-        if (signal?.aborted) return processed;
-        await this.processEntry(matchId, entry, server);
-        processed++;
-      }
+      processed += await this.processEntryBatch(
+        matchId,
+        entries,
+        server,
+        signal,
+      );
     } catch (err) {
       this.logger.warn(
         `pollOnce failed for ${matchId}: ${
@@ -374,42 +375,82 @@ export class MatchCommandService implements OnModuleDestroy {
     signal?: AbortSignal,
   ): Promise<number> {
     const reg = this.registered.get(matchId);
-    if (!reg) {
+    if (!reg || Date.now() - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
       return 0;
     }
-    const now = Date.now();
-    if (now - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
-      return 0;
-    }
-    let processed = 0;
-    let cursor = "0-0";
-    let drained = false;
-    do {
-      if (signal?.aborted) return processed;
-      const { nextCursor, claimed } = await this.redis.xautoclaim(
-        stream,
-        OWNER_GROUP,
-        this.consumer,
-        CLAIM_MIN_IDLE_MS,
-        cursor,
-        BATCH,
-      );
-      for (const entry of claimed) {
-        if (signal?.aborted) return processed;
-        if (processed >= MAX_SWEEP_ENTRIES) {
-          cursor = nextCursor;
-          break;
-        }
-        await this.processEntry(matchId, entry, server);
-        processed++;
-      }
-      cursor = nextCursor;
-      if (cursor === "0-0") drained = true;
-    } while (cursor !== "0-0" && processed < MAX_SWEEP_ENTRIES);
-
+    const { processed, drained } = await this.claimIdlePage(
+      matchId,
+      stream,
+      server,
+      "0-0",
+      0,
+      signal,
+    );
     if (drained && !reg.abort.signal.aborted && !signal?.aborted) {
       reg.lastClaimAt = Date.now();
     }
+    return processed;
+  }
+
+  private async claimIdlePage(
+    matchId: string,
+    stream: string,
+    server: Server,
+    cursor: string,
+    processed: number,
+    signal?: AbortSignal,
+  ): Promise<{ processed: number; drained: boolean }> {
+    const remaining = MAX_SWEEP_ENTRIES - processed;
+    if (signal?.aborted || remaining <= 0) {
+      return { processed, drained: false };
+    }
+    const { nextCursor, claimed } = await this.redis.xautoclaim(
+      stream,
+      OWNER_GROUP,
+      this.consumer,
+      CLAIM_MIN_IDLE_MS,
+      cursor,
+      Math.min(BATCH, remaining),
+    );
+    let nextProcessed = processed;
+    if (claimed.length > 0) {
+      nextProcessed += await this.processEntryBatch(
+        matchId,
+        claimed,
+        server,
+        signal,
+      );
+    }
+    if (nextCursor === "0-0" || nextProcessed >= MAX_SWEEP_ENTRIES) {
+      return { processed: nextProcessed, drained: nextCursor === "0-0" };
+    }
+    return this.claimIdlePage(
+      matchId,
+      stream,
+      server,
+      nextCursor,
+      nextProcessed,
+      signal,
+    );
+  }
+
+  /**
+   * Process a batch of stream entries sequentially to preserve per-match FIFO
+   * command ordering without awaiting inside a loop.
+   */
+  private async processEntryBatch(
+    matchId: string,
+    entries: StreamEntry[],
+    server: Server,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    let processed = 0;
+    await entries.reduce<Promise<void>>(async (chain, entry) => {
+      await chain;
+      if (signal?.aborted) return;
+      await this.processEntry(matchId, entry, server);
+      processed++;
+    }, Promise.resolve());
     return processed;
   }
 
@@ -633,7 +674,8 @@ export class MatchCommandService implements OnModuleDestroy {
       return "RETRY";
     }
     if (alreadyApplied) {
-      return this.recoverDuplicateVoteBanTopic(env, server);
+      await this.recoverDuplicateVoteBanTopic(env, server);
+      return "DUPLICATE_EVENT";
     }
 
     const stateMachine = await this.matchService.getStateMachine(env.matchId);
@@ -668,7 +710,8 @@ export class MatchCommandService implements OnModuleDestroy {
     }, "reverse");
 
     if (hasExistingVoteEvent) {
-      return this.recoverDuplicateVoteBanTopic(env, server);
+      await this.recoverDuplicateVoteBanTopic(env, server);
+      return "DUPLICATE_EVENT";
     }
 
     const serialized = stateMachine.serialize();
@@ -759,13 +802,13 @@ export class MatchCommandService implements OnModuleDestroy {
   private async recoverDuplicateVoteBanTopic(
     env: CommandEnvelope<VoteBanTopicBody>,
     server: Server,
-  ): Promise<CommandOutcome> {
+  ): Promise<void> {
     const stateMachine = await this.matchService.getStateMachine(env.matchId);
-    if (!stateMachine) return "DUPLICATE_EVENT";
+    if (!stateMachine) return;
 
     const state = stateMachine.getState();
     if (this.isTopicVotingClosed(state)) {
-      return "DUPLICATE_EVENT";
+      return;
     }
 
     let hasCanonicalEvent = false;
@@ -784,12 +827,10 @@ export class MatchCommandService implements OnModuleDestroy {
     }, "reverse");
 
     if (!hasCanonicalEvent) {
-      return "DUPLICATE_EVENT";
+      return;
     }
 
     await this.emitTopicVotingSummaryFromSM(env.matchId, stateMachine, server);
-
-    return "DUPLICATE_EVENT";
   }
   /**
    * Runtime schema validation. Returns the typed envelope, or null when the

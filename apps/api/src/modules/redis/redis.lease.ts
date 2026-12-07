@@ -222,18 +222,7 @@ return 'APPLIED'`;
   if (useRegisteredCommand) {
     result = await (
       client as unknown as {
-        fencedStateSet: (
-          ownerKey: string,
-          fenceKey: string,
-          stateKey: string,
-          revisionKey: string,
-          leaseValue: string,
-          expectedFence: string,
-          blob: string,
-          ttlSec: string,
-          expectedRevision: string,
-          nextRevision: string,
-        ) => Promise<unknown>;
+        fencedStateSet: (...args: string[]) => Promise<unknown>;
       }
     ).fencedStateSet(
       ownerKey,
@@ -516,13 +505,17 @@ return 'REMOVED'`;
 //   - "STALE":     owner/fence moved on (a newer lease took over) → NO-OP, so
 //                  a superseded owner can never tombstone a match a new owner
 //                  now drives. Caller must preserve match:active for the new owner.
+export interface FinalizeMatchTombstoneKeys {
+  ownerKey: string;
+  fenceKey: string;
+  tombstoneKey: string;
+  indexKey: string;
+  deadLetterSet: string;
+}
+
 export async function finalizeMatchTombstone(
   redis: RedisService,
-  ownerKey: string,
-  fenceKey: string,
-  tombstoneKey: string,
-  indexKey: string,
-  deadLetterSet: string,
+  keys: FinalizeMatchTombstoneKeys,
   member: string,
   opts: {
     leaseValue: string;
@@ -548,7 +541,13 @@ end
 return 'FINALIZED'`;
   const result = await redis.eval(
     script,
-    [ownerKey, fenceKey, tombstoneKey, indexKey, deadLetterSet],
+    [
+      keys.ownerKey,
+      keys.fenceKey,
+      keys.tombstoneKey,
+      keys.indexKey,
+      keys.deadLetterSet,
+    ],
     [
       opts.leaseValue,
       String(opts.expectedFence),

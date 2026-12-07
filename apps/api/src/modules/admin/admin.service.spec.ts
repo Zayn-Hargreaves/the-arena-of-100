@@ -760,7 +760,6 @@ describe("AdminService", () => {
         expect.arrayContaining([
           "room:r4",
           "room:r4:players",
-          "room:r4:playerCount",
           "room:countdown:r4",
           "room:presence:r4:u1",
           "room:presence:r4:u2",

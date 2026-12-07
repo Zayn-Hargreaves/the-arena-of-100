@@ -17,9 +17,7 @@ import {
 import {
   RoomCacheStore,
   roomSnapshotKey,
-  roomPlayerCountKey,
   roomPlayersKey,
-  ROOM_CACHE_TTL_SECONDS,
 } from "./room-cache.store";
 import { clearPersistedCountdown } from "../match/game-loop.countdown-store";
 
@@ -95,16 +93,8 @@ export class RoomService {
       },
     });
 
-    // Cache room in Redis
+    // Cache room Hash snapshot (including playerCount = 1) in Redis
     await this.cache.setSnapshot(room, 1);
-
-    // Initialize the atomic player-count counter so concurrent joins/leaves
-    // don't read a missing key.
-    await this.redis.set(
-      roomPlayerCountKey(room.id),
-      "1",
-      ROOM_CACHE_TTL_SECONDS,
-    );
 
     // Add to player set
     await this.redis.sadd(roomPlayersKey(room.id), hostId);
@@ -283,21 +273,15 @@ export class RoomService {
 
     // Only update Redis state if this transaction actually created
     // a RoomPlayer row. The no-op rejoin path (double-join race)
-    // deliberately skips the sadd/incr/mirror to keep the cached
+    // deliberately skips the sadd/hincrby to keep the cached
     // playerCount consistent with the authoritative DB.
     if (didCreate) {
       await this.redis.sadd(roomPlayersKey(room.id), userId);
 
-      // Atomically bump the player-count counter. Safe under concurrent
-      // joins, and ensures that if the key is recreated due to eviction or
-      // expiry, a proper TTL is set to prevent key leakage.
-      const newCount = await this.cache.incrementPlayerCount(room.id);
-
-      // incrementPlayerCount returns NaN (best-effort) when Redis is
-      // unavailable — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(room.id, newCount);
-      }
+      // Atomically bump the room Hash's `playerCount` field. Safe under
+      // concurrent joins, and ensures that if the Hash key was recreated
+      // due to eviction or expiry, a proper TTL is set to prevent leakage.
+      await this.cache.incrementPlayerCount(room.id);
 
       this.logger.log(`Player ${userId} joined room ${room.code}`);
     } else {
@@ -334,19 +318,9 @@ export class RoomService {
       );
     }
 
-    // Atomically decrement the player-count counter (clamped at 0) and
-    // mirror the new value into the cached room JSON. The counter is the
-    // source of truth; the JSON cache is updated best-effort from it.
+    // Atomically decrement the room Hash's `playerCount` field (clamped at 0).
     if (result.count > 0) {
-      const newCount = await this.cache.decrementPlayerCountClamped(
-        roomId,
-        result.count,
-      );
-      // decrementPlayerCountClamped returns NaN (best-effort) when Redis
-      // failed — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(roomId, newCount);
-      }
+      await this.cache.decrementPlayerCountClamped(roomId, result.count);
     }
 
     this.logger.log(`Player ${userId} left room ${roomId}`);
@@ -415,6 +389,9 @@ export class RoomService {
       expectedCurrentMatchId?: string | null;
     },
   ) {
+    const consumedDelta =
+      await this.cache.readPendingDeltaIfUninitialized(roomId);
+
     if (options) {
       const room = await this.prisma.$transaction(async (tx) => {
         const updateResult = await tx.room.updateMany({
@@ -444,7 +421,7 @@ export class RoomService {
       });
 
       if (!room) return null;
-      await this.cache.syncRoomState(room);
+      await this.cache.syncRoomState(room, consumedDelta);
       return room;
     }
 
@@ -457,7 +434,7 @@ export class RoomService {
       include: { players: true },
     });
 
-    await this.cache.syncRoomState(room);
+    await this.cache.syncRoomState(room, consumedDelta);
     return room;
   }
 
@@ -667,7 +644,6 @@ export class RoomService {
     const cleanupResults = await Promise.allSettled([
       this.redis.del(roomPlayersKey(roomId)),
       this.redis.del(roomSnapshotKey(roomId)),
-      this.redis.del(roomPlayerCountKey(roomId)),
       ...userIds.map((userId) => this.clearPresence(roomId, userId)),
       // Mirrors the admin kill-switch's Redis cleanup so both teardown
       // paths leave no room:countdown:<id> key or room:countdowns
@@ -701,19 +677,10 @@ export class RoomService {
     await this.redis.srem(roomPlayersKey(roomId), userId);
     await this.clearPresence(roomId, userId);
 
-    // Atomically decrement (clamped at 0) and mirror the new value into
-    // the cached room JSON. The Lua-backed counter is the source of truth,
+    // Atomically decrement the room Hash's `playerCount` field (clamped at 0)
     // so concurrent leave/remove paths don't lose updates.
     if (result.count > 0) {
-      const newCount = await this.cache.decrementPlayerCountClamped(
-        roomId,
-        result.count,
-      );
-      // decrementPlayerCountClamped returns NaN (best-effort) when Redis
-      // failed — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(roomId, newCount);
-      }
+      await this.cache.decrementPlayerCountClamped(roomId, result.count);
     }
   }
 
@@ -735,18 +702,9 @@ export class RoomService {
       ...presenceKeys.map((key) => this.redis.del(key)),
     ]);
 
-    // Atomic clamped decrement for the batch, then mirror the new value
-    // into the cached room JSON. See removePlayer above.
+    // Atomic clamped decrement for the batch on the room Hash. See removePlayer above.
     if (result.count > 0) {
-      const newCount = await this.cache.decrementPlayerCountClamped(
-        roomId,
-        result.count,
-      );
-      // decrementPlayerCountClamped returns NaN (best-effort) when Redis
-      // failed — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(roomId, newCount);
-      }
+      await this.cache.decrementPlayerCountClamped(roomId, result.count);
     }
   }
 }

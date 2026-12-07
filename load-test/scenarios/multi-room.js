@@ -62,9 +62,10 @@ const SPECTATORS_PER_ROOM = intEnv("SPECTATORS_PER_ROOM", 30);
 
 // Host is always one seat; player roster cannot exceed the server cap.
 const MAX_PLAYERS = 100;
-if (PLAYERS_PER_ROOM > MAX_PLAYERS) {
+const MAX_JOINING_PLAYERS = MAX_PLAYERS - 1;
+if (PLAYERS_PER_ROOM > MAX_JOINING_PLAYERS) {
   throw new Error(
-    `multi-room: PLAYERS_PER_ROOM=${PLAYERS_PER_ROOM} exceeds maxPlayers ${MAX_PLAYERS}`,
+    `multi-room: PLAYERS_PER_ROOM=${PLAYERS_PER_ROOM} exceeds available player seats ${MAX_JOINING_PLAYERS}`,
   );
 }
 

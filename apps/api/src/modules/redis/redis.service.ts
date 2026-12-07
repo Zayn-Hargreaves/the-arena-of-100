@@ -176,6 +176,35 @@ export class RedisService implements OnModuleDestroy {
     return core.setJSON(this.client, key, value, ttl);
   }
 
+  // Hash operations (for flat structured objects)
+  hget(key: string, field: string): Promise<string | null> {
+    return core.hget(this.client, key, field);
+  }
+
+  hgetall(key: string): Promise<Record<string, string>> {
+    return core.hgetall(this.client, key);
+  }
+
+  hset(
+    key: string,
+    fields: Record<string, string>,
+    ttl?: number,
+  ): Promise<void> {
+    return core.hset(this.client, key, fields, ttl);
+  }
+
+  hsetnx(key: string, field: string, value: string): Promise<boolean> {
+    return core.hsetnx(this.client, key, field, value);
+  }
+
+  hincrby(key: string, field: string, increment: number): Promise<number> {
+    return core.hincrby(this.client, key, field, increment);
+  }
+
+  hdel(key: string, ...fields: string[]): Promise<number> {
+    return core.hdel(this.client, key, ...fields);
+  }
+
   // Set operations (for player lists, etc.)
   sadd(key: string, ...members: string[]): Promise<number> {
     return core.sadd(this.client, key, ...members);
@@ -368,11 +397,7 @@ export class RedisService implements OnModuleDestroy {
   ): Promise<"FINALIZED" | "STALE"> {
     return lease.finalizeMatchTombstone(
       this,
-      ownerKey,
-      fenceKey,
-      tombstoneKey,
-      indexKey,
-      deadLetterSet,
+      { ownerKey, fenceKey, tombstoneKey, indexKey, deadLetterSet },
       member,
       opts,
     );

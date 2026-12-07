@@ -9,6 +9,7 @@ import { Logger } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { RoomService } from "../../room/room.service";
+import { roomPlayersKey, roomSnapshotKey } from "../../room/room-cache.store";
 import { MatchService } from "../../match/match.service";
 import { GameLoopService } from "../../match/game-loop.service";
 import { appendAudit } from "./admin-audit.ops";
@@ -299,9 +300,8 @@ async function cleanupRoomRedisKeys(
   const { redis, logger } = deps;
   const client = redis.getClient();
   const keysToDelete: string[] = [
-    `room:${roomId}`,
-    `room:${roomId}:players`,
-    `room:${roomId}:playerCount`,
+    roomSnapshotKey(roomId),
+    roomPlayersKey(roomId),
     `room:countdown:${roomId}`,
   ];
 

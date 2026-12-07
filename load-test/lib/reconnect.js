@@ -65,7 +65,9 @@ export function createReconnectController(deps) {
   } = deps;
 
   if (typeof reconnectAttempt !== "function") {
-    throw new Error("createReconnectController: reconnectAttempt is required");
+    throw new TypeError(
+      "createReconnectController: reconnectAttempt is required",
+    );
   }
 
   const baseMs = backoff.baseMs ?? DEFAULT_BACKOFF.baseMs;
@@ -183,11 +185,11 @@ export function createReconnectController(deps) {
       pendingTimer = setT(() => {
         pendingTimer = null;
         if (loopToken !== token) return;
-        runAttempt();
+        void runAttempt();
       }, delay);
     };
 
-    runAttempt();
+    void runAttempt();
   }
 
   // Explicit teardown (flow lifetime ended): behaves like an intentional
