@@ -143,12 +143,15 @@ export function computeWinnerViewModel(
   const totalRounds = payload?.rounds?.length ?? 1;
 
   if (!winnerFromServer) {
+    let fallbackName = t("updating");
+    if (payload?.winnerId) {
+      fallbackName = t("guestPlayer");
+    } else if (payload?.status === "FINISHED") {
+      fallbackName = t("noWinner");
+    }
+
     return {
-      name: payload?.winnerId
-        ? t("guestPlayer")
-        : payload?.status === "FINISHED"
-          ? t("noWinner")
-          : t("updating"),
+      name: fallbackName,
       spritesheet: winnerSpritesheet,
       isAnimated: true,
       totalScore: 0,
@@ -175,19 +178,55 @@ export function computeWinnerViewModel(
   };
 }
 
-export function computePerformanceViewModel(
-  payload: MatchResultApiResponse | null,
-  effectiveUserId: string | null,
-  playerById: Map<string, SimplePlayer>,
-  playerRankById: Map<string, number | null>,
+export interface ComputePerformanceViewModelParams {
+  payload: MatchResultApiResponse | null;
+  effectiveUserId: string | null;
+  playerById: Map<string, SimplePlayer>;
+  playerRankById: Map<string, number | null>;
   rawPlayerById: Map<
     string,
     NonNullable<MatchResultApiResponse["players"]>[number]
-  >,
+  >;
+  sortedPlayers: SimplePlayer[];
+  getPlayerMetrics: (playerId: string) => PlayerMetrics;
+  t: (key: string) => string;
+}
+
+function resolvePlayerRank(
+  currentPlayer: SimplePlayer | undefined,
+  isWinner: boolean,
+  winnerId: string | null | undefined,
+  playerRankById: Map<string, number | null>,
   sortedPlayers: SimplePlayer[],
-  getPlayerMetrics: (playerId: string) => PlayerMetrics,
-  t: (key: string) => string,
-): PerformanceViewModel {
+): number | null {
+  if (!currentPlayer) {
+    return null;
+  }
+  const serverRank = playerRankById.get(currentPlayer.id);
+  if (serverRank !== undefined && serverRank !== null) {
+    return serverRank;
+  }
+  if (isWinner) {
+    return 1;
+  }
+  const idx = sortedPlayers.findIndex((p) => p.id === currentPlayer.id);
+  if (idx < 0) {
+    return null;
+  }
+  const baseRank = idx + 1;
+  return winnerId ? Math.max(2, baseRank) : baseRank;
+}
+
+export function computePerformanceViewModel({
+  payload,
+  effectiveUserId,
+  playerById,
+  playerRankById,
+  rawPlayerById,
+  sortedPlayers,
+  getPlayerMetrics,
+  t,
+}: ComputePerformanceViewModelParams): PerformanceViewModel {
   const currentPlayer = effectiveUserId
     ? playerById.get(effectiveUserId)
     : undefined;
@@ -200,23 +239,13 @@ export function computePerformanceViewModel(
     payload.winnerId === currentPlayer.id,
   );
 
-  let rank: number | null = null;
-  if (currentPlayer) {
-    const serverRank = playerRankById.get(currentPlayer.id);
-    if (serverRank !== undefined && serverRank !== null) {
-      rank = serverRank;
-    } else if (isWinner) {
-      rank = 1;
-    } else {
-      const idx = sortedPlayers.findIndex((p) => p.id === currentPlayer.id);
-      if (idx >= 0) {
-        const baseRank = idx + 1;
-        rank = payload?.winnerId ? Math.max(2, baseRank) : baseRank;
-      } else {
-        rank = null;
-      }
-    }
-  }
+  const rank = resolvePlayerRank(
+    currentPlayer,
+    isWinner,
+    payload?.winnerId,
+    playerRankById,
+    sortedPlayers,
+  );
 
   const score = currentPlayer?.score ?? 0;
   const metrics = currentPlayer

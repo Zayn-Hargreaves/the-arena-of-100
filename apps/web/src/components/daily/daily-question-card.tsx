@@ -3,10 +3,10 @@
 import React from "react";
 import { useTranslations } from "next-intl";
 import { ANSWER_CODES } from "@arena/shared";
-import type { DailyQuestionPublic } from "@/types/daily";
+import type { PublicDailyQuestion } from "@/types/daily";
 
 interface DailyQuestionCardProps {
-  question: DailyQuestionPublic;
+  question: PublicDailyQuestion;
   questionNumber: number;
   totalQuestions: number;
   selected: string | null;
@@ -18,7 +18,7 @@ interface DailyQuestionCardProps {
 }
 
 const difficultyTone: Record<
-  DailyQuestionPublic["difficulty"],
+  PublicDailyQuestion["difficulty"],
   { bg: string; fg: string }
 > = {
   EASY: { bg: "bg-candy-mint/30", fg: "text-candy-ink" },

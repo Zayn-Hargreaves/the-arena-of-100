@@ -15,9 +15,9 @@ import { useSocketStore } from "@/stores/socket-store";
 import { ApiError } from "@/lib/api-client";
 import type {
   DailyAnswerInput,
-  DailyQuestionPublic,
   DailySubmitResponse,
   DailyTodayResponse,
+  PublicDailyQuestion,
 } from "@/types/daily";
 import { DailyResultPanel } from "@/components/daily/daily-result-panel";
 import { DailyLeaderboard } from "@/components/daily/daily-leaderboard";
@@ -36,6 +36,10 @@ function freshAnswers(count: number): DailyAnswerInput[] {
     answer: "",
     responseTimeMs: 0,
   }));
+}
+
+function computeElapsedMs(startedAt: number | null): number {
+  return startedAt ? Date.now() - startedAt : 0;
 }
 
 function LoadingSkeleton() {
@@ -63,71 +67,33 @@ function statusFromError(error: unknown): {
   return { status: 0, message: "Unknown error" };
 }
 
-export default function DailyPage() {
-  const t = useTranslations("daily");
-  const accessToken = useSocketStore((state) => state.accessToken);
-
-  const today = useDailyToday();
-  const data: DailyTodayResponse | undefined = today.data;
-
-  const leaderboard = useDailyLeaderboard({
-    dateKey: data?.dateKey,
-    limit: 10,
-  });
-  const submitMutation = useSubmitDaily();
-
+function useDailyQuizAnswers(data: DailyTodayResponse | undefined) {
   const [questionIndex, setQuestionIndex] = React.useState(0);
   const [answers, setAnswers] = React.useState<DailyAnswerInput[]>([]);
-  const [result, setResult] = React.useState<DailySubmitResponse | null>(null);
-  const [submitting, setSubmitting] = React.useState(false);
-  const [submitError, setSubmitError] = React.useState<{
-    status: number;
-    message: string;
-  } | null>(null);
-  const [nicknameGateOpen, setNicknameGateOpen] = React.useState(false);
-  const [nicknameIntent, setNicknameIntent] =
-    React.useState<NicknameIntent>(null);
-  const [unlockedAt, setUnlockedAt] =
-    React.useState<DailySubmitResponse | null>(null);
-
   const startedAtRef = React.useRef<number | null>(null);
 
   const questionCount = data?.questions.length ?? 0;
-  const currentQuestion: DailyQuestionPublic | undefined =
+  const currentQuestion: PublicDailyQuestion | undefined =
     data?.questions[questionIndex];
 
   React.useEffect(() => {
     if (!data?.dateKey) return;
     setQuestionIndex(0);
     setAnswers(freshAnswers(data.questions.length));
-    setResult(null);
-    setSubmitError(null);
   }, [data?.dateKey, data?.questions.length]);
 
-  const alreadySubmitted = data?.alreadyAttempted ?? false;
-  const showAlreadyDone = alreadySubmitted && !result;
+  const syncQuestionTimer = React.useCallback((visible: boolean) => {
+    startedAtRef.current = visible ? Date.now() : null;
+  }, []);
 
   const allAnswered =
     questionCount > 0 &&
     answers.length === questionCount &&
     answers.every((a) => a.answer.length > 0);
 
-  const quizVisible =
-    Boolean(currentQuestion) && !showAlreadyDone && Boolean(accessToken);
-
-  React.useEffect(() => {
-    if (!quizVisible) {
-      startedAtRef.current = null;
-      return;
-    }
-    startedAtRef.current = Date.now();
-  }, [questionIndex, quizVisible]);
-
   const handleSelect = (option: string) => {
     if (!data) return;
-    const elapsed = startedAtRef.current
-      ? Date.now() - startedAtRef.current
-      : 0;
+    const elapsed = computeElapsedMs(startedAtRef.current);
     setAnswers((prev) => {
       const next = prev.slice();
       next[questionIndex] = { answer: option, responseTimeMs: elapsed };
@@ -143,7 +109,41 @@ export default function DailyPage() {
     setQuestionIndex((i) => Math.max(0, i - 1));
   };
 
-  const submitMutationAsync = submitMutation.mutateAsync;
+  return {
+    questionIndex,
+    questionCount,
+    currentQuestion,
+    answers,
+    allAnswered,
+    syncQuestionTimer,
+    handleSelect,
+    handleNext,
+    handleBack,
+  };
+}
+
+function useDailySubmission(
+  data: DailyTodayResponse | undefined,
+  answers: DailyAnswerInput[],
+  submitMutationAsync: ReturnType<typeof useSubmitDaily>["mutateAsync"],
+) {
+  const [result, setResult] = React.useState<DailySubmitResponse | null>(null);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [submitError, setSubmitError] = React.useState<{
+    status: number;
+    message: string;
+  } | null>(null);
+  const [nicknameGateOpen, setNicknameGateOpen] = React.useState(false);
+  const [nicknameIntent, setNicknameIntent] =
+    React.useState<NicknameIntent>(null);
+  const [unlockedAt, setUnlockedAt] =
+    React.useState<DailySubmitResponse | null>(null);
+
+  React.useEffect(() => {
+    if (!data?.dateKey) return;
+    setResult(null);
+    setSubmitError(null);
+  }, [data?.dateKey]);
 
   const doSubmit = React.useCallback(async () => {
     if (!data) return;
@@ -175,8 +175,7 @@ export default function DailyPage() {
     void doSubmit();
   };
 
-  const handleStart = () => {
-    if (accessToken) return;
+  const openPlayGate = () => {
     setNicknameIntent("play");
     setNicknameGateOpen(true);
   };
@@ -189,10 +188,188 @@ export default function DailyPage() {
     }
   }, [doSubmit, nicknameIntent]);
 
+  return {
+    result,
+    submitting,
+    submitError,
+    nicknameGateOpen,
+    setNicknameGateOpen,
+    unlockedAt,
+    clearUnlockedAt: () => setUnlockedAt(null),
+    handleSubmitRequest,
+    openPlayGate,
+    handleNicknameAuthenticated,
+  };
+}
+
+interface DailyQuizStageProps {
+  data: DailyTodayResponse | undefined;
+  showAlreadyDone: boolean;
+  accessToken: string | null;
+  result: DailySubmitResponse | null;
+  questionIndex: number;
+  questionCount: number;
+  currentQuestion: PublicDailyQuestion | undefined;
+  answers: DailyAnswerInput[];
+  allAnswered: boolean;
+  submitting: boolean;
+  submitError: { status: number; message: string } | null;
+  onStart: () => void;
+  onSelectAnswer: (option: string) => void;
+  onBack: () => void;
+  onNext: () => void;
+  onSubmit: () => void;
+}
+
+function DailyQuizStage({
+  data,
+  showAlreadyDone,
+  accessToken,
+  result,
+  questionIndex,
+  questionCount,
+  currentQuestion,
+  answers,
+  allAnswered,
+  submitting,
+  submitError,
+  onStart,
+  onSelectAnswer,
+  onBack,
+  onNext,
+  onSubmit,
+}: Readonly<DailyQuizStageProps>) {
+  const t = useTranslations("daily");
+
+  if (!data) return null;
+  if (data.questions.length === 0) {
+    return <MessageCard message={t("error.noQuestions")} />;
+  }
+  if (showAlreadyDone) {
+    return <MessageCard message={t("alreadyDone")} />;
+  }
+  if (!accessToken) {
+    return <DailyIntroCard onStart={onStart} />;
+  }
+  if (result) {
+    return null;
+  }
+
+  return (
+    <DailyQuizRunner
+      questionIndex={questionIndex}
+      questionCount={questionCount}
+      currentQuestion={currentQuestion}
+      answers={answers}
+      allAnswered={allAnswered}
+      submitting={submitting}
+      submitError={submitError}
+      onSelectAnswer={onSelectAnswer}
+      onBack={onBack}
+      onNext={onNext}
+      onSubmit={onSubmit}
+    />
+  );
+}
+
+function DailyResultSection({
+  result,
+}: Readonly<{
+  result: DailySubmitResponse | null;
+}>) {
+  const t = useTranslations("daily");
+
+  if (!result) return null;
+
+  const speedBonusLabel =
+    result.elapsedMs == null
+      ? t("speedBonus.none")
+      : t("speedBonus.awarded", {
+          seconds: (result.elapsedMs / 1000).toFixed(1),
+        });
+
+  return (
+    <>
+      <DailyResultPanel result={result} speedBonusLabel={speedBonusLabel} />
+      <DailyShareButton
+        result={result}
+        shareLabel={t("share.result")}
+        copyLabel={t("share.copy")}
+        copiedLabel={t("share.copied")}
+        errorLabel={t("share.error")}
+        shareTextTitle={t("share.textTitle")}
+        shareTextScoreLabel={t("result.score")}
+        shareTextStreakLabel={t("result.streak")}
+      />
+    </>
+  );
+}
+
+function DailySidebar({
+  currentStreak,
+  leaderboard,
+}: Readonly<{
+  currentStreak: number;
+  leaderboard: ReturnType<typeof useDailyLeaderboard>;
+}>) {
+  const t = useTranslations("daily");
+
+  return (
+    <div className="lg:col-span-5 xl:col-span-4 space-y-6">
+      <DailyStreakRewardsWidget currentStreak={currentStreak} />
+      <section className="space-y-3">
+        <DashboardSectionTitle title={t("leaderboard.title")} glyph="trophy" />
+        {leaderboard.isLoading ? <LoadingSkeleton /> : null}
+        {leaderboard.error ? (
+          <MessageCard message={t("leaderboard.error")} />
+        ) : null}
+        {leaderboard.data ? (
+          <DailyLeaderboard items={leaderboard.data.items} />
+        ) : null}
+      </section>
+    </div>
+  );
+}
+
+export default function DailyPage() {
+  const t = useTranslations("daily");
+  const accessToken = useSocketStore((state) => state.accessToken);
+
+  const today = useDailyToday();
+  const data: DailyTodayResponse | undefined = today.data;
+
+  const leaderboard = useDailyLeaderboard({
+    dateKey: data?.dateKey,
+    limit: 10,
+  });
+  const submitMutation = useSubmitDaily();
+
+  const quiz = useDailyQuizAnswers(data);
+  const submission = useDailySubmission(
+    data,
+    quiz.answers,
+    submitMutation.mutateAsync,
+  );
+
+  const alreadySubmitted = data?.alreadyAttempted ?? false;
+  const showAlreadyDone = alreadySubmitted && !submission.result;
+  const quizVisible =
+    Boolean(quiz.currentQuestion) && !showAlreadyDone && Boolean(accessToken);
+
+  const { questionIndex, syncQuestionTimer } = quiz;
+  React.useEffect(() => {
+    syncQuestionTimer(quizVisible);
+  }, [questionIndex, quizVisible, syncQuestionTimer]);
+
+  const handleStart = () => {
+    if (accessToken) return;
+    submission.openPlayGate();
+  };
+
   return (
     <AppShellLayout>
       <div className="max-w-6xl mx-auto w-full space-y-6 pt-2 pb-12 select-none relative z-10">
-        <DailyHeaderHero data={data} result={result} />
+        <DailyHeaderHero data={data} result={submission.result} />
 
         {/* 2-Column Responsive Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -209,95 +386,52 @@ export default function DailyPage() {
               />
             ) : null}
 
-            {data && data.questions.length === 0 ? (
-              <MessageCard message={t("error.noQuestions")} />
-            ) : null}
-
-            {data && data.questions.length > 0 ? (
-              showAlreadyDone ? (
-                <MessageCard message={t("alreadyDone")} />
-              ) : !accessToken ? (
-                <DailyIntroCard onStart={handleStart} />
-              ) : result ? null : (
-                <DailyQuizRunner
-                  questionIndex={questionIndex}
-                  questionCount={questionCount}
-                  currentQuestion={currentQuestion}
-                  answers={answers}
-                  allAnswered={allAnswered}
-                  submitting={submitting}
-                  submitError={submitError}
-                  onSelectAnswer={handleSelect}
-                  onBack={handleBack}
-                  onNext={handleNext}
-                  onSubmit={handleSubmitRequest}
-                />
-              )
-            ) : null}
-
-            {result ? (
-              <>
-                <DailyResultPanel
-                  result={result}
-                  speedBonusLabel={
-                    result.elapsedMs == null
-                      ? t("speedBonus.none")
-                      : t("speedBonus.awarded", {
-                          seconds: (result.elapsedMs / 1000).toFixed(1),
-                        })
-                  }
-                />
-                <DailyShareButton
-                  result={result}
-                  shareLabel={t("share.result")}
-                  copyLabel={t("share.copy")}
-                  copiedLabel={t("share.copied")}
-                  errorLabel={t("share.error")}
-                  shareTextTitle={t("share.textTitle")}
-                  shareTextScoreLabel={t("result.score")}
-                  shareTextStreakLabel={t("result.streak")}
-                />
-              </>
-            ) : null}
-          </div>
-
-          {/* Sidebar Column (Rewards + Leaderboard) */}
-          <div className="lg:col-span-5 xl:col-span-4 space-y-6">
-            <DailyStreakRewardsWidget
-              currentStreak={
-                result ? result.streakAfter : (data?.currentStreak ?? 0)
-              }
+            <DailyQuizStage
+              data={data}
+              showAlreadyDone={showAlreadyDone}
+              accessToken={accessToken}
+              result={submission.result}
+              questionIndex={quiz.questionIndex}
+              questionCount={quiz.questionCount}
+              currentQuestion={quiz.currentQuestion}
+              answers={quiz.answers}
+              allAnswered={quiz.allAnswered}
+              submitting={submission.submitting}
+              submitError={submission.submitError}
+              onStart={handleStart}
+              onSelectAnswer={quiz.handleSelect}
+              onBack={quiz.handleBack}
+              onNext={quiz.handleNext}
+              onSubmit={submission.handleSubmitRequest}
             />
-            <section className="space-y-3">
-              <DashboardSectionTitle
-                title={t("leaderboard.title")}
-                glyph="trophy"
-              />
-              {leaderboard.isLoading ? <LoadingSkeleton /> : null}
-              {leaderboard.error ? (
-                <MessageCard message={t("leaderboard.error")} />
-              ) : null}
-              {leaderboard.data ? (
-                <DailyLeaderboard items={leaderboard.data.items} />
-              ) : null}
-            </section>
+
+            <DailyResultSection result={submission.result} />
           </div>
+
+          <DailySidebar
+            currentStreak={
+              submission.result
+                ? submission.result.streakAfter
+                : (data?.currentStreak ?? 0)
+            }
+            leaderboard={leaderboard}
+          />
         </div>
 
         <DailyNicknameGate
-          open={nicknameGateOpen}
-          onOpenChange={setNicknameGateOpen}
-          onAuthenticated={handleNicknameAuthenticated}
+          open={submission.nicknameGateOpen}
+          onOpenChange={submission.setNicknameGateOpen}
+          onAuthenticated={submission.handleNicknameAuthenticated}
           title={t("gate.title")}
           description={t("gate.description")}
           ctaLabel={t("gate.cta")}
           cancelLabel={t("gate.cancel")}
         />
 
-        {unlockedAt?.unlockedVariant ? (
+        {submission.unlockedAt?.unlockedVariant ? (
           <CardVariantUnlockModal
-            result={unlockedAt}
-            onClose={() => setUnlockedAt(null)}
+            result={submission.unlockedAt}
+            onClose={submission.clearUnlockedAt}
             title={t("cardVariant.unlockedTitle")}
             subtitle={t("cardVariant.unlockedSubtitle")}
             shareLabel={t("share.result")}

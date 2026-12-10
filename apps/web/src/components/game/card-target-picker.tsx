@@ -52,6 +52,7 @@ export function CardTargetPicker({
     def.classId === "ATTACK" &&
     (def.effectTemplate as { targetCount?: number }).targetCount !== 1 &&
     (def.effectTemplate as { targetCount?: number }).targetCount !== undefined;
+  const shouldBypassDialog = isSelfOnly || (isAoe && targets.length > 0);
 
   const firedRef = React.useRef<Set<number>>(new Set());
   React.useEffect(() => {
@@ -74,7 +75,7 @@ export function CardTargetPicker({
   onCancelRef.current = onCancel;
 
   React.useEffect(() => {
-    if (isSelfOnly || isAoe) return;
+    if (shouldBypassDialog) return;
     previousActiveElement.current =
       document.activeElement as HTMLElement | null;
     if (dialogRef.current) {
@@ -137,7 +138,7 @@ export function CardTargetPicker({
         previousActiveElement.current.focus();
       }
     };
-  }, [isSelfOnly, isAoe]);
+  }, [shouldBypassDialog]);
 
   const filteredTargets = React.useMemo(() => {
     if (!searchQuery.trim()) return targets;
@@ -145,11 +146,7 @@ export function CardTargetPicker({
     return targets.filter((t) => t.name.toLowerCase().includes(q));
   }, [targets, searchQuery]);
 
-  if (isSelfOnly) {
-    return null;
-  }
-
-  if (isAoe) {
+  if (shouldBypassDialog) {
     return null;
   }
 
@@ -214,44 +211,46 @@ export function CardTargetPicker({
         </div>
 
         {/* Action Bar: Quick Random Target + Search */}
-        <div className="p-4 bg-candy-cloud/40 border-b-2 border-candy-ink/15 space-y-3">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleRandomPick}
-              className="flex-1 flex items-center justify-center gap-2 bg-candy-orange hover:bg-candy-orange/90 text-white font-display font-black text-xs sm:text-sm py-2.5 px-4 rounded-2xl border-2 border-candy-ink shadow-[3px_3px_0_0_#2B2D42] active:translate-y-0.5 active:shadow-[1px_1px_0_0_#2B2D42] transition-all"
-            >
-              <MiniGlyph
-                variant="target"
-                className="w-4 h-4 text-white stroke-[2.5]"
-              />
-              <span>{t("picker.randomTarget")}</span>
-            </button>
-          </div>
-
-          <div className="relative">
-            <input
-              type="text"
-              aria-label={t("picker.searchLabel")}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("picker.searchPlaceholder", {
-                count: targets.length,
-              })}
-              className="w-full bg-white border-2 border-candy-ink rounded-xl px-3.5 py-2 text-xs sm:text-sm text-candy-ink placeholder:text-candy-ink/40 font-medium focus:outline-none focus:ring-2 focus:ring-candy-pink/50 shadow-[2px_2px_0_0_#2B2D42]"
-            />
-            {searchQuery && (
+        {targets.length > 0 && (
+          <div className="p-4 bg-candy-cloud/40 border-b-2 border-candy-ink/15 space-y-3">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setSearchQuery("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-candy-ink/50 hover:text-candy-ink text-xs font-bold"
-                aria-label={t("picker.clearSearch")}
+                onClick={handleRandomPick}
+                className="flex-1 flex items-center justify-center gap-2 bg-candy-orange hover:bg-candy-orange/90 text-white font-display font-black text-xs sm:text-sm py-2.5 px-4 rounded-2xl border-2 border-candy-ink shadow-[3px_3px_0_0_#2B2D42] active:translate-y-0.5 active:shadow-[1px_1px_0_0_#2B2D42] transition-all"
               >
-                <MiniGlyph variant="close" className="w-3 h-3 stroke-[2.5]" />
+                <MiniGlyph
+                  variant="target"
+                  className="w-4 h-4 text-white stroke-[2.5]"
+                />
+                <span>{t("picker.randomTarget")}</span>
               </button>
-            )}
+            </div>
+
+            <div className="relative">
+              <input
+                type="text"
+                aria-label={t("picker.searchLabel")}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("picker.searchPlaceholder", {
+                  count: targets.length,
+                })}
+                className="w-full bg-white border-2 border-candy-ink rounded-xl px-3.5 py-2 text-xs sm:text-sm text-candy-ink placeholder:text-candy-ink/40 font-medium focus:outline-none focus:ring-2 focus:ring-candy-pink/50 shadow-[2px_2px_0_0_#2B2D42]"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-candy-ink/50 hover:text-candy-ink text-xs font-bold"
+                  aria-label={t("picker.clearSearch")}
+                >
+                  <MiniGlyph variant="close" className="w-3 h-3 stroke-[2.5]" />
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Scrollable Target Grid (2 columns) */}
         <div className="p-4 overflow-y-auto flex-1 max-h-[300px]">
@@ -294,10 +293,17 @@ export function CardTargetPicker({
         </div>
 
         {/* Footer */}
-        <div className="p-3.5 bg-candy-cloud/30 border-t-2 border-candy-ink/20 flex items-center justify-between gap-3">
-          <span className="text-[11px] text-candy-ink/60 font-medium">
-            {t("picker.prompt")}
-          </span>
+        <div
+          className={cn(
+            "p-3.5 bg-candy-cloud/30 border-t-2 border-candy-ink/20 flex items-center gap-3",
+            targets.length > 0 ? "justify-between" : "justify-end",
+          )}
+        >
+          {targets.length > 0 && (
+            <span className="text-[11px] text-candy-ink/60 font-medium">
+              {t("picker.prompt")}
+            </span>
+          )}
           <button
             type="button"
             onClick={onCancel}

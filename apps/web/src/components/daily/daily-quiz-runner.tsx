@@ -3,12 +3,12 @@ import { useTranslations } from "next-intl";
 import { MessageCard } from "@/components/ui/message-card";
 import { DailyProgress } from "@/components/daily/daily-progress";
 import { DailyQuestionCard } from "@/components/daily/daily-question-card";
-import type { DailyAnswerInput, DailyQuestionPublic } from "@/types/daily";
+import type { DailyAnswerInput, PublicDailyQuestion } from "@/types/daily";
 
 interface DailyQuizRunnerProps {
   questionIndex: number;
   questionCount: number;
-  currentQuestion?: DailyQuestionPublic;
+  currentQuestion?: PublicDailyQuestion;
   answers: DailyAnswerInput[];
   allAnswered: boolean;
   submitting: boolean;

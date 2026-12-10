@@ -16,6 +16,12 @@ export function makeCardResolveRng(
   return mulberry32(seed);
 }
 
+function comparePlayerId(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 export function expandCardTargets(
   matchId: string,
   cardId: CardId,
@@ -56,7 +62,7 @@ export function expandCardTargets(
   const eligible = Array.from(stateMachine.getState().players.entries())
     .filter(([id]) => id !== playedByPlayerId && isEligible(id))
     .map(([id]) => id)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    .sort(comparePlayerId);
 
   const selected: string[] = [];
   const remaining = eligible.slice();

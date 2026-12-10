@@ -78,7 +78,6 @@ export enum ServerEvent {
   CARD_OFFER = "card_offer",
   CARD_PICKED = "card_picked",
   CARD_RESOLVED = "card_resolved",
-  CARD_RESOLVED_BATCH = "card_resolved_batch",
   CLASS_ASSIGNED = "class_assigned",
 
   // Topic Ban Voting (Pre-match draft)

@@ -6,7 +6,6 @@ import {
   ErrorCode,
   type AnswerResultPayload,
   type CardId,
-  type CardResolvedBatchEvent,
   type ErrorPayload,
   type EventBatchPayload,
   type MatchFinishedPayload,
@@ -602,46 +601,6 @@ export const createConnectionSlice: StateCreator<
               cardId: data.cardId,
             });
           });
-
-          newSocket.on(
-            ServerEvent.CARD_RESOLVED_BATCH,
-            (data: CardResolvedBatchEvent) => {
-              if (get().socket !== newSocket) return;
-              if (data.effects && Array.isArray(data.effects)) {
-                const currentUserId = get().userId;
-                const activeMatchId =
-                  get().room?.currentMatchId ?? get().match?.id;
-                for (const effect of data.effects) {
-                  if (
-                    effect.playedByPlayerId === currentUserId &&
-                    effect.matchId === activeMatchId
-                  ) {
-                    resolvePendingCardCommand(
-                      "PLAY",
-                      effect.matchId,
-                      effect.cardId as CardId,
-                      effect.commandId,
-                    );
-                  }
-                }
-                set((state) => {
-                  let currentState = state;
-                  for (const effect of data.effects) {
-                    const partial = applyCardResolvedState(
-                      currentState,
-                      effect,
-                    );
-                    currentState = { ...currentState, ...partial };
-                  }
-                  return currentState;
-                });
-              }
-              debugLog("✨ Card resolved batch", {
-                matchId: data.matchId,
-                count: data.effects?.length,
-              });
-            },
-          );
 
           newSocket.on(
             ServerEvent.ROOM_TERMINATED,

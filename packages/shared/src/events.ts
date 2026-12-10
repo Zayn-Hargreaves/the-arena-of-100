@@ -50,10 +50,6 @@ export enum MatchEventType {
   SECOND_CHANCE_CONSUMED = "SECOND_CHANCE_CONSUMED",
 }
 
-export enum TransportFrameType {
-  CARD_RESOLVED_BATCH = "CARD_RESOLVED_BATCH",
-}
-
 // Base Event Interface
 export interface BaseEvent<T = unknown> {
   id: string;
@@ -384,15 +380,6 @@ export type _AssertAllKindsCovered = [CardEffect["kind"]] extends [
 // `_AssertAllKindsCovered`. If it resolves to `never` (missing
 // or overlapping kind), this assignment fails the build.
 export const _assertAllKindsCovered: _AssertAllKindsCovered = true;
-
-export interface CardResolvedBatchEvent {
-  type: "CARD_RESOLVED_BATCH";
-  matchId: string;
-  seqNo: number;
-  roundNo: number;
-  effects: CardEffectEvent[];
-  aoeCountInRound: number;
-}
 
 /**
  * `cardId` + `offerSeqNo` correlation: both fields are immutable

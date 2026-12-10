@@ -39,7 +39,7 @@ function intEnv(name, fallback) {
   const raw = __ENV[name];
   if (raw === undefined || raw === "") return fallback;
   const trimmed = String(raw).trim();
-  if (!/^[0-9]+$/.test(trimmed)) {
+  if (!/^\d+$/.test(trimmed)) {
     throw new Error(
       `multi-room: ${name}=${JSON.stringify(raw)} must be a positive integer`,
     );
@@ -108,7 +108,7 @@ function nodeForSlot(slot) {
 // Prefer k6's per-scenario VU id (1-based). Fall back to iterationInTest
 // for older k6 builds that lack idInScenario.
 function roleSlot() {
-  const idInScenario = exec.vu && exec.vu.idInScenario;
+  const idInScenario = exec.vu?.idInScenario;
   if (typeof idInScenario === "number" && idInScenario >= 1) {
     return idInScenario - 1;
   }

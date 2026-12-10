@@ -1,6 +1,6 @@
 import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
-import { resolveCardEffect } from "@arena/game-core";
+import { resolveCardEffect, type MatchStateMachine } from "@arena/game-core";
 import {
   ClientEvent,
   ErrorCode,
@@ -46,46 +46,50 @@ type DuplicateRecovery =
   | "RETRY"
   | "DUPLICATE_EVENT";
 
-async function recoverDuplicatePickEvent(
-  context: CardCommandContext,
-  env: CommandEnvelope<CardPickBody>,
-  server: Server,
-): Promise<DuplicateRecovery> {
-  if (context.ownership.currentFence(env.matchId) == null) return "RETRY";
-  const stateMachine = await context.matchService.getStateMachine(env.matchId);
-  if (!stateMachine) return "RETRY";
-  const canonical = findCanonicalCardEvent(
-    stateMachine,
-    "CARD_PICKED",
-    env.body.userId,
-    env.body.cardId,
-    env.body.offerSeqNo,
-  );
-  if (!canonical) return "DUPLICATE_EVENT";
-  if (
-    canonical.payload.eventId !== env.eventId ||
-    canonical.payload.commandId !== env.body.commandId
-  ) {
-    return "UNVERIFIED";
-  }
-  if (context.ownership.currentFence(env.matchId) == null) return "RETRY";
-  const roomId = stateMachine.getState().roomId;
-  if (roomId) {
-    server.to(`room:${roomId}`).emit(ServerEvent.CARD_PICKED, {
-      matchId: env.matchId,
-      roundNo: canonical.payload.roundNo,
-      playerId: canonical.payload.playerId,
-      selectedCardId: canonical.payload.selectedCardId,
-      offerSeqNo: canonical.payload.offerSeqNo,
-    });
-  }
-  return "RECOVERED";
+interface DuplicateCardRecoveryConfig {
+  eventType: "CARD_PICKED" | "CARD_RESOLVED";
+  failedEvent: ClientEvent;
+  reemit: (
+    context: CardCommandContext,
+    server: Server,
+    roomId: string | undefined,
+    matchId: string,
+    payload: Record<string, unknown>,
+  ) => void;
 }
 
-async function recoverDuplicatePlayEvent(
+const DUPLICATE_CARD_RECOVERY_CONFIG: Record<
+  "PICK" | "PLAY",
+  DuplicateCardRecoveryConfig
+> = {
+  PICK: {
+    eventType: "CARD_PICKED",
+    failedEvent: ClientEvent.CARD_PICK,
+    reemit: (_context, server, roomId, matchId, payload) => {
+      if (!roomId) return;
+      server.to(`room:${roomId}`).emit(ServerEvent.CARD_PICKED, {
+        matchId,
+        roundNo: payload.roundNo,
+        playerId: payload.playerId,
+        selectedCardId: payload.selectedCardId,
+        offerSeqNo: payload.offerSeqNo,
+      });
+    },
+  },
+  PLAY: {
+    eventType: "CARD_RESOLVED",
+    failedEvent: ClientEvent.CARD_PLAY,
+    reemit: (context, server, roomId, _matchId, payload) => {
+      emitCardResolved(context.logger, server, roomId, payload);
+    },
+  },
+};
+
+async function recoverDuplicateCardEvent(
   context: CardCommandContext,
-  env: CommandEnvelope<CardPlayBody>,
+  env: CommandEnvelope<CardPickBody | CardPlayBody>,
   server: Server,
+  config: DuplicateCardRecoveryConfig,
   cardId: string = env.body.cardId,
 ): Promise<DuplicateRecovery> {
   if (context.ownership.currentFence(env.matchId) == null) return "RETRY";
@@ -93,7 +97,7 @@ async function recoverDuplicatePlayEvent(
   if (!stateMachine) return "RETRY";
   const canonical = findCanonicalCardEvent(
     stateMachine,
-    "CARD_RESOLVED",
+    config.eventType,
     env.body.userId,
     cardId,
     env.body.offerSeqNo,
@@ -106,46 +110,33 @@ async function recoverDuplicatePlayEvent(
     return "UNVERIFIED";
   }
   if (context.ownership.currentFence(env.matchId) == null) return "RETRY";
-  emitCardResolved(
-    context.logger,
+  config.reemit(
+    context,
     server,
     stateMachine.getState().roomId,
+    env.matchId,
     canonical.payload,
   );
   return "RECOVERED";
 }
 
-async function handleDuplicatePickRecovery(
+/**
+ * Recover a duplicate card pick/play command, or emit COMMAND_ID_CONFLICT
+ * when canonical event metadata conflicts with the incoming envelope.
+ */
+async function handleDuplicateCardRecovery(
   context: CardCommandContext,
-  env: CommandEnvelope<CardPickBody>,
+  env: CommandEnvelope<CardPickBody | CardPlayBody>,
   server: Server,
-): Promise<CommandOutcome> {
-  const recovery = await recoverDuplicatePickEvent(context, env, server);
-  if (recovery === "RECOVERED" || recovery === "DUPLICATE_EVENT") {
-    return "DUPLICATE_EVENT";
-  }
-  if (recovery === "RETRY") return "RETRY";
-  emitPlayerCommandError(
-    context.logger,
-    server,
-    env.body.userId,
-    ClientEvent.CARD_PICK,
-    env.body.commandId,
-    new RoomError(ErrorCode.COMMAND_ID_CONFLICT),
-  );
-  return "DUPLICATE_SUBMISSION";
-}
-
-async function handleDuplicatePlayRecovery(
-  context: CardCommandContext,
-  env: CommandEnvelope<CardPlayBody>,
-  server: Server,
+  kind: "PICK" | "PLAY",
   cardId?: CardId,
 ): Promise<CommandOutcome> {
-  const recovery = await recoverDuplicatePlayEvent(
+  const config = DUPLICATE_CARD_RECOVERY_CONFIG[kind];
+  const recovery = await recoverDuplicateCardEvent(
     context,
     env,
     server,
+    config,
     cardId,
   );
   if (recovery === "RECOVERED" || recovery === "DUPLICATE_EVENT") {
@@ -156,11 +147,109 @@ async function handleDuplicatePlayRecovery(
     context.logger,
     server,
     env.body.userId,
-    ClientEvent.CARD_PLAY,
+    config.failedEvent,
     env.body.commandId,
     new RoomError(ErrorCode.COMMAND_ID_CONFLICT),
   );
   return "DUPLICATE_SUBMISSION";
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function readAppliedEventStatus(
+  context: CardCommandContext,
+  appliedKey: string,
+  eventId: string,
+  matchId: string,
+  logPrefix: string,
+): Promise<"NEW" | "APPLIED" | "RETRY"> {
+  try {
+    const alreadyApplied = await context.redis.sismember(appliedKey, eventId);
+    return alreadyApplied ? "APPLIED" : "NEW";
+  } catch (error) {
+    context.logger.warn(
+      `${logPrefix}: dedup read failed for ${matchId} (RETRY): ${formatErrorMessage(error)}`,
+    );
+    return "RETRY";
+  }
+}
+
+function getIneligiblePlayerErrorCode(status: PlayerStatus): ErrorCode | null {
+  if (status === PlayerStatus.DISCONNECTED) {
+    return ErrorCode.PLAYER_DISCONNECTED;
+  }
+  if (status === PlayerStatus.ELIMINATED || status === PlayerStatus.WINNER) {
+    return ErrorCode.SPECTATOR_CANNOT_ANSWER;
+  }
+  return null;
+}
+
+async function loadEligiblePlayerStateMachine(
+  context: CardCommandContext,
+  env: CommandEnvelope<CardPickBody | CardPlayBody>,
+  server: Server,
+  failedEvent: ClientEvent,
+): Promise<
+  | { ok: true; stateMachine: MatchStateMachine }
+  | { ok: false; outcome: CommandOutcome }
+> {
+  const stateMachine = await context.matchService.getStateMachine(env.matchId);
+  if (!stateMachine) return { ok: false, outcome: "RETRY" };
+
+  const userId = env.body.userId;
+  const player = stateMachine.getState().players?.get(userId);
+  if (!player) {
+    emitPlayerCommandError(
+      context.logger,
+      server,
+      userId,
+      failedEvent,
+      env.body.commandId,
+      new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER),
+    );
+    return { ok: false, outcome: "DUPLICATE_SUBMISSION" };
+  }
+
+  const ineligibleCode = getIneligiblePlayerErrorCode(player.status);
+  if (ineligibleCode !== null) {
+    emitPlayerCommandError(
+      context.logger,
+      server,
+      userId,
+      failedEvent,
+      env.body.commandId,
+      new RoomError(ineligibleCode),
+    );
+    return { ok: false, outcome: "DUPLICATE_SUBMISSION" };
+  }
+
+  return { ok: true, stateMachine };
+}
+
+async function persistOrEvict(
+  context: CardCommandContext,
+  matchId: string,
+): Promise<boolean> {
+  const persisted = await context.matchService.persistStateMachine(matchId);
+  if (persisted !== "APPLIED") {
+    context.matchService.evictStateMachine(matchId);
+    return false;
+  }
+  return true;
+}
+
+async function markEventApplied(
+  redis: RedisService,
+  appliedKey: string,
+  eventId: string,
+): Promise<void> {
+  try {
+    await redis.sadd(appliedKey, eventId);
+  } catch {
+    // A redelivery is healable from the persisted state-machine event.
+  }
 }
 
 export async function applyCardPickCommand(
@@ -169,54 +258,28 @@ export async function applyCardPickCommand(
   server: Server,
 ): Promise<CommandOutcome> {
   const applied = appliedSetKey(env.matchId);
-  let alreadyApplied: boolean;
-  try {
-    alreadyApplied = await context.redis.sismember(applied, env.eventId);
-  } catch (error) {
-    context.logger.warn(
-      `applyCardPickAuthoritative: dedup read failed for ${env.matchId} (RETRY): ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return "RETRY";
-  }
-  if (alreadyApplied) {
-    return handleDuplicatePickRecovery(context, env, server);
+  const dedupStatus = await readAppliedEventStatus(
+    context,
+    applied,
+    env.eventId,
+    env.matchId,
+    "applyCardPickAuthoritative",
+  );
+  if (dedupStatus === "RETRY") return "RETRY";
+  if (dedupStatus === "APPLIED") {
+    return handleDuplicateCardRecovery(context, env, server, "PICK");
   }
 
-  const stateMachine = await context.matchService.getStateMachine(env.matchId);
-  if (!stateMachine) return "RETRY";
-  const state = stateMachine.getState();
+  const loaded = await loadEligiblePlayerStateMachine(
+    context,
+    env,
+    server,
+    ClientEvent.CARD_PICK,
+  );
+  if (!loaded.ok) return loaded.outcome;
+
+  const { stateMachine } = loaded;
   const userId = env.body.userId;
-  const player = state.players?.get(userId);
-  if (!player) {
-    emitPlayerCommandError(
-      context.logger,
-      server,
-      userId,
-      ClientEvent.CARD_PICK,
-      env.body.commandId,
-      new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER),
-    );
-    return "DUPLICATE_SUBMISSION";
-  }
-  if (
-    player.status === PlayerStatus.ELIMINATED ||
-    player.status === PlayerStatus.WINNER ||
-    player.status === PlayerStatus.DISCONNECTED
-  ) {
-    const code =
-      player.status === PlayerStatus.DISCONNECTED
-        ? ErrorCode.PLAYER_DISCONNECTED
-        : ErrorCode.SPECTATOR_CANNOT_ANSWER;
-    emitPlayerCommandError(
-      context.logger,
-      server,
-      userId,
-      ClientEvent.CARD_PICK,
-      env.body.commandId,
-      new RoomError(code),
-    );
-    return "DUPLICATE_SUBMISSION";
-  }
 
   try {
     assertCardId(env.body.cardId);
@@ -229,10 +292,10 @@ export async function applyCardPickCommand(
     });
   } catch (error) {
     if (stateMachine.getPickedCards(userId).has(env.body.cardId as CardId)) {
-      return handleDuplicatePickRecovery(context, env, server);
+      return handleDuplicateCardRecovery(context, env, server, "PICK");
     }
     context.logger.warn(
-      `applyCardPickAuthoritative: pickCard rejected for ${env.matchId}/${userId} (acking as no-op): ${error instanceof Error ? error.message : String(error)}`,
+      `applyCardPickAuthoritative: pickCard rejected for ${env.matchId}/${userId} (acking as no-op): ${formatErrorMessage(error)}`,
     );
     emitPlayerCommandError(
       context.logger,
@@ -245,9 +308,7 @@ export async function applyCardPickCommand(
     return "DUPLICATE_SUBMISSION";
   }
 
-  const persisted = await context.matchService.persistStateMachine(env.matchId);
-  if (persisted !== "APPLIED") {
-    context.matchService.evictStateMachine(env.matchId);
+  if (!(await persistOrEvict(context, env.matchId))) {
     return "RETRY";
   }
 
@@ -266,78 +327,27 @@ export async function applyCardPickCommand(
     );
   }
 
-  try {
-    await context.redis.sadd(applied, env.eventId);
-  } catch {
-    // A redelivery is healable from the persisted state-machine event.
-  }
+  await markEventApplied(context.redis, applied, env.eventId);
   return "APPLIED";
 }
 
-export async function applyCardPlayCommand(
+type ValidatedCardPlay = ReturnType<typeof validateCardCommand>;
+
+function validateCardPlayInput(
   context: CardCommandContext,
   env: CommandEnvelope<CardPlayBody>,
   server: Server,
-): Promise<CommandOutcome> {
-  const applied = appliedSetKey(env.matchId);
-  let alreadyApplied: boolean;
-  try {
-    alreadyApplied = await context.redis.sismember(applied, env.eventId);
-  } catch (error) {
-    context.logger.warn(
-      `applyCardPlayAuthoritative: dedup read failed for ${env.matchId} (RETRY): ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return "RETRY";
-  }
-  if (alreadyApplied) {
-    return handleDuplicatePlayRecovery(context, env, server);
-  }
-
-  const stateMachine = await context.matchService.getStateMachine(env.matchId);
-  if (!stateMachine) return "RETRY";
+  stateMachine: MatchStateMachine,
+):
+  | { ok: true; validated: ValidatedCardPlay; currentRoundNo: number }
+  | { ok: false; recoverDuplicate: true }
+  | { ok: false; recoverDuplicate?: false; outcome: CommandOutcome } {
   const state = stateMachine.getState();
   const userId = env.body.userId;
-  const player = state.players?.get(userId);
-  if (!player) {
-    emitPlayerCommandError(
-      context.logger,
-      server,
-      userId,
-      ClientEvent.CARD_PLAY,
-      env.body.commandId,
-      new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER),
-    );
-    return "DUPLICATE_SUBMISSION";
-  }
-  if (
-    player.status === PlayerStatus.ELIMINATED ||
-    player.status === PlayerStatus.WINNER ||
-    player.status === PlayerStatus.DISCONNECTED
-  ) {
-    const code =
-      player.status === PlayerStatus.DISCONNECTED
-        ? ErrorCode.PLAYER_DISCONNECTED
-        : ErrorCode.SPECTATOR_CANNOT_ANSWER;
-    emitPlayerCommandError(
-      context.logger,
-      server,
-      userId,
-      ClientEvent.CARD_PLAY,
-      env.body.commandId,
-      new RoomError(code),
-    );
-    return "DUPLICATE_SUBMISSION";
-  }
-
-  if (stateMachine.getPlayedCards(userId).has(env.body.cardId as CardId)) {
-    return handleDuplicatePlayRecovery(context, env, server);
-  }
-
   const currentRound = stateMachine.getCurrentRound();
   if (
     state.status !== MatchStatus.ROUND_ACTIVE ||
-    !currentRound ||
-    currentRound.status !== "ACTIVE"
+    currentRound?.status !== "ACTIVE"
   ) {
     emitPlayerCommandError(
       context.logger,
@@ -347,16 +357,16 @@ export async function applyCardPlayCommand(
       env.body.commandId,
       new RoomError(ErrorCode.ROUND_NOT_ACTIVE),
     );
-    return "DUPLICATE_SUBMISSION";
+    return { ok: false, outcome: "DUPLICATE_SUBMISSION" };
   }
 
   const pickedCards = Array.from(stateMachine.getPickedCards(userId));
   const offeredCardIds =
     stateMachine.getCardOfferForPlayer(userId, env.body.offerSeqNo) ?? [];
   const currentRoundNo = currentRound.roundNo;
-  let validated;
+
   try {
-    validated = validateCardCommand({
+    const validated = validateCardCommand({
       cardId: env.body.cardId,
       offeredCardIds: offeredCardIds as CardId[],
       targetPlayerId: env.body.targetPlayerId,
@@ -368,13 +378,14 @@ export async function applyCardPlayCommand(
       matchStatus: state.status,
       roundStatus: currentRound.status,
     });
+    return { ok: true, validated, currentRoundNo };
   } catch (error) {
     context.logger.warn(
-      `applyCardPlayAuthoritative: validateCardCommand rejected for ${env.matchId}/${userId} (acking as no-op): ${error instanceof Error ? error.message : String(error)}`,
+      `applyCardPlayAuthoritative: validateCardCommand rejected for ${env.matchId}/${userId} (acking as no-op): ${formatErrorMessage(error)}`,
     );
     /* c8 ignore next 3 */
     if (stateMachine.getPlayedCards(userId).has(env.body.cardId as CardId)) {
-      return handleDuplicatePlayRecovery(context, env, server);
+      return { ok: false, recoverDuplicate: true };
     }
     emitPlayerCommandError(
       context.logger,
@@ -384,9 +395,21 @@ export async function applyCardPlayCommand(
       env.body.commandId,
       error,
     );
-    return "DUPLICATE_SUBMISSION";
+    return { ok: false, outcome: "DUPLICATE_SUBMISSION" };
   }
+}
 
+function resolveCardPlayEffect(
+  context: CardCommandContext,
+  env: CommandEnvelope<CardPlayBody>,
+  server: Server,
+  stateMachine: MatchStateMachine,
+  validated: ValidatedCardPlay,
+  currentRoundNo: number,
+):
+  | { ok: true; targetPlayerIds: string[]; resolved: CardEffect }
+  | { ok: false; outcome: CommandOutcome } {
+  const userId = env.body.userId;
   const resolveRng = makeCardResolveRng(
     env.matchId,
     userId,
@@ -415,11 +438,11 @@ export async function applyCardPlayCommand(
       env.body.commandId,
       new RoomError(ErrorCode.PLAYER_DISCONNECTED),
     );
-    return "DUPLICATE_SUBMISSION";
+    return { ok: false, outcome: "DUPLICATE_SUBMISSION" };
   }
-  let resolved: CardEffect;
+
   try {
-    resolved = resolveCardEffect(
+    const resolved = resolveCardEffect(
       validated.cardId,
       validated.template,
       resolveRng,
@@ -430,10 +453,11 @@ export async function applyCardPlayCommand(
         currentRoundNo,
       },
     );
+    return { ok: true, targetPlayerIds, resolved };
   } catch (error) {
     /* c8 ignore next 13 */
     context.logger.warn(
-      `applyCardPlayAuthoritative: resolveCardEffect rejected for ${env.matchId}/${userId} (acking as no-op): ${error instanceof Error ? error.message : String(error)}`,
+      `applyCardPlayAuthoritative: resolveCardEffect rejected for ${env.matchId}/${userId} (acking as no-op): ${formatErrorMessage(error)}`,
     );
     emitPlayerCommandError(
       context.logger,
@@ -443,9 +467,62 @@ export async function applyCardPlayCommand(
       env.body.commandId,
       error,
     );
-    return "DUPLICATE_SUBMISSION";
+    return { ok: false, outcome: "DUPLICATE_SUBMISSION" };
+  }
+}
+
+export async function applyCardPlayCommand(
+  context: CardCommandContext,
+  env: CommandEnvelope<CardPlayBody>,
+  server: Server,
+): Promise<CommandOutcome> {
+  const applied = appliedSetKey(env.matchId);
+  const dedupStatus = await readAppliedEventStatus(
+    context,
+    applied,
+    env.eventId,
+    env.matchId,
+    "applyCardPlayAuthoritative",
+  );
+  if (dedupStatus === "RETRY") return "RETRY";
+  if (dedupStatus === "APPLIED") {
+    return handleDuplicateCardRecovery(context, env, server, "PLAY");
   }
 
+  const loaded = await loadEligiblePlayerStateMachine(
+    context,
+    env,
+    server,
+    ClientEvent.CARD_PLAY,
+  );
+  if (!loaded.ok) return loaded.outcome;
+
+  const { stateMachine } = loaded;
+  const userId = env.body.userId;
+  if (stateMachine.getPlayedCards(userId).has(env.body.cardId as CardId)) {
+    return handleDuplicateCardRecovery(context, env, server, "PLAY");
+  }
+
+  const validation = validateCardPlayInput(context, env, server, stateMachine);
+  if (!validation.ok) {
+    if (validation.recoverDuplicate) {
+      return handleDuplicateCardRecovery(context, env, server, "PLAY");
+    }
+    return validation.outcome;
+  }
+
+  const { validated, currentRoundNo } = validation;
+  const effectResult = resolveCardPlayEffect(
+    context,
+    env,
+    server,
+    stateMachine,
+    validated,
+    currentRoundNo,
+  );
+  if (!effectResult.ok) return effectResult.outcome;
+
+  const { targetPlayerIds, resolved } = effectResult;
   const serverNow = Date.now();
   let result;
   try {
@@ -460,14 +537,15 @@ export async function applyCardPlayCommand(
     );
   } catch (error) {
     context.logger.warn(
-      `applyCardPlayAuthoritative: playCard rejected for ${env.matchId}/${userId} (acking as no-op): ${error instanceof Error ? error.message : String(error)}`,
+      `applyCardPlayAuthoritative: playCard rejected for ${env.matchId}/${userId} (acking as no-op): ${formatErrorMessage(error)}`,
     );
     /* c8 ignore next 3 */
     if (stateMachine.getPlayedCards(userId).has(validated.cardId)) {
-      return handleDuplicatePlayRecovery(
+      return handleDuplicateCardRecovery(
         context,
         env,
         server,
+        "PLAY",
         validated.cardId,
       );
     }
@@ -482,9 +560,7 @@ export async function applyCardPlayCommand(
     return "DUPLICATE_SUBMISSION";
   }
 
-  const persisted = await context.matchService.persistStateMachine(env.matchId);
-  if (persisted !== "APPLIED") {
-    context.matchService.evictStateMachine(env.matchId);
+  if (!(await persistOrEvict(context, env.matchId))) {
     return "RETRY";
   }
 
@@ -507,10 +583,6 @@ export async function applyCardPlayCommand(
     effect: resolved,
   });
 
-  try {
-    await context.redis.sadd(applied, env.eventId);
-  } catch {
-    // A redelivery is healable from the persisted state-machine event.
-  }
+  await markEventApplied(context.redis, applied, env.eventId);
   return "APPLIED";
 }

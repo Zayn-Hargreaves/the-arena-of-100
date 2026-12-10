@@ -265,7 +265,7 @@ export function useMatchResults(matchId: string, userId: string | null) {
   const yourPerformance = useMemo<PerformanceViewModel>(() => {
     const effectiveUserId = userId ?? resolveStoredUserId(playerById, players);
 
-    return computePerformanceViewModel(
+    return computePerformanceViewModel({
       payload,
       effectiveUserId,
       playerById,
@@ -274,7 +274,7 @@ export function useMatchResults(matchId: string, userId: string | null) {
       sortedPlayers,
       getPlayerMetrics,
       t,
-    );
+    });
   }, [
     playerById,
     playerRankById,

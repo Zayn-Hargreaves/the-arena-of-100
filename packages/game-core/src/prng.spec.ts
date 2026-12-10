@@ -146,6 +146,10 @@ describe("hashStringToSeed — FNV-1a 32-bit", () => {
   it("differs across distinct inputs", () => {
     expect(hashStringToSeed("u1")).not.toBe(hashStringToSeed("u2"));
   });
+
+  it("preserves legacy UTF-16 code-unit FNV-1a output for non-BMP inputs", () => {
+    expect(hashStringToSeed("𝄞")).toBe(3672115655);
+  });
 });
 
 describe("mulberry32 — basic discipline", () => {

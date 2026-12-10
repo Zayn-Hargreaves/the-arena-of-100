@@ -323,6 +323,58 @@ describe("emitPlayerCommandError", () => {
     expect(warnSpy.mock.calls[0]?.[0] as string).toContain("42");
   });
 
+  it("emits ServerEvent.ERROR with INVALID_PAYLOAD and serializes plain object errors as JSON", () => {
+    const recorder = makeMockServer();
+    emitPlayerCommandError(
+      logger,
+      recorder.server,
+      "p1",
+      ClientEvent.CARD_PLAY,
+      "cmd-obj",
+      { reason: "bad-state", code: 500 },
+    );
+
+    expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0] as string).toContain(
+      '{"reason":"bad-state","code":500}',
+    );
+  });
+
+  it("falls back to '[unserializable]' when an object error cannot be JSON-stringified", () => {
+    const recorder = makeMockServer();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    emitPlayerCommandError(
+      logger,
+      recorder.server,
+      "p1",
+      ClientEvent.CARD_PLAY,
+      "cmd-circ",
+      circular,
+    );
+
+    expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0] as string).toContain("[unserializable]");
+  });
+
+  it("falls back to '[function]' when a function is passed as error", () => {
+    const recorder = makeMockServer();
+    emitPlayerCommandError(
+      logger,
+      recorder.server,
+      "p1",
+      ClientEvent.CARD_PLAY,
+      "cmd-fn",
+      () => undefined,
+    );
+
+    expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0] as string).toContain("[function]");
+  });
+
   it("emits ServerEvent.ERROR with INVALID_PAYLOAD and warns with `error.message` for a plain Error", () => {
     const recorder = makeMockServer();
     emitPlayerCommandError(

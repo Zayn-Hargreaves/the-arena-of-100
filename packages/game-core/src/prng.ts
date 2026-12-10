@@ -128,32 +128,24 @@ function utf8Encode(s: string): number[] {
   const out: number[] = [];
   // U+FFFD in UTF-8: 0xEF 0xBF 0xBD.
   const REPLACEMENT = [0xef, 0xbf, 0xbd];
-  const isHighSurrogate = (c: number) => c >= 0xd800 && c < 0xdc00;
-  const isLowSurrogate = (c: number) => c >= 0xdc00 && c < 0xe000;
+  const isSurrogate = (c: number) => c >= 0xd800 && c < 0xe000;
   for (let i = 0; i < s.length; i++) {
-    let c = s.charCodeAt(i);
+    const c = s.codePointAt(i) ?? 0;
     if (c < 0x80) {
       out.push(c);
     } else if (c < 0x800) {
       out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
-    } else if (isHighSurrogate(c)) {
-      const c2 = s.charCodeAt(i + 1);
-      if (i + 1 < s.length && isLowSurrogate(c2)) {
-        c = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
-        i++;
-        out.push(
-          0xf0 | (c >> 18),
-          0x80 | ((c >> 12) & 0x3f),
-          0x80 | ((c >> 6) & 0x3f),
-          0x80 | (c & 0x3f),
-        );
-      } else {
-        // Unpaired or invalid high surrogate — encode as U+FFFD
-        // (matches the WHATWG Encoding Standard used by TextEncoder).
-        out.push(...REPLACEMENT);
-      }
-    } else if (isLowSurrogate(c)) {
-      // Unpaired low surrogate — encode as U+FFFD.
+    } else if (c >= 0x10000) {
+      i++;
+      out.push(
+        0xf0 | (c >> 18),
+        0x80 | ((c >> 12) & 0x3f),
+        0x80 | ((c >> 6) & 0x3f),
+        0x80 | (c & 0x3f),
+      );
+    } else if (isSurrogate(c)) {
+      // Unpaired high or low surrogate — encode as U+FFFD
+      // (matches the WHATWG Encoding Standard used by TextEncoder).
       out.push(...REPLACEMENT);
     } else {
       out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));

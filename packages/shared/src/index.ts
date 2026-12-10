@@ -57,7 +57,15 @@ export {
   type AnswerCode,
 } from "./game-config";
 // Daily Challenge Constants and Contracts
-export { DAILY_QUESTION_COUNT } from "./daily-config";
+export {
+  DAILY_LEADERBOARD_DEFAULT_LIMIT,
+  DAILY_LEADERBOARD_LIMIT_MAX,
+  DAILY_LEADERBOARD_LIMIT_MIN,
+  DAILY_QUESTION_COUNT,
+  DATE_KEY_PATTERN,
+  MAX_RESPONSE_TIME_MS,
+  isRealUtcDate,
+} from "./daily-config";
 export * from "./daily";
 import { GAME_CONFIG } from "./game-config";
 
