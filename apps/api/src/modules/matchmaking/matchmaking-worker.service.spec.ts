@@ -179,7 +179,10 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(mockQueueStore.atomicPopTickets).toHaveBeenCalledWith(["u1", "u2"]);
+    expect(mockQueueStore.atomicPopTickets).toHaveBeenCalledWith(
+      ["u1", "u2"],
+      tickets,
+    );
     expect(mockRoomService.createRoom).toHaveBeenCalledWith(
       "u1",
       "PUBLIC",
@@ -211,7 +214,10 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(mockQueueStore.atomicPopTickets).toHaveBeenCalledWith(["u1"]);
+    expect(mockQueueStore.atomicPopTickets).toHaveBeenCalledWith(
+      ["u1"],
+      tickets,
+    );
     expect(mockRoomService.createRoom).toHaveBeenCalledWith(
       "u1",
       "PUBLIC",

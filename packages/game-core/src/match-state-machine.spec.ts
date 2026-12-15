@@ -825,6 +825,28 @@ describe("MatchStateMachine gameplay methods", () => {
     expect(snapshot.lastEventSeqNo).toBe(5);
   });
 
+  it("getSnapshot clears roundEndTime when status is ROUND_RESULT or FINISHED", () => {
+    const machine = new MatchStateMachine("m1", "r1", makePlayers());
+    machine.transition(MatchStatus.COUNTDOWN);
+    machine.transition(MatchStatus.ROUND_ACTIVE);
+
+    const round = machine.startRound({
+      id: "q1",
+      content: "Q?",
+      options: ["A", "B"],
+      correctAnswer: "A",
+    });
+    machine.submitAnswer("p1", "A", round.startedAt + 100);
+    machine.transition(MatchStatus.ROUND_EVALUATING);
+    machine.evaluateRound();
+    machine.transition(MatchStatus.ROUND_RESULT);
+
+    expect(machine.getSnapshot(6).roundEndTime).toBeNull();
+
+    machine.transition(MatchStatus.FINISHED);
+    expect(machine.getSnapshot(7).roundEndTime).toBeNull();
+  });
+
   it("shouldEndMatch returns true when 1 or fewer survivors", () => {
     const machine = new MatchStateMachine("m1", "r1", makePlayers());
     machine.transition(MatchStatus.COUNTDOWN);

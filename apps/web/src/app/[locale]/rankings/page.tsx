@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { MessageCard } from "@/components/ui/message-card";
@@ -23,9 +23,9 @@ export default function RankingsPage() {
     limit: 100,
   });
 
-  const items = useMemo(() => data?.items ?? [], [data?.items]);
-  const topThree = useMemo(() => items.slice(0, 3), [items]);
-  const remaining = useMemo(() => items.slice(3), [items]);
+  const items = data?.items ?? [];
+  const topThree = items.slice(0, 3);
+  const remaining = items.slice(3);
 
   return (
     <AppShellLayout>

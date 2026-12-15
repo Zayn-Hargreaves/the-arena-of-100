@@ -162,7 +162,6 @@ export function MatchmakingModal() {
   // Local ticker for smooth second counting starting from matchmaking.elapsedSeconds
   useEffect(() => {
     if (!matchmaking.isQueued || !matchmaking.queuedAt) {
-      setDisplaySeconds(0);
       return;
     }
 
@@ -180,18 +179,14 @@ export function MatchmakingModal() {
 
   // Dialogue ticker for Professor during matchmaking
   useEffect(() => {
-    if (isMatched) {
-      setProfessorLine(tProf("dialogues.matchmaking_matched.0"));
+    if (!isVisible || isMatched) {
       return undefined;
     }
-    if (isVisible) {
-      const interval = setInterval(() => {
-        const d = getRandomProfessorDialogue("matchmaking_waiting");
-        setProfessorLine(tProf(d.key));
-      }, 4000);
-      return () => clearInterval(interval);
-    }
-    return undefined;
+    const interval = setInterval(() => {
+      const d = getRandomProfessorDialogue("matchmaking_waiting");
+      setProfessorLine(tProf(d.key));
+    }, 4000);
+    return () => clearInterval(interval);
   }, [isVisible, isMatched, tProf]);
 
   const getErrorMessage = (errorKey: string | null) => {
@@ -284,10 +279,12 @@ export function MatchmakingModal() {
     return null;
   }
 
-  const minutes = Math.floor(displaySeconds / 60)
+  const shownSeconds =
+    matchmaking.isQueued && matchmaking.queuedAt ? displaySeconds : 0;
+  const minutes = Math.floor(shownSeconds / 60)
     .toString()
     .padStart(2, "0");
-  const seconds = (displaySeconds % 60).toString().padStart(2, "0");
+  const seconds = (shownSeconds % 60).toString().padStart(2, "0");
 
   const estSeconds =
     matchmaking.estimatedWaitSeconds && matchmaking.estimatedWaitSeconds > 0
@@ -343,7 +340,7 @@ export function MatchmakingModal() {
             {t("readyToBattle")}
           </h3>
           <ProfessorDialogueBox
-            text={professorLine}
+            text={tProf("dialogues.matchmaking_matched.0")}
             tailPosition="bottom"
             variant="paper"
             className="w-full text-center"

@@ -38,15 +38,19 @@ function useCardAnimationTimer(
   event: CardEffectEvent | null,
   onComplete?: () => void,
 ) {
-  const [now, setNow] = React.useState(() => Date.now());
-  const mountedAtRef = React.useRef<number>(0);
+  const [tick, setTick] = React.useState<{
+    event: CardEffectEvent | null;
+    startedAt: number;
+    now: number;
+  }>({ event: null, startedAt: 0, now: 0 });
+  const onCompleteRef = React.useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   React.useEffect(() => {
     if (!event) return;
-    mountedAtRef.current = Date.now();
     if (event.resolution === "MUTATION") {
       const timer = setTimeout(
-        () => onComplete?.(),
+        () => onCompleteRef.current?.(),
         MUTATION_ANIMATION_DURATION_MS,
       );
       return () => clearTimeout(timer);
@@ -54,19 +58,26 @@ function useCardAnimationTimer(
     // TEMPORARY: run a 1Hz tick so the countdown updates and
     // arm a completion timer so onComplete fires when the
     // effect's authoritative `remainingMs` elapses.
-    const interval = setInterval(() => setNow(Date.now()), 1000);
+    const started = Date.now();
+    setTick({ event, startedAt: started, now: started });
+    const interval = setInterval(
+      () => setTick((prev) => ({ ...prev, now: Date.now() })),
+      1000,
+    );
     const complete = setTimeout(
-      () => onComplete?.(),
+      () => onCompleteRef.current?.(),
       Math.max(0, event.remainingMs ?? 0),
     );
     return () => {
       clearInterval(interval);
       clearTimeout(complete);
     };
-  }, [event, onComplete]);
+  }, [event]);
 
   const elapsed =
-    mountedAtRef.current > 0 ? Math.max(0, now - mountedAtRef.current) : 0;
+    tick.event === event && tick.startedAt > 0
+      ? Math.max(0, tick.now - tick.startedAt)
+      : 0;
 
   return event?.resolution === "TEMPORARY"
     ? Math.max(0, (event.remainingMs ?? 0) - elapsed)
@@ -186,12 +197,8 @@ export function CardAnimation({
   }
 
   const glyph = getGlyphForCardId(event.cardId);
-  const localizedName = t.has(`byId.${event.cardId}.name`)
-    ? t(`byId.${event.cardId}.name`)
-    : def.name;
-  const localizedDescription = t.has(`byId.${event.cardId}.description`)
-    ? t(`byId.${event.cardId}.description`)
-    : def.description;
+  const localizedName = t(`byId.${event.cardId}.name`);
+  const localizedDescription = t(`byId.${event.cardId}.description`);
 
   const fallbackOpponent = t("animation.opponent");
   const fallbackYou = t("animation.you");

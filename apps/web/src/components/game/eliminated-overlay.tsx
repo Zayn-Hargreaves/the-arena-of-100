@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React from "react";
 import { useTranslations } from "next-intl";
 import type { EliminationReason } from "@arena/shared";
 import { ProfessorAvatar } from "@/components/character/professor-avatar";
@@ -65,12 +65,11 @@ export const EliminatedOverlay: React.FC<EliminatedOverlayProps> = ({
   const matchId = match?.id;
   const roundNo = match?.currentRoundNo;
 
-  const professorRoast = useMemo(() => {
-    const context = getProfessorDialogueContext(reason);
-    const seed = `${reason ?? "eliminated"}-${matchId ?? "match"}-${roundNo ?? 0}`;
-    const d = getDeterministicProfessorDialogue(context, seed);
-    return tProf(d.key);
-  }, [reason, matchId, roundNo, tProf]);
+  const roastContext = getProfessorDialogueContext(reason);
+  const roastSeed = `${reason ?? "eliminated"}-${matchId ?? "match"}-${roundNo ?? 0}`;
+  const professorRoast = tProf(
+    getDeterministicProfessorDialogue(roastContext, roastSeed).key,
+  );
 
   const dialogRef = React.useRef<HTMLDialogElement>(null);
   const previousActiveElement = React.useRef<HTMLElement | null>(null);

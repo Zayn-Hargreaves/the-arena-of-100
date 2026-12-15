@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useCallback } from "react";
+import React from "react";
 import { useTranslations } from "next-intl";
 import { MessageCard } from "@/components/ui/message-card";
 import { StatValue, QueryErrorCard } from "./profile-stat-common";
 import { formatPercent } from "@/lib/formatters";
-import type { ClassId, ClassStats } from "@arena/shared";
+import { CLASS_IDS, type ClassId, type ClassStats } from "@arena/shared";
 import type { useClassStats } from "@/hooks/use-profile-stats";
 import {
   FlameStreakSvg,
@@ -20,6 +20,7 @@ interface ClassStyleTokens {
   pill: string;
   text: string;
   meter: string;
+  Icon: React.ComponentType<{ size?: number }>;
 }
 
 const CLASS_THEME: Record<ClassId, ClassStyleTokens> = {
@@ -28,12 +29,14 @@ const CLASS_THEME: Record<ClassId, ClassStyleTokens> = {
     pill: "bg-candy-red text-white border-candy-ink",
     text: "text-candy-red",
     meter: "bg-candy-red",
+    Icon: SwordsClashSvg,
   },
   DEFENSE: {
     badge: "bg-candy-blue",
     pill: "bg-candy-blue text-white border-candy-ink",
     text: "text-candy-blue",
     meter: "bg-candy-blue",
+    Icon: ShieldGuardianSvg,
   },
 };
 
@@ -109,20 +112,15 @@ function ClassStatCard({
 function pickBestClass(
   classWinrate: ClassStats["classWinrate"],
 ): { classId: ClassId; winRate: number } | null {
-  const attack = classWinrate.ATTACK;
-  const defense = classWinrate.DEFENSE;
-  const attackPlayed = (attack?.plays ?? 0) > 0;
-  const defensePlayed = (defense?.plays ?? 0) > 0;
-  if (!attackPlayed && !defensePlayed) return null;
-  if (!defensePlayed) {
-    return { classId: "ATTACK", winRate: attack?.winRate ?? 0 };
+  let best: { classId: ClassId; winRate: number } | null = null;
+  for (const classId of CLASS_IDS) {
+    const entry = classWinrate[classId];
+    if (!entry || entry.plays <= 0) continue;
+    if (!best || entry.winRate > best.winRate) {
+      best = { classId, winRate: entry.winRate };
+    }
   }
-  if (!attackPlayed) {
-    return { classId: "DEFENSE", winRate: defense?.winRate ?? 0 };
-  }
-  return (attack?.winRate ?? 0) >= (defense?.winRate ?? 0)
-    ? { classId: "ATTACK", winRate: attack?.winRate ?? 0 }
-    : { classId: "DEFENSE", winRate: defense?.winRate ?? 0 };
+  return best;
 }
 
 interface ProfileClassStatsProps {
@@ -136,9 +134,9 @@ export function ProfileClassStats({
 }: Readonly<ProfileClassStatsProps>) {
   const t = useTranslations("profile");
 
-  const handleRetry = useCallback(() => {
-    classStatsQuery.refetch();
-  }, [classStatsQuery]);
+  const handleRetry = () => {
+    void classStatsQuery.refetch();
+  };
 
   if (isUnauthorized) {
     return <MessageCard message={t("error.signinRequired")} />;
@@ -148,8 +146,6 @@ export function ProfileClassStats({
   }
 
   const data = classStatsQuery.data?.stats;
-  const attack = data?.classWinrate.ATTACK;
-  const defense = data?.classWinrate.DEFENSE;
   const best = data ? pickBestClass(data.classWinrate) : null;
 
   return (
@@ -239,20 +235,20 @@ export function ProfileClassStats({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <ClassStatCard
-            classId="ATTACK"
-            stats={attack}
-            isLoading={classStatsQuery.isLoading}
-            icon={<SwordsClashSvg size={18} />}
-            colorClass={CLASS_THEME.ATTACK}
-          />
-          <ClassStatCard
-            classId="DEFENSE"
-            stats={defense}
-            isLoading={classStatsQuery.isLoading}
-            icon={<ShieldGuardianSvg size={18} />}
-            colorClass={CLASS_THEME.DEFENSE}
-          />
+          {CLASS_IDS.map((classId) => {
+            const theme = CLASS_THEME[classId];
+            const Icon = theme.Icon;
+            return (
+              <ClassStatCard
+                key={classId}
+                classId={classId}
+                stats={data?.classWinrate[classId]}
+                isLoading={classStatsQuery.isLoading}
+                icon={<Icon size={18} />}
+                colorClass={theme}
+              />
+            );
+          })}
         </div>
       </div>
     </div>

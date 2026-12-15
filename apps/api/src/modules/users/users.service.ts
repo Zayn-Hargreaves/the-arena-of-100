@@ -307,7 +307,7 @@ export class UsersService {
 
     return {
       items,
-      nextCursor: hasMore ? page[page.length - 1].id : null,
+      nextCursor: hasMore ? (page.at(-1)?.id ?? null) : null,
       hasMore,
     };
   }

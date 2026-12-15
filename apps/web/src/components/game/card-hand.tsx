@@ -30,14 +30,10 @@ export function CardHand({
   className,
 }: Readonly<CardHandProps>) {
   const t = useTranslations("Cards");
-  const playedSet = React.useMemo(
-    () => new Set(playedCardIds),
-    [playedCardIds],
-  );
-  const classFiltered = React.useMemo(() => {
-    if (!classId) return hand;
-    return hand.filter((c) => getCardDefinition(c).classId === classId);
-  }, [hand, classId]);
+  const playedSet = new Set(playedCardIds);
+  const classFiltered = classId
+    ? hand.filter((c) => getCardDefinition(c).classId === classId)
+    : hand;
   if (classFiltered.length === 0) {
     return (
       <div

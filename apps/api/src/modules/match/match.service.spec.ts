@@ -4,6 +4,7 @@ import {
   matchGenerationKey,
   INCR_MATCH_GENERATION_SCRIPT,
   MATCH_CACHE_TTL_SEC,
+  GENERATION_INVALIDATION_TIMEOUT_MS,
 } from "./match.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
@@ -925,6 +926,191 @@ describe("MatchService", () => {
     });
   });
 
+  describe("getMatchResults", () => {
+    it("maps a finished match into MatchResultDto with server-computed placement and rank", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m1",
+        status: "FINISHED",
+        winnerId: "u2",
+        rounds: [
+          { id: "r1", roundNo: 1 },
+          { id: "r2", roundNo: 2 },
+        ],
+        answers: [
+          {
+            userId: "u1",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 400,
+          },
+          { userId: "u2", roundId: "r1", isCorrect: true, responseTimeMs: 300 },
+          { userId: "u2", roundId: "r2", isCorrect: true, responseTimeMs: 250 },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 985,
+            eloDelta: -15,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u2",
+            score: 250,
+            eloBefore: 1000,
+            eloAfter: 1020,
+            eloDelta: 20,
+            user: { id: "u2", username: "Bob", avatar: "prof" },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m1");
+
+      expect(results.winnerId).toBe("u2");
+      expect(results.status).toBe("FINISHED");
+      expect(results.rounds).toEqual([
+        { id: "r1", roundNo: 1 },
+        { id: "r2", roundNo: 2 },
+      ]);
+      expect(results.players).toEqual([
+        {
+          userId: "u2",
+          score: 250,
+          rank: 1,
+          placement: 1,
+          eloBefore: 1000,
+          eloAfter: 1020,
+          eloDelta: 20,
+          user: { id: "u2", username: "Bob", avatar: "prof" },
+        },
+        {
+          userId: "u1",
+          score: 100,
+          rank: 2,
+          placement: 2,
+          eloBefore: 1000,
+          eloAfter: 985,
+          eloDelta: -15,
+          user: { id: "u1", username: "Alice", avatar: null },
+        },
+      ]);
+    });
+
+    it("returns null placement/rank and empty answers when match is not FINISHED", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m-live",
+        status: "ROUND_ACTIVE",
+        winnerId: null,
+        rounds: [{ id: "r1", roundNo: 1 }],
+        answers: [
+          { userId: "u1", roundId: "r1", isCorrect: true, responseTimeMs: 100 },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 0,
+            eloBefore: null,
+            eloAfter: null,
+            eloDelta: null,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-live");
+
+      expect(results.winnerId).toBeNull();
+      expect(results.answers).toEqual([]);
+      expect(results.players[0]).toMatchObject({
+        userId: "u1",
+        rank: null,
+        placement: null,
+      });
+    });
+
+    it("ranks timeout eliminations by survival round consistently with ROUND_EVALUATED", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m-timeout",
+        status: "FINISHED",
+        winnerId: "u2",
+        // Deliberately unsorted to ensure roundNo ordering is respected.
+        rounds: [
+          { id: "r2", roundNo: 2 },
+          { id: "r1", roundNo: 1 },
+        ],
+        answers: [
+          // u1 answered wrong in round 1 (eliminated round 1)
+          {
+            userId: "u1",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 400,
+          },
+          // u2 won (correct in rounds 1 & 2)
+          { userId: "u2", roundId: "r1", isCorrect: true, responseTimeMs: 300 },
+          { userId: "u2", roundId: "r2", isCorrect: true, responseTimeMs: 250 },
+          // u3 answered round 1 correctly, then timed out in round 2 (no r2 Answer row)
+          { userId: "u3", roundId: "r1", isCorrect: true, responseTimeMs: 500 },
+          // u4 timed out in round 1 (no Answer rows at all)
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u2",
+            score: 250,
+            eloBefore: 1000,
+            eloAfter: 1020,
+            eloDelta: 20,
+            user: { id: "u2", username: "Bob", avatar: null },
+          },
+          {
+            userId: "u3",
+            score: 145,
+            eloBefore: 1000,
+            eloAfter: 1005,
+            eloDelta: 5,
+            user: { id: "u3", username: "Carol", avatar: null },
+          },
+          {
+            userId: "u4",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 985,
+            eloDelta: -15,
+            user: { id: "u4", username: "Dave", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-timeout");
+
+      expect(
+        results.players.map((p) => ({
+          userId: p.userId,
+          placement: p.placement,
+          rank: p.rank,
+        })),
+      ).toEqual([
+        { userId: "u2", placement: 1, rank: 1 },
+        { userId: "u3", placement: 2, rank: 2 },
+        { userId: "u1", placement: 3, rank: 3 },
+        { userId: "u4", placement: 4, rank: 4 },
+      ]);
+    });
+  });
+
   describe("getRoomIdByMatchId", () => {
     // L3-style: a hot match lives in `stateMachines` (set by createMatch);
     // the auth-gate caller in match.handler.ts MUST hit the cache to avoid
@@ -1665,6 +1851,43 @@ describe("MatchService", () => {
       await vi.advanceTimersByTimeAsync(5000);
       // Redis.eval only called once for the initial attempt
       expect(redis.eval).toHaveBeenCalledTimes(1);
+    });
+
+    it("bounds a never-resolving redis.eval in finishMatch so cleanup still runs and retries recover", async () => {
+      setupMatchStateMachine("m_hang");
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m_hang",
+        roomId: "r_hang",
+      } as any);
+
+      // Simulate an EVAL command sent over TCP that never receives a response
+      vi.mocked(redis.eval).mockImplementationOnce(() => new Promise(() => {}));
+
+      let finished = false;
+      const finishPromise = service
+        .finishMatch("m_hang", "u1", "r_hang")
+        .then((res) => {
+          finished = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(GENERATION_INVALIDATION_TIMEOUT_MS - 1);
+      expect(finished).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await finishPromise;
+      expect(finished).toBe(true);
+
+      // Redis cleanup and in-memory cleanup still ran after the eval deadline expired
+      expect(redis.del).toHaveBeenCalledWith(matchCacheKey("m_hang"));
+      expect(redis.del).toHaveBeenCalledWith("cache:match:room:m_hang");
+      expect((service as any).stateMachines.has("m_hang")).toBe(false);
+      expect(service.hasPendingGenerationInvalidation("m_hang")).toBe(true);
+
+      // Background retry (attempt 2 at +100ms) recovers and clears pending invalidation
+      vi.mocked(redis.eval).mockResolvedValueOnce(1 as any);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(service.hasPendingGenerationInvalidation("m_hang")).toBe(false);
     });
   });
 

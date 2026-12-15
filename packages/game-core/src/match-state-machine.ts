@@ -685,7 +685,10 @@ export class MatchStateMachine {
       currentRoundNo: this.state.currentRoundNo,
       players: Array.from(this.state.players.values()),
       currentQuestion: this.currentRound?.question ?? null,
-      roundEndTime: this.currentRound?.endsAt ?? null,
+      roundEndTime:
+        this.state.status === MatchStatus.ROUND_ACTIVE
+          ? (this.currentRound?.endsAt ?? null)
+          : null,
       lastEventSeqNo,
       candidateTopics: candidateTopics ? [...candidateTopics] : undefined,
       voteCounts,

@@ -187,10 +187,7 @@ export function TopicVotingOverlay() {
 
   const endsAt = topicVoting?.endsAt;
   useEffect(() => {
-    if (!endsAt) {
-      setTimeLeft(0);
-      return;
-    }
+    if (!endsAt) return;
 
     const calculateRemaining = () => {
       const remaining = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
@@ -208,8 +205,8 @@ export function TopicVotingOverlay() {
   const voteCounts = topicVoting?.voteCounts;
   const totalVotes = topicVoting?.totalVotes ?? 0;
 
-  const bannedSet = useMemo(() => new Set(bannedTopics ?? []), [bannedTopics]);
-  const activeSet = useMemo(() => new Set(activeTopics ?? []), [activeTopics]);
+  const bannedSet = new Set(bannedTopics ?? []);
+  const activeSet = new Set(activeTopics ?? []);
 
   // Determine top 2 most voted topics when voting is ongoing
   const topBannedCandidates = useMemo(() => {

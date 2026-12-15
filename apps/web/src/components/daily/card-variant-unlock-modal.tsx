@@ -2,7 +2,7 @@
 
 import React from "react";
 import type { DailySubmitResponse } from "@/types/daily";
-import { type CardId, getCardDefinition } from "@arena/shared";
+import type { CardId } from "@arena/shared";
 import { useTranslations } from "next-intl";
 
 interface CardVariantUnlockModalProps {
@@ -112,13 +112,7 @@ export function CardVariantUnlockModal({
   // render a minimal "nothing unlocked" state rather than throw.
   const cardId = unlocked?.cardId as CardId | undefined;
   const variantKey = unlocked?.variantKey ?? "DEFAULT";
-  const cardDef = cardId ? getCardDefinition(cardId) : null;
-  // Phase 3 — localize card name with the i18n catalog, falling back
-  // to the canonical English name when the translation is missing.
-  const cardName =
-    cardId && t.has(`byId.${cardId}.name`)
-      ? t(`byId.${cardId}.name`)
-      : (cardDef?.name ?? "");
+  const cardName = cardId ? t(`byId.${cardId}.name`) : "";
 
   const headline = unlockHeadlineTemplate
     .replace("{variant}", variantKey)
@@ -131,7 +125,7 @@ export function CardVariantUnlockModal({
     shareStreakLine(result.streakAfter),
   ].join("\n");
 
-  const handleShare = React.useCallback(async () => {
+  const handleShare = async () => {
     if (
       typeof navigator === "undefined" ||
       typeof navigator.share !== "function"
@@ -147,9 +141,9 @@ export function CardVariantUnlockModal({
     } catch {
       // User cancellation is not a failure — leave quietly.
     }
-  }, [cardName, variantKey, shareText]);
+  };
 
-  const handleCopy = React.useCallback(async () => {
+  const handleCopy = async () => {
     if (
       typeof navigator === "undefined" ||
       !navigator.clipboard ||
@@ -164,7 +158,7 @@ export function CardVariantUnlockModal({
     } catch {
       // Fall through silently — share modal stays open.
     }
-  }, [shareText]);
+  };
 
   return (
     <dialog

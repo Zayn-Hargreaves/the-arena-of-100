@@ -145,7 +145,7 @@ function useDailySubmission(
     setSubmitError(null);
   }, [data?.dateKey]);
 
-  const doSubmit = React.useCallback(async () => {
+  const doSubmit = async () => {
     if (!data) return;
     const token = useSocketStore.getState().accessToken;
     if (!token) {
@@ -169,7 +169,7 @@ function useDailySubmission(
     } finally {
       setSubmitting(false);
     }
-  }, [data, answers, submitMutationAsync]);
+  };
 
   const handleSubmitRequest = () => {
     void doSubmit();
@@ -180,13 +180,13 @@ function useDailySubmission(
     setNicknameGateOpen(true);
   };
 
-  const handleNicknameAuthenticated = React.useCallback(async () => {
+  const handleNicknameAuthenticated = async () => {
     const intent = nicknameIntent;
     setNicknameIntent(null);
     if (intent === "submit") {
       await doSubmit();
     }
-  }, [doSubmit, nicknameIntent]);
+  };
 
   return {
     result,

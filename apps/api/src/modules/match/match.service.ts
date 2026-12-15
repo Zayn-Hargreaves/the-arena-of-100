@@ -50,6 +50,7 @@ return v
 `;
 
 const MAX_GENERATION_INVALIDATION_ATTEMPTS = 5;
+export const GENERATION_INVALIDATION_TIMEOUT_MS = 2_000;
 
 const stateKey = (matchId: string): string => `match:state:${matchId}`;
 const revisionKey = (matchId: string): string =>
@@ -102,6 +103,34 @@ export type MatchWithDetails = Prisma.MatchGetPayload<{
     };
   };
 }>;
+
+export interface MatchResultPlayerDto {
+  userId: string;
+  score: number;
+  rank: number | null;
+  placement: number | null;
+  eloBefore: number | null;
+  eloAfter: number | null;
+  eloDelta: number | null;
+  user: {
+    id: string;
+    username: string;
+    avatar: string | null;
+  } | null;
+}
+
+export interface MatchResultDto {
+  winnerId: string | null;
+  status: string;
+  rounds: Array<{ id: string; roundNo: number }>;
+  answers: Array<{
+    userId: string;
+    roundId: string;
+    isCorrect: boolean;
+    responseTimeMs: number;
+  }>;
+  players: MatchResultPlayerDto[];
+}
 
 /** Outcome of a canonical persist. BLIND = non-owned/legacy path (unfenced,
  *  pre-B4 behavior); RETRY = fenced CAS rejected (lost ownership). */
@@ -563,6 +592,37 @@ export class MatchService implements OnModuleDestroy {
     this.invalidationTimers.set(matchId, timer);
   }
 
+  /** Bound a Redis EVAL call with a local deadline so finishMatch cannot hang indefinitely. */
+  private async evalWithTimeout(
+    script: string,
+    keys: string[],
+    args: string[],
+    timeoutMs: number,
+  ): Promise<unknown> {
+    const evalPromise = this.redis.eval(script, keys, args);
+    // Suppress late unhandled rejections if the timeout rejects first.
+    void evalPromise.catch(() => {});
+
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Generation invalidation redis.eval timed out after ${timeoutMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([evalPromise, timeoutPromise]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   private async executeGenerationInvalidation(
     matchId: string,
     attempt: number,
@@ -573,10 +633,11 @@ export class MatchService implements OnModuleDestroy {
     }
 
     try {
-      await this.redis.eval(
+      await this.evalWithTimeout(
         INCR_MATCH_GENERATION_SCRIPT,
         [matchGenerationKey(matchId)],
         [String(MATCH_CACHE_TTL_SEC)],
+        GENERATION_INVALIDATION_TIMEOUT_MS,
       );
       if (this.isInvalidationStale(matchId, epoch)) {
         return;
@@ -729,6 +790,131 @@ export class MatchService implements OnModuleDestroy {
     }
 
     return sanitized;
+  }
+
+  /**
+   * Map a persisted match into the explicit match-results API contract,
+   * computing deterministic 1-based placement/rank when the match is finished.
+   */
+  async getMatchResults(matchId: string): Promise<MatchResultDto> {
+    const match = await this.getMatch(matchId);
+    const rounds = (match.rounds ?? []).map((round) => ({
+      id: round.id,
+      roundNo: round.roundNo,
+    }));
+    const answers = (match.answers ?? []).map((answer) => ({
+      userId: answer.userId,
+      roundId: answer.roundId,
+      isCorrect: answer.isCorrect,
+      responseTimeMs: answer.responseTimeMs,
+    }));
+    const players = match.players ?? [];
+
+    const placementByUserId = new Map<string, number>();
+    if (match.status === MatchStatus.FINISHED && players.length > 0) {
+      const orderedRounds = rounds
+        .map((round, index) => ({
+          id: round.id,
+          roundNo: round.roundNo ?? index + 1,
+        }))
+        .sort((a, b) => a.roundNo - b.roundNo);
+      const statsByUserId = new Map<
+        string,
+        {
+          totalTimeMs: number;
+          count: number;
+          correctByRoundId: Map<string, boolean>;
+        }
+      >();
+
+      for (const answer of answers) {
+        const entry = statsByUserId.get(answer.userId) ?? {
+          totalTimeMs: 0,
+          count: 0,
+          correctByRoundId: new Map<string, boolean>(),
+        };
+        entry.totalTimeMs += answer.responseTimeMs;
+        entry.count += 1;
+        entry.correctByRoundId.set(answer.roundId, answer.isCorrect);
+        statsByUserId.set(answer.userId, entry);
+      }
+
+      // Timeout eliminations do not persist a wrong Answer row, so infer
+      // the elimination round from the first round where a non-winner lacked
+      // a correct answer (matching ROUND_EVALUATED used for ELO).
+      const findEliminatedRound = (
+        correctByRoundId: Map<string, boolean> | undefined,
+      ): number | null => {
+        for (const round of orderedRounds) {
+          if (correctByRoundId?.get(round.id) !== true) {
+            return round.roundNo;
+          }
+        }
+        return null;
+      };
+
+      const placed = assignPlacements(
+        players.map((player) => {
+          const stats = statsByUserId.get(player.userId);
+          const isWinner = Boolean(
+            match.winnerId && match.winnerId === player.userId,
+          );
+          const survivedRounds = isWinner
+            ? rounds.length + 1
+            : (findEliminatedRound(stats?.correctByRoundId) ?? 0);
+          return {
+            userId: player.userId,
+            score: player.score ?? 0,
+            avgResponseMs:
+              stats && stats.count > 0
+                ? stats.totalTimeMs / stats.count
+                : undefined,
+            survivedRounds,
+            isWinner,
+          };
+        }),
+        match.winnerId,
+      );
+      for (const item of placed) {
+        placementByUserId.set(item.userId, item.placement);
+      }
+    }
+
+    const mappedPlayers: MatchResultPlayerDto[] = players.map((player) => {
+      const placement = placementByUserId.get(player.userId) ?? null;
+      return {
+        userId: player.userId,
+        score: player.score ?? 0,
+        rank: placement,
+        placement,
+        eloBefore: player.eloBefore ?? null,
+        eloAfter: player.eloAfter ?? null,
+        eloDelta: player.eloDelta ?? null,
+        user: player.user
+          ? {
+              id: player.user.id,
+              username: player.user.username,
+              avatar: player.user.avatar ?? null,
+            }
+          : null,
+      };
+    });
+
+    if (placementByUserId.size > 0) {
+      mappedPlayers.sort(
+        (a, b) =>
+          (a.placement ?? Number.MAX_SAFE_INTEGER) -
+          (b.placement ?? Number.MAX_SAFE_INTEGER),
+      );
+    }
+
+    return {
+      winnerId: match.winnerId ?? null,
+      status: match.status,
+      rounds,
+      answers,
+      players: mappedPlayers,
+    };
   }
 
   // Save match result

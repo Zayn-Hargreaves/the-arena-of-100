@@ -2,6 +2,7 @@
 // Matchmaking Service - Core Queue Management & Business Logic
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import { Injectable, Logger } from "@nestjs/common";
 import {
   MatchmakingQueueStore,
@@ -50,6 +51,7 @@ export class MatchmakingService {
       socketId,
       category,
       joinedAt,
+      ticketId: randomUUID(),
     };
 
     await this.queueStore.addTicket(ticket);

@@ -14,11 +14,7 @@ import type { RequeueDeadLetterKeys } from "./redis.lease";
 
 export type { RequeueDeadLetterKeys } from "./redis.lease";
 export type { OpMarker, MessageHandler } from "./redis.internal";
-export type {
-  StreamEntry,
-  XPendingSummary,
-  XPendingEntry,
-} from "./redis.streams";
+export type { StreamEntry } from "./redis.streams";
 
 @Injectable()
 export class RedisService implements OnModuleDestroy {
@@ -503,18 +499,6 @@ export class RedisService implements OnModuleDestroy {
       startId,
       count,
     );
-  }
-
-  xpending(stream: string, group: string): Promise<streams.XPendingSummary> {
-    return streams.xpending(this, stream, group);
-  }
-
-  xpendingDetail(
-    stream: string,
-    group: string,
-    opts: { start?: string; end?: string; count: number; minIdleMs?: number },
-  ): Promise<streams.XPendingEntry[]> {
-    return streams.xpendingDetail(this, stream, group, opts);
   }
 
   xclaim(

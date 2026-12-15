@@ -12,6 +12,7 @@ export interface MatchmakingTicket {
   socketId: string;
   category?: string;
   joinedAt: number; // Unix timestamp in ms
+  ticketId?: string;
 }
 
 export const MATCHMAKING_QUEUE_ZSET = "matchmaking:queue:zset";
@@ -168,43 +169,83 @@ export class MatchmakingQueueStore {
 
   /**
    * Atomically pop a group of matched tickets from the queue.
-   * Ensures that no concurrent worker or race condition can pop the same tickets twice.
+   * Ensures that no concurrent worker or race condition can pop the same tickets twice
+   * or consume a newer replacement ticket for a re-queued user.
    */
-  async atomicPopTickets(userIds: string[]): Promise<MatchmakingTicket[]> {
+  async atomicPopTickets(
+    userIds: string[],
+    expectedTickets?: MatchmakingTicket[],
+  ): Promise<MatchmakingTicket[]> {
     if (userIds.length === 0) return [];
+    if (expectedTickets && expectedTickets.length !== userIds.length) {
+      return [];
+    }
 
     const client = this.redis.getClient();
     const ticketKeys = userIds.map((id) => `${MATCHMAKING_TICKET_PREFIX}${id}`);
     const keys = [MATCHMAKING_QUEUE_ZSET, ...ticketKeys];
+    const args = expectedTickets
+      ? [...userIds, ...expectedTickets.map((t) => JSON.stringify(t))]
+      : userIds;
 
-    // Lua script: Checks existence of all tickets, fetches them, and atomically deletes them.
+    // Lua script: Checks existence (and snapshot/ticketId match when expectedTickets
+    // are provided) of all tickets, fetches them, and atomically deletes them.
     const luaScript = `
       local zsetKey = KEYS[1]
+      local n = #KEYS - 1
+      local hasExpected = (#ARGV == n * 2)
       local popped = {}
-      local foundAll = true
-      for i = 1, #ARGV do
+      local allValid = true
+      local missingIndices = {}
+
+      local function normOpt(v)
+        if v == nil or v == cjson.null then
+          return nil
+        end
+        return v
+      end
+
+      local function ticketsMatch(actualRaw, expectedRaw)
+        local okA, actual = pcall(cjson.decode, actualRaw)
+        local okE, expected = pcall(cjson.decode, expectedRaw)
+        if not okA or not okE or type(actual) ~= 'table' or type(expected) ~= 'table' then
+          return false
+        end
+        if normOpt(actual.ticketId) ~= normOpt(expected.ticketId) then
+          return false
+        end
+        if actual.userId ~= expected.userId
+          or actual.elo ~= expected.elo
+          or actual.socketId ~= expected.socketId
+          or actual.joinedAt ~= expected.joinedAt
+          or normOpt(actual.category) ~= normOpt(expected.category) then
+          return false
+        end
+        return true
+      end
+
+      for i = 1, n do
         local ticketKey = KEYS[i + 1]
         local val = redis.call('GET', ticketKey)
-        if val then
-          table.insert(popped, val)
+        if not val then
+          allValid = false
+          table.insert(missingIndices, i)
+        elseif hasExpected and not ticketsMatch(val, ARGV[n + i]) then
+          allValid = false
         else
-          foundAll = false
+          table.insert(popped, val)
         end
       end
       
-      if not foundAll then
-        for i = 1, #ARGV do
-          local ticketKey = KEYS[i + 1]
-          local val = redis.call('GET', ticketKey)
-          if not val then
-            redis.call('ZREM', zsetKey, ARGV[i])
-          end
+      if not allValid then
+        for _, idx in ipairs(missingIndices) do
+          redis.call('ZREM', zsetKey, ARGV[idx])
         end
         return {}
       end
       
       -- Remove from zset and delete keys
-      for i = 1, #ARGV do
+      for i = 1, n do
         local ticketKey = KEYS[i + 1]
         redis.call('ZREM', zsetKey, ARGV[i])
         redis.call('DEL', ticketKey)
@@ -218,7 +259,7 @@ export class MatchmakingQueueStore {
         luaScript,
         keys.length,
         ...keys,
-        ...userIds,
+        ...args,
       )) as string[];
 
       if (!results || !Array.isArray(results)) {

@@ -119,9 +119,7 @@ export default function SettingsPage() {
           setCallsign(savedCallsign);
           initializedCallsignRef.current = true;
         } else if (profileQuery.data?.user.username) {
-          setCallsign((prev) =>
-            prev ? prev : profileQuery.data.user.username,
-          );
+          setCallsign((prev) => prev || profileQuery.data.user.username);
           initializedCallsignRef.current = true;
         }
       }
@@ -214,7 +212,7 @@ export default function SettingsPage() {
     autoFocus,
   ]);
 
-  const handleSaveCallsign = (e?: React.FormEvent) => {
+  const handleSaveCallsign = (e?: React.SubmitEvent<HTMLFormElement>) => {
     if (e) e.preventDefault();
     const trimmed = callsign.trim();
     if (!trimmed) return;
@@ -288,13 +286,16 @@ export default function SettingsPage() {
     }
   };
 
+  const testingBgmRef = useRef(testingBgm);
+  testingBgmRef.current = testingBgm;
+
   useEffect(() => {
     return () => {
-      if (testingBgm) {
+      if (testingBgmRef.current) {
         stopBgm();
       }
     };
-  }, [testingBgm]);
+  }, []);
 
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false);

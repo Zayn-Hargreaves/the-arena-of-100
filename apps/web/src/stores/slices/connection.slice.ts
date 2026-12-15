@@ -70,6 +70,7 @@ import {
   clearCardCommandState,
   clearTopicVoteState,
   consumedSecondChanceBySubmissionId,
+  getConfirmedTopicVoteRollback,
   pendingCardCommands,
   resolvePendingCardCommand,
 } from "../socket-store.state-maps";
@@ -130,6 +131,7 @@ function handleAuthErrorDisconnect(
   if (get().socket === newSocket) {
     const { heartbeatInterval: hb } = get();
     if (hb) clearInterval(hb);
+    clearTopicVoteState();
     set((state) => applyUnauthorizedErrorState(data.message, state));
   }
   newSocket.disconnect();
@@ -293,15 +295,29 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on("disconnect", () => {
             if (get().socket !== newSocket) return;
-            const { heartbeatInterval: hb } = get();
+            const { heartbeatInterval: hb, topicVoting } = get();
             if (hb) {
               clearInterval(hb);
             }
+            const rollback = getConfirmedTopicVoteRollback(
+              topicVoting?.matchId,
+            );
+            clearTopicVoteState();
             set((state) => ({
               isConnected: false,
               isAuthenticated: false,
               pendingAnswer: null,
               heartbeatInterval: null,
+              ...(rollback.shouldRevert &&
+              topicVoting?.matchId &&
+              state.topicVoting?.matchId === topicVoting.matchId
+                ? {
+                    topicVoting: {
+                      ...state.topicVoting,
+                      myVotedTopic: rollback.baseline,
+                    },
+                  }
+                : {}),
               matchmaking: {
                 ...state.matchmaking,
                 isQueued: false,

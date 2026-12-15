@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo } from "react";
+import type { ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { MiniGlyph } from "@/components/ui/mini-glyph";
 import { AnimatedSprite } from "@/components/ui/animated-sprite";
@@ -164,10 +164,9 @@ export function ResultContent({
   const evaluationMood: ProfessorMood =
     isWinner || isTop10 ? "proud_cheer" : "angry_roast";
 
-  const evaluationText = useMemo(() => {
-    const key = getEvaluationDialogueKey(isWinner, isTop10, matchId);
-    return tProf(key);
-  }, [isWinner, isTop10, matchId, tProf]);
+  const evaluationText = tProf(
+    getEvaluationDialogueKey(isWinner, isTop10, matchId),
+  );
 
   const gradeBadge = getGradeBadge(isWinner, isTop10, tProf);
 

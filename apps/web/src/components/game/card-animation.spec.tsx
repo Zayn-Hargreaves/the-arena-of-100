@@ -29,6 +29,8 @@ vi.mock("next-intl", async () => {
     "animation.opponentTargetedYou": "⚠️ {name} targeted You!",
     "animation.opponentActivatedOn": "{name} activated on {targets}",
     "animation.opponentActivated": "{name} activated card effect",
+    "byId.TN-1.name": "50:50",
+    "byId.TN-1.description": "Disable 2 random wrong options for the round.",
   };
   return {
     ...actual,
@@ -42,7 +44,6 @@ vi.mock("next-intl", async () => {
         }
         return text;
       };
-      t.has = (key: string) => Boolean(translations[key]);
       return t;
     }),
   };

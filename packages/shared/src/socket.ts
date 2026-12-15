@@ -291,10 +291,6 @@ export function getRoomChannel(roomId: string): string {
   return `room:${roomId}`;
 }
 
-export function getMatchChannel(matchId: string): string {
-  return `match:${matchId}`;
-}
-
 export function getPlayerChannel(playerId: string): string {
   return `player:${playerId}`;
 }

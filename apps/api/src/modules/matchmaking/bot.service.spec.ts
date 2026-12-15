@@ -10,16 +10,14 @@ describe("BotService", () => {
   beforeEach(() => {
     mockPrisma = {
       user: {
-        findMany: vi
-          .fn()
-          .mockResolvedValue([
-            {
-              id: "b1",
-              username: "Bot_1",
-              guestId: `${BOT_GUEST_ID_PREFIX}1`,
-              elo: 1200,
-            },
-          ]),
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: "b1",
+            username: "Bot_1",
+            guestId: `${BOT_GUEST_ID_PREFIX}1`,
+            elo: 1200,
+          },
+        ]),
         create: vi.fn().mockImplementation(({ data }) => ({
           id: `${BOT_GUEST_ID_PREFIX}${Math.random()}`,
           ...data,
@@ -164,20 +162,5 @@ describe("BotService", () => {
     expect(() =>
       service.simulateBotAnswers(invalidQuestion, ["b1", "b2"]),
     ).toThrow(/simulateBotAnswers requires question to have a non-empty/);
-  });
-
-  describe("isBotName", () => {
-    it("correctly identifies bot names using Set prefix check", async () => {
-      const { isBotName } = await import("./bot.service");
-      expect(isBotName("Bot_Pro_123")).toBe(true);
-      expect(isBotName("AI_Master_999")).toBe(true);
-      expect(isBotName("Thánh_Vip_456")).toBe(true);
-      expect(isBotName("CaoThủ_King_789")).toBe(true);
-      expect(isBotName("PhùThủy_Genius_101")).toBe(true);
-      expect(isBotName("RealPlayer_99")).toBe(false);
-      expect(isBotName("")).toBe(false);
-      expect(isBotName(null)).toBe(false);
-      expect(isBotName(undefined)).toBe(false);
-    });
   });
 });

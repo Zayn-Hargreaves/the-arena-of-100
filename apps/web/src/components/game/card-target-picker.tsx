@@ -66,7 +66,7 @@ export function CardTargetPicker({
     if (targets.length === 0) return;
     firedRef.current.add(offerSeqNo);
     onPick(targets[0]!.playerId);
-  }, [isSelfOnly, isAoe, cardId, offerSeqNo, targets, onPick]);
+  }, [isSelfOnly, isAoe, offerSeqNo, targets, onPick]);
 
   const [searchQuery, setSearchQuery] = React.useState("");
   const dialogRef = React.useRef<HTMLDialogElement>(null);
@@ -140,11 +140,11 @@ export function CardTargetPicker({
     };
   }, [shouldBypassDialog]);
 
-  const filteredTargets = React.useMemo(() => {
+  const filteredTargets = (() => {
     if (!searchQuery.trim()) return targets;
     const q = searchQuery.toLowerCase().trim();
     return targets.filter((t) => t.name.toLowerCase().includes(q));
-  }, [targets, searchQuery]);
+  })();
 
   if (shouldBypassDialog) {
     return null;
@@ -158,13 +158,8 @@ export function CardTargetPicker({
     }
   };
 
-  const cardName = t.has(`byId.${cardId}.name`)
-    ? t(`byId.${cardId}.name`)
-    : def.name;
-
-  const cardDesc = t.has(`byId.${cardId}.description`)
-    ? t(`byId.${cardId}.description`)
-    : def.description;
+  const cardName = t(`byId.${cardId}.name`);
+  const cardDesc = t(`byId.${cardId}.description`);
 
   return (
     <dialog

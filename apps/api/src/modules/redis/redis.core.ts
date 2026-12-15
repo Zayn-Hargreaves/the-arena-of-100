@@ -9,6 +9,8 @@ import { Logger } from "@nestjs/common";
 import Redis, { type RedisOptions } from "ioredis";
 import type { ConfigService } from "@nestjs/config";
 
+export const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 5_000;
+
 export interface ParsedRedisConfig {
   mode: "sentinel" | "standalone";
   url?: string;
@@ -54,6 +56,7 @@ export function parseRedisConnectionOptions(
     ...(keyPrefix ? { keyPrefix } : {}),
     ...(password ? { password } : {}),
     ...(dbNum !== undefined ? { db: dbNum } : {}),
+    commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
     maxRetriesPerRequest: 3,
     retryStrategy(times: number) {
       return Math.min(times * 50, 2000);
@@ -142,21 +145,6 @@ export function parseRedisConnectionOptions(
     url: redisUrl,
     options: commonOptions,
   };
-}
-
-export interface RedisCoreRefs {
-  client: { current: Redis | null };
-  setClient: (c: Redis) => void;
-}
-
-export function createCoreRefs(initial: Redis): RedisCoreRefs {
-  const ref: RedisCoreRefs = {
-    client: { current: initial },
-    setClient: (c) => {
-      ref.client.current = c;
-    },
-  };
-  return ref;
 }
 
 export function createRedisClient(

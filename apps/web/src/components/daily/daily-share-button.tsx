@@ -138,7 +138,7 @@ export function DailyShareButton({
     };
   }, []);
 
-  const handleShare = React.useCallback(async () => {
+  const handleShare = async () => {
     setError(false);
     setCopied(false);
 
@@ -184,13 +184,7 @@ export function DailyShareButton({
     }
 
     setError(true);
-  }, [
-    result,
-    supportsNativeShare,
-    shareTextTitle,
-    shareTextScoreLabel,
-    shareTextStreakLabel,
-  ]);
+  };
 
   const label = getShareButtonLabel({
     copied,

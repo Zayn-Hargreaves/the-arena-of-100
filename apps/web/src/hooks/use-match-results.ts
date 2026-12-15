@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { API_URL } from "@/lib/api";
+import { fetchResult } from "@/lib/api/match-results";
 import {
   calculatePlayerEliminatedRound,
   calculatePlayerMetrics,
@@ -23,71 +23,6 @@ export type {
   ResultLoadState,
   WinnerViewModel,
 };
-
-function buildRequestSignal(
-  signal: AbortSignal,
-  timeoutMs: number,
-): { signal: AbortSignal; cancel: () => void; wasTimeout: () => boolean } {
-  const controller = new AbortController();
-  let timedOut = false;
-  const onAbort = () => controller.abort();
-  if (signal.aborted) {
-    controller.abort();
-  } else {
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-  const timeoutId = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  return {
-    signal: controller.signal,
-    cancel: () => {
-      window.clearTimeout(timeoutId);
-      signal.removeEventListener("abort", onAbort);
-    },
-    wasTimeout: () => timedOut,
-  };
-}
-
-export async function fetchResult(
-  matchId: string,
-  signal: AbortSignal,
-): Promise<{
-  response: Response | null;
-  data: MatchResultApiResponse | null;
-  wasTimeout: boolean;
-}> {
-  const endpoint = `${API_URL}/api/v1/matches/${encodeURIComponent(matchId)}`;
-  const request = buildRequestSignal(signal, 10_000);
-  try {
-    const response = await fetch(endpoint, {
-      credentials: "include",
-      signal: request.signal,
-    });
-    if (request.signal.aborted) {
-      return { response: null, data: null, wasTimeout: request.wasTimeout() };
-    }
-    const rawJson = (await response.json()) as
-      | MatchResultApiResponse
-      | { data?: MatchResultApiResponse; success?: boolean };
-    const data =
-      rawJson &&
-      typeof rawJson === "object" &&
-      "data" in rawJson &&
-      rawJson.data
-        ? (rawJson.data as MatchResultApiResponse)
-        : (rawJson as MatchResultApiResponse);
-    return { response, data, wasTimeout: false };
-  } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      return { response: null, data: null, wasTimeout: request.wasTimeout() };
-    }
-    throw error;
-  } finally {
-    request.cancel();
-  }
-}
 
 function resolveStoredUserId(
   playerById: Map<string, SimplePlayer>,
@@ -116,6 +51,26 @@ function resolveStoredUserId(
   return null;
 }
 
+type ErrorLoadState = Exclude<ResultLoadState, "loading" | "ready">;
+
+const HTTP_ERROR_STATES: Partial<Record<number, ErrorLoadState>> = {
+  401: "unauthorized",
+  403: "unauthorized",
+  404: "not_found",
+};
+
+function resolveErrorLoadState(
+  response: Response | null,
+  data: MatchResultApiResponse | null,
+  wasTimeout: boolean,
+): ErrorLoadState | null {
+  if (wasTimeout) return "network_error";
+  if (!response) return null;
+  const mapped = HTTP_ERROR_STATES[response.status];
+  if (mapped) return mapped;
+  return !response.ok || !data ? "network_error" : null;
+}
+
 export function useMatchResults(matchId: string, userId: string | null) {
   const t = useTranslations("Result.fallbacks");
   const [loadState, setLoadState] = useState<ResultLoadState>("loading");
@@ -132,31 +87,15 @@ export function useMatchResults(matchId: string, userId: string | null) {
           matchId,
           abortController.signal,
         );
-        if (wasTimeout) {
-          setLoadState("network_error");
-          return;
-        }
         if (abortController.signal.aborted) return;
-        if (!response) {
+
+        const errorState = resolveErrorLoadState(response, data, wasTimeout);
+        if (errorState) {
+          setLoadState(errorState);
           return;
         }
-        if (response.status === 401 || response.status === 403) {
-          setLoadState("unauthorized");
-          return;
-        }
-        if (response.status === 404) {
-          setLoadState("not_found");
-          return;
-        }
-        if (!response.ok) {
-          setLoadState("network_error");
-          return;
-        }
-        if (abortController.signal.aborted) return;
-        if (!data) {
-          setLoadState("network_error");
-          return;
-        }
+        if (!data) return;
+
         setPayload(data);
         setLoadState("ready");
       } catch {
@@ -170,7 +109,7 @@ export function useMatchResults(matchId: string, userId: string | null) {
     return () => abortController.abort();
   }, [matchId, retryToken]);
 
-  const retry = useCallback(() => setRetryToken((token) => token + 1), []);
+  const retry = () => setRetryToken((token) => token + 1);
 
   const players = useMemo<SimplePlayer[]>(
     () =>

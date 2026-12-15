@@ -488,7 +488,11 @@ export function applySnapshotState(
       currentRoundNo: data.currentRoundNo,
       players,
       currentQuestion: data.currentQuestion,
-      roundEndTime: data.roundEndTime,
+      roundEndTime:
+        matchStatus === MatchStatus.ROUND_RESULT ||
+        matchStatus === MatchStatus.FINISHED
+          ? null
+          : data.roundEndTime,
     },
     isEliminated: selfEliminated,
     eliminationReason: null,
@@ -555,7 +559,17 @@ function foldReplayEvent(
 
   switch (event.type) {
     case "STATE_TRANSITION":
-      return { ...acc, match: { ...acc.match, status: event.payload.to } };
+      return {
+        ...acc,
+        match: {
+          ...acc.match,
+          status: event.payload.to,
+          ...(event.payload.to === MatchStatus.ROUND_RESULT ||
+          event.payload.to === MatchStatus.FINISHED
+            ? { roundEndTime: null }
+            : {}),
+        },
+      };
     case "ROUND_STARTED": {
       const res = applyRoundStartedState(synthState, {
         matchId,

@@ -3078,5 +3078,34 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       const resUndefined = applySnapshotState(state, undefinedPlayerSnapshot);
       expect(resUndefined).toEqual({});
     });
+
+    it("applySnapshotState clears stale roundEndTime when snapshot status is ROUND_RESULT or FINISHED", () => {
+      const state = makeState();
+      const roundResultSnapshot: SnapshotPayload = {
+        matchId: "m1",
+        status: MatchStatus.ROUND_RESULT,
+        currentRoundNo: 1,
+        players: [],
+        currentQuestion: {
+          id: "q1",
+          content: "Q?",
+          options: ["A", "B"],
+        },
+        roundEndTime: 99999,
+        lastEventSeqNo: 3,
+      };
+
+      const resResult = applySnapshotState(state, roundResultSnapshot);
+      expect(resResult.match?.status).toBe(MatchStatus.ROUND_RESULT);
+      expect(resResult.match?.roundEndTime).toBeNull();
+
+      const finishedSnapshot: SnapshotPayload = {
+        ...roundResultSnapshot,
+        status: MatchStatus.FINISHED,
+      };
+      const resFinished = applySnapshotState(state, finishedSnapshot);
+      expect(resFinished.match?.status).toBe(MatchStatus.FINISHED);
+      expect(resFinished.match?.roundEndTime).toBeNull();
+    });
   });
 });

@@ -627,7 +627,7 @@ describe("MatchRoundRunner", () => {
 
     // Check cleanup
     expect((runner as any).timers.hasTimers("match-1")).toBeFalsy();
-    expect((runner as any).timers.hasUsedQuestions("match-1")).toBeFalsy();
+    expect((runner as any).timers.getUsedQuestions("match-1")).toBeUndefined();
 
     vi.useRealTimers();
   });
@@ -645,7 +645,7 @@ describe("MatchRoundRunner", () => {
     runner.cancelMatchLoop("match-1");
 
     // Check cleanup
-    expect((runner as any).timers.hasUsedQuestions("match-1")).toBeFalsy();
+    expect((runner as any).timers.getUsedQuestions("match-1")).toBeUndefined();
     expect((runner as any).timers.hasTimers("match-1")).toBeFalsy();
   });
 

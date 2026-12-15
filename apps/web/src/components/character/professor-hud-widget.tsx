@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { ProfessorAvatar } from "./professor-avatar";
 import {
@@ -29,10 +29,47 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
   const [dialogueKey, setDialogueKey] = useState<
     ProfessorDialogueKey | "defaultRoundHint"
   >("defaultRoundHint");
-  const [lastPokeTime, setLastPokeTime] = useState<number>(0);
-  const lastPokeTimeRef = useRef<number>(0);
+  const lastPokeTimeRef = useRef<number | null>(null);
+  const pokeResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isLastSeconds = typeof timeLeft === "number" && timeLeft <= 4;
+  const stateRef = useRef({ hasAnswered, isEliminated, isLastSeconds });
+  stateRef.current = { hasAnswered, isEliminated, isLastSeconds };
+
+  const clearResetTimer = useCallback(() => {
+    if (pokeResetTimerRef.current !== null) {
+      clearTimeout(pokeResetTimerRef.current);
+      pokeResetTimerRef.current = null;
+    }
+  }, []);
+
+  const applySteadyStateDialogue = useCallback(() => {
+    const {
+      hasAnswered: answered,
+      isEliminated: eliminated,
+      isLastSeconds: lastSecs,
+    } = stateRef.current;
+    if (answered || eliminated) return;
+    if (lastSecs) {
+      const panic = getRandomProfessorDialogue("game_last_seconds");
+      setMood("ticking_panic");
+      setDialogueKey(panic.key);
+    } else {
+      setMood("teaching");
+      setDialogueKey("defaultRoundHint");
+    }
+  }, []);
+
+  const scheduleResetTimer = useCallback(
+    (delayMs: number) => {
+      clearResetTimer();
+      pokeResetTimerRef.current = setTimeout(() => {
+        pokeResetTimerRef.current = null;
+        applySteadyStateDialogue();
+      }, delayMs);
+    },
+    [clearResetTimer, applySteadyStateDialogue],
+  );
 
   // Reaction to game state changes
   useEffect(() => {
@@ -59,50 +96,44 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
 
   // Countdown and normal round timer effect
   useEffect(() => {
+    clearResetTimer();
     if (hasAnswered || isEliminated) {
-      return undefined;
+      return clearResetTimer;
     }
 
-    if (isLastSeconds) {
-      const remainingCooldown = 4000 - (Date.now() - lastPokeTimeRef.current);
-      if (remainingCooldown > 0) {
-        const timer = setTimeout(() => {
-          const d = getRandomProfessorDialogue("game_last_seconds");
-          setMood("ticking_panic");
-          setDialogueKey(d.key);
-        }, remainingCooldown);
-        return () => clearTimeout(timer);
-      }
-      const d = getRandomProfessorDialogue("game_last_seconds");
-      setMood("ticking_panic");
-      setDialogueKey(d.key);
-      return undefined;
-    }
-
-    // Not in last seconds (e.g. timeLeft > 4 or round reset)
-    const remainingCooldown = 4000 - (Date.now() - lastPokeTimeRef.current);
+    const remainingCooldown =
+      lastPokeTimeRef.current === null
+        ? 0
+        : 4000 - (Date.now() - lastPokeTimeRef.current);
     if (remainingCooldown > 0) {
-      const timer = setTimeout(() => {
-        setMood("teaching");
-        setDialogueKey("defaultRoundHint");
-      }, remainingCooldown);
-      return () => clearTimeout(timer);
+      scheduleResetTimer(remainingCooldown);
+      return clearResetTimer;
     }
-    setMood("teaching");
-    setDialogueKey("defaultRoundHint");
-    return undefined;
-  }, [isLastSeconds, hasAnswered, isEliminated, lastPokeTime]);
+
+    applySteadyStateDialogue();
+    return clearResetTimer;
+  }, [
+    isLastSeconds,
+    hasAnswered,
+    isEliminated,
+    clearResetTimer,
+    scheduleResetTimer,
+    applySteadyStateDialogue,
+  ]);
 
   // Click on professor to hear a witty line
   const handlePokeProfessor = () => {
-    const now = Date.now();
-    lastPokeTimeRef.current = now;
-    setLastPokeTime(now);
+    lastPokeTimeRef.current = Date.now();
+    clearResetTimer();
     const d = getRandomProfessorDialogue(
       hasAnswered ? "game_correct_answer" : "game_round_start",
     );
     setMood(d.mood);
     setDialogueKey(d.key);
+
+    if (!hasAnswered && !isEliminated) {
+      scheduleResetTimer(4000);
+    }
   };
 
   const dialogue = dialogueKey ? tProf(dialogueKey) : "";

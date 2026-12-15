@@ -229,7 +229,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     expect(executeRoundSpy).not.toHaveBeenCalled();
     expect((runner as any).timers.hasTimers("match-1")).toBe(false);
     // Used-question set was init'd then cleared via disposeMatch.
-    expect((runner as any).timers.hasUsedQuestions("match-1")).toBe(false);
+    expect((runner as any).timers.getUsedQuestions("match-1")).toBeUndefined();
   });
 
   it("unexpected status: disposeCommandStream rejection still releases ownership via finally", async () => {
@@ -247,7 +247,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     // disposeMatch was called before the failing dispose, so used-questions
     // and timers are cleared regardless of the dispose failure.
     expect((runner as any).timers.hasTimers("match-1")).toBe(false);
-    expect((runner as any).timers.hasUsedQuestions("match-1")).toBe(false);
+    expect((runner as any).timers.getUsedQuestions("match-1")).toBeUndefined();
   });
 
   it("F2: rebuilds the used-question set from the ROUND_STARTED event log", async () => {

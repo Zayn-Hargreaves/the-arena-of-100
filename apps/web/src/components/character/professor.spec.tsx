@@ -332,4 +332,81 @@ describe("ProfessorHudWidget", () => {
     // Default round hint dialogue is restored
     expect(screen.getByText(/defaultRoundHint/)).toBeInTheDocument();
   });
+
+  it("resets at t=4 when poked once before countdown without a second poke", () => {
+    const { rerender } = render(
+      <ProfessorHudWidget timeLeft={10} hasAnswered={false} />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=1s: enters countdown (isLastSeconds=true)
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    rerender(<ProfessorHudWidget timeLeft={4} hasAnswered={false} />);
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=3.9s: still within initial 4s cooldown
+    act(() => {
+      vi.advanceTimersByTime(2900);
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=4s: original reset time fires panic dialogue
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(
+      screen.getByText(/dialogues\.game_last_seconds/),
+    ).toBeInTheDocument();
+  });
+
+  it("cancels effect countdown timer when poked a second time during active cooldown", () => {
+    const { rerender } = render(
+      <ProfessorHudWidget timeLeft={10} hasAnswered={false} />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+
+    // t=0s: first poke
+    act(() => {
+      pokeButton.click();
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=1s: enters countdown -> effect schedules remaining 3s timer (for t=4s)
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    rerender(<ProfessorHudWidget timeLeft={4} hasAnswered={false} />);
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=2s: second poke -> must cancel the t=4s effect timer and reset to t=6s
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=4s: old t=4s timer must NOT overwrite the second poke's dialogue
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=6s (4s after second poke): transitions to panic dialogue
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(
+      screen.getByText(/dialogues\.game_last_seconds/),
+    ).toBeInTheDocument();
+  });
 });

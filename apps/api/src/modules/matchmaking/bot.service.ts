@@ -38,14 +38,6 @@ export const BOT_NAME_PREFIXES = [
   "BấtBại",
 ] as const;
 
-export const BOT_NAME_PREFIX_SET = new Set<string>(BOT_NAME_PREFIXES);
-
-export function isBotName(name?: string | null): boolean {
-  if (!name) return false;
-  const prefix = name.split("_")[0];
-  return prefix ? BOT_NAME_PREFIX_SET.has(prefix) : false;
-}
-
 const BOT_NAME_SUFFIXES = [
   "99",
   "Pro",

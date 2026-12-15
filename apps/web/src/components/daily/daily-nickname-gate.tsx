@@ -44,12 +44,15 @@ export function DailyNicknameGate({
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
-  React.useEffect(() => {
+  const [prevOpen, setPrevOpen] = React.useState(open);
+
+  if (open !== prevOpen) {
+    setPrevOpen(open);
     if (!open) {
       setError(null);
       setSubmitting(false);
     }
-  }, [open]);
+  }
 
   const submit = async () => {
     const trimmed = nickname.trim();

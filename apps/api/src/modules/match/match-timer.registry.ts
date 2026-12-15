@@ -85,10 +85,6 @@ export class MatchTimerRegistry {
     return this.usedQuestionIds.get(matchId);
   }
 
-  hasUsedQuestions(matchId: string): boolean {
-    return this.usedQuestionIds.has(matchId);
-  }
-
   private ensureUsedQuestions(matchId: string): Set<string> {
     let set = this.usedQuestionIds.get(matchId);
     if (!set) {

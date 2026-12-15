@@ -57,17 +57,21 @@ export default function AdminPage() {
   });
 
   useEffect(() => {
+    const controller = new AbortController();
+
     const fetchMonitoring = async () => {
       try {
         const response = await apiFetch("/api/v1/health/monitoring", {
           credentials: "include",
+          signal: controller.signal,
           headers: {
             ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
           },
         });
 
-        if (!response.ok) return;
+        if (controller.signal.aborted || !response.ok) return;
         const raw = (await response.json()) as unknown;
+        if (controller.signal.aborted) return;
         const data = (
           raw &&
           typeof raw === "object" &&
@@ -84,7 +88,7 @@ export default function AdminPage() {
           roomCount: data.roomCount ?? 0,
         });
       } catch {
-        // Keep default values if monitoring endpoint is unavailable.
+        // Keep default values if monitoring endpoint is unavailable or aborted.
       }
     };
 
@@ -95,11 +99,13 @@ export default function AdminPage() {
       try {
         const response = await apiFetch("/api/v1/health", {
           credentials: "include",
+          signal: controller.signal,
           headers: {
             ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
           },
         });
 
+        if (controller.signal.aborted) return;
         if (!response.ok) {
           setDbStatusState("error");
           setRedisStatusState("error");
@@ -107,6 +113,7 @@ export default function AdminPage() {
         }
 
         const raw = (await response.json()) as unknown;
+        if (controller.signal.aborted) return;
         const data = (
           raw &&
           typeof raw === "object" &&
@@ -130,12 +137,14 @@ export default function AdminPage() {
             : "error",
         );
       } catch {
+        if (controller.signal.aborted) return;
         setDbStatusState("error");
         setRedisStatusState("error");
       }
     };
 
     void Promise.all([fetchMonitoring(), fetchHealth()]);
+    return () => controller.abort();
   }, [accessToken]);
 
   const handleSeedQuestions = async () => {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback } from "react";
+import React from "react";
 import { useFormatter, useTranslations } from "next-intl";
 import { MessageCard } from "@/components/ui/message-card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -68,13 +68,13 @@ export function ProfileMatchHistory({
   const t = useTranslations("profile");
   const format = useFormatter();
 
-  const handleRetry = useCallback(() => {
+  const handleRetry = () => {
     historyQuery.refetch();
-  }, [historyQuery]);
+  };
 
-  const handleLoadMore = useCallback(() => {
+  const handleLoadMore = () => {
     historyQuery.fetchNextPage();
-  }, [historyQuery]);
+  };
 
   if (isUnauthorized) {
     return <MessageCard message={t("error.signinRequired")} />;
