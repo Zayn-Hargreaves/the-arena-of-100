@@ -454,6 +454,22 @@ describe("AuthService.guestLogin", () => {
     expect(prisma.user.findUnique).not.toHaveBeenCalled();
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
+
+  it("rejects login attempts for bot accounts (isBot=true)", async () => {
+    const { service, prisma } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "bot-1",
+      username: "Bot_Pro_99",
+      guestId: "bot_secret_123",
+      isBot: true,
+      role: Role.GUEST,
+    } as never);
+
+    await expect(
+      service.guestLogin("Bot_Pro_99", "bot_secret_123"),
+    ).rejects.toThrow(UnauthorizedException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
 });
 
 describe("AuthService.verifyToken", () => {

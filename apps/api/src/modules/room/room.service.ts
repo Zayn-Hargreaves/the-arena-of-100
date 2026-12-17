@@ -20,6 +20,7 @@ import {
   roomPlayersKey,
 } from "./room-cache.store";
 import { clearPersistedCountdown } from "../match/game-loop.countdown-store";
+import { releaseRoomBotReservations } from "../matchmaking/bot-reservation.store";
 
 @Injectable()
 export class RoomService {
@@ -537,7 +538,7 @@ export class RoomService {
       include: {
         players: {
           include: {
-            user: { select: { guestId: true } },
+            user: { select: { isBot: true } },
           },
         },
       },
@@ -649,6 +650,7 @@ export class RoomService {
       // paths leave no room:countdown:<id> key or room:countdowns
       // membership behind.
       clearPersistedCountdown(this.redis.getClient(), roomId),
+      releaseRoomBotReservations(this.redis, roomId),
     ]);
     for (const result of cleanupResults) {
       if (result.status === "rejected") {

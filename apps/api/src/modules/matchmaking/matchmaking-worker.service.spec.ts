@@ -44,7 +44,14 @@ describe("MatchmakingWorkerService", () => {
   let mockRedis: Mocked<
     Pick<
       RedisService,
-      "sadd" | "srem" | "acquireLease" | "renewLease" | "releaseLease" | "incr"
+      | "sadd"
+      | "srem"
+      | "smembers"
+      | "eval"
+      | "acquireLease"
+      | "renewLease"
+      | "releaseLease"
+      | "incr"
     >
   >;
   let mockClusterService: Pick<ClusterService, "nodeId">;
@@ -99,6 +106,8 @@ describe("MatchmakingWorkerService", () => {
     mockRedis = {
       sadd: vi.fn().mockResolvedValue(1),
       srem: vi.fn().mockResolvedValue(1),
+      smembers: vi.fn().mockResolvedValue([]),
+      eval: vi.fn().mockResolvedValue(0),
       acquireLease: vi.fn().mockResolvedValue(true),
       renewLease: vi.fn().mockResolvedValue(true),
       releaseLease: vi.fn().mockResolvedValue(true),
@@ -388,6 +397,133 @@ describe("MatchmakingWorkerService", () => {
       ServerEvent.MATCHMAKING_MATCHED,
       expect.anything(),
     );
+  });
+
+  it("confirms cross-node socket room membership via fetchSockets before starting match", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+      },
+    ];
+
+    const callOrder: string[] = [];
+    const fetchSockets = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        callOrder.push("fetch:1");
+        return [{ id: "s1" }];
+      })
+      .mockImplementationOnce(async () => {
+        callOrder.push("fetch:2");
+        return [{ id: "s1" }, { id: "s2" }];
+      });
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockServer.in = vi.fn().mockImplementation((target: string) => {
+      if (target === "room:room_123") {
+        return { fetchSockets };
+      }
+      return {
+        socketsJoin: vi.fn().mockImplementation(() => {
+          callOrder.push(`join:${target}`);
+          return undefined; // void return like Socket.IO 4.8 + Redis adapter
+        }),
+      };
+    });
+    mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(async () => {
+      callOrder.push("forceStart");
+      return { id: "match_123" };
+    });
+
+    await worker.tick();
+
+    expect(fetchSockets).toHaveBeenCalledTimes(2);
+    expect(callOrder).toEqual([
+      "join:s1",
+      "join:s2",
+      "fetch:1",
+      "fetch:2",
+      "forceStart",
+    ]);
+  });
+
+  it("bounds room membership confirmation by timeout and still proceeds with match start", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    const fetchSockets = vi.fn().mockResolvedValue([]);
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockServer.in = vi.fn().mockImplementation((target: string) => {
+      if (target === "room:room_123") {
+        return { fetchSockets };
+      }
+      return { socketsJoin: vi.fn().mockReturnValue(undefined) };
+    });
+
+    vi.useFakeTimers();
+    try {
+      const tickPromise = worker.tick();
+      await vi.advanceTimersByTimeAsync(600);
+      await tickPromise;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(fetchSockets).toHaveBeenCalled();
+    expect(mockGameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(
+      "room_123",
+      mockServer,
+    );
+  });
+
+  it("rolls back room if fetchSockets rejects during room membership confirmation", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockServer.in = vi.fn().mockImplementation((target: string) => {
+      if (target === "room:room_123") {
+        return {
+          fetchSockets: vi
+            .fn()
+            .mockRejectedValueOnce(new Error("Redis fetchSockets failed")),
+        };
+      }
+      return { socketsJoin: vi.fn().mockReturnValue(undefined) };
+    });
+
+    await expect(worker.tick()).resolves.toBeUndefined();
+    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(1);
+    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
+      "room_123",
+      RoomStatus.FINISHED,
+    );
+    expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
   });
 
   it("proceeds with match notification and forceStartRoomMatch even if ensureBotUsers fails", async () => {
@@ -760,6 +896,167 @@ describe("MatchmakingWorkerService", () => {
     expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
       ServerEvent.MATCHMAKING_MATCHED,
       expect.objectContaining({ roomId: "room_123" }),
+    );
+  });
+
+  it("passes roomId to ensureBotUsers and releases reservation when addBotToRoom fails", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    // First bot succeeds, second bot fails roomPlayer.create
+    mockPrisma.roomPlayer.create
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error("Bot insert failed"));
+
+    await worker.tick();
+
+    expect(mockBotService.ensureBotUsers).toHaveBeenCalledWith(
+      MATCHMAKING_CONFIG.TARGET_PLAYERS_PER_MATCH - 1,
+      1200,
+      "room_123",
+    );
+    // Reservation released for bot_2 only
+    expect(mockRedis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      ["bot:room-reservations:room_123", "bot:reservation:bot_2"],
+      ["room_123", "bot_2"],
+    );
+  });
+
+  it("releases room bot reservations during rollbackMatchedRoom", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockRedis.smembers.mockResolvedValueOnce(["bot_1", "bot_2"]);
+    mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
+      new Error("Launch failed"),
+    );
+
+    await worker.tick();
+
+    expect(mockRedis.smembers).toHaveBeenCalledWith(
+      "bot:room-reservations:room_123",
+    );
+    expect(mockRedis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      [
+        "bot:room-reservations:room_123",
+        "bot:reservation:bot_1",
+        "bot:reservation:bot_2",
+      ],
+      ["room_123", "bot_1", "bot_2"],
+    );
+  });
+
+  it("deletes bot RoomPlayer before releasing reservation when redis.sadd fails after roomPlayer.create", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    // u1 (host) wasn't created via addRemainingHumanPlayers; bot_1 and bot_2 call sadd
+    mockRedis.sadd
+      .mockResolvedValueOnce(1) // bot_1 succeeds
+      .mockRejectedValueOnce(new Error("Redis SADD failed")); // bot_2 fails after roomPlayer.create
+
+    await worker.tick();
+
+    expect(mockPrisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+      where: { roomId: "room_123", userId: "bot_2" },
+    });
+    expect(mockRedis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      ["bot:room-reservations:room_123", "bot:reservation:bot_2"],
+      ["room_123", "bot_2"],
+    );
+  });
+
+  it("keeps bot reservation when redis.sadd fails after roomPlayer.create and cleanup deleteMany also fails", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockRedis.sadd
+      .mockResolvedValueOnce(1)
+      .mockRejectedValueOnce(new Error("Redis SADD failed"));
+    mockPrisma.roomPlayer.deleteMany.mockRejectedValueOnce(
+      new Error("DB cleanup failed"),
+    );
+
+    await worker.tick();
+
+    expect(mockRedis.eval).not.toHaveBeenCalledWith(
+      expect.any(String),
+      ["bot:room-reservations:room_123", "bot:reservation:bot_2"],
+      ["room_123", "bot_2"],
+    );
+  });
+
+  it("deletes bot RoomPlayers before releasing room reservations if updateRoomStatus fails during rollback", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockRedis.smembers.mockResolvedValueOnce(["bot_1", "bot_2"]);
+    mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
+      new Error("Launch failed"),
+    );
+    mockRoomService.updateRoomStatus.mockRejectedValueOnce(
+      new Error("Close room failed"),
+    );
+
+    await worker.tick();
+
+    expect(mockPrisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+      where: {
+        roomId: "room_123",
+        userId: { in: ["bot_1", "bot_2"] },
+      },
+    });
+    expect(mockRedis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      [
+        "bot:room-reservations:room_123",
+        "bot:reservation:bot_1",
+        "bot:reservation:bot_2",
+      ],
+      ["room_123", "bot_1", "bot_2"],
     );
   });
 });

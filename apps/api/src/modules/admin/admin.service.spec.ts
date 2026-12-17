@@ -443,15 +443,16 @@ describe("AdminService", () => {
       }
     });
 
-    it("scans and deletes matching room:* and match:* keys", async () => {
+    it("scans and deletes matching room:*, match:*, and bot:* keys and audits all counters", async () => {
       redisClient.scan
         .mockResolvedValueOnce(["5", ["room:abc", "room:def"]])
         .mockResolvedValueOnce(["0", []])
-        .mockResolvedValueOnce(["0", ["match:xyz"]]);
+        .mockResolvedValueOnce(["0", ["match:xyz"]])
+        .mockResolvedValueOnce(["0", ["bot:res:1", "bot:res:2"]]);
       redisClient.del
         .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(1);
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(2);
 
       const result = await service.resetSystem("u-admin");
 
@@ -469,9 +470,51 @@ describe("AdminService", () => {
         "COUNT",
         1000,
       );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "bot:*",
+        "COUNT",
+        1000,
+      );
       expect(redisClient.del).toHaveBeenCalledWith("room:abc", "room:def");
       expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
+      expect(redisClient.del).toHaveBeenCalledWith("bot:res:1", "bot:res:2");
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: true,
+              redisKeysDeleted: { room: 2, match: 1, bot: 2, total: 5 },
+            }),
+          }),
+        }),
+      );
       expect(result.success).toBe(true);
+    });
+
+    it("records partial redisKeysDeleted counts in audit row if a later scanAndDelete fails", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", ["room:abc"]])
+        .mockResolvedValueOnce(["0", ["match:xyz"]])
+        .mockRejectedValueOnce(new Error("Redis SCAN bot failed"));
+      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+
+      await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
+        "resetSystem failed",
+      );
+
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: false,
+              redisKeysDeleted: { room: 1, match: 1, bot: 0, total: 2 },
+              error: "Redis SCAN bot failed",
+            }),
+          }),
+        }),
+      );
     });
 
     it("returns success message when no Redis keys are present", async () => {
@@ -526,7 +569,7 @@ describe("AdminService", () => {
                 roomPlayers: 0,
                 rooms: 0,
               },
-              redisKeysDeleted: { room: 0, match: 0, total: 0 },
+              redisKeysDeleted: { room: 0, match: 0, bot: 0, total: 0 },
               error: "FK violation: matches.questions",
             }),
           }),

@@ -39,6 +39,7 @@ describe("MatchService", () => {
       },
       matchPlayer: {
         createMany: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       matchRound: { create: vi.fn(), findUnique: vi.fn() },
@@ -1170,6 +1171,39 @@ describe("MatchService", () => {
       const roomId = await service.getRoomIdByMatchId("m-ghost");
 
       expect(roomId).toBeUndefined();
+    });
+  });
+
+  describe("getBotPlayerIds", () => {
+    it("queries matchPlayer with user.isBot=true and caches the result by matchId", async () => {
+      vi.mocked(prisma.matchPlayer.findMany).mockResolvedValueOnce([
+        { userId: "bot-1" },
+        { userId: "bot-2" },
+      ] as never);
+
+      const first = await service.getBotPlayerIds("m-bots");
+      const second = await service.getBotPlayerIds("m-bots");
+
+      expect(first).toEqual(new Set(["bot-1", "bot-2"]));
+      expect(second).toBe(first);
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledWith({
+        where: {
+          matchId: "m-bots",
+          user: {
+            isBot: true,
+          },
+        },
+        select: { userId: true },
+      });
+
+      service.evictStateMachine("m-bots");
+      vi.mocked(prisma.matchPlayer.findMany).mockResolvedValueOnce([
+        { userId: "bot-1" },
+      ] as never);
+      const afterEvict = await service.getBotPlayerIds("m-bots");
+      expect(afterEvict).toEqual(new Set(["bot-1"]));
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -2753,6 +2787,54 @@ describe("MatchService", () => {
         expectedRevision: 0,
         nextRevision: 1,
       });
+    });
+
+    it("evicts cached state machine when fencedStateSet rejects so unconfirmed effects are not persisted on a later save", async () => {
+      await loadMachine("m1");
+      const sm = await service.getStateMachine("m1");
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue({
+        fence: 5,
+        leaseValue: "node-a:5",
+      });
+      vi.mocked(redis.get).mockResolvedValueOnce(null);
+
+      // Simulate valid playCard mutation in memory before persist fails.
+      sm!.transition(MatchStatus.COUNTDOWN);
+      sm!.transition(MatchStatus.ROUND_ACTIVE);
+      sm!.startRound({
+        id: "q1",
+        content: "Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+        difficulty: "EASY",
+      });
+      const canonicalSnapshot = sm!.serialize();
+      sm!.playCard("u1", "TN-2", 1, { kind: "SECOND_CHANCE" }, ["u1"], 1000);
+
+      vi.mocked(redis.fencedStateSet).mockRejectedValueOnce(
+        new Error("redis connection lost"),
+      );
+
+      await expect(service.persistStateMachine("m1")).rejects.toThrow(
+        "redis connection lost",
+      );
+
+      // Cache must have been evicted before rejecting.
+      expect(
+        (
+          service as unknown as {
+            stateMachines: Map<string, MatchStateMachine>;
+          }
+        ).stateMachines.has("m1"),
+      ).toBe(false);
+
+      // Next getStateMachine reloads canonical state from Redis (no CARD_RESOLVED).
+      vi.mocked(redis.get).mockResolvedValueOnce(canonicalSnapshot);
+      const reloaded = await service.getStateMachine("m1");
+      expect(reloaded?.getPlayedCards("u1").has("TN-2")).toBe(false);
+      expect(
+        reloaded?.getEventLog().some((e) => e.type === "CARD_RESOLVED"),
+      ).toBe(false);
     });
   });
 

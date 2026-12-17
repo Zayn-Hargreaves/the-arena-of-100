@@ -5,6 +5,7 @@
 import { Injectable, UnauthorizedException, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import {
+  BOT_GUEST_ID_PREFIX,
   DEFAULT_AVATAR_SEED,
   ErrorCode,
   isValidAvatarSeed,
@@ -14,9 +15,9 @@ import { RedisService } from "../redis/redis.service";
 import * as jwt from "jsonwebtoken";
 import ms from "ms";
 import { nanoid } from "nanoid";
-import { Prisma, Role } from "@prisma/client";
+import { Prisma, Role, type User } from "@prisma/client";
 import { sanitizeNickname, baseNormalize } from "../../common/moderation";
-import crypto from "crypto";
+import crypto from "node:crypto";
 import { invalidateLeaderboardCache } from "../rankings/leaderboard-cache.helper";
 
 const FIXED_ADMIN_USERNAME = "admin";
@@ -36,13 +37,21 @@ function constantTimeCompare(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
+function generateNonBotGuestSecret(length: number): string {
+  let secret = nanoid(length);
+  while (secret.startsWith(BOT_GUEST_ID_PREFIX)) {
+    secret = nanoid(length);
+  }
+  return secret;
+}
+
 export interface TokenPayload {
   userId: string;
   username: string;
   role: Role;
 }
 
-const RESERVED_USERNAMES = ["admin"];
+const RESERVED_USERNAMES: ReadonlySet<string> = new Set(["admin"]);
 
 /**
  * `typ` markers separating the two token families. Both are signed with the
@@ -108,7 +117,7 @@ export class AuthService {
     if (safeUsername === null) {
       throw new UnauthorizedException("Invalid guest username");
     }
-    if (RESERVED_USERNAMES.includes(normalizeReservedUsername(safeUsername))) {
+    if (RESERVED_USERNAMES.has(normalizeReservedUsername(safeUsername))) {
       throw new UnauthorizedException("Cannot use reserved username");
     }
 
@@ -117,69 +126,19 @@ export class AuthService {
     });
 
     let isNewUser = false;
-
     if (!user) {
-      // Always server-generate guest secrets — never accept client-chosen values.
-      const assignedGuestSecret = nanoid(24);
-      const chosenAvatar =
-        avatar && isValidAvatarSeed(avatar) ? avatar : DEFAULT_AVATAR_SEED;
-
-      try {
-        user = await this.prisma.user.create({
-          data: {
-            username: safeUsername,
-            guestId: assignedGuestSecret,
-            avatar: chosenAvatar,
-            role: Role.GUEST, // Always create new users as GUEST
-          },
-        });
-        isNewUser = true;
-        this.logger.log(
-          `New guest user created: ${safeUsername} with role ${user.role}`,
-        );
-      } catch (error) {
-        if (
-          error instanceof Prisma.PrismaClientKnownRequestError &&
-          error.code === "P2002"
-        ) {
-          user = await this.prisma.user.findUnique({
-            where: { username: safeUsername },
-          });
-          isNewUser = false;
-        } else {
-          throw error;
-        }
-      }
+      ({ user, isNewUser } = await this.createNewGuestUser(
+        safeUsername,
+        avatar,
+      ));
     }
 
-    if (!user || user.role !== Role.GUEST) {
+    if (user?.role !== Role.GUEST || user.isBot) {
       throw new UnauthorizedException("Cannot use reserved username");
     }
 
     if (!isNewUser) {
-      // Existing user: require matching guest secret. Legacy rows without
-      // guestId cannot be claimed (would allow account takeover).
-      if (!user.guestId) {
-        throw new UnauthorizedException({
-          code: ErrorCode.USERNAME_TAKEN,
-          message: ErrorCode.USERNAME_TAKEN,
-        });
-      }
-      const trimmedSecret = guestSecret?.trim();
-      if (!trimmedSecret || !constantTimeCompare(user.guestId, trimmedSecret)) {
-        throw new UnauthorizedException({
-          code: ErrorCode.USERNAME_TAKEN,
-          message: ErrorCode.USERNAME_TAKEN,
-        });
-      }
-
-      if (avatar && isValidAvatarSeed(avatar) && user.avatar !== avatar) {
-        user = await this.prisma.user.update({
-          where: { id: user.id },
-          data: { avatar },
-        });
-        await this.invalidateLeaderboardCache();
-      }
+      user = await this.verifyAndSyncExistingGuest(user, guestSecret, avatar);
     }
 
     const tokens = await this.generateTokens(user.id, user.username, user.role);
@@ -187,6 +146,75 @@ export class AuthService {
       ...tokens,
       guestSecret: user.guestId ?? undefined,
     };
+  }
+
+  private async createNewGuestUser(
+    safeUsername: string,
+    avatar?: string,
+  ): Promise<{ user: User | null; isNewUser: boolean }> {
+    // Always server-generate guest secrets — never accept client-chosen values.
+    const assignedGuestSecret = generateNonBotGuestSecret(24);
+    const chosenAvatar =
+      avatar && isValidAvatarSeed(avatar) ? avatar : DEFAULT_AVATAR_SEED;
+
+    try {
+      const user = await this.prisma.user.create({
+        data: {
+          username: safeUsername,
+          guestId: assignedGuestSecret,
+          avatar: chosenAvatar,
+          role: Role.GUEST, // Always create new users as GUEST
+        },
+      });
+      this.logger.log(
+        `New guest user created: ${safeUsername} with role ${user.role}`,
+      );
+      return { user, isNewUser: true };
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        const user = await this.prisma.user.findUnique({
+          where: { username: safeUsername },
+        });
+        return { user, isNewUser: false };
+      }
+      throw error;
+    }
+  }
+
+  private async verifyAndSyncExistingGuest(
+    user: User,
+    guestSecret?: string,
+    avatar?: string,
+  ): Promise<User> {
+    // Existing user: require matching guest secret. Legacy rows without
+    // guestId cannot be claimed (would allow account takeover).
+    if (!user.guestId) {
+      throw new UnauthorizedException({
+        code: ErrorCode.USERNAME_TAKEN,
+        message: ErrorCode.USERNAME_TAKEN,
+      });
+    }
+    const trimmedSecret = guestSecret?.trim();
+    if (!trimmedSecret || !constantTimeCompare(user.guestId, trimmedSecret)) {
+      throw new UnauthorizedException({
+        code: ErrorCode.USERNAME_TAKEN,
+        message: ErrorCode.USERNAME_TAKEN,
+      });
+    }
+
+    if (avatar && isValidAvatarSeed(avatar) && user.avatar !== avatar) {
+      const updatedUser = await this.prisma.user.update({
+        where: { id: user.id },
+        data: { avatar },
+      });
+      await this.invalidateLeaderboardCache();
+      return updatedUser;
+    }
+
+    return user;
   }
 
   private async invalidateLeaderboardCache(): Promise<void> {
@@ -228,7 +256,7 @@ export class AuthService {
         adminUser = await this.prisma.user.create({
           data: {
             username: FIXED_ADMIN_USERNAME,
-            guestId: nanoid(12),
+            guestId: generateNonBotGuestSecret(12),
             role: Role.ADMIN,
           },
         });
@@ -247,7 +275,7 @@ export class AuthService {
       }
     }
 
-    if (!adminUser || adminUser.role !== Role.ADMIN) {
+    if (adminUser?.role !== Role.ADMIN || adminUser.isBot) {
       // Never promote a non-admin account that happens to be named "admin".
       throw new UnauthorizedException("Invalid admin credentials");
     }

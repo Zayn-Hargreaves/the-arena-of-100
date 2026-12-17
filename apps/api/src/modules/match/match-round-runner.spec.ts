@@ -3094,4 +3094,302 @@ describe("MatchRoundRunner", () => {
       }
     });
   });
+
+  describe("scheduleBotCardPlays", () => {
+    const makeCardMockServer = () => {
+      const roomBroadcastEmit = vi.fn();
+      const playerEmit = vi.fn();
+      const server = {
+        to: vi.fn((room: string) => ({
+          emit: room.startsWith("player:") ? playerEmit : roomBroadcastEmit,
+          except: vi.fn().mockReturnValue({ emit: roomBroadcastEmit }),
+        })),
+      } as unknown as Server;
+      return { server, roomBroadcastEmit, playerEmit };
+    };
+
+    const makeBotActiveMatch = (
+      matchId: string,
+      playerIds: string[],
+      botId: string,
+      targetCardId: "CB-8" | "TN-2",
+    ) => {
+      const players = playerIds.map((id) => ({
+        id,
+        name: id,
+        status: PlayerStatus.ACTIVE,
+        score: 0,
+        totalResponseTimeMs: 0,
+        correctAnswers: 0,
+        isOnline: true,
+      }));
+      const targetClass = targetCardId.startsWith("CB-") ? "ATTACK" : "DEFENSE";
+
+      for (let classIdx = 0; classIdx < 50; classIdx++) {
+        const probe = new MatchStateMachine(matchId, "room-1", players);
+        const assignments = probe.classAssignment(
+          playerIds,
+          `class-seed-${classIdx}`,
+        );
+        const botAssignment = assignments.find((a) => a.playerId === botId);
+        if (botAssignment?.classId !== targetClass) continue;
+
+        probe.transition(MatchStatus.COUNTDOWN);
+        probe.transition(MatchStatus.ROUND_ACTIVE);
+        probe.startRound({
+          id: "q1",
+          content: "Test question",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "EASY",
+        });
+
+        for (let offerIdx = 0; offerIdx < 200; offerIdx++) {
+          const offered = probe.pickOffer(botId, 1, `offer-seed-${offerIdx}`);
+          if (offered.includes(targetCardId)) {
+            const offerSeqNo = probe.getHeadSeqNo();
+            probe.pickCard(botId, targetCardId, offerSeqNo);
+            return { sm: probe, offerSeqNo };
+          }
+        }
+      }
+
+      throw new Error(
+        `Could not find deterministic seed offering ${targetCardId} for ${botId}`,
+      );
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("reuses expandCardTargets for multi-target attack cards and emits CARD_RESOLVED", async () => {
+      vi.useFakeTimers();
+      const { server, playerEmit } = makeCardMockServer();
+      const { sm, offerSeqNo } = makeBotActiveMatch(
+        "match-bot-aoe",
+        ["bot_1", "p1", "p2", "p3"],
+        "bot_1",
+        "CB-8",
+      );
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+
+      const playCardSpy = vi.spyOn(sm, "playCard");
+      const botOfferSeqNos = new Map([["bot_1", offerSeqNo]]);
+
+      (runner as any).scheduleBotCardPlays(
+        "match-bot-aoe",
+        "room-1",
+        server,
+        sm,
+        ["bot_1"],
+        {
+          id: "q1",
+          correctAnswer: "A",
+          options: ["A", "B", "C", "D"],
+          difficulty: "EASY",
+        },
+        botOfferSeqNos,
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(playCardSpy).toHaveBeenCalledTimes(1);
+      const [actor, cardId, usedOfferSeqNo, , targetPlayerIds] =
+        playCardSpy.mock.calls[0];
+      expect(actor).toBe("bot_1");
+      expect(cardId).toBe("CB-8");
+      expect(usedOfferSeqNo).toBe(offerSeqNo);
+      expect(targetPlayerIds).toHaveLength(3);
+      expect(targetPlayerIds).toEqual(
+        expect.arrayContaining(["p1", "p2", "p3"]),
+      );
+      expect(playerEmit).toHaveBeenCalledWith(
+        ServerEvent.CARD_RESOLVED,
+        expect.objectContaining({
+          cardId: "CB-8",
+          playedByPlayerId: "bot_1",
+          targetPlayerIds,
+          resolution: "MUTATION",
+        }),
+      );
+    });
+
+    it("targets self for defense cards", async () => {
+      vi.useFakeTimers();
+      const { server, playerEmit } = makeCardMockServer();
+      const { sm, offerSeqNo } = makeBotActiveMatch(
+        "match-bot-def",
+        ["bot_1", "p1"],
+        "bot_1",
+        "TN-2",
+      );
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+
+      const playCardSpy = vi.spyOn(sm, "playCard");
+
+      (runner as any).scheduleBotCardPlays(
+        "match-bot-def",
+        "room-1",
+        server,
+        sm,
+        ["bot_1"],
+        {
+          id: "q1",
+          correctAnswer: "A",
+          options: ["A", "B", "C", "D"],
+          difficulty: "EASY",
+        },
+        new Map([["bot_1", offerSeqNo]]),
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(playCardSpy).toHaveBeenCalledTimes(1);
+      expect(playCardSpy.mock.calls[0][4]).toEqual(["bot_1"]);
+      expect(playerEmit).toHaveBeenCalledWith(
+        ServerEvent.CARD_RESOLVED,
+        expect.objectContaining({
+          cardId: "TN-2",
+          playedByPlayerId: "bot_1",
+          targetPlayerIds: ["bot_1"],
+        }),
+      );
+    });
+
+    it("rolls back in-memory state and skips broadcast when persistStateMachine does not apply", async () => {
+      vi.useFakeTimers();
+      const { server, playerEmit } = makeCardMockServer();
+      const { sm, offerSeqNo } = makeBotActiveMatch(
+        "match-bot-rollback",
+        ["bot_1", "p1"],
+        "bot_1",
+        "TN-2",
+      );
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+      (matchService.persistStateMachine as any).mockResolvedValue("RETRY");
+
+      (runner as any).scheduleBotCardPlays(
+        "match-bot-rollback",
+        "room-1",
+        server,
+        sm,
+        ["bot_1"],
+        {
+          id: "q1",
+          correctAnswer: "A",
+          options: ["A", "B", "C", "D"],
+          difficulty: "EASY",
+        },
+        new Map([["bot_1", offerSeqNo]]),
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+        "match-bot-rollback",
+      );
+      expect(sm.getPlayedCards("bot_1").has("TN-2")).toBe(false);
+      expect(playerEmit).not.toHaveBeenCalled();
+    });
+
+    it("rejects bot CB-8 play when the round has already reached AOE_CAP_PER_ROUND", async () => {
+      vi.useFakeTimers();
+      const { server, playerEmit } = makeCardMockServer();
+      const { sm, offerSeqNo } = makeBotActiveMatch(
+        "match-bot-aoe-cap",
+        ["bot_1", "p1", "p2", "p3"],
+        "bot_1",
+        "CB-8",
+      );
+      // Exhaust AOE cap (2) via prior AOE plays in the same round.
+      sm.playCard(
+        "p1",
+        "CB-8",
+        1,
+        { kind: "DELAY_RENDER", delayMs: 2000, targetCount: 3 },
+        ["bot_1", "p2", "p3"],
+        1000,
+      );
+      sm.playCard(
+        "p2",
+        "CB-8",
+        2,
+        { kind: "DELAY_RENDER", delayMs: 2000, targetCount: 3 },
+        ["bot_1", "p1", "p3"],
+        1100,
+      );
+      expect(sm.getAoeCountForRound(1)).toBe(2);
+
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+      const playCardSpy = vi.spyOn(sm, "playCard");
+
+      (runner as any).scheduleBotCardPlays(
+        "match-bot-aoe-cap",
+        "room-1",
+        server,
+        sm,
+        ["bot_1"],
+        {
+          id: "q1",
+          correctAnswer: "A",
+          options: ["A", "B", "C", "D"],
+          difficulty: "EASY",
+        },
+        new Map([["bot_1", offerSeqNo]]),
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(playCardSpy).not.toHaveBeenCalled();
+      expect(sm.getAoeCountForRound(1)).toBe(2);
+      expect(sm.getPlayedCards("bot_1").has("CB-8")).toBe(false);
+      expect(playerEmit).not.toHaveBeenCalled();
+    });
+
+    it("rolls back unconfirmed card effect and evicts cache when persistStateMachine rejects, leaving no effect on subsequent save", async () => {
+      vi.useFakeTimers();
+      const { server, playerEmit } = makeCardMockServer();
+      const { sm, offerSeqNo } = makeBotActiveMatch(
+        "match-bot-reject",
+        ["bot_1", "p1"],
+        "bot_1",
+        "TN-2",
+      );
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+      (matchService.persistStateMachine as any)
+        .mockRejectedValueOnce(new Error("Redis write failed"))
+        .mockResolvedValueOnce("APPLIED");
+
+      (runner as any).scheduleBotCardPlays(
+        "match-bot-reject",
+        "room-1",
+        server,
+        sm,
+        ["bot_1"],
+        {
+          id: "q1",
+          correctAnswer: "A",
+          options: ["A", "B", "C", "D"],
+          difficulty: "EASY",
+        },
+        new Map([["bot_1", offerSeqNo]]),
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+        "match-bot-reject",
+      );
+      expect(playerEmit).not.toHaveBeenCalled();
+
+      // Simulate a subsequent successful save on the same match/state machine
+      await matchService.persistStateMachine("match-bot-reject");
+      expect(sm.getPlayedCards("bot_1").has("TN-2")).toBe(false);
+      expect(sm.getActiveEffects("bot_1", Date.now())).toHaveLength(0);
+      expect(sm.getEventLog().some((e) => e.type === "CARD_RESOLVED")).toBe(
+        false,
+      );
+    });
+  });
 });

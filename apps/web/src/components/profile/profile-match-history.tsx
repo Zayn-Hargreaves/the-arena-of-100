@@ -69,11 +69,11 @@ export function ProfileMatchHistory({
   const format = useFormatter();
 
   const handleRetry = () => {
-    historyQuery.refetch();
+    void historyQuery.refetch();
   };
 
   const handleLoadMore = () => {
-    historyQuery.fetchNextPage();
+    void historyQuery.fetchNextPage();
   };
 
   if (isUnauthorized) {

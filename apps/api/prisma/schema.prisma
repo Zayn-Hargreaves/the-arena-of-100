@@ -67,6 +67,7 @@ model User {
   id        String   @id @default(cuid())
   username  String   @unique
   guestId   String?  @unique
+  isBot     Boolean  @default(false)
   role      Role     @default(GUEST)
   avatar    String   @default("jellyfrog")
   elo       Int      @default(1200)
@@ -88,6 +89,7 @@ model User {
   eventLogsAdmin            EventLog[]                 @relation("EventLogAdmin")
 
   @@index([elo(sort: Desc)], map: "users_elo_idx")
+  @@index([isBot], map: "users_is_bot_idx")
   @@map("users")
 }
 

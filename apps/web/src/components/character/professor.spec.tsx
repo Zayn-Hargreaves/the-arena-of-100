@@ -107,6 +107,50 @@ describe("professor-roast-engine", () => {
       ).toBeDefined();
     }
   });
+
+  it("ensures Professor namespace has identical non-empty keys across en/vi catalogs and no orphaned dialogue keys", () => {
+    const collectLeafEntries = (
+      obj: Record<string, unknown>,
+      prefix = "",
+    ): Array<[string, string]> => {
+      const entries: Array<[string, string]> = [];
+      for (const [key, value] of Object.entries(obj)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (
+          value !== null &&
+          typeof value === "object" &&
+          !Array.isArray(value)
+        ) {
+          entries.push(
+            ...collectLeafEntries(value as Record<string, unknown>, path),
+          );
+        } else {
+          expect(typeof value).toBe("string");
+          expect((value as string).trim().length).toBeGreaterThan(0);
+          entries.push([path, value as string]);
+        }
+      }
+      return entries;
+    };
+
+    const enKeys = collectLeafEntries(enMessages.Professor)
+      .map(([k]) => k)
+      .sort();
+    const viKeys = collectLeafEntries(viMessages.Professor)
+      .map(([k]) => k)
+      .sort();
+    expect(enKeys).toEqual(viKeys);
+
+    const tsDialogueKeys = new Set<string>(
+      Object.values(PROFESSOR_DIALOGUES)
+        .flat()
+        .map((d) => d.key),
+    );
+    const jsonDialogueKeys = enKeys
+      .filter((k) => k.startsWith("dialogues."))
+      .sort();
+    expect(jsonDialogueKeys).toEqual([...tsDialogueKeys].sort());
+  });
 });
 
 describe("ProfessorHudWidget", () => {

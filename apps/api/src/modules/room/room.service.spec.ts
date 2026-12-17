@@ -929,7 +929,7 @@ describe("RoomService", () => {
         include: {
           players: {
             include: {
-              user: { select: { guestId: true } },
+              user: { select: { isBot: true } },
             },
           },
         },

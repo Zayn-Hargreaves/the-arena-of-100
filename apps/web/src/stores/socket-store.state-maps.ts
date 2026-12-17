@@ -45,6 +45,36 @@ export const consumedSecondChanceBySubmissionId = new Map<
   PendingSecondChanceConsumption
 >();
 
+export function enqueuePendingTopicVoteCommand(
+  cmd: PendingTopicVoteCommand,
+  currentBaseline: string | null,
+): string | null {
+  const matchCmds = pendingTopicVoteCommandsByMatch.get(cmd.matchId) ?? [];
+
+  if (
+    !confirmedTopicVoteBaselineByMatch.has(cmd.matchId) ||
+    matchCmds.length === 0
+  ) {
+    confirmedTopicVoteBaselineByMatch.set(cmd.matchId, currentBaseline);
+  }
+
+  matchCmds.push(cmd);
+  pendingTopicVoteCommandsByMatch.set(cmd.matchId, matchCmds);
+
+  return getEffectiveTopicVote(cmd.matchId);
+}
+
+export function trackPendingCardCommand(cmd: PendingCardCommand): void {
+  pendingCardCommands.set(cmd.commandId, cmd);
+}
+
+export function recordPendingSecondChanceConsumption(
+  submissionId: string,
+  entry: PendingSecondChanceConsumption,
+): void {
+  consumedSecondChanceBySubmissionId.set(submissionId, entry);
+}
+
 export function resetSocketStateMaps(): void {
   pendingTopicVoteCommandsByMatch.clear();
   confirmedTopicVoteBaselineByMatch.clear();

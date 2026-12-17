@@ -139,6 +139,45 @@ export function sanitizeCardEffect(effect: CardEffect): CardEffect {
   }
 }
 
+export interface BuildCardResolvedPayloadInput {
+  seqNo: number;
+  matchId: string;
+  roundNo: number;
+  cardId: string;
+  offerSeqNo: number;
+  playedByPlayerId: string;
+  targetPlayerIds: string[];
+  serverTimestamp: number;
+  expiresAtServer: number | null;
+  remainingMs: number | null;
+  effect: CardEffect;
+}
+
+export function buildCardResolvedPayload(
+  input: BuildCardResolvedPayloadInput,
+): Record<string, unknown> {
+  const targetRoundNo =
+    input.effect.kind === "SHIELD"
+      ? input.effect.expiresAtRound
+      : input.roundNo;
+
+  return {
+    seqNo: input.seqNo,
+    matchId: input.matchId,
+    roundNo: input.roundNo,
+    targetRoundNo,
+    cardId: input.cardId,
+    offerSeqNo: input.offerSeqNo,
+    playedByPlayerId: input.playedByPlayerId,
+    targetPlayerIds: input.targetPlayerIds,
+    resolution: input.expiresAtServer === null ? "MUTATION" : "TEMPORARY",
+    serverTimestamp: input.serverTimestamp,
+    expiresAtServer: input.expiresAtServer,
+    remainingMs: input.remainingMs,
+    effect: input.effect,
+  };
+}
+
 export function emitCardResolved(
   logger: Logger,
   server: Server,

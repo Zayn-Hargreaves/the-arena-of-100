@@ -28,9 +28,16 @@ import {
   emitClassAssigned,
   emitCardOffer,
 } from "./game-loop.events";
-import { isMilestoneRound, isAttackCard } from "./card-validator";
-import { emitCardResolved } from "./match-card-command.helpers";
-import { makeCardResolveRng } from "./match-card-targeting";
+import {
+  isMilestoneRound,
+  isAttackCard,
+  validateAoeBudget,
+} from "./card-validator";
+import {
+  buildCardResolvedPayload,
+  emitCardResolved,
+} from "./match-card-command.helpers";
+import { expandCardTargets, makeCardResolveRng } from "./match-card-targeting";
 
 import { recoverRoundEnd, type RoundEndContext } from "./match-round-recovery";
 import {
@@ -55,6 +62,13 @@ import { simulateBotAnswers } from "../matchmaking/bot.service";
 // itself — that (and the DB/room orchestration around it) stays in
 // GameLoopService.
 // ============================================================
+
+const BOT_CARD_PLAY_CONFIG = {
+  // Keep 100% cast probability while testing card effects; tune here for production.
+  CAST_PROBABILITY: 1,
+  MIN_DELAY_MS: 800,
+  MAX_DELAY_MS: 2500,
+} as const;
 
 export class MatchRoundRunner {
   private readonly logger = new Logger(MatchRoundRunner.name);
@@ -900,25 +914,15 @@ export class MatchRoundRunner {
             const now = Date.now();
             if (now >= round.endsAt) return;
 
-            const serialized = sm.serialize();
-            const result = sm.submitAnswer(
+            const result = await this.persistBotMutationOrRollback(
+              matchId,
               sim.userId,
-              sim.answer,
-              now,
-              sim.submissionId,
+              "bot submission callback",
+              sm,
+              () =>
+                sm.submitAnswer(sim.userId, sim.answer, now, sim.submissionId),
             );
-
-            const outcome =
-              await this.matchService.persistStateMachine(matchId);
-            if (outcome !== "APPLIED") {
-              this.logger.warn(
-                `bot submission callback: persistStateMachine returned ${outcome} for match ${matchId} bot ${sim.userId}`,
-              );
-              this.matchService.evictStateMachine(matchId);
-              const canonical = MatchStateMachine.deserialize(serialized);
-              Object.assign(sm, canonical);
-              return;
-            }
+            if (!result) return;
 
             emitAnswerResult(
               server,
@@ -961,132 +965,201 @@ export class MatchRoundRunner {
     },
     botOfferSeqNos?: Map<string, number>,
   ): void {
-    const state = stateMachine.getState();
-    const survivingPlayerIds = state.survivingPlayerIds;
-    if (survivingPlayerIds.length <= 1) return;
+    if (!botOfferSeqNos || botOfferSeqNos.size === 0) return;
+    if (stateMachine.getState().survivingPlayerIds.length <= 1) return;
+
+    const delayRange =
+      BOT_CARD_PLAY_CONFIG.MAX_DELAY_MS - BOT_CARD_PLAY_CONFIG.MIN_DELAY_MS;
 
     for (const botId of botPlayerIds) {
       try {
-        const offerSeqNo = botOfferSeqNos?.get(botId);
+        const offerSeqNo = botOfferSeqNos.get(botId);
         if (offerSeqNo === undefined) continue;
 
         const picked = stateMachine.getPickedCards(botId);
         const played = stateMachine.getPlayedCards(botId);
         const playableCards = Array.from(picked).filter((c) => !played.has(c));
-
         if (playableCards.length === 0) continue;
 
-        // 100% probability that bot casts a spell when holding a card (Testing mode)
+        if (Math.random() >= BOT_CARD_PLAY_CONFIG.CAST_PROBABILITY) continue;
+
         const cardId =
           playableCards[Math.floor(Math.random() * playableCards.length)]!;
-        const cardDef = getCardDefinition(cardId);
-
-        // Fast cast delay between 800ms and 2500ms so effects appear right away
-        const delayMs = Math.floor(800 + Math.random() * 1700);
+        const delayMs = Math.floor(
+          BOT_CARD_PLAY_CONFIG.MIN_DELAY_MS + Math.random() * delayRange,
+        );
 
         this.armPhaseTimer(
           matchId,
-          async () => {
-            try {
-              if (!(await this.ownership.assertOwnership(matchId))) return;
-              const sm = await this.matchService.getStateMachine(matchId);
-              if (sm?.getState().status !== MatchStatus.ROUND_ACTIVE) return;
-
-              const round = sm.getCurrentRound();
-              if (!round) return;
-
-              const now = Date.now();
-              if (now >= round.endsAt) return;
-
-              const currentSurviving = sm.getState().survivingPlayerIds;
-              let targetPlayerIds: string[];
-
-              if (isAttackCard(cardId)) {
-                const enemies = currentSurviving.filter((id) => id !== botId);
-                if (enemies.length === 0) return;
-                const chosenTarget =
-                  enemies[Math.floor(Math.random() * enemies.length)]!;
-                targetPlayerIds = [chosenTarget];
-              } else {
-                targetPlayerIds = [botId];
-              }
-
-              const effect = resolveCardEffect(
-                cardId,
-                cardDef.effectTemplate,
-                makeCardResolveRng(
-                  matchId,
-                  botId,
-                  round.roundNo,
-                  offerSeqNo,
-                  cardId,
-                ),
-                {
-                  targetHand: sm.getHand(targetPlayerIds[0]!),
-                  options: question.options,
-                  correctAnswer: question.correctAnswer,
-                  currentRoundNo: round.roundNo,
-                },
-              );
-
-              const serverTimestamp = Math.min(now, round.endsAt);
-              const serialized = sm.serialize();
-              const playResult = sm.playCard(
-                botId,
-                cardId,
-                offerSeqNo,
-                effect,
-                targetPlayerIds,
-                serverTimestamp,
-              );
-
-              const outcome =
-                await this.matchService.persistStateMachine(matchId);
-              if (outcome !== "APPLIED") {
-                this.logger.warn(
-                  `bot card play callback: persistStateMachine returned ${outcome} for match ${matchId} bot ${botId}`,
-                );
-                this.matchService.evictStateMachine(matchId);
-                const canonical = MatchStateMachine.deserialize(serialized);
-                Object.assign(sm, canonical);
-                return;
-              }
-
-              const targetRoundNo =
-                effect.kind === "SHIELD"
-                  ? effect.expiresAtRound
-                  : round.roundNo;
-
-              emitCardResolved(this.logger, server, roomId, {
-                seqNo: playResult.seqNo,
-                matchId,
-                roundNo: round.roundNo,
-                targetRoundNo,
-                cardId,
-                offerSeqNo,
-                playedByPlayerId: botId,
-                targetPlayerIds,
-                resolution:
-                  playResult.expiresAtServer === null
-                    ? "MUTATION"
-                    : "TEMPORARY",
-                serverTimestamp,
-                expiresAtServer: playResult.expiresAtServer,
-                remainingMs: playResult.remainingMs,
-                effect,
-              });
-            } catch (playErr) {
-              this.logger.warn(
-                `Bot ${botId} failed to play card ${cardId}: ${playErr}`,
-              );
-            }
-          },
+          () =>
+            this.executeBotCardPlay({
+              matchId,
+              roomId,
+              server,
+              botId,
+              cardId,
+              offerSeqNo,
+              question,
+            }),
           delayMs,
         );
       } catch (err) {
         this.logger.warn(`scheduleBotCardPlays error for bot ${botId}: ${err}`);
       }
     }
+  }
+
+  private async executeBotCardPlay(params: {
+    matchId: string;
+    roomId: string;
+    server: Server;
+    botId: string;
+    cardId: CardId;
+    offerSeqNo: number;
+    question: {
+      options: string[];
+      correctAnswer: string;
+    };
+  }): Promise<void> {
+    const { matchId, roomId, server, botId, cardId, offerSeqNo, question } =
+      params;
+
+    try {
+      if (!(await this.ownership.assertOwnership(matchId))) return;
+      const sm = await this.matchService.getStateMachine(matchId);
+      if (sm?.getState().status !== MatchStatus.ROUND_ACTIVE) return;
+
+      const round = sm.getCurrentRound();
+      if (!round) return;
+
+      const now = Date.now();
+      if (now >= round.endsAt) return;
+
+      // MatchStateMachine.playCard does not enforce the per-round AoE cap;
+      // align bot plays with the human validateCardCommand boundary check.
+      try {
+        validateAoeBudget(cardId, sm.getAoeCountForRound(round.roundNo));
+      } catch {
+        this.logger.debug(
+          `Bot ${botId} skipped card ${cardId} in match ${matchId}: round ${round.roundNo} reached AOE cap`,
+        );
+        return;
+      }
+
+      const preferredTarget = this.selectBotPreferredTarget(
+        cardId,
+        botId,
+        sm.getState().survivingPlayerIds,
+      );
+      if (preferredTarget === null) return;
+
+      const targetPlayerIds = expandCardTargets(
+        matchId,
+        cardId,
+        botId,
+        preferredTarget,
+        round.roundNo,
+        offerSeqNo,
+        sm,
+      );
+      if (targetPlayerIds.length === 0) return;
+
+      const cardDef = getCardDefinition(cardId);
+      const effect = resolveCardEffect(
+        cardId,
+        cardDef.effectTemplate,
+        makeCardResolveRng(matchId, botId, round.roundNo, offerSeqNo, cardId),
+        {
+          targetHand: sm.getHand(targetPlayerIds[0]!),
+          options: question.options,
+          correctAnswer: question.correctAnswer,
+          currentRoundNo: round.roundNo,
+        },
+      );
+
+      const serverTimestamp = Math.min(now, round.endsAt);
+      const playResult = await this.persistBotMutationOrRollback(
+        matchId,
+        botId,
+        "bot card play callback",
+        sm,
+        () =>
+          sm.playCard(
+            botId,
+            cardId,
+            offerSeqNo,
+            effect,
+            targetPlayerIds,
+            serverTimestamp,
+          ),
+      );
+      if (!playResult) return;
+
+      emitCardResolved(
+        this.logger,
+        server,
+        roomId,
+        buildCardResolvedPayload({
+          seqNo: playResult.seqNo,
+          matchId,
+          roundNo: round.roundNo,
+          cardId,
+          offerSeqNo,
+          playedByPlayerId: botId,
+          targetPlayerIds,
+          serverTimestamp,
+          expiresAtServer: playResult.expiresAtServer,
+          remainingMs: playResult.remainingMs,
+          effect,
+        }),
+      );
+    } catch (playErr) {
+      this.logger.warn(
+        `Bot ${botId} failed to play card ${cardId}: ${playErr}`,
+      );
+    }
+  }
+
+  private selectBotPreferredTarget(
+    cardId: CardId,
+    botId: string,
+    survivingPlayerIds: readonly string[],
+  ): string | undefined | null {
+    if (!isAttackCard(cardId)) return undefined;
+    const enemies = survivingPlayerIds.filter((id) => id !== botId);
+    if (enemies.length === 0) return null;
+    return enemies[Math.floor(Math.random() * enemies.length)]!;
+  }
+
+  private async persistBotMutationOrRollback<T>(
+    matchId: string,
+    botId: string,
+    actionLabel: string,
+    sm: MatchStateMachine,
+    mutate: () => T,
+  ): Promise<T | null> {
+    const serialized = sm.serialize();
+    const rollback = () => {
+      this.matchService.evictStateMachine(matchId);
+      const canonical = MatchStateMachine.deserialize(serialized);
+      Object.assign(sm, canonical);
+    };
+    const result = mutate();
+    let outcome: PersistOutcome;
+    try {
+      outcome = await this.matchService.persistStateMachine(matchId);
+    } catch (err) {
+      rollback();
+      throw err;
+    }
+    if (outcome !== "APPLIED") {
+      this.logger.warn(
+        `${actionLabel}: persistStateMachine returned ${outcome} for match ${matchId} bot ${botId}`,
+      );
+      rollback();
+      return null;
+    }
+    return result;
   }
 
   // ============================================================

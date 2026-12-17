@@ -23,6 +23,11 @@ import {
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import { BotService } from "./bot.service";
+import {
+  releaseBotReservationsBestEffort,
+  releaseRoomBotReservationsBestEffort,
+  roomBotReservationsKey,
+} from "./bot-reservation.store";
 import { RoomService } from "../room/room.service";
 import { GameLoopService } from "../match/game-loop.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -33,6 +38,8 @@ import { roomPlayersKey } from "../room/room-cache.store";
 const MATCHMAKING_LEADER_KEY = "matchmaking:leader";
 const MATCHMAKING_LEADER_TTL_SEC = 5;
 const MATCHMAKING_LEADER_FENCE_KEY = "matchmaking:leader:fence";
+const SOCKET_JOIN_CONFIRM_TIMEOUT_MS = 500;
+const SOCKET_JOIN_POLL_INTERVAL_MS = 25;
 
 @Injectable()
 export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
@@ -241,6 +248,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     const room = await this.createRoomOrRequeue(players, host);
     if (!room) return;
 
+    let matchStarted = false;
     // Post-room creation phase: room is created in DB; failed player tickets are cleaned up and re-enqueued to queueStore
     try {
       // 2. Add remaining human players to the room
@@ -268,10 +276,14 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         successfulPlayers,
       );
       if (!match) return;
+      matchStarted = true;
 
       // 6. Notify human clients via WebSocket
       this.notifyPlayersMatched(server, room, match.id, successfulPlayers);
     } catch (error) {
+      if (!matchStarted) {
+        await this.releaseRoomBotReservationsSafely(room.id);
+      }
       this.logger.error(
         `Failed to complete post-creation launch for room ${room.id}`,
         error,
@@ -401,15 +413,31 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           successfulPlayers.length,
       );
 
-      const bots = await this.botService.ensureBotUsers(neededBots, avgElo);
-      const added = await Promise.all(
+      const bots = await this.botService.ensureBotUsers(
+        neededBots,
+        avgElo,
+        roomId,
+      );
+      const addResults = await Promise.all(
         bots.map((bot) => this.addBotToRoom(roomId, bot.id, bot.username)),
       );
-      const botCount = added.filter(Boolean).length;
+      const releasableBotIds = bots
+        .filter((_, index) => addResults[index] === "SAFE_TO_RELEASE")
+        .map((bot) => bot.id);
+      if (releasableBotIds.length > 0) {
+        await releaseBotReservationsBestEffort(
+          this.redis,
+          releasableBotIds,
+          roomId,
+          this.logger,
+        );
+      }
+      const botCount = addResults.filter((res) => res === "ADDED").length;
       this.logger.log(
         `Filled room ${roomCode} with ${botCount} AI bots (total ${successfulPlayers.length + botCount} players)`,
       );
     } catch (botErr) {
+      await this.releaseRoomBotReservationsSafely(roomId);
       this.logger.warn(
         `Failed to auto-fill bots for matched room ${roomId}`,
         botErr,
@@ -421,7 +449,8 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     roomId: string,
     botId: string,
     botUsername: string,
-  ): Promise<boolean> {
+  ): Promise<"ADDED" | "SAFE_TO_RELEASE" | "KEEP_RESERVATION"> {
+    let roomPlayerCreated = false;
     try {
       await this.prisma.roomPlayer.create({
         data: {
@@ -429,15 +458,96 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           userId: botId,
         },
       });
+      roomPlayerCreated = true;
       await this.redis.sadd(roomPlayersKey(roomId), botId);
-      return true;
+      return "ADDED";
     } catch (err) {
       this.logger.warn(
         `Failed to add bot ${botUsername} to matched room ${roomId}`,
         err,
       );
-      return false;
+      if (roomPlayerCreated) {
+        // Delete the newly created RoomPlayer before allowing reservation
+        // release; if cleanup fails, keep the reservation so no other room
+        // can claim a bot that still has an active RoomPlayer row.
+        try {
+          await this.prisma.roomPlayer.deleteMany({
+            where: { roomId, userId: botId },
+          });
+          return "SAFE_TO_RELEASE";
+        } catch (cleanupErr) {
+          this.logger.warn(
+            `Failed to clean up RoomPlayer for bot ${botUsername} in room ${roomId}; keeping bot reservation`,
+            cleanupErr,
+          );
+          return "KEEP_RESERVATION";
+        }
+      }
+      return isPrismaUniqueViolation(err)
+        ? "KEEP_RESERVATION"
+        : "SAFE_TO_RELEASE";
     }
+  }
+
+  /**
+   * Release room bot reservations only when the room is closed (FINISHED) or
+   * the bots' active RoomPlayer rows have been confirmed deleted.
+   */
+  private async releaseRoomBotReservationsSafely(
+    roomId: string,
+    opts: { roomClosed?: boolean } = {},
+  ): Promise<void> {
+    if (opts.roomClosed) {
+      await releaseRoomBotReservationsBestEffort(
+        this.redis,
+        roomId,
+        this.logger,
+      );
+      return;
+    }
+
+    let reservedBotIds: string[];
+    try {
+      reservedBotIds = await this.redis.smembers(
+        roomBotReservationsKey(roomId),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Failed to inspect bot reservations for room ${roomId}; keeping reservations`,
+        err,
+      );
+      return;
+    }
+    if (!Array.isArray(reservedBotIds) || reservedBotIds.length === 0) {
+      return;
+    }
+
+    try {
+      await this.prisma.roomPlayer.deleteMany({
+        where: {
+          roomId,
+          userId: { in: reservedBotIds },
+        },
+      });
+      if (typeof this.redis.srem === "function") {
+        await this.redis
+          .srem(roomPlayersKey(roomId), ...reservedBotIds)
+          .catch(() => undefined);
+      }
+    } catch (cleanupErr) {
+      this.logger.warn(
+        `Failed to clean up bot RoomPlayers for room ${roomId}; keeping bot reservations`,
+        cleanupErr,
+      );
+      return;
+    }
+
+    await releaseBotReservationsBestEffort(
+      this.redis,
+      reservedBotIds,
+      roomId,
+      this.logger,
+    );
   }
 
   private async joinPlayerSocketsToRoom(
@@ -449,15 +559,19 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       return true;
     }
 
+    const roomChannel = `room:${roomId}`;
     try {
       // Socket.IO v4 types `socketsJoin` as `void`, while some adapters/test mocks
       // return a Promise; wrapping in `Promise.resolve` handles both safely.
       await Promise.all(
         successfulPlayers.map((player) =>
-          Promise.resolve(
-            server.in(player.socketId).socketsJoin(`room:${roomId}`),
-          ),
+          Promise.resolve(server.in(player.socketId).socketsJoin(roomChannel)),
         ),
+      );
+      await this.confirmRoomSocketMembership(
+        server,
+        roomChannel,
+        successfulPlayers.map((player) => player.socketId),
       );
       return true;
     } catch (joinErr) {
@@ -468,6 +582,93 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         "after socket join failure",
       );
       return false;
+    }
+  }
+
+  /**
+   * With @socket.io/redis-adapter, `socketsJoin` publishes asynchronously over
+   * Redis and returns `void`. Poll `fetchSockets` up to a bounded timeout so
+   * cross-node sockets are confirmed in `room:<id>` before `forceStartRoomMatch`
+   * broadcasts initial room/match events. Unsupported adapters/mocks without
+   * `fetchSockets` fall back to proceeding immediately.
+   */
+  private async confirmRoomSocketMembership(
+    server: Server,
+    roomChannel: string,
+    expectedSocketIds: string[],
+  ): Promise<void> {
+    if (expectedSocketIds.length === 0) return;
+
+    const roomOperator = server.in(roomChannel) as {
+      fetchSockets?: () => Promise<Array<{ id: string }>>;
+    };
+    if (typeof roomOperator?.fetchSockets !== "function") {
+      return;
+    }
+
+    const fetchSockets = roomOperator.fetchSockets.bind(roomOperator);
+    const deadline = Date.now() + SOCKET_JOIN_CONFIRM_TIMEOUT_MS;
+    const missingSocketIds = await this.pollMissingRoomSockets(
+      fetchSockets,
+      expectedSocketIds,
+      deadline,
+    );
+
+    if (missingSocketIds.length > 0) {
+      this.logger.warn(
+        `Timed out after ${SOCKET_JOIN_CONFIRM_TIMEOUT_MS}ms confirming room membership in ${roomChannel} for sockets [${missingSocketIds.join(", ")}]; proceeding with match start`,
+      );
+    }
+  }
+
+  private async pollMissingRoomSockets(
+    fetchSockets: () => Promise<Array<{ id: string }>>,
+    expectedSocketIds: string[],
+    deadline: number,
+    lastMissingSocketIds: string[] = expectedSocketIds,
+  ): Promise<string[]> {
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const sockets = await this.fetchSocketsWithTimeout(
+      fetchSockets,
+      remainingMs,
+    );
+    if (sockets === null) return lastMissingSocketIds;
+
+    const joinedIds = new Set(sockets.map((socket) => socket.id));
+    const missingSocketIds = expectedSocketIds.filter(
+      (id) => !joinedIds.has(id),
+    );
+    if (missingSocketIds.length === 0) return [];
+
+    const waitMs = Math.min(
+      SOCKET_JOIN_POLL_INTERVAL_MS,
+      deadline - Date.now(),
+    );
+    if (waitMs <= 0) return missingSocketIds;
+
+    await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    return this.pollMissingRoomSockets(
+      fetchSockets,
+      expectedSocketIds,
+      deadline,
+      missingSocketIds,
+    );
+  }
+
+  private async fetchSocketsWithTimeout(
+    fetchSockets: () => Promise<Array<{ id: string }>>,
+    timeoutMs: number,
+  ): Promise<Array<{ id: string }> | null> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        fetchSockets(),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -506,11 +707,14 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     await Promise.all(
       players.map((player) => this.failPlayerAndRequeue(roomId, player)),
     );
+    let roomClosed = false;
     try {
       await this.roomService.updateRoomStatus(roomId, RoomStatus.FINISHED);
+      roomClosed = true;
     } catch (closeErr) {
       this.logger.warn(`Failed to close room ${roomId} ${reason}`, closeErr);
     }
+    await this.releaseRoomBotReservationsSafely(roomId, { roomClosed });
   }
 
   private notifyPlayersMatched(
@@ -593,4 +797,9 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       });
     }
   }
+}
+
+function isPrismaUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { code?: unknown }).code === "P2002";
 }

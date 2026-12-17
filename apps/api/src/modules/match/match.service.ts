@@ -13,6 +13,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { MatchOwnershipService } from "./match-ownership.service";
 import { ownerKey, fenceKey } from "./match-ownership.store";
+import { releaseRoomBotReservationsBestEffort } from "../matchmaking/bot-reservation.store";
 import {
   MatchStateMachine,
   calculateMultiplayerElo,
@@ -26,7 +27,6 @@ import {
   PlayerStatus,
   ErrorCode,
   DEFAULT_ELO,
-  BOT_GUEST_ID_PREFIX,
   type CardEffectEvent,
   type ClassAssignedEvent,
   type PlayerInfo,
@@ -289,7 +289,7 @@ export class MatchService implements OnModuleDestroy {
       where: {
         matchId,
         user: {
-          guestId: { startsWith: BOT_GUEST_ID_PREFIX },
+          isBot: true,
         },
       },
       select: { userId: true },
@@ -431,61 +431,68 @@ export class MatchService implements OnModuleDestroy {
     // fenced Lua CAS so a stale/resurrected owner (lease expired or fence
     // bumped by a takeover) cannot clobber match:state.
     const snapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
-    if (!snapshot) {
-      // A node that does NOT own the match must not blind-write canonical
-      // match:state — an unfenced write would clobber the owner's fenced CAS
-      // writes and defeat the single-writer invariant. The only permitted blind
-      // write is the explicit bootstrap at match creation, before any owner /
-      // fence / revision exists. Every other no-snapshot path returns RETRY
-      // (broadcast must be skipped) rather than clobber.
-      if (opts.allowBlindBootstrap) {
-        await this.redis.set(stateKey(matchId), blob, STATE_TTL_SEC);
-        return "BLIND";
+    try {
+      if (!snapshot) {
+        // A node that does NOT own the match must not blind-write canonical
+        // match:state — an unfenced write would clobber the owner's fenced CAS
+        // writes and defeat the single-writer invariant. The only permitted blind
+        // write is the explicit bootstrap at match creation, before any owner /
+        // fence / revision exists. Every other no-snapshot path returns RETRY
+        // (broadcast must be skipped) rather than clobber.
+        if (opts.allowBlindBootstrap) {
+          await this.redis.set(stateKey(matchId), blob, STATE_TTL_SEC);
+          return "BLIND";
+        }
+        this.logger.warn(
+          `persistStateMachine: no ownership snapshot for ${matchId} and not a bootstrap write; refusing blind canonical write (RETRY, broadcast must be skipped)`,
+        );
+        return "RETRY";
       }
-      this.logger.warn(
-        `persistStateMachine: no ownership snapshot for ${matchId} and not a bootstrap write; refusing blind canonical write (RETRY, broadcast must be skipped)`,
-      );
-      return "RETRY";
-    }
 
-    // B2c fenced path. The cached revision is valid ONLY when it was written
-    // under the SAME ownership fence we now hold. On a fence mismatch (takeover
-    // / ownership handoff — the local cache is empty or belongs to a prior
-    // epoch) reload the canonical revision from Redis; the persisted revision
-    // may be well past INITIAL, and a stale/default 0 would make the fenced CAS
-    // RETRY forever, stranding the restored owner.
-    const cached = this.revisions.get(matchId);
-    const expectedRevision =
-      cached?.fence === snapshot.fence
-        ? cached.revision
-        : await this.readPersistedRevision(matchId);
-    const nextRevision = expectedRevision + 1;
-    const outcome = await this.redis.fencedStateSet(
-      ownerKey(matchId),
-      fenceKey(matchId),
-      stateKey(matchId),
-      revisionKey(matchId),
-      {
-        leaseValue: snapshot.leaseValue,
-        expectedFence: snapshot.fence,
-        blob,
-        ttlSec: STATE_TTL_SEC,
-        expectedRevision,
-        nextRevision,
-      },
-    );
-    if (outcome === "APPLIED") {
-      // Bind the advanced revision to the fence it was written under.
-      this.revisions.set(matchId, {
-        fence: snapshot.fence,
-        revision: nextRevision,
-      });
-    } else {
-      this.logger.warn(
-        `persistStateMachine: fenced CAS RETRY for ${matchId} (lost ownership / stale fence); state NOT written, broadcast must be skipped`,
+      // B2c fenced path. The cached revision is valid ONLY when it was written
+      // under the SAME ownership fence we now hold. On a fence mismatch (takeover
+      // / ownership handoff — the local cache is empty or belongs to a prior
+      // epoch) reload the canonical revision from Redis; the persisted revision
+      // may be well past INITIAL, and a stale/default 0 would make the fenced CAS
+      // RETRY forever, stranding the restored owner.
+      const cached = this.revisions.get(matchId);
+      const expectedRevision =
+        cached?.fence === snapshot.fence
+          ? cached.revision
+          : await this.readPersistedRevision(matchId);
+      const nextRevision = expectedRevision + 1;
+      const outcome = await this.redis.fencedStateSet(
+        ownerKey(matchId),
+        fenceKey(matchId),
+        stateKey(matchId),
+        revisionKey(matchId),
+        {
+          leaseValue: snapshot.leaseValue,
+          expectedFence: snapshot.fence,
+          blob,
+          ttlSec: STATE_TTL_SEC,
+          expectedRevision,
+          nextRevision,
+        },
       );
+      if (outcome === "APPLIED") {
+        // Bind the advanced revision to the fence it was written under.
+        this.revisions.set(matchId, {
+          fence: snapshot.fence,
+          revision: nextRevision,
+        });
+      } else {
+        this.logger.warn(
+          `persistStateMachine: fenced CAS RETRY for ${matchId} (lost ownership / stale fence); state NOT written, broadcast must be skipped`,
+        );
+      }
+      return outcome;
+    } catch (error) {
+      // Evict the dirty cached state machine before rejecting so a subsequent
+      // persist on the same match cannot commit unconfirmed mutations.
+      this.evictStateMachine(matchId);
+      throw error;
     }
-    return outcome;
   }
 
   // Run `fn` after any in-flight persist for the same match completes, so
@@ -1068,6 +1075,7 @@ export class MatchService implements OnModuleDestroy {
     // stays consistent. Operators see a logged warning; the state
     // is functionally clean for new requests.
     await this.cleanupMatchRedisState(matchId);
+    await releaseRoomBotReservationsBestEffort(this.redis, roomId, this.logger);
 
     // Only after Redis is clean do we drop the in-memory entry.
     this.stateMachines.delete(matchId);

@@ -17,7 +17,6 @@ import {
 import {
   ServerEvent,
   RoomStatus,
-  BOT_GUEST_ID_PREFIX,
   type RoomPlayerLeftPayload,
 } from "@arena/shared";
 import { GameLoopService, type FinishResult } from "./game-loop.service";
@@ -223,8 +222,7 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ stalePlayerIds: string[]; isHostStale: boolean }> {
     // Exclude bot players from presence sweep: bots are simulated on-server and do not maintain socket heartbeats
     const humanPlayers = room.players.filter(
-      (rp: { user?: { guestId?: string | null } | null }) =>
-        !rp.user?.guestId?.startsWith(BOT_GUEST_ID_PREFIX),
+      (rp: { user?: { isBot?: boolean | null } | null }) => !rp.user?.isBot,
     );
 
     // Check all human players' presence in parallel (single round-trip per player

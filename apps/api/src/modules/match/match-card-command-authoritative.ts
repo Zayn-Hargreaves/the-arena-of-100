@@ -26,6 +26,7 @@ import {
   validateOfferCorrelation,
 } from "./card-validator";
 import {
+  buildCardResolvedPayload,
   emitCardResolved,
   emitPlayerCommandError,
   findCanonicalCardEvent,
@@ -564,24 +565,24 @@ export async function applyCardPlayCommand(
     return "RETRY";
   }
 
-  const targetRoundNo =
-    resolved.kind === "SHIELD" ? resolved.expiresAtRound : currentRoundNo;
-
-  emitCardResolved(context.logger, server, stateMachine.getState().roomId, {
-    seqNo: result.seqNo,
-    matchId: env.matchId,
-    roundNo: currentRoundNo,
-    targetRoundNo,
-    cardId: validated.cardId,
-    offerSeqNo: env.body.offerSeqNo,
-    playedByPlayerId: userId,
-    targetPlayerIds,
-    resolution: result.expiresAtServer === null ? "MUTATION" : "TEMPORARY",
-    serverTimestamp: serverNow,
-    expiresAtServer: result.expiresAtServer,
-    remainingMs: result.remainingMs,
-    effect: resolved,
-  });
+  emitCardResolved(
+    context.logger,
+    server,
+    stateMachine.getState().roomId,
+    buildCardResolvedPayload({
+      seqNo: result.seqNo,
+      matchId: env.matchId,
+      roundNo: currentRoundNo,
+      cardId: validated.cardId,
+      offerSeqNo: env.body.offerSeqNo,
+      playedByPlayerId: userId,
+      targetPlayerIds,
+      serverTimestamp: serverNow,
+      expiresAtServer: result.expiresAtServer,
+      remainingMs: result.remainingMs,
+      effect: resolved,
+    }),
+  );
 
   await markEventApplied(context.redis, applied, env.eventId);
   return "APPLIED";

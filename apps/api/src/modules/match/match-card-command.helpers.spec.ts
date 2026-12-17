@@ -15,6 +15,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
 import {
+  buildCardResolvedPayload,
   findCanonicalCardEvent,
   emitPlayerCommandError,
   sanitizeCardEffect,
@@ -649,5 +650,63 @@ describe("emitCardResolved", () => {
       expect.stringContaining("targetPlayerIds not a string array"),
     );
     expect(recorder.callsByEvent(ServerEvent.CARD_RESOLVED).length).toBe(0);
+  });
+});
+
+describe("buildCardResolvedPayload", () => {
+  it("uses effect.expiresAtRound and TEMPORARY resolution for SHIELD cards", () => {
+    const payload = buildCardResolvedPayload({
+      seqNo: 12,
+      matchId: "m1",
+      roundNo: 5,
+      cardId: "TN-4",
+      offerSeqNo: 3,
+      playedByPlayerId: "p1",
+      targetPlayerIds: ["p1"],
+      serverTimestamp: 1000,
+      expiresAtServer: 16000,
+      remainingMs: 15000,
+      effect: {
+        kind: "SHIELD",
+        scope: "NEXT_WRONG_ANSWER",
+        expiresAtRound: 6,
+      },
+    });
+
+    expect(payload).toMatchObject({
+      seqNo: 12,
+      matchId: "m1",
+      roundNo: 5,
+      targetRoundNo: 6,
+      resolution: "TEMPORARY",
+      targetPlayerIds: ["p1"],
+    });
+  });
+
+  it("uses roundNo and MUTATION resolution when expiresAtServer is null", () => {
+    const payload = buildCardResolvedPayload({
+      seqNo: 13,
+      matchId: "m1",
+      roundNo: 5,
+      cardId: "CB-8",
+      offerSeqNo: 4,
+      playedByPlayerId: "bot_1",
+      targetPlayerIds: ["p1", "p2", "p3"],
+      serverTimestamp: 2000,
+      expiresAtServer: null,
+      remainingMs: null,
+      effect: {
+        kind: "DELAY_RENDER",
+        delayMs: 2000,
+        targetCount: 3,
+      },
+    });
+
+    expect(payload).toMatchObject({
+      roundNo: 5,
+      targetRoundNo: 5,
+      resolution: "MUTATION",
+      targetPlayerIds: ["p1", "p2", "p3"],
+    });
   });
 });
