@@ -969,5 +969,57 @@ describe("RoomHandler", () => {
         ),
       );
     });
+
+    it("propagates newHostId in PLAYER_LEFT when bindAutoLeftRoomsHook handles host transfer", async () => {
+      let registeredHook:
+        | ((
+            removedRooms: Array<{
+              roomId: string;
+              count: number;
+              metadataChanged?: boolean;
+              newHostId?: string;
+            }>,
+            userId: string,
+          ) => Promise<void>)
+        | undefined;
+      roomService.setOnAutoLeftRooms = vi.fn((hook) => {
+        registeredHook = hook;
+      });
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-priv",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        hostId: "u-next",
+        players: [{ userId: "u-next", user: { username: "Bob" } }],
+      });
+
+      const prevEmit = vi.fn();
+      const hookServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      } as unknown as Server;
+
+      handler.bindAutoLeftRoomsHook(hookServer);
+      expect(registeredHook).toBeDefined();
+
+      await registeredHook!(
+        [
+          {
+            roomId: "r-priv",
+            count: 1,
+            metadataChanged: true,
+            newHostId: "u-next",
+          },
+        ],
+        "host-1",
+      );
+
+      expect(hookServer.to).toHaveBeenCalledWith("room:r-priv");
+      expect(prevEmit).toHaveBeenCalledWith(ServerEvent.PLAYER_LEFT, {
+        roomId: "r-priv",
+        playerId: "host-1",
+        reason: "LEFT",
+        hostId: "u-next",
+      });
+    });
   });
 });

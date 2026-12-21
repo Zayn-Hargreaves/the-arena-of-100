@@ -23,16 +23,19 @@ import {
 import { clearPersistedCountdown } from "../match/game-loop.countdown-store";
 import { releaseRoomBotReservations } from "../matchmaking/bot-reservation.store";
 
+export interface AutoLeftRoomRecord {
+  roomId: string;
+  count: number;
+  metadataChanged?: boolean;
+  newHostId?: string;
+}
+
 @Injectable()
 export class RoomService {
   private readonly logger = new Logger(RoomService.name);
   private readonly cache: RoomCacheStore;
   private onAutoLeftRooms?: (
-    removedRooms: Array<{
-      roomId: string;
-      count: number;
-      metadataChanged?: boolean;
-    }>,
+    removedRooms: AutoLeftRoomRecord[],
     userId: string,
   ) => Promise<void>;
 
@@ -45,11 +48,7 @@ export class RoomService {
 
   setOnAutoLeftRooms(
     handler: (
-      removedRooms: Array<{
-        roomId: string;
-        count: number;
-        metadataChanged?: boolean;
-      }>,
+      removedRooms: AutoLeftRoomRecord[],
       userId: string,
     ) => Promise<void>,
   ): void {
@@ -337,9 +336,7 @@ export class RoomService {
     tx: Prisma.TransactionClient,
     userId: string,
     excludeRoomId: string,
-  ): Promise<
-    Array<{ roomId: string; count: number; metadataChanged?: boolean }>
-  > {
+  ): Promise<AutoLeftRoomRecord[]> {
     const activeRooms =
       (await tx.roomPlayer.findMany({
         where: {
@@ -378,11 +375,7 @@ export class RoomService {
       return [];
     }
 
-    const removed: Array<{
-      roomId: string;
-      count: number;
-      metadataChanged?: boolean;
-    }> = [];
+    const removed: AutoLeftRoomRecord[] = [];
     for (const roomId of uniqueRoomIds) {
       const deleted = (await tx.roomPlayer.deleteMany({
         where: { userId, roomId },
@@ -392,6 +385,7 @@ export class RoomService {
       }
 
       let metadataChanged = false;
+      let newHostId: string | undefined;
       const roomMeta = roomMetaById.get(roomId);
       if (
         roomMeta?.type === "PRIVATE" &&
@@ -409,6 +403,7 @@ export class RoomService {
             data: { hostId: nextHost.userId },
           });
           metadataChanged = true;
+          newHostId = nextHost.userId;
         } else {
           await tx.room.update({
             where: { id: roomId },
@@ -418,18 +413,19 @@ export class RoomService {
         }
       }
 
-      removed.push({ roomId, count: deleted.count, metadataChanged });
+      removed.push({
+        roomId,
+        count: deleted.count,
+        metadataChanged,
+        ...(newHostId ? { newHostId } : {}),
+      });
     }
 
     return removed;
   }
 
   private async cleanupAutoLeftRooms(
-    removedRooms: Array<{
-      roomId: string;
-      count: number;
-      metadataChanged?: boolean;
-    }>,
+    removedRooms: AutoLeftRoomRecord[],
     userId: string,
   ): Promise<void> {
     if (removedRooms.length === 0) return;

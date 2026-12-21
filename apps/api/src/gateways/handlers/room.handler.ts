@@ -34,14 +34,21 @@ export class RoomHandler extends BaseHandler {
   }
 
   bindAutoLeftRoomsHook(server: Server): void {
-    this.roomService.setOnAutoLeftRooms((removedRooms, userId) =>
-      this.notifyPriorRoomsLeft(
+    this.roomService.setOnAutoLeftRooms((removedRooms, userId) => {
+      const newHostIdByRoom = new Map<string, string>();
+      for (const removed of removedRooms) {
+        if (removed.newHostId) {
+          newHostIdByRoom.set(removed.roomId, removed.newHostId);
+        }
+      }
+      return this.notifyPriorRoomsLeft(
         server,
         userId,
         "",
         removedRooms.map((r) => r.roomId),
-      ),
-    );
+        newHostIdByRoom,
+      );
+    });
   }
 
   async handleCreateRoom(client: Socket, payload: CreateRoomPayload) {
@@ -363,6 +370,7 @@ export class RoomHandler extends BaseHandler {
     userId: string,
     nextRoomId: string,
     priorRoomIds: string[],
+    newHostIdByRoom?: ReadonlyMap<string, string>,
   ): Promise<void> {
     const roomsToNotify = priorRoomIds.filter((id) => id !== nextRoomId);
     if (roomsToNotify.length === 0) return;
@@ -375,7 +383,13 @@ export class RoomHandler extends BaseHandler {
           if (prevRoom.players.some((p) => p.userId === userId)) {
             return;
           }
-          await this.dispatchPlayerLeft(server, prevRoomId, userId, prevRoom);
+          await this.dispatchPlayerLeft(
+            server,
+            prevRoomId,
+            userId,
+            prevRoom,
+            newHostIdByRoom?.get(prevRoomId),
+          );
         } catch (error) {
           this.logger.warn(
             `Failed to dispatch PLAYER_LEFT for auto-left room ${prevRoomId} (user ${userId}): ${
@@ -392,6 +406,7 @@ export class RoomHandler extends BaseHandler {
     roomId: string,
     userId: string,
     updatedRoom: Awaited<ReturnType<RoomService["leaveRoom"]>> | null,
+    newHostId?: string,
   ): Promise<void> {
     if (
       updatedRoom?.currentMatchId &&
@@ -409,6 +424,7 @@ export class RoomHandler extends BaseHandler {
         roomId,
         playerId: userId,
         reason: "LEFT",
+        ...(newHostId ? { hostId: newHostId } : {}),
       } satisfies RoomPlayerLeftPayload);
 
       await this.lobbyCountdownService.handleRoomPlayerLeft(roomId, server);

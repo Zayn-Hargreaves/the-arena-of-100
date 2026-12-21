@@ -242,6 +242,8 @@ export interface RoomPlayerLeftPayload {
   roomId: string;
   playerId: string;
   reason: "DISCONNECTED" | "KICKED" | "LEFT" | "STALE" | "HOST_STALE";
+  /** Present when the leaving player was host and ownership transferred. */
+  hostId?: string;
 }
 
 export interface RoomStatusUpdatedPayload {

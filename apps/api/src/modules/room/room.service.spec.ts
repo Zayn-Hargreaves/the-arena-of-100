@@ -230,6 +230,9 @@ describe("RoomService", () => {
       vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
 
+      const hook = vi.fn().mockResolvedValue(undefined);
+      service.setOnAutoLeftRooms(hook);
+
       await service.createRoom("host-1", "PUBLIC", 100);
 
       expect(prisma.room.update).toHaveBeenCalledWith({
@@ -237,6 +240,17 @@ describe("RoomService", () => {
         data: { hostId: "u-next" },
       });
       expect(redis.del).toHaveBeenCalledWith("room:r-priv");
+      expect(hook).toHaveBeenCalledWith(
+        [
+          {
+            roomId: "r-priv",
+            count: 1,
+            metadataChanged: true,
+            newHostId: "u-next",
+          },
+        ],
+        "host-1",
+      );
     });
 
     it("marks a PRIVATE WAITING room FINISHED when host auto-leaves with no remaining players", async () => {
