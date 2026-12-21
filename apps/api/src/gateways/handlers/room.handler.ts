@@ -4,6 +4,7 @@ import {
   ServerEvent,
   ErrorCode,
   RoomStatus,
+  getRoomChannel,
   type CreateRoomPayload,
   type JoinRoomPayload,
   type LeaveRoomPayload,
@@ -15,6 +16,11 @@ import {
   ERROR_MESSAGE_KEYS,
 } from "@arena/shared";
 import { RoomService } from "../../modules/room/room.service";
+import {
+  ROOM_MEMBERSHIP_CHANNEL_PREFIX,
+  getRoomMembershipChannel,
+  getUserRoomMembershipChannelPrefix,
+} from "../../modules/room/room-channel";
 import { PresenceService } from "../../modules/match/presence.service";
 import { GameLoopService } from "../../modules/match/game-loop.service";
 import { LobbyCountdownService } from "../../modules/match/lobby-countdown.service";
@@ -36,9 +42,13 @@ export class RoomHandler extends BaseHandler {
   bindAutoLeftRoomsHook(server: Server): void {
     this.roomService.setOnAutoLeftRooms((removedRooms, userId) => {
       const hostTransferredRoomIds = new Set<string>();
+      const membershipIdsByRoomId = new Map<string, string>();
       for (const removed of removedRooms) {
         if (removed.newHostId) {
           hostTransferredRoomIds.add(removed.roomId);
+        }
+        if (removed.membershipId) {
+          membershipIdsByRoomId.set(removed.roomId, removed.membershipId);
         }
       }
       return this.notifyPriorRoomsLeft(
@@ -47,6 +57,7 @@ export class RoomHandler extends BaseHandler {
         "",
         removedRooms.map((r) => r.roomId),
         hostTransferredRoomIds,
+        membershipIdsByRoomId,
       );
     });
   }
@@ -61,16 +72,32 @@ export class RoomHandler extends BaseHandler {
         const priorRoomIds = useSharedAutoLeaveHook
           ? []
           : await this.getPriorActiveRoomIds(userId);
-        const room = await this.roomService.createRoom(
-          userId,
-          payload.roomType,
-          payload.maxPlayers,
-          payload.timeLimit,
-          payload.category,
-        );
+        const { room, hostMembershipId } =
+          typeof this.roomService.createRoomWithMembership === "function"
+            ? await this.roomService.createRoomWithMembership(
+                userId,
+                payload.roomType,
+                payload.maxPlayers,
+                payload.timeLimit,
+                payload.category,
+              )
+            : {
+                room: await this.roomService.createRoom(
+                  userId,
+                  payload.roomType,
+                  payload.maxPlayers,
+                  payload.timeLimit,
+                  payload.category,
+                ),
+                hostMembershipId: undefined,
+              };
+
+        const membershipChannel = hostMembershipId
+          ? getRoomMembershipChannel(room.id, userId, hostMembershipId)
+          : undefined;
 
         // Leave any previous room socket channels to maintain 1 active room subscription
-        this.leaveOtherSocketRooms(client, room.id);
+        await this.leaveOtherSocketRooms(client, room.id, membershipChannel);
 
         if (!useSharedAutoLeaveHook) {
           await this.notifyPriorRoomsLeft(
@@ -81,7 +108,10 @@ export class RoomHandler extends BaseHandler {
           );
         }
 
-        await client.join(`room:${room.id}`);
+        if (membershipChannel) {
+          await client.join(membershipChannel);
+        }
+        await client.join(getRoomChannel(room.id));
 
         // Same as handleJoinRoom: the presence sweep only sees the host
         // as online once this key exists. Without it, a host who creates
@@ -161,10 +191,20 @@ export class RoomHandler extends BaseHandler {
     const isSpectator = room.joinedAs === "SPECTATOR";
     const isActiveJoin = room.joined && !isSpectator;
 
+    const membershipId = !isSpectator
+      ? room.players.find((p) => p.userId === userId)?.id
+      : undefined;
+    const membershipChannel = membershipId
+      ? getRoomMembershipChannel(room.id, userId, membershipId)
+      : undefined;
+
     // Spectators do not transfer active room membership, so keep their
-    // existing socket room subscriptions intact when spectating another room.
+    // existing socket room subscriptions intact when spectating another room,
+    // while dropping any stale player membership tag for this room.
     if (!isSpectator) {
-      this.leaveOtherSocketRooms(client, room.id);
+      await this.leaveOtherSocketRooms(client, room.id, membershipChannel);
+    } else {
+      await this.leaveStaleRoomMembershipChannels(client, room.id, userId);
     }
 
     if (!useSharedAutoLeaveHook && isActiveJoin) {
@@ -176,7 +216,10 @@ export class RoomHandler extends BaseHandler {
       );
     }
 
-    await client.join(`room:${room.id}`);
+    if (membershipChannel) {
+      await client.join(membershipChannel);
+    }
+    await client.join(getRoomChannel(room.id));
 
     // The presence sweep (every 5s) only sees a player as online once
     // this key exists — otherwise a player who joins and is still
@@ -225,12 +268,43 @@ export class RoomHandler extends BaseHandler {
     );
   }
 
-  private leaveOtherSocketRooms(client: Socket, activeRoomId: string): void {
+  private async leaveOtherSocketRooms(
+    client: Socket,
+    activeRoomId: string,
+    activeMembershipChannel?: string,
+  ): Promise<void> {
+    const activeRoomChannel = getRoomChannel(activeRoomId);
+    const leaves: Promise<unknown>[] = [];
     for (const roomName of Array.from(client.rooms ?? [])) {
       if (roomName === client.id) continue;
-      if (roomName.startsWith("room:") && roomName !== `room:${activeRoomId}`) {
-        void client.leave(roomName);
+      if (
+        (roomName.startsWith("room:") && roomName !== activeRoomChannel) ||
+        (roomName.startsWith(ROOM_MEMBERSHIP_CHANNEL_PREFIX) &&
+          roomName !== activeMembershipChannel)
+      ) {
+        leaves.push(Promise.resolve(client.leave(roomName)));
       }
+    }
+    if (leaves.length > 0) {
+      await Promise.all(leaves);
+    }
+  }
+
+  private async leaveStaleRoomMembershipChannels(
+    client: Socket,
+    roomId: string,
+    userId: string,
+    keepChannel?: string,
+  ): Promise<void> {
+    const prefix = getUserRoomMembershipChannelPrefix(roomId, userId);
+    const leaves: Promise<unknown>[] = [];
+    for (const roomName of Array.from(client.rooms ?? [])) {
+      if (roomName.startsWith(prefix) && roomName !== keepChannel) {
+        leaves.push(Promise.resolve(client.leave(roomName)));
+      }
+    }
+    if (leaves.length > 0) {
+      await Promise.all(leaves);
     }
   }
 
@@ -334,7 +408,12 @@ export class RoomHandler extends BaseHandler {
           payload.roomId,
           userId,
         );
-        void client.leave(`room:${payload.roomId}`);
+        await this.leaveStaleRoomMembershipChannels(
+          client,
+          payload.roomId,
+          userId,
+        );
+        void client.leave(getRoomChannel(payload.roomId));
 
         // Two diverging paths:
         //
@@ -394,6 +473,7 @@ export class RoomHandler extends BaseHandler {
     nextRoomId: string,
     priorRoomIds: string[],
     hostTransferredRoomIds?: ReadonlySet<string>,
+    membershipIdsByRoomId?: ReadonlyMap<string, string>,
   ): Promise<void> {
     const roomsToNotify = priorRoomIds.filter((id) => id !== nextRoomId);
     if (roomsToNotify.length === 0) return;
@@ -406,6 +486,14 @@ export class RoomHandler extends BaseHandler {
           if (prevRoom.players.some((p) => p.userId === userId)) {
             return;
           }
+          // Revoke only the exact membership subscription removed by auto-leave
+          // so a concurrent rejoin (new RoomPlayer.id) on any node is untouched.
+          this.revokeUserRoomChannel(
+            server,
+            userId,
+            prevRoomId,
+            membershipIdsByRoomId?.get(prevRoomId),
+          );
           const nextHostId = hostTransferredRoomIds?.has(prevRoomId)
             ? prevRoom.hostId
             : undefined;
@@ -425,6 +513,33 @@ export class RoomHandler extends BaseHandler {
         }
       }),
     );
+  }
+
+  private revokeUserRoomChannel(
+    server: Server,
+    userId: string,
+    roomId: string,
+    membershipId?: string,
+  ): void {
+    if (!membershipId) {
+      this.logger.warn(
+        `Skipping room channel revocation for user ${userId} in room ${roomId}: missing membershipId`,
+      );
+      return;
+    }
+    if (typeof server?.in !== "function") {
+      return;
+    }
+    const membershipChannel = getRoomMembershipChannel(
+      roomId,
+      userId,
+      membershipId,
+    );
+    const target = server.in(membershipChannel);
+    if (typeof target?.socketsLeave === "function") {
+      target.socketsLeave(getRoomChannel(roomId));
+      target.socketsLeave(membershipChannel);
+    }
   }
 
   private async dispatchPlayerLeft(

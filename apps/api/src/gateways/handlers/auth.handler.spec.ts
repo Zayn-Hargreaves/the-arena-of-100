@@ -967,6 +967,47 @@ describe("AuthHandler", () => {
         expect(client.leave).not.toHaveBeenCalledWith("room:r1");
         expect(client.join).toHaveBeenCalledWith("player:u-new");
       });
+
+      it("binds versioned room membership channel on reconnect and drops stale tag", async () => {
+        const joinOrder: string[] = [];
+        vi.mocked(authService.verifyToken).mockReturnValue({
+          userId: "u-rec",
+          username: "RecUser",
+          role: "GUEST" as any,
+        });
+        (client as any).rooms = new Set([
+          client.id,
+          "room-sub:r1:u-rec:rp-stale",
+        ]);
+        client.join = vi.fn().mockImplementation(async (ch: string) => {
+          joinOrder.push(ch);
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+          {
+            id: "rp-live",
+            joinedAt: new Date("2026-01-01T10:00:00Z"),
+            room: {
+              id: "r1",
+              code: "REC001",
+              hostId: "u-rec",
+              type: "PUBLIC",
+              status: "WAITING",
+              maxPlayers: 100,
+              currentMatchId: null,
+              players: [{ userId: "u-rec", user: { username: "RecUser" } }],
+            },
+          },
+        ] as any);
+
+        await handler.handleAuthenticate(client, { token: "t-rec" });
+
+        expect(client.leave).toHaveBeenCalledWith("room-sub:r1:u-rec:rp-stale");
+        expect(joinOrder).toEqual([
+          "player:u-rec",
+          "room-sub:r1:u-rec:rp-live",
+          "room:r1",
+        ]);
+      });
     });
   });
 });

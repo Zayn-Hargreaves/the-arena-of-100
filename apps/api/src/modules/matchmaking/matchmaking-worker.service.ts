@@ -15,6 +15,7 @@ import {
   MATCHMAKING_CONFIG,
   RoomStatus,
   ServerEvent,
+  getRoomChannel,
   type MatchmakingMatchedPayload,
   type MatchmakingStatusPayload,
 } from "@arena/shared";
@@ -35,6 +36,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { ClusterService } from "../cluster/cluster.service";
 import { roomPlayersKey } from "../room/room-cache.store";
+import { getRoomMembershipChannel } from "../room/room-channel";
 
 const MATCHMAKING_LEADER_KEY = "matchmaking:leader";
 const MATCHMAKING_LEADER_TTL_SEC = 5;
@@ -248,27 +250,31 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
     const host = players[0];
     // 1. Create PUBLIC room in Postgres (pre-room creation phase)
-    const room = await this.createRoomOrRequeue(players, host);
-    if (!room) return;
+    const created = await this.createRoomOrRequeue(players, host);
+    if (!created) return;
+    const { room, hostMembershipId } = created;
 
     let matchStarted = false;
     // Post-room creation phase: room is created in DB; failed player tickets are cleaned up and re-enqueued to queueStore
     try {
-      // 2. Add remaining human players to the room
-      const successfulPlayers = await this.addRemainingHumanPlayers(
-        room.id,
-        host,
-        players.slice(1),
-      );
+      // 2. Add remaining human players to the room and collect membership IDs
+      const { successfulPlayers, membershipIdsByUserId } =
+        await this.addRemainingHumanPlayers(
+          room.id,
+          host,
+          hostMembershipId,
+          players.slice(1),
+        );
 
       // 3. Auto-fill bots if enabled
       await this.autoFillBotsForRoom(room.id, room.code, successfulPlayers);
 
-      // 4. Join human player sockets to the room channel
+      // 4. Join human player sockets to the room channel (and versioned membership channel)
       const joined = await this.joinPlayerSocketsToRoom(
         server,
         room.id,
         successfulPlayers,
+        membershipIdsByUserId,
       );
       if (!joined) return;
 
@@ -297,10 +303,23 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private async createRoomOrRequeue(
     players: MatchmakingTicket[],
     host: MatchmakingTicket,
-  ): Promise<Awaited<ReturnType<RoomService["createRoom"]>> | null> {
+  ): Promise<{
+    room: Awaited<ReturnType<RoomService["createRoom"]>>;
+    hostMembershipId?: string;
+  } | null> {
     const category = host.category ?? "ALL";
     try {
-      return await this.roomService.createRoom(
+      if (typeof this.roomService.createRoomWithMembership === "function") {
+        return await this.roomService.createRoomWithMembership(
+          host.userId,
+          "PUBLIC",
+          GAME_CONFIG.MAX_PLAYERS,
+          15,
+          category,
+          { skipAutoLeave: true },
+        );
+      }
+      const room = await this.roomService.createRoom(
         host.userId,
         "PUBLIC",
         GAME_CONFIG.MAX_PLAYERS,
@@ -308,6 +327,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         category,
         { skipAutoLeave: true },
       );
+      return { room };
     } catch (error) {
       this.logger.error("Failed to create room for matched players", error);
       await this.requeueTicketsBestEffort(players);
@@ -335,29 +355,49 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private async addRemainingHumanPlayers(
     roomId: string,
     host: MatchmakingTicket,
+    hostMembershipId: string | undefined,
     remainingPlayers: MatchmakingTicket[],
-  ): Promise<MatchmakingTicket[]> {
+  ): Promise<{
+    successfulPlayers: MatchmakingTicket[];
+    membershipIdsByUserId: Map<string, string>;
+  }> {
+    const membershipIdsByUserId = new Map<string, string>();
+    if (hostMembershipId) {
+      membershipIdsByUserId.set(host.userId, hostMembershipId);
+    }
+
     const results = await Promise.all(
       remainingPlayers.map((player) =>
         this.addHumanPlayerToRoom(roomId, player),
       ),
     );
-    return [host, ...results.filter((p): p is MatchmakingTicket => p !== null)];
+    const successfulPlayers: MatchmakingTicket[] = [host];
+    for (const entry of results) {
+      if (!entry) continue;
+      successfulPlayers.push(entry.player);
+      if (entry.membershipId) {
+        membershipIdsByUserId.set(entry.player.userId, entry.membershipId);
+      }
+    }
+    return { successfulPlayers, membershipIdsByUserId };
   }
 
   private async addHumanPlayerToRoom(
     roomId: string,
     player: MatchmakingTicket,
-  ): Promise<MatchmakingTicket | null> {
+  ): Promise<{ player: MatchmakingTicket; membershipId?: string } | null> {
     try {
-      await this.prisma.roomPlayer.create({
+      const created = await this.prisma.roomPlayer.create({
         data: {
           roomId,
           userId: player.userId,
         },
       });
       await this.redis.sadd(roomPlayersKey(roomId), player.userId);
-      return player;
+      return {
+        player,
+        ...(created?.id ? { membershipId: created.id } : {}),
+      };
     } catch (err) {
       this.logger.warn(
         `Failed to add human player ${player.userId} to matched room ${roomId}`,
@@ -370,7 +410,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private async recoverOrRequeueHumanPlayer(
     roomId: string,
     player: MatchmakingTicket,
-  ): Promise<MatchmakingTicket | null> {
+  ): Promise<{ player: MatchmakingTicket; membershipId?: string } | null> {
     try {
       const existing = await this.prisma.roomPlayer.findUnique({
         where: {
@@ -383,7 +423,10 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
       if (existing) {
         await this.redis.sadd(roomPlayersKey(roomId), player.userId);
-        return player;
+        return {
+          player,
+          ...(existing.id ? { membershipId: existing.id } : {}),
+        };
       }
 
       await this.failPlayerAndRequeue(roomId, player);
@@ -571,19 +614,32 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     server: Server,
     roomId: string,
     successfulPlayers: MatchmakingTicket[],
+    membershipIdsByUserId?: ReadonlyMap<string, string>,
   ): Promise<boolean> {
     if (typeof server.in !== "function") {
       return true;
     }
 
-    const roomChannel = `room:${roomId}`;
+    const roomChannel = getRoomChannel(roomId);
     try {
       // Socket.IO v4 types `socketsJoin` as `void`, while some adapters/test mocks
       // return a Promise; wrapping in `Promise.resolve` handles both safely.
       await Promise.all(
-        successfulPlayers.map((player) =>
-          Promise.resolve(server.in(player.socketId).socketsJoin(roomChannel)),
-        ),
+        successfulPlayers.map(async (player) => {
+          const membershipId = membershipIdsByUserId?.get(player.userId);
+          if (membershipId) {
+            await Promise.resolve(
+              server
+                .in(player.socketId)
+                .socketsJoin(
+                  getRoomMembershipChannel(roomId, player.userId, membershipId),
+                ),
+            );
+          }
+          await Promise.resolve(
+            server.in(player.socketId).socketsJoin(roomChannel),
+          );
+        }),
       );
       await this.confirmRoomSocketMembership(
         server,

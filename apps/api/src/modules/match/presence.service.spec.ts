@@ -481,7 +481,9 @@ describe("PresenceService", () => {
 
       await (service as any).sweep();
 
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPriv");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPriv", {
+        expectedHostId: "host1",
+      });
       expect(gameLoopService.forceFinishMatchForDisband).not.toHaveBeenCalled();
       // Batch removal MUST NOT be called in the host-stale path
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
@@ -538,7 +540,9 @@ describe("PresenceService", () => {
         "m-live",
         "rPrivMatch",
       );
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       const forceOrder = vi.mocked(gameLoopService.forceFinishMatchForDisband)
         .mock.invocationCallOrder[0];
       const disbandOrder = vi.mocked(roomService.disbandRoom).mock
@@ -582,7 +586,9 @@ describe("PresenceService", () => {
         "m-live",
         "rPrivMatch",
       );
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
 
       const matchFinished = mockServer.emissions.find(
         (e) => e.event === ServerEvent.MATCH_FINISHED,
@@ -627,7 +633,9 @@ describe("PresenceService", () => {
 
       await (service as any).sweep();
 
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining(
           "forceFinishMatchForDisband failed for match m-live during host-stale disband of room PRIV2: Db connection lost",
@@ -662,7 +670,9 @@ describe("PresenceService", () => {
 
       await (service as any).sweep();
 
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining(
           "forceFinishMatchForDisband failed for match m-live during host-stale disband of room PRIV2: arbitrary-rejection-string",
@@ -740,8 +750,73 @@ describe("PresenceService", () => {
 
       // After the awaited finish resolves, the sweep must proceed to
       // disband the room.
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       expect(roomService.disbandRoom).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips disband events when host changed before disbandRoom acquired the lock", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rPriv", 1);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPriv",
+          code: "PRIV-RACE",
+          type: "PRIVATE",
+          hostId: "host1",
+          createdAt: new Date(Date.now() - 60_000),
+          players: [{ userId: "host1" }, { userId: "host2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockImplementation(
+        async (_room, userId) => userId !== "host1",
+      );
+      vi.mocked(roomService.disbandRoom).mockResolvedValueOnce({
+        safetyNetMatchIds: [],
+        disbanded: false,
+      });
+
+      await (service as any).sweep();
+
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPriv", {
+        expectedHostId: "host1",
+      });
+      expect(mockServer.emissions).toEqual([]);
+    });
+
+    it("skips force-finishing and disbanding an IN_GAME private room when host already transferred", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (roomService as any).getRoom = vi.fn().mockResolvedValueOnce({
+        id: "rPrivMatch",
+        hostId: "host2",
+      });
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPrivMatch",
+          code: "PRIV-XFER",
+          type: "PRIVATE",
+          hostId: "host1",
+          status: RoomStatus.IN_GAME,
+          currentMatchId: "m-live",
+          createdAt: new Date(Date.now() - 60_000),
+          players: [{ userId: "host1" }, { userId: "host2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockImplementation(
+        async (_room, userId) => userId !== "host1",
+      );
+
+      try {
+        await (service as any).sweep();
+      } finally {
+        delete (roomService as any).getRoom;
+      }
+
+      expect(gameLoopService.forceFinishMatchForDisband).not.toHaveBeenCalled();
+      expect(roomService.disbandRoom).not.toHaveBeenCalled();
+      expect(mockServer.emissions).toEqual([]);
     });
 
     it("still disbands and emits MATCH_FINISHED when forceFinishMatchForDisband throws", async () => {
@@ -779,7 +854,9 @@ describe("PresenceService", () => {
       );
       // Disband is preserved after force-finish failure so the safety-net
       // can still terminalize the match and clear membership.
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       const matchFinished = mockServer.emissions.find(
         (e) =>
           e.event === ServerEvent.MATCH_FINISHED &&

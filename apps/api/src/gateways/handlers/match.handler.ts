@@ -71,6 +71,7 @@ export class MatchHandler extends BaseHandler {
         const match = await this.gameLoopService.forceStartRoomMatch(
           payload.roomId,
           server,
+          { expectedHostId: userId },
         );
 
         this.logger.log(`Match starting: ${match.id}`);

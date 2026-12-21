@@ -1321,4 +1321,56 @@ describe("MatchmakingWorkerService", () => {
     expect(mockRedis.eval).toHaveBeenCalledTimes(1);
     expect((worker as any).pendingBotCleanups.size).toBe(0);
   });
+
+  it("joins matched human sockets to versioned membership channels before room channel", async () => {
+    const joined: Array<{ target: string; channel: string }> = [];
+    mockServer.in = vi.fn().mockImplementation((target: string) => ({
+      socketsJoin: vi.fn().mockImplementation(async (channel: string) => {
+        joined.push({ target, channel });
+      }),
+    }));
+    (mockRoomService as any).createRoomWithMembership = vi
+      .fn()
+      .mockResolvedValueOnce({
+        room: {
+          id: "room_ver",
+          code: "VER123",
+          hostId: "u1",
+          type: "PUBLIC",
+          status: RoomStatus.WAITING,
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
+      });
+    mockPrisma.roomPlayer.create.mockResolvedValueOnce({ id: "rp-p2" } as any);
+    mockQueueStore.getAllTickets.mockResolvedValueOnce([
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1210,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ]);
+
+    try {
+      await worker.tick();
+    } finally {
+      delete (mockRoomService as any).createRoomWithMembership;
+    }
+
+    expect(joined).toEqual([
+      { target: "s1", channel: "room-sub:room_ver:u1:rp-host" },
+      { target: "s2", channel: "room-sub:room_ver:u2:rp-p2" },
+      { target: "s1", channel: "room:room_ver" },
+      { target: "s2", channel: "room:room_ver" },
+    ]);
+  });
 });

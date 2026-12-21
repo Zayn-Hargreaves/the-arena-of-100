@@ -7,10 +7,15 @@ import {
   RoomJoinedPayload,
   RoomError,
   getPlayerChannel,
+  getRoomChannel,
   type AuthenticatedPayload,
 } from "@arena/shared";
 import { AuthService } from "../../modules/auth/auth.service";
 import { RoomService } from "../../modules/room/room.service";
+import {
+  getRoomMembershipChannel,
+  getUserRoomMembershipChannelPrefix,
+} from "../../modules/room/room-channel";
 import { MatchService } from "../../modules/match/match.service";
 import { GameLoopService } from "../../modules/match/game-loop.service";
 import { LobbyCountdownService } from "../../modules/match/lobby-countdown.service";
@@ -317,7 +322,28 @@ export class AuthHandler extends BaseHandler {
       await Promise.all(
         sortedByJoinedAt.map(async (roomPlayer) => {
           const room = roomPlayer.room;
-          await client.join(`room:${room.id}`);
+          if (roomPlayer.id) {
+            const membershipChannel = getRoomMembershipChannel(
+              room.id,
+              userId,
+              roomPlayer.id,
+            );
+            const prefix = getUserRoomMembershipChannelPrefix(room.id, userId);
+            const leaves: Promise<unknown>[] = [];
+            for (const roomName of Array.from(client.rooms ?? [])) {
+              if (
+                roomName.startsWith(prefix) &&
+                roomName !== membershipChannel
+              ) {
+                leaves.push(Promise.resolve(client.leave(roomName)));
+              }
+            }
+            if (leaves.length > 0) {
+              await Promise.all(leaves);
+            }
+            await client.join(membershipChannel);
+          }
+          await client.join(getRoomChannel(room.id));
           await this.presenceService.updatePresence(room.id, userId);
 
           if (room.currentMatchId) {

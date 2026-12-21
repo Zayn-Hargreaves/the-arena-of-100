@@ -30,6 +30,7 @@ describe("RoomService", () => {
         // existing tests don't need to mock it unless they want to
         // exercise the double-join no-op-rejoin path.
         findFirst: vi.fn().mockResolvedValue(null),
+        findUnique: vi.fn().mockResolvedValue(null),
       },
       match: {
         count: vi.fn().mockResolvedValue(0),
@@ -1561,6 +1562,22 @@ describe("RoomService", () => {
       expect(redis.del).toHaveBeenCalledWith("room:r1");
     });
 
+    it("skips disband and Redis cleanup when expectedHostId no longer matches locked host", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { id: "r1", hostId: "host-new" },
+      ] as any);
+
+      const result = await service.disbandRoom("r1", {
+        expectedHostId: "host-old",
+      });
+
+      expect(result).toEqual({ safetyNetMatchIds: [], disbanded: false });
+      expect(prisma.room.delete).not.toHaveBeenCalled();
+      expect(prisma.room.update).not.toHaveBeenCalled();
+      expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+
     it("transitions room to FINISHED and clears currentMatchId when match history exists", async () => {
       vi.mocked(prisma.match.count).mockResolvedValue(1);
       vi.mocked(prisma.$queryRaw).mockImplementation((async (query: any) => {
@@ -1818,6 +1835,79 @@ describe("RoomService", () => {
         expect.stringContaining("pendingDelta"),
         ["room:r1"],
         ["2", "3600"],
+      );
+    });
+  });
+
+  describe("cleanupAutoLeftRooms", () => {
+    it("skips Redis SREM and presence deletion when the user already rejoined the prior room", async () => {
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce({
+        id: "rp-rejoined",
+      } as any);
+      vi.mocked(redis.eval).mockResolvedValue(1);
+
+      await (service as any).cleanupAutoLeftRooms(
+        [{ roomId: "r-prior", count: 1 }],
+        "u1",
+      );
+
+      expect(redis.srem).not.toHaveBeenCalledWith("room:r-prior:players", "u1");
+      expect(redis.del).not.toHaveBeenCalledWith("room:presence:r-prior:u1");
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("pendingDelta"),
+        ["room:r-prior"],
+        ["1", "3600"],
+      );
+    });
+
+    it("deletes auto-left membership by exact id and passes membershipId to onAutoLeftRooms", async () => {
+      const hook = vi.fn().mockResolvedValue(undefined);
+      service.setOnAutoLeftRooms(hook);
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValueOnce([
+        { roomId: "r-old" },
+      ] as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u-other" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce({
+        id: "rp-old-1",
+      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.room.create).mockResolvedValueOnce({
+        id: "r-new-id",
+        code: "NEW999",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      } as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValueOnce({
+        id: "rp-new-host",
+      } as any);
+
+      const { room, hostMembershipId } = await service.createRoomWithMembership(
+        "u1",
+        "PUBLIC",
+        100,
+      );
+
+      expect(room.id).toBe("r-new-id");
+      expect(hostMembershipId).toBe("rp-new-host");
+      expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+        where: { id: "rp-old-1" },
+      });
+      expect(hook).toHaveBeenCalledWith(
+        [
+          {
+            roomId: "r-old",
+            count: 1,
+            metadataChanged: false,
+            membershipId: "rp-old-1",
+          },
+        ],
+        "u1",
       );
     });
   });

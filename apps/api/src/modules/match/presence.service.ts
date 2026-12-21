@@ -274,8 +274,20 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     // state-machine + finishMatch path before membership teardown;
     // disbandRoom alone only clears currentMatchId and would leave
     // an orphan non-FINISHED Match row without audit events.
+    // Re-check current host before force-finishing a live match so a host
+    // transfer committed after the sweep read cannot terminate the new host's
+    // room.
     let finishResult: FinishResult | null = null;
     if (room.currentMatchId) {
+      if (typeof this.roomService.getRoom === "function") {
+        const currentRoom = await this.roomService.getRoom(room.id);
+        if (currentRoom.hostId !== room.hostId) {
+          this.logger.log(
+            `Skipping host-stale disband for room ${room.code}: host transferred from ${room.hostId} to ${currentRoom.hostId}`,
+          );
+          return;
+        }
+      }
       try {
         finishResult = await this.gameLoopService.forceFinishMatchForDisband(
           room.currentMatchId,
@@ -291,9 +303,23 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     }
     // Always disband after force-finish attempts (including failures):
     // disbandRoom's safety-net still terminalizes any non-FINISHED match.
-    const { safetyNetMatchIds } = await this.roomService.disbandRoom(room.id);
+    // Pass expectedHostId so a concurrent host transfer under the room row
+    // lock aborts the disband instead of tearing down the successor's room.
+    const disbandResult = await this.roomService.disbandRoom(room.id, {
+      expectedHostId: room.hostId,
+    });
+    if (disbandResult.disbanded === false) {
+      this.logger.log(
+        `Skipping host-stale disband events for room ${room.code}: host changed before room lock`,
+      );
+      return;
+    }
 
-    this.emitHostStaleDisbandEvents(room, finishResult, safetyNetMatchIds);
+    this.emitHostStaleDisbandEvents(
+      room,
+      finishResult,
+      disbandResult.safetyNetMatchIds,
+    );
   }
 
   private emitHostStaleDisbandEvents(
@@ -516,23 +542,31 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     token: string,
     now: number,
   ): Promise<void> {
-    for (const room of activeRooms) {
-      if (now - room.createdAt.getTime() < ROOM_SWEEP_GRACE_PERIOD_MS) {
-        continue;
-      }
+    const eligibleRooms = activeRooms.filter(
+      (room) => now - room.createdAt.getTime() >= ROOM_SWEEP_GRACE_PERIOD_MS,
+    );
 
-      // B5: re-assert leadership as part of each room's mutation window. A sweep
-      // can outlast the lease TTL; the moment we are no longer the current
-      // leader, abort the rest of the sweep so a demoted ex-leader never
-      // disbands rooms / removes players while a new leader is also sweeping.
-      if (!(await this.stillLeader(token))) {
-        this.logger.warn(
-          `presence sweep: leadership lost mid-sweep (token ${token}); aborting before mutating room ${room.code}`,
-        );
-        return;
-      }
+    await eligibleRooms.reduce<Promise<boolean>>(
+      async (shouldContinuePromise, room) => {
+        if (!(await shouldContinuePromise)) {
+          return false;
+        }
 
-      await this.sweepRoom(room);
-    }
+        // B5: re-assert leadership as part of each room's mutation window. A sweep
+        // can outlast the lease TTL; the moment we are no longer the current
+        // leader, abort the rest of the sweep so a demoted ex-leader never
+        // disbands rooms / removes players while a new leader is also sweeping.
+        if (!(await this.stillLeader(token))) {
+          this.logger.warn(
+            `presence sweep: leadership lost mid-sweep (token ${token}); aborting before mutating room ${room.code}`,
+          );
+          return false;
+        }
+
+        await this.sweepRoom(room);
+        return true;
+      },
+      Promise.resolve(true),
+    );
   }
 }

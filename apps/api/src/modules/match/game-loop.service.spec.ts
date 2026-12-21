@@ -425,6 +425,34 @@ describe("GameLoopService", () => {
       ).rejects.toMatchObject({ code: ErrorCode.ROOM_NOT_FOUND });
     });
 
+    it("throws NOT_ROOM_HOST when host transferred before FOR UPDATE lock acquisition", async () => {
+      const prisma = (service as any).prisma;
+      matchService.createMatch = vi.fn();
+      vi.spyOn(roomService, "getRoom").mockResolvedValueOnce({
+        id: "r1",
+        status: RoomStatus.WAITING,
+        hostId: "host-old",
+        currentMatchId: null,
+        players: [{ userId: "host-old" }, { userId: "host-new" }],
+      } as any);
+      vi.spyOn(prisma.__tx, "$queryRaw").mockResolvedValueOnce([
+        {
+          id: "r1",
+          status: RoomStatus.WAITING,
+          currentMatchId: null,
+          hostId: "host-new",
+        },
+      ]);
+
+      await expect(
+        service.forceStartRoomMatch("r1", mockServer, {
+          expectedHostId: "host-old",
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.NOT_ROOM_HOST });
+      expect(matchService.createMatch).not.toHaveBeenCalled();
+      expect(roomService.updateRoomStatus).not.toHaveBeenCalled();
+    });
+
     // B3 race-lost guard (finding from code review, 2026-06-14):
     // when the inner `tx.$queryRaw FOR UPDATE` throws
     // `ROOM_ALREADY_STARTED` (lock holder saw a non-WAITING/
