@@ -71,6 +71,9 @@ const BOT_CARD_PLAY_CONFIG = {
   MAX_DELAY_MS: 2500,
 } as const;
 
+const OFFER_AUTO_PICK_RETRY_DELAY_MS = 1000;
+const MAX_OFFER_AUTO_PICK_RETRIES = 5;
+
 export class MatchRoundRunner {
   private readonly logger = new Logger(MatchRoundRunner.name);
   // In-memory per-match runtime bookkeeping: active timers, F2
@@ -890,7 +893,28 @@ export class MatchRoundRunner {
     roomId: string,
     server: Server,
     expectedRoundNo: number,
+    attempt = 0,
   ): () => Promise<void> {
+    const scheduleRetry = () => {
+      if (attempt >= MAX_OFFER_AUTO_PICK_RETRIES) {
+        this.logger.warn(
+          `cardOfferExpiryCallback: exhausted ${MAX_OFFER_AUTO_PICK_RETRIES} retries for ${matchId} round ${expectedRoundNo}`,
+        );
+        return;
+      }
+      this.armOfferTimer(
+        matchId,
+        this.cardOfferExpiryCallback(
+          matchId,
+          roomId,
+          server,
+          expectedRoundNo,
+          attempt + 1,
+        ),
+        OFFER_AUTO_PICK_RETRY_DELAY_MS,
+      );
+    };
+
     return async () => {
       try {
         if (!(await this.ownership.assertOwnership(matchId))) return;
@@ -944,6 +968,9 @@ export class MatchRoundRunner {
           this.matchService.evictStateMachine(matchId);
           const canonical = MatchStateMachine.deserialize(serialized);
           Object.assign(sm, canonical);
+          if (await this.ownership.assertOwnership(matchId)) {
+            scheduleRetry();
+          }
           return;
         }
 
@@ -960,6 +987,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `cardOfferExpiryCallback: failed for ${matchId} round ${expectedRoundNo}: ${err}`,
         );
+        scheduleRetry();
       }
     };
   }

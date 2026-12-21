@@ -3605,6 +3605,17 @@ describe("MatchRoundRunner", () => {
           ([ev]) => ev === ServerEvent.CARD_PICKED,
         );
         expect(roomPicked).toHaveLength(0);
+
+        // Retry fires after backoff and emits CARD_PICKED once persist succeeds.
+        (matchService.persistStateMachine as any).mockResolvedValueOnce(
+          "APPLIED",
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+
+        const roomPickedAfterRetry = (
+          channelEmits.get("room:room-1") ?? []
+        ).filter(([ev]) => ev === ServerEvent.CARD_PICKED);
+        expect(roomPickedAfterRetry).toHaveLength(1);
       } finally {
         vi.useRealTimers();
       }
