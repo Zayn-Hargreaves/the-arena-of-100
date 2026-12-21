@@ -1841,6 +1841,7 @@ describe("MatchRoundRunner", () => {
     const makeRunner = (
       ownershipOverrides: Record<string, unknown> = {},
       disposeCommandStream?: (matchId: string) => Promise<void>,
+      deregisterCommandConsumer?: (matchId: string) => void,
     ): MatchRoundRunner =>
       new MatchRoundRunner(
         matchService,
@@ -1852,6 +1853,7 @@ describe("MatchRoundRunner", () => {
           ...ownershipOverrides,
         } as unknown as import("./match-ownership.service").MatchOwnershipService,
         disposeCommandStream,
+        deregisterCommandConsumer,
       );
 
     const armActiveRound = () => {
@@ -3699,6 +3701,81 @@ describe("MatchRoundRunner", () => {
         expect((runner as any).ownership.release).toHaveBeenCalledWith(
           "match-offer-exhaust",
         );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cardOfferExpiryCallback deregisters consumer without disposing command stream on retry exhaustion", async () => {
+      vi.useFakeTimers();
+      try {
+        const disposeCommandStream = vi.fn().mockResolvedValue(undefined);
+        const deregisterCommandConsumer = vi.fn();
+        const release = vi.fn().mockResolvedValue(undefined);
+        const handoffRunner = new MatchRoundRunner(
+          matchService,
+          questionService,
+          roomService,
+          {
+            assertOwnership: vi.fn().mockResolvedValue(true),
+            release,
+          } as unknown as import("./match-ownership.service").MatchOwnershipService,
+          disposeCommandStream,
+          deregisterCommandConsumer,
+        );
+
+        const sm = new MatchStateMachine("match-offer-handoff", "room-1", [
+          {
+            id: "p1",
+            name: "Player 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q5",
+          content: "Q5?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "MEDIUM",
+        });
+
+        const server = {
+          to: vi.fn(() => ({
+            emit: vi.fn(),
+            except: vi.fn(() => ({ emit: vi.fn() })),
+          })),
+        } as unknown as Server;
+
+        (matchService.getStateMachine as any).mockResolvedValue(sm);
+        (matchService.persistStateMachine as any).mockResolvedValue("APPLIED");
+        (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+        vi.spyOn((handoffRunner as any).logger, "warn").mockImplementation(
+          () => undefined,
+        );
+
+        await (handoffRunner as any).triggerMilestoneCardOffers(
+          "match-offer-handoff",
+          "room-1",
+          server,
+          sm,
+          5,
+        );
+
+        (matchService.persistStateMachine as any).mockResolvedValue("RETRY");
+        await vi.advanceTimersByTimeAsync(
+          GAME_CONFIG.CARD_OFFER_DURATION_MS + 10_000,
+        );
+
+        expect(deregisterCommandConsumer).toHaveBeenCalledWith(
+          "match-offer-handoff",
+        );
+        expect(disposeCommandStream).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }

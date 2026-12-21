@@ -92,6 +92,10 @@ export class MatchRoundRunner {
     // finish. Optional so unit tests that do not exercise the command channel
     // can omit it. GameLoopService wires deregisterMatch + disposeStream.
     private readonly disposeCommandStream?: (matchId: string) => Promise<void>,
+    // Handoff-only consumer stop: detaches the local consumer without deleting
+    // the Redis command stream or applied-eventId dedup set so the next owner
+    // can drain pending/RETRY commands.
+    private readonly deregisterCommandConsumer?: (matchId: string) => void,
   ) {}
 
   // ============================================================
@@ -926,12 +930,10 @@ export class MatchRoundRunner {
         this.timers.disposeMatch(matchId);
         this.matchService.evictStateMachine(matchId);
         try {
-          if (this.disposeCommandStream) {
-            await this.disposeCommandStream(matchId);
-          }
-        } catch (disposeErr) {
+          this.deregisterCommandConsumer?.(matchId);
+        } catch (deregisterErr) {
           this.logger.warn(
-            `cardOfferExpiryCallback: failed to dispose command stream for ${matchId}: ${disposeErr}`,
+            `cardOfferExpiryCallback: failed to deregister command consumer for ${matchId}: ${deregisterErr}`,
           );
         } finally {
           try {

@@ -84,6 +84,9 @@ export class GameLoopService {
         this.matchCommand.deregisterMatch(matchId);
         await this.matchCommand.disposeStream(matchId);
       },
+      (matchId) => {
+        this.matchCommand.deregisterMatch(matchId);
+      },
     );
     // B4b: wire the fenced side effects the authoritative answer apply runs
     // after a successful persist (canonical ANSWER_RESULT + early termination).
