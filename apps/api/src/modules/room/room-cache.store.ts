@@ -70,16 +70,22 @@ return nil
 // - If a full Hash already exists (HEXISTS id == 1), keeps `playerCount`
 //   untouched so concurrent joins/leaves are never overwritten.
 // - If the Hash was missing or only held post-eviction `pendingDelta`
-//   (HEXISTS id == 0), reconciles the DB baseline (ARGV[8]) with any
-//   unconsumed pending deltas (`pendingDelta - ARGV[10]`), clamped >= 0,
-//   before writing metadata and clearing `pendingDelta`.
+//   (HEXISTS id == 0), only initializes `playerCount` from the DB baseline
+//   (ARGV[8]) when `pendingDelta` still equals the pre-read snapshot
+//   (ARGV[10]). If a concurrent join/leave changed `pendingDelta` during the
+//   DB read window, we cannot know whether it is already included in ARGV[8],
+//   so we return 0 without writing `id` or `playerCount` (avoiding double-count)
+//   and leave `pendingDelta` intact for a later clean sync.
 // Refreshes TTL to ARGV[9] (seconds).
 const SYNC_ROOM_STATE_SCRIPT = `
 local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
 if not hasSnapshot then
   local delta = tonumber(redis.call('hget', KEYS[1], 'pendingDelta') or '0') or 0
   local consumed = tonumber(ARGV[10] or '0') or 0
-  local count = tonumber(ARGV[8]) + (delta - consumed)
+  if delta ~= consumed then
+    return 0
+  end
+  local count = tonumber(ARGV[8])
   if count < 0 then count = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(count))
 end

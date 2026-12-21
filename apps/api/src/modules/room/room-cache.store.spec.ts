@@ -251,6 +251,9 @@ describe("RoomCacheStore", () => {
           "1",
         ],
       );
+      const [script] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain("if delta ~= consumed then");
+      expect(script).not.toContain("(delta - consumed)");
     });
 
     it("passes non-null currentMatchId, empty players count, and default consumedDelta=0", async () => {
