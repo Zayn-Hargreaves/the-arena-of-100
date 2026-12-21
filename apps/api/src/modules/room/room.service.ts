@@ -27,12 +27,37 @@ import { releaseRoomBotReservations } from "../matchmaking/bot-reservation.store
 export class RoomService {
   private readonly logger = new Logger(RoomService.name);
   private readonly cache: RoomCacheStore;
+  private onAutoLeftRooms?: (
+    removedRooms: Array<{
+      roomId: string;
+      count: number;
+      metadataChanged?: boolean;
+    }>,
+    userId: string,
+  ) => Promise<void>;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
   ) {
     this.cache = new RoomCacheStore(this.redis);
+  }
+
+  setOnAutoLeftRooms(
+    handler: (
+      removedRooms: Array<{
+        roomId: string;
+        count: number;
+        metadataChanged?: boolean;
+      }>,
+      userId: string,
+    ) => Promise<void>,
+  ): void {
+    this.onAutoLeftRooms = handler;
+  }
+
+  hasOnAutoLeftRooms(): boolean {
+    return Boolean(this.onAutoLeftRooms);
   }
 
   // Create room
@@ -426,6 +451,18 @@ export class RoomService {
         }
       }),
     );
+
+    if (this.onAutoLeftRooms) {
+      try {
+        await this.onAutoLeftRooms(removedRooms, userId);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to run auto-leave lifecycle hook for user ${userId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
   }
 
   private async cleanupLeftRoomRedis(

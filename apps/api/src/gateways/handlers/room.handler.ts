@@ -33,12 +33,27 @@ export class RoomHandler extends BaseHandler {
     super();
   }
 
+  bindAutoLeftRoomsHook(server: Server): void {
+    this.roomService.setOnAutoLeftRooms((removedRooms, userId) =>
+      this.notifyPriorRoomsLeft(
+        server,
+        userId,
+        "",
+        removedRooms.map((r) => r.roomId),
+      ),
+    );
+  }
+
   async handleCreateRoom(client: Socket, payload: CreateRoomPayload) {
     return this.runSafely(
       client,
       async () => {
         const userId = this.requireAuth(client);
-        const priorRoomIds = await this.getPriorActiveRoomIds(userId);
+        const useSharedAutoLeaveHook =
+          this.roomService.hasOnAutoLeftRooms?.() ?? false;
+        const priorRoomIds = useSharedAutoLeaveHook
+          ? []
+          : await this.getPriorActiveRoomIds(userId);
         const room = await this.roomService.createRoom(
           userId,
           payload.roomType,
@@ -55,12 +70,14 @@ export class RoomHandler extends BaseHandler {
           }
         }
 
-        await this.notifyPriorRoomsLeft(
-          client.nsp.server,
-          userId,
-          room.id,
-          priorRoomIds,
-        );
+        if (!useSharedAutoLeaveHook) {
+          await this.notifyPriorRoomsLeft(
+            client.nsp.server,
+            userId,
+            room.id,
+            priorRoomIds,
+          );
+        }
 
         await client.join(`room:${room.id}`);
 
@@ -127,7 +144,11 @@ export class RoomHandler extends BaseHandler {
 
         if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
 
-        const priorRoomIds = await this.getPriorActiveRoomIds(userId);
+        const useSharedAutoLeaveHook =
+          this.roomService.hasOnAutoLeftRooms?.() ?? false;
+        const priorRoomIds = useSharedAutoLeaveHook
+          ? []
+          : await this.getPriorActiveRoomIds(userId);
         const room = await this.roomService.joinRoom(payload.roomCode, userId);
 
         // Spectators still join the Socket.io room channel so they receive
@@ -145,7 +166,7 @@ export class RoomHandler extends BaseHandler {
           }
         }
 
-        if (room.joined && !isSpectator) {
+        if (!useSharedAutoLeaveHook && room.joined && !isSpectator) {
           await this.notifyPriorRoomsLeft(
             client.nsp.server,
             userId,

@@ -335,6 +335,43 @@ describe("RoomService", () => {
         ),
       );
     });
+
+    it("invokes registered auto-leave lifecycle hook for both REST and socket callers", async () => {
+      const hook = vi.fn().mockResolvedValue(undefined);
+      service.setOnAutoLeftRooms(hook);
+      expect(service.hasOnAutoLeftRooms()).toBe(true);
+
+      const mockRoom = {
+        id: "r-hook-new",
+        code: "HOOK01",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        {
+          roomId: "r-hook-old",
+          room: {
+            type: "PUBLIC",
+            status: RoomStatus.IN_GAME,
+            hostId: "u-other",
+          },
+        },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("u1", "PUBLIC", 100);
+
+      expect(hook).toHaveBeenCalledWith(
+        [{ roomId: "r-hook-old", count: 1, metadataChanged: false }],
+        "u1",
+      );
+    });
   });
 
   describe("joinRoom", () => {
@@ -1140,9 +1177,9 @@ describe("RoomService", () => {
         return [];
       }) as any);
       vi.mocked(prisma.room.update).mockResolvedValue({} as any);
-      vi.mocked(prisma.roomPlayer.deleteMany)
-        .mockResolvedValueOnce({ count: 1 } as any)
-        .mockResolvedValueOnce({ count: 1 } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 2,
+      } as any);
 
       await service.disbandRoom("r1");
 
@@ -1366,9 +1403,9 @@ describe("RoomService", () => {
     });
 
     it("removes multiple players, clears presence, and updates room Hash playerCount atomically", async () => {
-      vi.mocked(prisma.roomPlayer.deleteMany)
-        .mockResolvedValueOnce({ count: 1 } as any)
-        .mockResolvedValueOnce({ count: 1 } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 2,
+      } as any);
       vi.mocked(redis.eval).mockResolvedValue(3);
 
       await service.removePlayerBatch("r1", ["u2", "u3"]);
