@@ -35,10 +35,10 @@ export class RoomHandler extends BaseHandler {
 
   bindAutoLeftRoomsHook(server: Server): void {
     this.roomService.setOnAutoLeftRooms((removedRooms, userId) => {
-      const newHostIdByRoom = new Map<string, string>();
+      const hostTransferredRoomIds = new Set<string>();
       for (const removed of removedRooms) {
         if (removed.newHostId) {
-          newHostIdByRoom.set(removed.roomId, removed.newHostId);
+          hostTransferredRoomIds.add(removed.roomId);
         }
       }
       return this.notifyPriorRoomsLeft(
@@ -46,7 +46,7 @@ export class RoomHandler extends BaseHandler {
         userId,
         "",
         removedRooms.map((r) => r.roomId),
-        newHostIdByRoom,
+        hostTransferredRoomIds,
       );
     });
   }
@@ -406,7 +406,7 @@ export class RoomHandler extends BaseHandler {
     userId: string,
     nextRoomId: string,
     priorRoomIds: string[],
-    newHostIdByRoom?: ReadonlyMap<string, string>,
+    hostTransferredRoomIds?: ReadonlySet<string>,
   ): Promise<void> {
     const roomsToNotify = priorRoomIds.filter((id) => id !== nextRoomId);
     if (roomsToNotify.length === 0) return;
@@ -419,7 +419,7 @@ export class RoomHandler extends BaseHandler {
           if (prevRoom.players.some((p) => p.userId === userId)) {
             return;
           }
-          const nextHostId = newHostIdByRoom?.has(prevRoomId)
+          const nextHostId = hostTransferredRoomIds?.has(prevRoomId)
             ? prevRoom.hostId
             : undefined;
           await this.dispatchPlayerLeft(
