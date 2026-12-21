@@ -3,6 +3,7 @@
 // ============================================================
 
 import { Injectable, Logger } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import {
@@ -60,39 +61,42 @@ export class RoomService {
 
     const code = generateRoomCode();
 
-    // Enforce 1 active room per user: auto-leave any other active rooms
-    try {
-      const activeRooms = (await this.getUserActiveRoomIds(hostId)) ?? [];
-      await Promise.all(
-        activeRooms.map((ar) => this.leaveRoom(ar.roomId, hostId)),
-      );
-    } catch (error) {
-      this.logger.warn(
-        `Failed to clean up prior active rooms for host ${hostId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
+    // Enforce 1 active room per user atomically: create the new room, add
+    // the host, and remove prior active memberships in the same transaction
+    // so a failed create rolls back and preserves the host's old room.
+    const { room, removedRooms } = await this.prisma.$transaction(
+      async (tx) => {
+        const createdRoom = await tx.room.create({
+          data: {
+            code,
+            type: roomType,
+            status: RoomStatus.WAITING,
+            hostId,
+            maxPlayers: safeMaxPlayers,
+            timeLimit: timeLimit ?? 15,
+            category: category ?? "ALL",
+          },
+        });
 
-    const room = await this.prisma.room.create({
-      data: {
-        code,
-        type: roomType,
-        status: RoomStatus.WAITING,
-        hostId,
-        maxPlayers: safeMaxPlayers,
-        timeLimit: timeLimit ?? 15,
-        category: category ?? "ALL",
-      },
-    });
+        await tx.roomPlayer.create({
+          data: {
+            roomId: createdRoom.id,
+            userId: hostId,
+          },
+        });
 
-    // Add host to room players
-    await this.prisma.roomPlayer.create({
-      data: {
-        roomId: room.id,
-        userId: hostId,
+        const removed = await this.removeOtherActiveRoomsInTx(
+          tx,
+          hostId,
+          createdRoom.id,
+        );
+
+        return { room: createdRoom, removedRooms: removed };
       },
-    });
+    );
+
+    // Clean up Redis/presence for auto-left rooms only after DB commit.
+    await this.cleanupAutoLeftRooms(removedRooms, hostId);
 
     // Cache room Hash snapshot (including playerCount = 1) in Redis
     await this.cache.setSnapshot(room, 1);
@@ -201,23 +205,8 @@ export class RoomService {
     room: { id: string; code: string },
     userId: string,
   ) {
-    // Enforce 1 active room per user: auto-leave any other active rooms
-    try {
-      const activeRooms = (await this.getUserActiveRoomIds(userId)) ?? [];
-      await Promise.all(
-        activeRooms
-          .filter((ar) => ar.roomId !== room.id)
-          .map((ar) => this.leaveRoom(ar.roomId, userId)),
-      );
-    } catch (error) {
-      this.logger.warn(
-        `Failed to clean up prior active rooms for user ${userId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-
     let didCreate = false;
+    let removedRooms: Array<{ roomId: string; count: number }> = [];
     await this.prisma.$transaction(async (tx) => {
       // Acquire a row-level lock on the Room. Tagged-template
       // parameter binding escapes the cuid safely; we never
@@ -263,6 +252,11 @@ export class RoomService {
         throw new RoomError(ErrorCode.ROOM_FULL);
       }
 
+      // Remove prior active room memberships only after target validation
+      // succeeds, inside the same transaction so ROOM_FULL / errors keep
+      // the user's previous room membership intact.
+      removedRooms = await this.removeOtherActiveRoomsInTx(tx, userId, room.id);
+
       await tx.roomPlayer.create({
         data: {
           roomId: room.id,
@@ -277,6 +271,8 @@ export class RoomService {
     // deliberately skips the sadd/hincrby to keep the cached
     // playerCount consistent with the authoritative DB.
     if (didCreate) {
+      await this.cleanupAutoLeftRooms(removedRooms, userId);
+
       await this.redis.sadd(roomPlayersKey(room.id), userId);
 
       // Atomically bump the room Hash's `playerCount` field. Safe under
@@ -305,6 +301,76 @@ export class RoomService {
       where: { roomId, userId },
     });
 
+    await this.cleanupLeftRoomRedis(roomId, userId, result?.count ?? 0);
+
+    this.logger.log(`Player ${userId} left room ${roomId}`);
+
+    return this.getRoom(roomId);
+  }
+
+  private async removeOtherActiveRoomsInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    excludeRoomId: string,
+  ): Promise<Array<{ roomId: string; count: number }>> {
+    const activeRooms =
+      (await tx.roomPlayer.findMany({
+        where: {
+          userId,
+          roomId: { not: excludeRoomId },
+          room: {
+            status: {
+              not: RoomStatus.FINISHED,
+            },
+          },
+        },
+        select: { roomId: true },
+      })) ?? [];
+
+    const uniqueRoomIds = Array.from(new Set(activeRooms.map((r) => r.roomId)));
+    if (uniqueRoomIds.length === 0) {
+      return [];
+    }
+
+    const deleted = (await tx.roomPlayer.deleteMany({
+      where: { userId, roomId: { in: uniqueRoomIds } },
+    })) ?? { count: 0 };
+
+    if (deleted.count <= 0) {
+      return [];
+    }
+
+    // RoomPlayer has a unique (roomId, userId) constraint, so each room loses 1 row.
+    return uniqueRoomIds.map((roomId) => ({ roomId, count: 1 }));
+  }
+
+  private async cleanupAutoLeftRooms(
+    removedRooms: Array<{ roomId: string; count: number }>,
+    userId: string,
+  ): Promise<void> {
+    if (removedRooms.length === 0) return;
+
+    await Promise.all(
+      removedRooms.map(async ({ roomId, count }) => {
+        try {
+          await this.cleanupLeftRoomRedis(roomId, userId, count);
+          this.logger.log(`Player ${userId} auto-left room ${roomId}`);
+        } catch (error) {
+          this.logger.warn(
+            `Failed to clean up Redis state for auto-left room ${roomId} (user ${userId}): ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }),
+    );
+  }
+
+  private async cleanupLeftRoomRedis(
+    roomId: string,
+    userId: string,
+    removedCount: number,
+  ): Promise<void> {
     await this.redis.srem(roomPlayersKey(roomId), userId);
 
     // Clear the per-(room,user) presence key immediately so the sweeper does
@@ -320,13 +386,9 @@ export class RoomService {
     }
 
     // Atomically decrement the room Hash's `playerCount` field (clamped at 0).
-    if (result.count > 0) {
-      await this.cache.decrementPlayerCountClamped(roomId, result.count);
+    if (removedCount > 0) {
+      await this.cache.decrementPlayerCountClamped(roomId, removedCount);
     }
-
-    this.logger.log(`Player ${userId} left room ${roomId}`);
-
-    return this.getRoom(roomId);
   }
 
   // Get room details
