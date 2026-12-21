@@ -708,4 +708,34 @@ describe("buildCardResolvedPayload", () => {
       targetPlayerIds: ["p1", "p2", "p3"],
     });
   });
+
+  it("uses TEMPORARY resolution with server expiry metadata for OPTION_LOCK cards", () => {
+    const payload = buildCardResolvedPayload({
+      seqNo: 14,
+      matchId: "m1",
+      roundNo: 5,
+      cardId: "CB-4",
+      offerSeqNo: 5,
+      playedByPlayerId: "p1",
+      targetPlayerIds: ["p2"],
+      serverTimestamp: 1000,
+      expiresAtServer: 3000,
+      remainingMs: 2000,
+      effect: {
+        kind: "OPTION_LOCK",
+        durationMs: 2000,
+      },
+    });
+
+    expect(payload).toMatchObject({
+      seqNo: 14,
+      matchId: "m1",
+      roundNo: 5,
+      targetRoundNo: 5,
+      resolution: "TEMPORARY",
+      expiresAtServer: 3000,
+      remainingMs: 2000,
+      targetPlayerIds: ["p2"],
+    });
+  });
 });
