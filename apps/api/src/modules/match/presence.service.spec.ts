@@ -1059,42 +1059,41 @@ describe("PresenceService", () => {
       );
     });
 
-    it("handles unexpected errors during stale players disconnection sweep in match room (try/catch block)", async () => {
+    it("logs error and continues processing remaining stale players when disconnectSingleInGamePlayer rejects", async () => {
       vi.useFakeTimers();
       service.setServer(mockServer as unknown as Server);
 
-      // Setup room with 1 stale player in IN_GAME status
       vi.mocked(roomService.getActiveRooms).mockResolvedValue([
         makeActiveRoom({
           id: "rMatchErr",
           status: RoomStatus.IN_GAME,
           currentMatchId: "m1",
-          players: [{ userId: "host1" }, { userId: "p2" }],
+          players: [{ userId: "host1" }, { userId: "p2" }, { userId: "p3" }],
         }),
       ]);
       vi.mocked(roomService.checkPresence).mockImplementation(
-        async (_room, userId) => userId !== "p2",
+        async (_room, userId) => userId === "host1",
       );
 
-      // Force Promise.allSettled to throw synchronously to enter catch block in sweep()
-      const originalAllSettled = Promise.allSettled;
-      Promise.allSettled = () => {
-        throw new Error("Simulated allSettled failure");
-      };
+      const disconnectSpy = vi
+        .spyOn(service as any, "disconnectSingleInGamePlayer")
+        .mockImplementationOnce(async () => {
+          throw new Error("Simulated player disconnect failure");
+        })
+        .mockResolvedValueOnce(undefined);
 
       const errorSpy = vi
         .spyOn((service as any).logger, "error")
         .mockImplementation(() => {});
 
-      try {
-        await (service as any).sweep();
-      } finally {
-        Promise.allSettled = originalAllSettled;
-      }
+      await (service as any).sweep();
 
+      expect(disconnectSpy).toHaveBeenCalledTimes(2);
+      expect(disconnectSpy).toHaveBeenNthCalledWith(1, "m1", "p2", 3000);
+      expect(disconnectSpy).toHaveBeenNthCalledWith(2, "m1", "p3", 3000);
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining(
-          "Unexpected error during stale players disconnection sweep in match room ABC123:",
+          "Failed to mark stale player p2 disconnected in match room ABC123:",
         ),
         expect.any(Error),
       );
