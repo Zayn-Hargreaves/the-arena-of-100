@@ -267,24 +267,56 @@ export class RoomService {
       // race on deleteMany, and leave the user active in two rooms.
       await this.lockUserForMembershipChangeInTx(tx, userId);
 
-      // Acquire a row-level lock on the Room. Tagged-template
-      // parameter binding escapes the cuid safely; we never
-      // interpolate user input.
-      const lockedRoom = await tx.$queryRaw<
-        Array<{ id: string; maxPlayers: number; status: RoomStatus }>
-      >`
-        SELECT id, "maxPlayers", status
-        FROM "rooms"
-        WHERE id = ${room.id}
-        FOR UPDATE
-      `;
-      if (lockedRoom.length === 0) {
+      // Lock the target room and any prior active rooms in a single global
+      // ascending ID order to prevent cross-user deadlocks when two users
+      // concurrently switch between rooms A and B in opposite directions.
+      const priorActiveRoomIds = await this.findOtherActiveRoomIdsInTx(
+        tx,
+        userId,
+        room.id,
+      );
+      const roomIdsToLock = Array.from(
+        new Set([room.id, ...priorActiveRoomIds]),
+      ).sort((a, b) => a.localeCompare(b));
+
+      const preLockedRooms = new Map<
+        string,
+        {
+          id: string;
+          maxPlayers: number;
+          status: RoomStatus;
+          type: string;
+          hostId: string;
+        }
+      >();
+      for (const lockRoomId of roomIdsToLock) {
+        const rows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            maxPlayers: number;
+            status: RoomStatus;
+            type: string;
+            hostId: string;
+          }>
+        >`
+          SELECT id, "maxPlayers", status, type, "hostId"
+          FROM "rooms"
+          WHERE id = ${lockRoomId}
+          FOR UPDATE
+        `;
+        if (rows[0]) {
+          preLockedRooms.set(lockRoomId, rows[0]);
+        }
+      }
+
+      const lockedTarget = preLockedRooms.get(room.id);
+      if (!lockedTarget) {
         // Room was deleted between the outer read and the
         // in-transaction lock acquisition. Treat as not-found so
         // the caller gets a typed error.
         throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
       }
-      const { maxPlayers, status: lockedStatus } = lockedRoom[0];
+      const { maxPlayers, status: lockedStatus } = lockedTarget;
 
       // Re-check membership under the row lock. Handles the
       // double-join race: a concurrent transaction may have
@@ -341,6 +373,8 @@ export class RoomService {
         tx,
         userId,
         room.id,
+        priorActiveRoomIds,
+        preLockedRooms,
       );
 
       await tx.roomPlayer.create({
@@ -416,11 +450,11 @@ export class RoomService {
     `;
   }
 
-  private async removeOtherActiveRoomsInTx(
+  private async findOtherActiveRoomIdsInTx(
     tx: Prisma.TransactionClient,
     userId: string,
     excludeRoomId: string,
-  ): Promise<AutoLeftRoomRecord[]> {
+  ): Promise<string[]> {
     const activeRooms =
       (await tx.roomPlayer.findMany({
         where: {
@@ -437,9 +471,24 @@ export class RoomService {
         },
       })) ?? [];
 
-    const uniqueRoomIds = Array.from(
-      new Set(activeRooms.map((entry) => entry.roomId)),
-    ).sort((a, b) => a.localeCompare(b));
+    return Array.from(new Set(activeRooms.map((entry) => entry.roomId))).sort(
+      (a, b) => a.localeCompare(b),
+    );
+  }
+
+  private async removeOtherActiveRoomsInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    excludeRoomId: string,
+    knownRoomIds?: string[],
+    preLockedRooms?: Map<
+      string,
+      { type: string; status: string; hostId: string }
+    >,
+  ): Promise<AutoLeftRoomRecord[]> {
+    const uniqueRoomIds =
+      knownRoomIds ??
+      (await this.findOtherActiveRoomIdsInTx(tx, userId, excludeRoomId));
     if (uniqueRoomIds.length === 0) {
       return [];
     }
@@ -451,6 +500,7 @@ export class RoomService {
           tx,
           userId,
           roomId,
+          preLockedRooms?.get(roomId),
         );
         if (record) {
           removed.push(record);
@@ -465,19 +515,23 @@ export class RoomService {
     tx: Prisma.TransactionClient,
     userId: string,
     roomId: string,
+    preLockedMeta?: { type: string; status: string; hostId: string },
   ): Promise<AutoLeftRoomRecord | null> {
     // Lock the room row before deleting membership and re-read its metadata
     // under the lock so concurrent auto-leaves cannot race host transfer
     // against another member's deletion or act on stale status/hostId.
-    const lockedRooms = await tx.$queryRaw<
-      Array<{ type: string; status: string; hostId: string }>
-    >`
-      SELECT type, status, "hostId"
-      FROM "rooms"
-      WHERE id = ${roomId}
-      FOR UPDATE
-    `;
-    const roomMeta = lockedRooms?.[0];
+    const roomMeta =
+      preLockedMeta ??
+      (
+        await tx.$queryRaw<
+          Array<{ type: string; status: string; hostId: string }>
+        >`
+          SELECT type, status, "hostId"
+          FROM "rooms"
+          WHERE id = ${roomId}
+          FOR UPDATE
+        `
+      )?.[0];
     if (!roomMeta) {
       return null;
     }

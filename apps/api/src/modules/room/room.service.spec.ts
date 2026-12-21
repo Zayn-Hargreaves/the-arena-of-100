@@ -714,9 +714,55 @@ describe("RoomService", () => {
 
       expect(callOrder).toEqual([
         "user-lock:room-membership:u2",
-        "room-lock:r2",
         "findMany",
+        "room-lock:r2",
       ]);
+    });
+
+    it("locks target room and prior active rooms in ascending ID order to prevent cross-room deadlocks", async () => {
+      const mockRoom = {
+        id: "r-b",
+        code: "BBB",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        players: [],
+      };
+      const lockOrder: string[] = [];
+      vi.mocked(prisma.room.findUnique).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        { roomId: "r-c" },
+        { roomId: "r-a" },
+      ] as any);
+      vi.mocked(prisma.$queryRaw).mockImplementation((async (
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ) => {
+        const sql = strings.join(" ");
+        if (sql.includes('FROM "rooms"')) {
+          const roomId = String(values[0]);
+          lockOrder.push(roomId);
+          return [
+            {
+              id: roomId,
+              maxPlayers: 100,
+              status: RoomStatus.WAITING,
+              type: "PUBLIC",
+              hostId: "other-host",
+            },
+          ];
+        }
+        return [];
+      }) as any);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValue(0);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+      vi.spyOn(service, "getRoom").mockResolvedValue(mockRoom as any);
+
+      await service.joinRoom("BBB", "u1");
+
+      expect(lockOrder).toEqual(["r-a", "r-b", "r-c"]);
     });
 
     it("joins WAITING room successfully as PLAYER", async () => {
@@ -1080,7 +1126,6 @@ describe("RoomService", () => {
 
         const result = await service.joinRoom("ABC", "u2");
 
-        expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
         expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
         expect(prisma.roomPlayer.count).not.toHaveBeenCalled();
         expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
@@ -1113,7 +1158,6 @@ describe("RoomService", () => {
           code: ErrorCode.ROOM_ALREADY_STARTED,
         });
 
-        expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
         expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
         expect(prisma.roomPlayer.count).not.toHaveBeenCalled();
         expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
