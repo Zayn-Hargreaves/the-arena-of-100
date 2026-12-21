@@ -330,10 +330,10 @@ export class MatchCommandService implements OnModuleDestroy {
     signal?: AbortSignal,
   ): Promise<number> {
     const stream = this.streamKey(matchId);
-    let processed = 0;
+    const counter = { processed: 0 };
     try {
-      processed += await this.claimIdleEntries(matchId, stream, server, signal);
-      if (signal?.aborted) return processed;
+      await this.claimIdleEntries(matchId, stream, server, signal, counter);
+      if (signal?.aborted) return counter.processed;
 
       const entries = await this.redis.xreadgroup(
         OWNER_GROUP,
@@ -343,12 +343,7 @@ export class MatchCommandService implements OnModuleDestroy {
         BLOCK_MS,
         signal,
       );
-      processed += await this.processEntryBatch(
-        matchId,
-        entries,
-        server,
-        signal,
-      );
+      await this.processEntryBatch(matchId, entries, server, signal, counter);
     } catch (err) {
       this.logger.warn(
         `pollOnce failed for ${matchId}: ${
@@ -356,7 +351,7 @@ export class MatchCommandService implements OnModuleDestroy {
         }`,
       );
     }
-    return processed;
+    return counter.processed;
   }
 
   private async claimIdleEntries(
@@ -364,6 +359,7 @@ export class MatchCommandService implements OnModuleDestroy {
     stream: string,
     server: Server,
     signal?: AbortSignal,
+    counter?: { processed: number },
   ): Promise<number> {
     const reg = this.registered.get(matchId);
     if (!reg || Date.now() - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
@@ -376,6 +372,7 @@ export class MatchCommandService implements OnModuleDestroy {
       "0-0",
       0,
       signal,
+      counter,
     );
     if (drained && !reg.abort.signal.aborted && !signal?.aborted) {
       reg.lastClaimAt = Date.now();
@@ -390,6 +387,7 @@ export class MatchCommandService implements OnModuleDestroy {
     cursor: string,
     processed: number,
     signal?: AbortSignal,
+    counter?: { processed: number },
   ): Promise<{ processed: number; drained: boolean }> {
     const remaining = MAX_SWEEP_ENTRIES - processed;
     if (signal?.aborted || remaining <= 0) {
@@ -410,6 +408,7 @@ export class MatchCommandService implements OnModuleDestroy {
         claimed,
         server,
         signal,
+        counter,
       );
     }
     if (nextCursor === "0-0" || nextProcessed >= MAX_SWEEP_ENTRIES) {
@@ -422,6 +421,7 @@ export class MatchCommandService implements OnModuleDestroy {
       nextCursor,
       nextProcessed,
       signal,
+      counter,
     );
   }
 
@@ -434,6 +434,7 @@ export class MatchCommandService implements OnModuleDestroy {
     entries: StreamEntry[],
     server: Server,
     signal?: AbortSignal,
+    counter?: { processed: number },
   ): Promise<number> {
     let processed = 0;
     await entries.reduce<Promise<void>>(async (chain, entry) => {
@@ -441,6 +442,7 @@ export class MatchCommandService implements OnModuleDestroy {
       if (signal?.aborted) return;
       await this.processEntry(matchId, entry, server);
       processed++;
+      if (counter) counter.processed++;
     }, Promise.resolve());
     return processed;
   }

@@ -887,6 +887,31 @@ describe("MatchCommandService (B4a)", () => {
         expect.stringContaining("pollOnce failed"),
       );
     });
+
+    it("preserves processed entry count when a later entry in the batch throws", async () => {
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      redis.xreadgroup.mockResolvedValueOnce([
+        { id: "1-0", data: { type: "submit_answer" } },
+        { id: "2-0", data: { type: "submit_answer" } },
+      ]);
+      const processSpy = vi
+        .spyOn(service, "processEntry")
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("boom-entry-2"));
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
+
+      await expect(service.pollOnce("m1", server)).resolves.toBe(1);
+      expect(processSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("boom-entry-2"),
+      );
+    });
   });
 
   describe("dispatchBuiltin + applySubmitAnswer paths", () => {
