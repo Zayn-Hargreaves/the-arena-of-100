@@ -437,24 +437,21 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
       // excluded from getUserActiveRooms (nothing to preserve) and their
       // state machine is already gone.
       const DISCONNECT_TIMEOUT_MS = 3000;
-      const promises = stalePlayerIds.map((userId) =>
-        this.disconnectSingleInGamePlayer(
-          room.currentMatchId!,
-          userId,
-          DISCONNECT_TIMEOUT_MS,
-        ),
-      );
-
-      const results = await Promise.allSettled(promises);
-      results.forEach((result, idx) => {
-        if (result.status === "rejected") {
-          const userId = stalePlayerIds[idx];
+      await stalePlayerIds.reduce<Promise<void>>(async (chain, userId) => {
+        await chain;
+        try {
+          await this.disconnectSingleInGamePlayer(
+            room.currentMatchId!,
+            userId,
+            DISCONNECT_TIMEOUT_MS,
+          );
+        } catch (err) {
           this.logger.error(
             `Failed to mark stale player ${userId} disconnected in match room ${room.code}:`,
-            result.reason,
+            err,
           );
         }
-      });
+      }, Promise.resolve());
     } catch (err) {
       this.logger.error(
         `Unexpected error during stale players disconnection sweep in match room ${room.code}:`,

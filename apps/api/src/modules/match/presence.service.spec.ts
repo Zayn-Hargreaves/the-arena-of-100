@@ -232,6 +232,41 @@ describe("PresenceService", () => {
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
     });
 
+    it("serializes stale in-game player disconnects within the same match", async () => {
+      const order: string[] = [];
+      let releaseFirst!: () => void;
+      const firstDisconnect = new Promise<void>((res) => {
+        releaseFirst = res;
+      });
+
+      const disconnectSpy = vi
+        .spyOn(service as any, "disconnectSingleInGamePlayer")
+        .mockImplementation(async (_matchId: unknown, userId: unknown) => {
+          order.push(`start:${String(userId)}`);
+          if (userId === "p1") {
+            await firstDisconnect;
+          }
+          order.push(`end:${String(userId)}`);
+        });
+
+      const room = makeActiveRoom({
+        id: "r-serial",
+        status: RoomStatus.IN_GAME,
+        currentMatchId: "m-serial",
+      });
+
+      const run = (service as any).handleStaleInGamePlayers(room, ["p1", "p2"]);
+      // Allow microtasks to kick off p1.
+      await Promise.resolve();
+      expect(order).toEqual(["start:p1"]);
+
+      releaseFirst();
+      await run;
+
+      expect(order).toEqual(["start:p1", "end:p1", "start:p2", "end:p2"]);
+      expect(disconnectSpy).toHaveBeenCalledTimes(2);
+    });
+
     it("removes stale non-host players, emits PLAYER_LEFT (STALE), and triggers handleRoomPlayerLeft", async () => {
       service.setServer(mockServer as unknown as Server);
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
