@@ -65,6 +65,7 @@ import {
   applyTopicVotingSummaryState,
   applyUnauthorizedErrorState,
   removePendingTopicVoteCommand,
+  shouldApplyMatchStarting,
 } from "../socket-store.updaters";
 import {
   clearCardCommandState,
@@ -310,6 +311,7 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTING, (data) => {
             if (get().socket !== newSocket) return;
+            if (!shouldApplyMatchStarting(get(), data)) return;
             clearCardCommandState();
             set((state) => applyMatchStartingState(state, data));
             debugLog("⚔️ Match starting", { matchId: data.matchId });
@@ -317,6 +319,8 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTED, (data) => {
             if (get().socket !== newSocket) return;
+            const currentRoomId = get().room?.id;
+            if (currentRoomId && currentRoomId !== data.roomId) return;
             set((state) => applyMatchStartedState(state, data));
             debugLog("🚀 Match started", { matchId: data.matchId });
           });
@@ -474,6 +478,8 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.ROOM_TERMINATED,
             (data: RoomTerminatedPayload) => {
               if (get().socket !== newSocket) return;
+              const currentRoomId = get().room?.id;
+              if (currentRoomId && currentRoomId !== data.roomId) return;
               clearCardCommandState();
               set(applyRoomTerminatedState(data));
               console.warn("🛑 Room terminated by server:", data);

@@ -67,6 +67,7 @@ export function emitMatchStarting(
 ) {
   server.to(getRoomChannel(roomId)).emit(ServerEvent.MATCH_STARTING, {
     matchId,
+    roomId,
     countdown: countdownSeconds,
   });
 }

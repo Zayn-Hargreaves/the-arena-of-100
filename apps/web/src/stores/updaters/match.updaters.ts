@@ -23,10 +23,45 @@ import {
 } from "../socket-store.types";
 import { applyConsumeSecondChance } from "./card.updaters";
 
+export function shouldApplyMatchStarting(
+  state: SocketState,
+  data: MatchStartingRealtimePayload,
+): boolean {
+  if (state.room && data.roomId && state.room.id !== data.roomId) {
+    return false;
+  }
+  if (
+    state.room?.status === RoomStatus.IN_GAME &&
+    state.room.currentMatchId !== data.matchId
+  ) {
+    return false;
+  }
+  if (
+    !data.roomId &&
+    state.room?.currentMatchId &&
+    state.room.currentMatchId !== data.matchId
+  ) {
+    return false;
+  }
+  if (
+    !data.roomId &&
+    state.match?.id &&
+    state.match.id !== data.matchId &&
+    state.match.status !== MatchStatus.FINISHED
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function applyMatchStartingState(
   state: SocketState,
   data: MatchStartingRealtimePayload,
 ): Partial<SocketState> {
+  if (!shouldApplyMatchStarting(state, data)) {
+    return {};
+  }
+
   return {
     remainingCount: null,
     cardState: createInitialCardState(),
@@ -47,6 +82,10 @@ export function applyMatchStartedState(
   state: SocketState,
   data: MatchStartedRealtimePayload,
 ): Partial<SocketState> {
+  if (state.room && state.room.id !== data.roomId) {
+    return {};
+  }
+
   return {
     isEliminated: false,
     eliminationReason: null,

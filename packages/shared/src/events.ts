@@ -138,10 +138,11 @@ export interface MatchCreatedPayload {
 // Socket-event wire shape for `MATCH_STARTING`. Distinct from
 // `MatchStartedPayload` below: this is the "match is about to
 // begin" notification sent over the room channel (used by the
-// lobby UI to switch to a countdown view) and only carries the
-// data the lobby needs (matchId + seconds remaining).
+// lobby UI to switch to a countdown view). `roomId` lets clients
+// subscribed to multiple channels ignore events from other rooms.
 export interface MatchStartingRealtimePayload {
   matchId: string;
+  roomId?: string;
   countdown: number;
 }
 

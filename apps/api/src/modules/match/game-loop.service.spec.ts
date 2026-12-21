@@ -321,7 +321,7 @@ describe("GameLoopService", () => {
       });
       expect(emitSpy).toHaveBeenCalledWith(
         ServerEvent.MATCH_STARTING,
-        expect.objectContaining({ matchId: "m1" }),
+        expect.objectContaining({ matchId: "m1", roomId: "r1" }),
       );
       expect(startLoopSpy).toHaveBeenCalledWith("m1", "r1", mockServer);
     });

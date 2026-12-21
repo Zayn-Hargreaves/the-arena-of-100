@@ -2199,10 +2199,56 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       const state = makeState({ room: makeRoom() });
       const res = applyMatchStartingState(state, {
         matchId: "m1",
+        roomId: "r1",
         countdown: 5,
       });
       expect(res.room?.status).toBe(RoomStatus.STARTING);
       expect(res.room?.currentMatchId).toBe("m1");
+    });
+
+    it("applyMatchStartingState ignores events for a different room", () => {
+      const roomB = makeRoom({
+        id: "r-B",
+        status: RoomStatus.IN_GAME,
+        currentMatchId: "m-B",
+      });
+      const state = makeState({ room: roomB });
+      const res = applyMatchStartingState(state, {
+        matchId: "m-A",
+        roomId: "r-A",
+        countdown: 5,
+      });
+      expect(res).toEqual({});
+    });
+
+    it("applyMatchStartingState ignores legacy events without roomId while viewing an IN_GAME room", () => {
+      const roomB = makeRoom({
+        id: "r-B",
+        status: RoomStatus.IN_GAME,
+        currentMatchId: "m-B",
+      });
+      const state = makeState({ room: roomB });
+      const res = applyMatchStartingState(state, {
+        matchId: "m-A",
+        countdown: 5,
+      });
+      expect(res).toEqual({});
+    });
+
+    it("applyMatchStartingState allows rematch in the same room when roomId matches", () => {
+      const roomA = makeRoom({
+        id: "r-A",
+        status: RoomStatus.FINISHED,
+        currentMatchId: "m-old",
+      });
+      const state = makeState({ room: roomA });
+      const res = applyMatchStartingState(state, {
+        matchId: "m-new",
+        roomId: "r-A",
+        countdown: 5,
+      });
+      expect(res.room?.status).toBe(RoomStatus.STARTING);
+      expect(res.room?.currentMatchId).toBe("m-new");
     });
 
     it("applyMatchStartingState handles null room safely", () => {
@@ -2212,6 +2258,22 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         countdown: 5,
       });
       expect(res.room).toBeNull();
+    });
+
+    it("applyMatchStartedState ignores events for a different room", () => {
+      const roomB = makeRoom({
+        id: "r-B",
+        status: RoomStatus.IN_GAME,
+        currentMatchId: "m-B",
+      });
+      const state = makeState({ room: roomB });
+      const res = applyMatchStartedState(state, {
+        matchId: "m-A",
+        roomId: "r-A",
+        status: MatchStatus.COUNTDOWN,
+        countdownMs: 5000,
+      });
+      expect(res).toEqual({});
     });
 
     it("applyMatchStartedState handles null room safely", () => {
