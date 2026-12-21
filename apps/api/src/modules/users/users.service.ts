@@ -150,7 +150,7 @@ export class UsersService {
         COUNT(*) FILTER (WHERE "isCorrect") AS total_correct
       FROM "answers" a
       JOIN "matches" m ON m."id" = a."matchId"
-      WHERE a."userId" = ${userId}::text AND m."status" = ${FINISHED}::text
+      WHERE a."userId" = ${userId}::text AND m."status" = ${FINISHED}::"MatchStatus"
     `;
     const responseRow = responseAgg[0] ?? {
       avg_response_ms: null,
@@ -165,7 +165,7 @@ export class UsersService {
         SELECT mp."matchId"
         FROM "match_players" mp
         JOIN "matches" m ON m."id" = mp."matchId"
-        WHERE mp."userId" = ${userId}::text AND m."status" = ${FINISHED}::text
+        WHERE mp."userId" = ${userId}::text AND m."status" = ${FINISHED}::"MatchStatus"
       ),
       ranked AS (
         SELECT
@@ -398,7 +398,7 @@ export class UsersService {
         FROM "match_players" mp
         JOIN "matches" m ON m."id" = mp."matchId"
         WHERE mp."userId" = ${userId}::text
-          AND m."status"  = ${FINISHED}::text
+          AND m."status"  = ${FINISHED}::"MatchStatus"
           AND mp."classId" IS NOT NULL
         GROUP BY mp."classId"
       `,

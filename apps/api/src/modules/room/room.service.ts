@@ -595,7 +595,7 @@ export class RoomService {
         const nonFinishedMatches = await tx.$queryRaw<Array<{ id: string }>>`
           SELECT id
           FROM "matches"
-          WHERE "roomId" = ${roomId} AND status != ${MatchStatus.FINISHED}
+          WHERE "roomId" = ${roomId} AND status != ${MatchStatus.FINISHED}::"MatchStatus"
           FOR UPDATE
         `;
         const terminatedIds = nonFinishedMatches.map((m) => m.id);
