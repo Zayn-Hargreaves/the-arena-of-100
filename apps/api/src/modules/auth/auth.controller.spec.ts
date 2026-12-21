@@ -70,12 +70,17 @@ describe("AuthController", () => {
         user: mockAuthResult.user,
       });
       expect(result).not.toHaveProperty("guestSecret");
+      const expectedGuestCookie = encodeURIComponent(
+        JSON.stringify({ guest_player: "guest-secret-abc" }),
+      );
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
           expect.stringContaining("arena_refresh_token="),
           expect.stringMatching(
-            /arena_guest_secret=guest-secret-abc;.*SameSite=lax; HttpOnly/,
+            new RegExp(
+              `arena_guest_secret=${expectedGuestCookie.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")};.*SameSite=lax; HttpOnly`,
+            ),
           ),
         ]),
       );
@@ -113,14 +118,59 @@ describe("AuthController", () => {
         "legacy-local-secret",
         undefined,
       );
+      const expectedGuestCookie = encodeURIComponent(
+        JSON.stringify({ guest_player: "guest-secret-abc" }),
+      );
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
           expect.stringMatching(
-            /arena_guest_secret=guest-secret-abc;.*SameSite=lax; HttpOnly/,
+            new RegExp(
+              `arena_guest_secret=${expectedGuestCookie.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")};.*SameSite=lax; HttpOnly`,
+            ),
           ),
         ]),
       );
+    });
+
+    it("preserves prior guest secret when logging into a second nickname on the same browser", async () => {
+      const existingCookieValue = encodeURIComponent(
+        JSON.stringify({ guest_a: "secret-a" }),
+      );
+      const reqWithA = {
+        headers: { cookie: `arena_guest_secret=${existingCookieValue}` },
+      };
+      vi.mocked(service.guestLogin).mockResolvedValueOnce({
+        ...mockAuthResult,
+        guestSecret: "secret-b",
+        user: { id: "id-b", username: "guest_b", role: Role.GUEST },
+      });
+
+      await controller.guestLogin(
+        { username: "guest_b" },
+        reqWithA as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        "guest_b",
+        undefined,
+        undefined,
+      );
+      const setCookieCall = vi.mocked(reply.header).mock.calls[0]?.[1] as
+        | string[]
+        | undefined;
+      const guestCookieLine = setCookieCall?.find((c) =>
+        c.startsWith("arena_guest_secret="),
+      );
+      expect(guestCookieLine).toBeDefined();
+      const rawEncoded = guestCookieLine!
+        .split(";")[0]
+        .slice("arena_guest_secret=".length);
+      expect(JSON.parse(decodeURIComponent(rawEncoded))).toEqual({
+        guest_a: "secret-a",
+        guest_b: "secret-b",
+      });
     });
 
     it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
@@ -226,10 +276,15 @@ describe("AuthController", () => {
       expect(service.refreshAccessToken).toHaveBeenCalledWith(
         "refresh-token-456",
       );
+      const expectedRefreshCookie = encodeURIComponent(
+        JSON.stringify({ guest_player: "guest-secret-789" }),
+      );
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
-          expect.stringContaining("arena_guest_secret=guest-secret-789"),
+          expect.stringContaining(
+            `arena_guest_secret=${expectedRefreshCookie}`,
+          ),
         ]),
       );
       expect(result).toEqual({

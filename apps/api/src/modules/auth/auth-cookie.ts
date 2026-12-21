@@ -7,6 +7,71 @@ export const REFRESH_TOKEN_COOKIE = "arena_refresh_token";
 export const GUEST_SECRET_COOKIE = "arena_guest_secret";
 export const CSRF_TOKEN_COOKIE = "csrf_token";
 export const GUEST_SECRET_COOKIE_MAX_AGE_SECONDS = 30 * ONE_DAY_SECONDS;
+export const MAX_STORED_GUEST_SECRETS = 10;
+
+function normalizeGuestCookieKey(username: string): string {
+  return username.trim().toLowerCase();
+}
+
+export function parseGuestSecretCookie(raw: string | null): {
+  map: Record<string, string>;
+  legacySecret?: string;
+} {
+  if (!raw) {
+    return { map: {} };
+  }
+
+  if (raw.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const map: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string" && v.length > 0) {
+            map[normalizeGuestCookieKey(k)] = v;
+          }
+        }
+        return { map };
+      }
+    } catch {
+      return { map: {} };
+    }
+    return { map: {} };
+  }
+
+  return { map: {}, legacySecret: raw };
+}
+
+export function getGuestSecretForUsername(
+  cookieHeader: string | undefined,
+  username: string,
+): string | undefined {
+  const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
+  const { map, legacySecret } = parseGuestSecretCookie(raw);
+  const key = normalizeGuestCookieKey(username);
+  return map[key] ?? legacySecret;
+}
+
+export function upsertGuestSecretCookieValue(
+  cookieHeader: string | undefined,
+  username: string,
+  secret: string,
+): string {
+  const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
+  const { map } = parseGuestSecretCookie(raw);
+  const key = normalizeGuestCookieKey(username);
+
+  // Move updated identity to the end so eviction drops least-recently-used entries.
+  const entries = Object.entries(map).filter(([k]) => k !== key);
+  entries.push([key, secret]);
+
+  const trimmed =
+    entries.length > MAX_STORED_GUEST_SECRETS
+      ? entries.slice(entries.length - MAX_STORED_GUEST_SECRETS)
+      : entries;
+
+  return JSON.stringify(Object.fromEntries(trimmed));
+}
 
 interface SerializeCookieOptions {
   maxAge: number;

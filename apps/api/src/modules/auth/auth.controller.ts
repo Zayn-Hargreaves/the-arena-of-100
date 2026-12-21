@@ -28,6 +28,8 @@ import {
   CSRF_TOKEN_COOKIE,
   clearCookie,
   getCookieValue,
+  getGuestSecretForUsername,
+  upsertGuestSecretCookieValue,
   resolveAccessTokenCookieMaxAge,
   serializeCookie,
   shouldUseSecureCookies,
@@ -62,8 +64,10 @@ export class AuthController {
     @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    const cookieSecret =
-      getCookieValue(request.headers.cookie, GUEST_SECRET_COOKIE) ?? undefined;
+    const cookieSecret = getGuestSecretForUsername(
+      request.headers.cookie,
+      guestLoginDto.username,
+    );
     // Prefer the HttpOnly cookie; fall back to the legacy body field during
     // migration so guests with localStorage secrets can still recover and
     // receive the cookie (AuthService verifies the secret against user.guestId).
@@ -78,6 +82,8 @@ export class AuthController {
       authResult.accessToken,
       authResult.refreshToken,
       authResult.guestSecret,
+      authResult.user.username,
+      request.headers.cookie,
     );
 
     return {
@@ -164,6 +170,8 @@ export class AuthController {
       authResult.accessToken,
       authResult.refreshToken,
       authResult.guestSecret,
+      authResult.user.username,
+      request.headers.cookie,
     );
 
     return {
@@ -201,6 +209,8 @@ export class AuthController {
     accessToken: string,
     refreshToken: string,
     guestSecret?: string,
+    guestUsername?: string,
+    existingCookieHeader?: string,
   ) {
     const secure =
       shouldUseSecureCookies(process.env.NODE_ENV) ||
@@ -237,8 +247,15 @@ export class AuthController {
     ];
 
     if (guestSecret) {
+      const cookieValue = guestUsername
+        ? upsertGuestSecretCookieValue(
+            existingCookieHeader,
+            guestUsername,
+            guestSecret,
+          )
+        : guestSecret;
       cookies.push(
-        serializeCookie(GUEST_SECRET_COOKIE, guestSecret, {
+        serializeCookie(GUEST_SECRET_COOKIE, cookieValue, {
           httpOnly: true,
           secure,
           sameSite,

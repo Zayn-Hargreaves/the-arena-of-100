@@ -3,6 +3,9 @@ import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
   GUEST_SECRET_COOKIE,
+  MAX_STORED_GUEST_SECRETS,
+  getGuestSecretForUsername,
+  upsertGuestSecretCookieValue,
   serializeCookie,
   clearCookie,
   getCookieValue,
@@ -166,6 +169,62 @@ describe("auth-cookie", () => {
 
     it("falls back to 24h on NaN", () => {
       expect(resolveAccessTokenCookieMaxAge(Number.NaN)).toBe(24 * 60 * 60);
+    });
+  });
+
+  describe("multi-guest secret cookie helpers", () => {
+    it("preserves multiple nicknames in one HttpOnly cookie value and resolves each independently", () => {
+      const afterA = upsertGuestSecretCookieValue(
+        undefined,
+        "GuestA",
+        "secret-a",
+      );
+      const headerAfterA = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterA)}`;
+      const afterB = upsertGuestSecretCookieValue(
+        headerAfterA,
+        "GuestB",
+        "secret-b",
+      );
+      const headerAfterB = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterB)}`;
+
+      expect(getGuestSecretForUsername(headerAfterB, "guesta")).toBe(
+        "secret-a",
+      );
+      expect(getGuestSecretForUsername(headerAfterB, "GuestB")).toBe(
+        "secret-b",
+      );
+      expect(
+        getGuestSecretForUsername(headerAfterB, "UnknownGuest"),
+      ).toBeUndefined();
+    });
+
+    it("falls back to legacy plain-string guest cookie values", () => {
+      const legacyHeader = `${GUEST_SECRET_COOKIE}=legacy-secret-123`;
+      expect(getGuestSecretForUsername(legacyHeader, "GuestA")).toBe(
+        "legacy-secret-123",
+      );
+    });
+
+    it("caps stored entries at MAX_STORED_GUEST_SECRETS using LRU eviction", () => {
+      let header: string | undefined;
+      for (let i = 0; i < MAX_STORED_GUEST_SECRETS + 2; i++) {
+        const value = upsertGuestSecretCookieValue(
+          header,
+          `guest_${i}`,
+          `secret_${i}`,
+        );
+        header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(value)}`;
+      }
+
+      expect(getGuestSecretForUsername(header, "guest_0")).toBeUndefined();
+      expect(getGuestSecretForUsername(header, "guest_1")).toBeUndefined();
+      expect(getGuestSecretForUsername(header, "guest_2")).toBe("secret_2");
+      expect(
+        getGuestSecretForUsername(
+          header,
+          `guest_${MAX_STORED_GUEST_SECRETS + 1}`,
+        ),
+      ).toBe(`secret_${MAX_STORED_GUEST_SECRETS + 1}`);
     });
   });
 });
