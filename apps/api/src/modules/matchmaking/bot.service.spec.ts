@@ -200,6 +200,40 @@ describe("BotService", () => {
     });
   });
 
+  it("releases and excludes legacy bots when isBot reconciliation updateMany fails", async () => {
+    await service.onModuleInit();
+    mockPrisma.user.updateMany.mockReset();
+    mockPrisma.user.updateMany.mockRejectedValueOnce(
+      new Error("db transient error"),
+    );
+
+    mockPrisma.user.findMany
+      .mockResolvedValueOnce([
+        {
+          id: "b-legacy-fail",
+          username: "Bot_Legacy_Fail",
+          guestId: `${BOT_GUEST_ID_PREFIX}fail`,
+          isBot: false,
+          elo: 1200,
+        },
+        {
+          id: "b-normal-ok",
+          username: "Bot_Normal_Ok",
+          guestId: `${BOT_GUEST_ID_PREFIX}ok`,
+          isBot: true,
+          elo: 1200,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const bots = await service.ensureBotUsers(2, 1200, "room_legacy_fail");
+    expect(bots.map((b) => b.id)).toContain("b-normal-ok");
+    expect(bots.map((b) => b.id)).not.toContain("b-legacy-fail");
+    const reservedKeys = Array.from(redisState.reservations.keys());
+    expect(reservedKeys.some((k) => k.includes("b-legacy-fail"))).toBe(false);
+    expect(reservedKeys.some((k) => k.includes("b-normal-ok"))).toBe(true);
+  });
+
   it("prevents concurrent callers from selecting the same bot and creates additional bots", async () => {
     const sharedPool = [
       {

@@ -251,12 +251,23 @@ export class BotService implements OnModuleInit {
       .filter((bot) => eligibleIds.has(bot.id) && !bot.isBot)
       .map((bot) => bot.id);
     if (legacyBotIds.length > 0) {
-      await this.reconcileLegacyBotFlags(legacyBotIds);
+      const reconciled = await this.reconcileLegacyBotFlags(legacyBotIds);
+      if (!reconciled) {
+        await releaseBotReservationsBestEffort(
+          this.redis,
+          legacyBotIds,
+          ownerId,
+          this.logger,
+        );
+        for (const id of legacyBotIds) {
+          eligibleIds.delete(id);
+        }
+      }
     }
     return eligibleIds;
   }
 
-  private async reconcileLegacyBotFlags(botIds: string[]): Promise<void> {
+  private async reconcileLegacyBotFlags(botIds: string[]): Promise<boolean> {
     try {
       await this.prisma.user.updateMany({
         where: {
@@ -265,11 +276,13 @@ export class BotService implements OnModuleInit {
         },
         data: { isBot: true },
       });
+      return true;
     } catch (err) {
       this.logger.warn(
         `Best-effort isBot reconciliation failed for ${botIds.length} legacy bot user(s)`,
         err,
       );
+      return false;
     }
   }
 
