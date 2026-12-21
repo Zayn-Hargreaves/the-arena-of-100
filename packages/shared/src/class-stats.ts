@@ -12,6 +12,7 @@
 // ============================================================
 
 import { z } from "zod";
+import { CLASS_IDS, type ClassId } from "./classes";
 
 /** Per-class winrate record. `plays` is 0 → `winRate` is 0 (not NaN). */
 export const classWinrateSchema = z
@@ -31,15 +32,16 @@ export const classWinrateSchema = z
 
 export type ClassWinrate = z.infer<typeof classWinrateSchema>;
 
+const classWinrateShape = Object.fromEntries(
+  CLASS_IDS.map((id) => [id, classWinrateSchema.optional()]),
+) as Record<ClassId, z.ZodOptional<typeof classWinrateSchema>>;
+
 export const classStatsSchema = z.object({
   /**
-   * Winrate split by ClassId (ATTACK / DEFENSE). Empty object when
-   * the user has no class-assigned matches yet.
+   * Winrate split by ClassId (derived from CLASS_IDS). Empty object
+   * when the user has no class-assigned matches yet.
    */
-  classWinrate: z.object({
-    ATTACK: classWinrateSchema.optional(),
-    DEFENSE: classWinrateSchema.optional(),
-  }),
+  classWinrate: z.object(classWinrateShape),
   /**
    * Latest streakAfter across the user's daily attempts, but ONLY
    * if that attempt's dateKey matches UTC today or yesterday.

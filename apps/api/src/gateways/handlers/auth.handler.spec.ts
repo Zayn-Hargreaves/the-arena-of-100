@@ -951,6 +951,22 @@ describe("AuthHandler", () => {
           expect.anything(),
         );
       });
+
+      it("leaves previously joined player:* channels on reused socket re-authentication", async () => {
+        vi.mocked(authService.verifyToken).mockReturnValue({
+          userId: "u-new",
+          username: "NewUser",
+          role: "GUEST" as any,
+        });
+        (client as any).rooms = new Set([client.id, "player:u-old", "room:r1"]);
+
+        await handler.handleAuthenticate(client, { token: "t-new" });
+
+        expect(client.leave).toHaveBeenCalledWith("player:u-old");
+        expect(client.leave).not.toHaveBeenCalledWith(client.id);
+        expect(client.leave).not.toHaveBeenCalledWith("room:r1");
+        expect(client.join).toHaveBeenCalledWith("player:u-new");
+      });
     });
   });
 });

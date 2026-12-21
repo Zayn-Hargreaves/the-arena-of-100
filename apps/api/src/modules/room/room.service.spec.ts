@@ -54,6 +54,12 @@ describe("RoomService", () => {
       $queryRaw: vi.fn(),
     } as unknown as PrismaService;
     redis = {
+      hget: vi.fn().mockResolvedValue(null),
+      hgetall: vi.fn().mockResolvedValue({}),
+      hset: vi.fn().mockResolvedValue(undefined),
+      hsetnx: vi.fn().mockResolvedValue(true),
+      hincrby: vi.fn().mockResolvedValue(1),
+      hdel: vi.fn().mockResolvedValue(0),
       setJSON: vi.fn(),
       getJSON: vi.fn(),
       sadd: vi.fn(),
@@ -104,6 +110,15 @@ describe("RoomService", () => {
         data: { roomId: "r1", userId: "u1" },
       });
       expect(redis.sadd).toHaveBeenCalledWith("room:r1:players", "u1");
+      expect(redis.hset).toHaveBeenCalledWith(
+        "room:r1",
+        expect.objectContaining({
+          id: "r1",
+          code: "ABC123",
+          playerCount: "1",
+        }),
+        3600,
+      );
       expect(result).toEqual(mockRoom);
     });
 
@@ -132,9 +147,129 @@ describe("RoomService", () => {
         expect(result.maxPlayers).toBe(100);
       },
     );
+
+    it("auto-leaves previous active rooms atomically when creating new room", async () => {
+      const mockRoom = {
+        id: "r2",
+        code: "DEF456",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        { roomId: "r1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("u1", "PUBLIC", 100);
+
+      expect(prisma.room.create).toHaveBeenCalled();
+      expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+        where: { userId: "u1", roomId: { in: ["r1"] } },
+      });
+      expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u1");
+    });
+
+    it("skips Redis cleanup when atomic auto-leave deletes 0 rows", async () => {
+      const mockRoom = {
+        id: "r2",
+        code: "DEF456",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        { roomId: "r1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 0,
+      } as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("u1", "PUBLIC", 100);
+
+      expect(redis.srem).not.toHaveBeenCalled();
+    });
+
+    it("logs warning and succeeds when Redis cleanup for auto-left room fails", async () => {
+      const mockRoom = {
+        id: "r2",
+        code: "DEF456",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        { roomId: "r-err" },
+        { roomId: "r-str" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+      vi.mocked(redis.srem)
+        .mockRejectedValueOnce(new Error("redis down"))
+        .mockRejectedValueOnce("string-redis-error" as any);
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+      const result = await service.createRoom("u1", "PUBLIC", 100);
+
+      expect(result.id).toBe("r2");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to clean up Redis state for auto-left room r-err (user u1): redis down",
+        ),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to clean up Redis state for auto-left room r-str (user u1): string-redis-error",
+        ),
+      );
+    });
   });
 
   describe("joinRoom", () => {
+    it("joins WAITING room successfully as PLAYER and auto-leaves prior rooms atomically", async () => {
+      const mockRoom = {
+        id: "r2",
+        code: "ABC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        players: [],
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        { roomId: "r1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.room.findUnique).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { id: "r2", maxPlayers: 100 },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValue(0);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+      vi.spyOn(service, "getRoom").mockResolvedValue(mockRoom as any);
+
+      const result = await service.joinRoom("ABC", "u2");
+
+      expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+        where: { userId: "u2", roomId: { in: ["r1"] } },
+      });
+      expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u2");
+      expect(result.joined).toBe(true);
+      expect(result.joinedAs).toBe("PLAYER");
+    });
+
     it("joins WAITING room successfully as PLAYER", async () => {
       const mockRoom = {
         id: "r1",
@@ -151,11 +286,7 @@ describe("RoomService", () => {
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(1);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
-      vi.mocked(redis.getJSON).mockResolvedValue({ playerCount: 1 });
-      vi.mocked(redis.eval).mockImplementation(async (script: string) => {
-        if (script.includes("incr")) return 2;
-        return 0;
-      });
+      vi.mocked(redis.eval).mockResolvedValue(2);
       vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r1" } as any);
 
       const result = await service.joinRoom("ABC", "u2");
@@ -169,19 +300,14 @@ describe("RoomService", () => {
       expect(prisma.roomPlayer.create).toHaveBeenCalled();
       expect(redis.sadd).toHaveBeenCalledWith("room:r1:players", "u2");
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("incr"),
-        ["room:r1:playerCount"],
-        ["3600"],
-      );
-      expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("cjson"),
+        expect.stringContaining("hincrby"),
         ["room:r1"],
-        ["2"],
+        ["3600"],
       );
       expect(result).toEqual({ id: "r1", joined: true, joinedAs: "PLAYER" });
     });
 
-    it("joins successfully even if Redis fails to sync player count", async () => {
+    it("joins successfully even if Redis fails to increment player count", async () => {
       const mockRoom = {
         id: "r1",
         code: "ABC",
@@ -195,25 +321,18 @@ describe("RoomService", () => {
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(1);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
-      vi.mocked(redis.getJSON).mockResolvedValue({ playerCount: 1 });
-      vi.mocked(redis.eval).mockImplementation(async (script: string) => {
-        if (script.includes("incr")) return 2;
-        throw new Error("Redis connection lost");
-      });
+      vi.mocked(redis.eval).mockRejectedValue(
+        new Error("Redis connection lost"),
+      );
       vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r1" } as any);
 
       const result = await service.joinRoom("ABC", "u2");
 
       expect(prisma.roomPlayer.create).toHaveBeenCalled();
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("incr"),
-        ["room:r1:playerCount"],
-        ["3600"],
-      );
-      expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("cjson"),
+        expect.stringContaining("hincrby"),
         ["room:r1"],
-        ["2"],
+        ["3600"],
       );
       expect(result).toEqual({ id: "r1", joined: true, joinedAs: "PLAYER" });
     });
@@ -509,17 +628,11 @@ describe("RoomService", () => {
         where: { roomId: "r1", userId: "u2" },
       });
       expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u2");
-      // First eval: atomic decrement (clamped) for the counter key
+      // Atomic decrement (clamped) directly on the room Hash `playerCount` field
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("redis.call"),
-        ["room:r1:playerCount"],
-        ["1", "3600"],
-      );
-      // Second eval: atomic field update for the cached room JSON
-      expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("cjson"),
+        expect.stringContaining("pendingDelta"),
         ["room:r1"],
-        ["1"],
+        ["1", "3600"],
       );
       expect(result).toEqual({ id: "r1" });
     });
@@ -612,6 +725,32 @@ describe("RoomService", () => {
     });
   });
 
+  describe("getUserActiveRoomIds", () => {
+    it("returns lightweight active room ids for user", async () => {
+      const mockRooms = [
+        { roomId: "r1", room: { id: "r1", currentMatchId: "m1" } },
+      ];
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue(mockRooms as any);
+      const result = await service.getUserActiveRoomIds("u1");
+      expect(prisma.roomPlayer.findMany).toHaveBeenCalledWith({
+        where: {
+          userId: "u1",
+          room: { status: { not: RoomStatus.FINISHED } },
+        },
+        select: {
+          roomId: true,
+          room: {
+            select: {
+              id: true,
+              currentMatchId: true,
+            },
+          },
+        },
+      });
+      expect(result).toEqual(mockRooms);
+    });
+  });
+
   describe("getUserActiveRooms", () => {
     it("returns active rooms for user", async () => {
       const mockRooms = [{ room: { id: "r1", status: "WAITING" } }];
@@ -666,7 +805,11 @@ describe("RoomService", () => {
           data: { status: RoomStatus.IN_GAME, currentMatchId: "m1" },
         }),
       );
-      expect(redis.setJSON).toHaveBeenCalled();
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("pendingDelta"),
+        ["room:r1"],
+        expect.any(Array),
+      );
       expect(result).toEqual(room);
     });
 
@@ -702,13 +845,10 @@ describe("RoomService", () => {
           data: { status: RoomStatus.WAITING, currentMatchId: null },
         }),
       );
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({
-          status: RoomStatus.WAITING,
-          currentMatchId: null,
-        }),
-        expect.any(Number),
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("pendingDelta"),
+        ["room:r1"],
+        expect.arrayContaining(["r1", "ABC", RoomStatus.WAITING, "u1", ""]),
       );
       expect(result).toEqual(room);
     });
@@ -752,111 +892,47 @@ describe("RoomService", () => {
 
       expect(result).toBeNull();
       expect(prisma.room.findUnique).not.toHaveBeenCalled();
-      expect(redis.setJSON).not.toHaveBeenCalled();
+      expect(redis.eval).not.toHaveBeenCalled();
     });
 
-    // Regression for the cache-overwrite race: when the Redis
-    // counter is already present (e.g. after concurrent joins),
-    // updateRoomStatus must NOT overwrite it with the stale
-    // `room.players.length` snapshot taken before the awaited DB
-    // update. The counter is the server-authoritative source of
-    // truth.
-    it("preserves the existing Redis playerCount and does not overwrite it", async () => {
+    // Regression for the cache-overwrite and post-eviction delta races:
+    // updateRoomStatus checks pendingDelta before the DB read and passes it as
+    // consumedDelta into the atomic Lua script, which keeps live `playerCount`
+    // for initialized Hashes (HEXISTS id == 1) and reconciles DB baseline +
+    // unconsumed pending deltas for post-eviction delta-only Hashes.
+    it("atomically updates room metadata while coordinating post-eviction pendingDelta", async () => {
       const room = {
         id: "r1",
         code: "ABC",
         status: RoomStatus.IN_GAME,
         hostId: "u1",
-        // Stale snapshot — a concurrent join happened between the
-        // DB update and this call. Redis already holds 3.
-        players: [{ userId: "u1" }],
-      };
-      vi.mocked(prisma.room.update).mockResolvedValue(room as any);
-      vi.mocked(redis.get).mockResolvedValue("3");
-
-      await service.updateRoomStatus("r1", RoomStatus.IN_GAME, "m1");
-
-      // The cached room JSON must use the live counter (3), not
-      // the stale players.length (1).
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 3 }),
-        expect.any(Number),
-      );
-      // The counter key must NOT be rewritten — `set` is only used
-      // to seed when the key is missing.
-      expect(redis.set).not.toHaveBeenCalledWith(
-        "room:r1:playerCount",
-        expect.anything(),
-        expect.anything(),
-      );
-    });
-
-    it("seeds the Redis playerCount from players.length when the key is missing", async () => {
-      const room = {
-        id: "r1",
-        code: "ABC",
-        status: RoomStatus.WAITING,
-        hostId: "u1",
+        currentMatchId: "m1",
+        timeLimit: 15,
+        category: "ALL",
         players: [{ userId: "u1" }, { userId: "u2" }],
       };
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "1" });
       vi.mocked(prisma.room.update).mockResolvedValue(room as any);
-      // redis.get returns null → key missing → seed from DB via
-      // atomic SET NX (setIfAbsent) to close the TOCTOU window.
-      vi.mocked(redis.get).mockResolvedValue(null);
-
-      await service.updateRoomStatus("r1", RoomStatus.COUNTDOWN);
-
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 2 }),
-        expect.any(Number),
-      );
-      expect(redis.setIfAbsent).toHaveBeenCalledWith(
-        "room:r1:playerCount",
-        "2",
-        3600,
-      );
-    });
-
-    // Regression for the TOCTOU race: if a concurrent joinRoom
-    // calls incr(counter) between our redis.get (returns null) and
-    // our write, setIfAbsent (SET NX) must return false and we must
-    // NOT overwrite the newer value. Plain redis.set would clobber
-    // it with the stale players.length.
-    it("does not overwrite a fresher counter value that appeared during the seed window", async () => {
-      const room = {
-        id: "r1",
-        code: "ABC",
-        status: RoomStatus.IN_GAME,
-        hostId: "u1",
-        players: [{ userId: "u1" }],
-      };
-      vi.mocked(prisma.room.update).mockResolvedValue(room as any);
-      // Initial read shows key missing.
-      vi.mocked(redis.get).mockResolvedValue(null);
-      // SET NX returns "OK" only when the key did not exist. Simulate
-      // a concurrent incr winning the race → setIfAbsent returns false.
-      vi.mocked(redis.setIfAbsent).mockResolvedValue(false);
 
       await service.updateRoomStatus("r1", RoomStatus.IN_GAME, "m1");
 
-      // setIfAbsent was attempted (the seed path ran) but reported
-      // the key already existed. The cached room JSON still uses
-      // the stale players.length (1) for this snapshot — that's the
-      // trade-off the prior fix accepts; the key itself is intact
-      // for the next read.
-      expect(redis.setIfAbsent).toHaveBeenCalledWith(
-        "room:r1:playerCount",
-        "1",
-        3600,
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("hexists"),
+        ["room:r1"],
+        [
+          "r1",
+          "ABC",
+          RoomStatus.IN_GAME,
+          "u1",
+          "m1",
+          "15",
+          "ALL",
+          "2",
+          "3600",
+          "1",
+        ],
       );
-      // Plain redis.set must NOT have been called as a fallback.
-      expect(redis.set).not.toHaveBeenCalledWith(
-        "room:r1:playerCount",
-        expect.anything(),
-        expect.anything(),
-      );
+      expect(redis.hset).not.toHaveBeenCalled();
     });
 
     it("supports expectedCurrentMatchId without expectedStatus in options", async () => {
@@ -920,7 +996,7 @@ describe("RoomService", () => {
         include: {
           players: {
             include: {
-              user: { select: { guestId: true } },
+              user: { select: { isBot: true } },
             },
           },
         },
@@ -948,7 +1024,6 @@ describe("RoomService", () => {
       expect(prisma.room.delete).toHaveBeenCalledWith({ where: { id: "r1" } });
       expect(redis.del).toHaveBeenCalledWith("room:r1:players");
       expect(redis.del).toHaveBeenCalledWith("room:r1");
-      expect(redis.del).toHaveBeenCalledWith("room:r1:playerCount");
     });
 
     it("transitions room to FINISHED and clears currentMatchId when match history exists", async () => {
@@ -1161,13 +1236,12 @@ describe("RoomService", () => {
   });
 
   describe("removePlayer", () => {
-    it("removes player, clears presence, and updates cache via atomic counter", async () => {
+    it("removes player, clears presence, and updates room Hash playerCount atomically", async () => {
       vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
         count: 1,
       } as any);
       // eval() runs the atomic Lua script and returns the new clamped count
       vi.mocked(redis.eval).mockResolvedValue(1);
-      vi.mocked(redis.getJSON).mockResolvedValue({ playerCount: 2 });
 
       await service.removePlayer("r1", "u2");
 
@@ -1177,30 +1251,10 @@ describe("RoomService", () => {
       expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u2");
       expect(redis.del).toHaveBeenCalledWith("room:presence:r1:u2");
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("redis.call"),
-        ["room:r1:playerCount"],
+        expect.stringContaining("pendingDelta"),
+        ["room:r1"],
         ["1", "3600"],
       );
-      expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("cjson"),
-        ["room:r1"],
-        ["1"],
-      );
-    });
-
-    it("skips cached playerCount sync if decrementPlayerCountClamped returns NaN", async () => {
-      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
-        count: 1,
-      } as any);
-      vi.spyOn(
-        (service as any).cache,
-        "decrementPlayerCountClamped",
-      ).mockResolvedValue(NaN);
-      const syncSpy = vi.spyOn((service as any).cache, "syncPlayerCount");
-
-      await service.removePlayer("r1", "u2");
-
-      expect(syncSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -1211,12 +1265,11 @@ describe("RoomService", () => {
       expect(redis.srem).not.toHaveBeenCalled();
     });
 
-    it("removes multiple players, clears presence, and updates cache in one go via atomic counter", async () => {
+    it("removes multiple players, clears presence, and updates room Hash playerCount atomically", async () => {
       vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
         count: 2,
       } as any);
       vi.mocked(redis.eval).mockResolvedValue(3);
-      vi.mocked(redis.getJSON).mockResolvedValue({ playerCount: 5 });
 
       await service.removePlayerBatch("r1", ["u2", "u3"]);
 
@@ -1227,30 +1280,10 @@ describe("RoomService", () => {
       expect(redis.del).toHaveBeenCalledWith("room:presence:r1:u2");
       expect(redis.del).toHaveBeenCalledWith("room:presence:r1:u3");
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("redis.call"),
-        ["room:r1:playerCount"],
+        expect.stringContaining("pendingDelta"),
+        ["room:r1"],
         ["2", "3600"],
       );
-      expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("cjson"),
-        ["room:r1"],
-        ["3"],
-      );
-    });
-
-    it("skips cached playerCount sync if decrementPlayerCountClamped returns NaN", async () => {
-      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
-        count: 2,
-      } as any);
-      vi.spyOn(
-        (service as any).cache,
-        "decrementPlayerCountClamped",
-      ).mockResolvedValue(NaN);
-      const syncSpy = vi.spyOn((service as any).cache, "syncPlayerCount");
-
-      await service.removePlayerBatch("r1", ["u2", "u3"]);
-
-      expect(syncSpy).not.toHaveBeenCalled();
     });
   });
 });

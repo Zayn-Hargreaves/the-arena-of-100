@@ -842,4 +842,132 @@ describe("RoomHandler", () => {
       );
     });
   });
+
+  describe("single active room switching & prior room notification", () => {
+    it("leaves prior socket room channels and notifies auto-left room on handleCreateRoom", async () => {
+      const prevEmit = vi.fn();
+      const nspServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      };
+      (client as any).id = "sock-1";
+      (client as any).rooms = new Set([
+        "sock-1",
+        "room:r-old",
+        "room:r-new",
+        "player:u1",
+      ]);
+      (client as any).nsp = { server: nspServer };
+
+      roomService.getUserActiveRoomIds = vi
+        .fn()
+        .mockResolvedValue([{ roomId: "r-old" }, { roomId: "r-new" }]);
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-old",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        players: [{ userId: "u2" }],
+      });
+      vi.mocked(roomService.createRoom).mockResolvedValue({
+        id: "r-new",
+        code: "NEW123",
+        type: "PUBLIC",
+        hostId: "u1",
+        maxPlayers: 100,
+      } as any);
+
+      await handler.handleCreateRoom(client, {
+        roomType: "PUBLIC",
+        maxPlayers: 100,
+      });
+
+      expect(client.leave).toHaveBeenCalledWith("room:r-old");
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-new");
+      expect(client.leave).not.toHaveBeenCalledWith("player:u1");
+      expect(roomService.getRoom).toHaveBeenCalledWith("r-old");
+      expect(roomService.getRoom).not.toHaveBeenCalledWith("r-new");
+      expect(nspServer.to).toHaveBeenCalledWith("room:r-old");
+      expect(prevEmit).toHaveBeenCalledWith(
+        ServerEvent.PLAYER_LEFT,
+        expect.objectContaining({ roomId: "r-old", playerId: "u1" }),
+      );
+    });
+
+    it("leaves prior socket room channels and skips PLAYER_LEFT when user is still in prior room on handleJoinRoom", async () => {
+      const prevEmit = vi.fn();
+      const nspServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      };
+      (client as any).id = "sock-1";
+      (client as any).rooms = new Set(["sock-1", "room:r-old", "room:r-next"]);
+      (client as any).nsp = { server: nspServer };
+
+      roomService.getUserActiveRoomIds = vi
+        .fn()
+        .mockResolvedValue([{ roomId: "r-old" }]);
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-old",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        players: [{ userId: "u1" }],
+      });
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-next",
+        code: "NEXT12",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [{ userId: "u1", user: { username: "Alice" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "NEXT12" });
+
+      expect(client.leave).toHaveBeenCalledWith("room:r-old");
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-next");
+      expect(nspServer.to).not.toHaveBeenCalledWith("room:r-old");
+    });
+
+    it("logs warning when notifying prior auto-left room fails with Error or non-Error", async () => {
+      const logger = (
+        handler as unknown as { logger: { warn: ReturnType<typeof vi.fn> } }
+      ).logger;
+      const warnSpy = vi.spyOn(logger, "warn");
+
+      roomService.getUserActiveRoomIds = vi
+        .fn()
+        .mockResolvedValue([{ roomId: "r-err" }, { roomId: "r-str" }]);
+      roomService.getRoom = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("db read failed"))
+        .mockRejectedValueOnce("string-failure");
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-next",
+        code: "NEXT12",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [{ userId: "u1", user: { username: "Alice" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "NEXT12" });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to dispatch PLAYER_LEFT for auto-left room r-err (user u1): db read failed",
+        ),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to dispatch PLAYER_LEFT for auto-left room r-str (user u1): string-failure",
+        ),
+      );
+    });
+  });
 });

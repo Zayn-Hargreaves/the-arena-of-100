@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
+  GUEST_SECRET_COOKIE,
   serializeCookie,
   clearCookie,
   getCookieValue,
@@ -18,9 +19,10 @@ describe("auth-cookie", () => {
   });
 
   describe("constants", () => {
-    it("exports access and refresh cookie names", () => {
+    it("exports access, refresh, and guest secret cookie names", () => {
       expect(ACCESS_TOKEN_COOKIE).toBe("arena_access_token");
       expect(REFRESH_TOKEN_COOKIE).toBe("arena_refresh_token");
+      expect(GUEST_SECRET_COOKIE).toBe("arena_guest_secret");
     });
   });
 
