@@ -261,11 +261,6 @@ export class LobbyCountdownService implements OnModuleInit {
       return null;
     }
 
-    // Re-check after await so concurrent calls cannot both reserve/arm a timer
-    if (this.lobbyCountdowns.has(roomId)) {
-      return this.lobbyCountdowns.get(roomId) ?? null;
-    }
-
     // Reserve the slot atomically before any await to prevent race conditions
     const startedAt = Date.now();
     const countdownEndsAt = startedAt + GAME_CONFIG.COUNTDOWN_DURATION_MS;
@@ -357,11 +352,6 @@ export class LobbyCountdownService implements OnModuleInit {
         );
       });
     }, remaining);
-
-    const existing = this.lobbyCountdowns.get(roomId);
-    if (existing?.timer) {
-      clearTimeout(existing.timer);
-    }
 
     this.lobbyCountdowns.set(
       roomId,

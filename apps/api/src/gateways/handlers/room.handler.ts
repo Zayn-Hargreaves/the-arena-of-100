@@ -38,6 +38,7 @@ export class RoomHandler extends BaseHandler {
       client,
       async () => {
         const userId = this.requireAuth(client);
+        const priorRoomIds = await this.getPriorActiveRoomIds(userId);
         const room = await this.roomService.createRoom(
           userId,
           payload.roomType,
@@ -53,6 +54,13 @@ export class RoomHandler extends BaseHandler {
             void client.leave(roomName);
           }
         }
+
+        await this.notifyPriorRoomsLeft(
+          client.nsp.server,
+          userId,
+          room.id,
+          priorRoomIds,
+        );
 
         await client.join(`room:${room.id}`);
 
@@ -119,6 +127,7 @@ export class RoomHandler extends BaseHandler {
 
         if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
 
+        const priorRoomIds = await this.getPriorActiveRoomIds(userId);
         const room = await this.roomService.joinRoom(payload.roomCode, userId);
 
         // Spectators still join the Socket.io room channel so they receive
@@ -134,6 +143,15 @@ export class RoomHandler extends BaseHandler {
           if (roomName.startsWith("room:") && roomName !== `room:${room.id}`) {
             void client.leave(roomName);
           }
+        }
+
+        if (room.joined && !isSpectator) {
+          await this.notifyPriorRoomsLeft(
+            client.nsp.server,
+            userId,
+            room.id,
+            priorRoomIds,
+          );
         }
 
         await client.join(`room:${room.id}`);
@@ -281,29 +299,12 @@ export class RoomHandler extends BaseHandler {
         //    PLAYER_LEFT so the other players' lobbies update, and call
         //    handleRoomPlayerLeft which cancels the countdown if the
         //    player drop brought the room under MIN_PLAYERS_TO_START.
-        if (
-          updatedRoom?.currentMatchId &&
-          (updatedRoom.status === RoomStatus.IN_GAME ||
-            updatedRoom.status === RoomStatus.FINISHED)
-        ) {
-          await this.gameLoopService.handleMatchPlayerLeft(
-            updatedRoom.currentMatchId,
-            payload.roomId,
-            userId,
-            server,
-          );
-        } else {
-          server.to(`room:${payload.roomId}`).emit(ServerEvent.PLAYER_LEFT, {
-            roomId: payload.roomId,
-            playerId: userId,
-            reason: "LEFT",
-          } satisfies RoomPlayerLeftPayload);
-
-          await this.lobbyCountdownService.handleRoomPlayerLeft(
-            payload.roomId,
-            server,
-          );
-        }
+        await this.dispatchPlayerLeft(
+          server,
+          payload.roomId,
+          userId,
+          updatedRoom,
+        );
       },
       (error) => {
         const code = this.getErrorCode(error);
@@ -319,5 +320,77 @@ export class RoomHandler extends BaseHandler {
         this.emitError(client, code, msg);
       },
     );
+  }
+
+  private async getPriorActiveRoomIds(userId: string): Promise<string[]> {
+    try {
+      const activeRooms =
+        (await this.roomService.getUserActiveRoomIds(userId)) ?? [];
+      return activeRooms.map((ar) => ar.roomId);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to fetch prior active rooms for user ${userId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return [];
+    }
+  }
+
+  private async notifyPriorRoomsLeft(
+    server: Server,
+    userId: string,
+    nextRoomId: string,
+    priorRoomIds: string[],
+  ): Promise<void> {
+    const roomsToNotify = priorRoomIds.filter((id) => id !== nextRoomId);
+    if (roomsToNotify.length === 0) return;
+
+    await Promise.all(
+      roomsToNotify.map(async (prevRoomId) => {
+        try {
+          const prevRoom = await this.roomService.getRoom(prevRoomId);
+          // Skip if auto-leave in RoomService failed and the user is still a member.
+          if (prevRoom.players.some((p) => p.userId === userId)) {
+            return;
+          }
+          await this.dispatchPlayerLeft(server, prevRoomId, userId, prevRoom);
+        } catch (error) {
+          this.logger.warn(
+            `Failed to dispatch PLAYER_LEFT for auto-left room ${prevRoomId} (user ${userId}): ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }),
+    );
+  }
+
+  private async dispatchPlayerLeft(
+    server: Server,
+    roomId: string,
+    userId: string,
+    updatedRoom: Awaited<ReturnType<RoomService["leaveRoom"]>> | null,
+  ): Promise<void> {
+    if (
+      updatedRoom?.currentMatchId &&
+      (updatedRoom.status === RoomStatus.IN_GAME ||
+        updatedRoom.status === RoomStatus.FINISHED)
+    ) {
+      await this.gameLoopService.handleMatchPlayerLeft(
+        updatedRoom.currentMatchId,
+        roomId,
+        userId,
+        server,
+      );
+    } else {
+      server.to(`room:${roomId}`).emit(ServerEvent.PLAYER_LEFT, {
+        roomId,
+        playerId: userId,
+        reason: "LEFT",
+      } satisfies RoomPlayerLeftPayload);
+
+      await this.lobbyCountdownService.handleRoomPlayerLeft(roomId, server);
+    }
   }
 }
