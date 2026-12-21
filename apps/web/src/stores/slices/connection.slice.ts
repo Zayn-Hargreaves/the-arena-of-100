@@ -85,6 +85,149 @@ export interface ConnectionSlice {
   disconnect: () => void;
 }
 
+type SliceGet = () => SocketState;
+type SliceSet = (
+  partial:
+    | SocketState
+    | Partial<SocketState>
+    | ((state: SocketState) => SocketState | Partial<SocketState>),
+) => void;
+
+function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
+  const stateToken = get().accessToken;
+  if (stateToken) {
+    newSocket.emit(ClientEvent.AUTHENTICATE, { token: stateToken });
+    return;
+  }
+
+  void get()
+    .refreshAccessToken()
+    .then((refreshedToken) => {
+      if (get().socket !== newSocket || !refreshedToken) return;
+      newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
+    })
+    .catch(() => undefined);
+}
+
+function handleFailedEventError(data: ErrorPayload, set: SliceSet): void {
+  if (data.failedEvent === ClientEvent.SUBMIT_ANSWER) {
+    const saved = data.submissionId
+      ? consumedSecondChanceBySubmissionId.get(data.submissionId)
+      : undefined;
+    if (data.submissionId) {
+      consumedSecondChanceBySubmissionId.delete(data.submissionId);
+    }
+    set((state) => applySubmitAnswerErrorState(state, data, saved));
+    return;
+  }
+
+  if (
+    data.failedEvent === ClientEvent.CARD_PICK ||
+    data.failedEvent === ClientEvent.CARD_PLAY
+  ) {
+    const pending = data.commandId
+      ? pendingCardCommands.get(data.commandId)
+      : undefined;
+    if (data.commandId) {
+      pendingCardCommands.delete(data.commandId);
+    }
+    set((state) => applyCardCommandErrorState(state, data, pending));
+    return;
+  }
+
+  if (data.failedEvent === ClientEvent.VOTE_BAN_TOPIC) {
+    const { matchId, recomputedTopic } = data.commandId
+      ? removePendingTopicVoteCommand(data.commandId)
+      : { matchId: null, recomputedTopic: null };
+    set((state) => applyTopicVoteErrorState(state, matchId, recomputedTopic));
+  }
+}
+
+function handleSocketError(
+  data: ErrorPayload,
+  newSocket: Socket,
+  get: SliceGet,
+  set: SliceSet,
+): void {
+  if (get().socket !== newSocket) return;
+
+  handleFailedEventError(data, set);
+
+  if (
+    data.code === ErrorCode.INVALID_TOKEN ||
+    data.code === ErrorCode.UNAUTHORIZED
+  ) {
+    if (get().socket === newSocket) {
+      const { heartbeatInterval: hb } = get();
+      if (hb) clearInterval(hb);
+      set((state) => applyUnauthorizedErrorState(data.message, state));
+    }
+    newSocket.disconnect();
+  }
+
+  console.error("❌ Error:", data.message);
+}
+
+async function resolveConnectToken(get: SliceGet): Promise<string | null> {
+  const stateToken = get().accessToken;
+  if (stateToken) return stateToken;
+
+  try {
+    return await get().refreshAccessToken();
+  } catch {
+    return null;
+  }
+}
+
+function clearSocketAuthFailure(
+  newSocket: Socket,
+  get: SliceGet,
+  set: SliceSet,
+  error: string,
+): void {
+  if (get().socket === newSocket) {
+    set({
+      socket: null,
+      isConnected: false,
+      isAuthenticated: false,
+      error,
+    });
+  }
+  newSocket.disconnect();
+}
+
+function startHeartbeatInterval(
+  newSocket: Socket,
+  get: SliceGet,
+  set: SliceSet,
+): void {
+  const currentState = get();
+  if (currentState.socket !== newSocket) {
+    newSocket.disconnect();
+    return;
+  }
+  if (currentState.heartbeatInterval) {
+    clearInterval(currentState.heartbeatInterval);
+  }
+  const interval = setInterval(() => {
+    const state = get();
+    if (state.socket?.connected && state.room?.id) {
+      state.socket.emit(ClientEvent.HEARTBEAT, {
+        roomId: state.room.id,
+        sentAt: Date.now(),
+      });
+    }
+  }, 25000);
+
+  if (get().socket !== newSocket) {
+    clearInterval(interval);
+    newSocket.disconnect();
+    return;
+  }
+
+  set({ heartbeatInterval: interval });
+}
+
 export const createConnectionSlice: StateCreator<
   SocketState,
   [],
@@ -143,21 +286,7 @@ export const createConnectionSlice: StateCreator<
               return;
             }
 
-            const stateToken = get().accessToken;
-            if (stateToken) {
-              newSocket.emit(ClientEvent.AUTHENTICATE, { token: stateToken });
-            } else {
-              get()
-                .refreshAccessToken()
-                .then((refreshedToken) => {
-                  if (get().socket !== newSocket) return;
-                  if (refreshedToken) {
-                    newSocket.emit(ClientEvent.AUTHENTICATE, {
-                      token: refreshedToken,
-                    });
-                  }
-                });
-            }
+            reauthenticateOnReconnect(newSocket, get);
           });
 
           newSocket.on("disconnect", () => {
@@ -487,71 +616,17 @@ export const createConnectionSlice: StateCreator<
           );
 
           newSocket.on(ServerEvent.ERROR, (data: ErrorPayload) => {
-            if (get().socket !== newSocket) return;
-
-            if (data.failedEvent === ClientEvent.SUBMIT_ANSWER) {
-              const saved = data.submissionId
-                ? consumedSecondChanceBySubmissionId.get(data.submissionId)
-                : undefined;
-              if (data.submissionId) {
-                consumedSecondChanceBySubmissionId.delete(data.submissionId);
-              }
-              set((state) => applySubmitAnswerErrorState(state, data, saved));
-            } else if (
-              data.failedEvent === ClientEvent.CARD_PICK ||
-              data.failedEvent === ClientEvent.CARD_PLAY
-            ) {
-              const pending = data.commandId
-                ? pendingCardCommands.get(data.commandId)
-                : undefined;
-              if (data.commandId) {
-                pendingCardCommands.delete(data.commandId);
-              }
-              set((state) => applyCardCommandErrorState(state, data, pending));
-            } else if (data.failedEvent === ClientEvent.VOTE_BAN_TOPIC) {
-              const { matchId, recomputedTopic } = data.commandId
-                ? removePendingTopicVoteCommand(data.commandId)
-                : { matchId: null, recomputedTopic: null };
-              set((state) =>
-                applyTopicVoteErrorState(state, matchId, recomputedTopic),
-              );
-            }
-            if (
-              data.code === ErrorCode.INVALID_TOKEN ||
-              data.code === ErrorCode.UNAUTHORIZED
-            ) {
-              if (get().socket === newSocket) {
-                const { heartbeatInterval: hb } = get();
-                if (hb) clearInterval(hb);
-                set((state) =>
-                  applyUnauthorizedErrorState(data.message, state),
-                );
-              }
-              newSocket.disconnect();
-            }
-            console.error("❌ Error:", data.message);
+            handleSocketError(data, newSocket, get, set);
           });
 
-          const stateToken = get().accessToken;
-          let effectiveToken = stateToken;
+          const effectiveToken = await resolveConnectToken(get);
           if (!effectiveToken) {
-            try {
-              effectiveToken = await get().refreshAccessToken();
-            } catch {
-              effectiveToken = null;
-            }
-          }
-
-          if (!effectiveToken) {
-            newSocket.disconnect();
-            if (get().socket === newSocket) {
-              set({
-                socket: null,
-                isConnected: false,
-                isAuthenticated: false,
-                error: "Authentication required",
-              });
-            }
+            clearSocketAuthFailure(
+              newSocket,
+              get,
+              set,
+              "Authentication required",
+            );
             throw new Error("Authentication required");
           }
 
@@ -560,46 +635,13 @@ export const createConnectionSlice: StateCreator<
           try {
             await authPromise;
           } catch (error) {
-            if (get().socket === newSocket) {
-              set({
-                socket: null,
-                isConnected: false,
-                isAuthenticated: false,
-                error:
-                  error instanceof Error
-                    ? error.message
-                    : "Authentication failed",
-              });
-            }
-            newSocket.disconnect();
+            const message =
+              error instanceof Error ? error.message : "Authentication failed";
+            clearSocketAuthFailure(newSocket, get, set, message);
             throw error;
           }
 
-          const currentState = get();
-          if (currentState.socket !== newSocket) {
-            newSocket.disconnect();
-            return;
-          }
-          if (currentState.heartbeatInterval) {
-            clearInterval(currentState.heartbeatInterval);
-          }
-          const interval = setInterval(() => {
-            const state = get();
-            if (state.socket?.connected && state.room?.id) {
-              state.socket.emit(ClientEvent.HEARTBEAT, {
-                roomId: state.room.id,
-                sentAt: Date.now(),
-              });
-            }
-          }, 25000);
-
-          if (get().socket !== newSocket) {
-            clearInterval(interval);
-            newSocket.disconnect();
-            return;
-          }
-
-          set({ heartbeatInterval: interval });
+          startHeartbeatInterval(newSocket, get, set);
         } finally {
           if (connectGeneration === generation) {
             inFlightConnectPromise = null;
