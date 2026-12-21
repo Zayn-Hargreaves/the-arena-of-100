@@ -26,6 +26,67 @@ export interface AuthSlice {
   refreshAccessToken: () => Promise<string | null>;
 }
 
+function getStoredAvatarSeed(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    return localStorage.getItem("avatarSeed") || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function persistGuestUserId(userId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem("userId", userId);
+  } catch {
+    // ignore storage error
+  }
+}
+
+async function extractAuthErrorMessage(response: Response): Promise<string> {
+  try {
+    const errorData = await response.json();
+    const parsed = parseErrorPayload(errorData);
+    if (parsed) {
+      return parsed;
+    }
+  } catch {
+    // Ignore JSON parse failure
+  }
+  return "Authentication failed";
+}
+
+async function requestGuestLogin(
+  nickname: string,
+  avatar?: string,
+): Promise<AuthResponse> {
+  const response = await apiFetch("/api/v1/auth/guest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: nickname,
+      avatar,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorMessage = await extractAuthErrorMessage(response);
+    throw new Error(errorMessage);
+  }
+
+  const raw = (await response.json()) as {
+    data?: AuthResponse;
+  } & AuthResponse;
+  const data = raw.data || raw;
+
+  if (!data.user) {
+    throw new Error("Invalid authentication response");
+  }
+
+  return data;
+}
+
 export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
   set,
   get,
@@ -120,75 +181,11 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
   authenticate: async (nickname: string): Promise<void> => {
     requireSocket(get().socket);
 
-    let guestSecret: string | null = null;
-    let storedAvatar: string | null = null;
-    if (typeof window !== "undefined") {
-      try {
-        guestSecret = localStorage.getItem(`guestSecret:${nickname.trim()}`);
-        storedAvatar = localStorage.getItem("avatarSeed");
-      } catch {
-        // ignore storage error
-      }
-    }
-
+    const avatar = getStoredAvatarSeed();
     let token: string;
     try {
-      const response = await apiFetch("/api/v1/auth/guest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: nickname,
-          guestSecret: guestSecret || undefined,
-          avatar: storedAvatar || undefined,
-        }),
-      });
-
-      if (!response.ok) {
-        let errorMessage = "Authentication failed";
-        try {
-          const errorData = await response.json();
-          const parsed = parseErrorPayload(errorData);
-          if (parsed) {
-            errorMessage = parsed;
-          }
-        } catch {
-          // Ignore JSON parse failure
-        }
-        throw new Error(errorMessage);
-      }
-
-      const raw = (await response.json()) as {
-        data?: AuthResponse;
-      } & AuthResponse;
-      const data = raw.data || raw;
-
-      if (!data.user) {
-        throw new Error("Invalid authentication response");
-      }
-
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem("userId", data.user.id);
-          localStorage.setItem("callsign", data.user.username);
-          if (data.guestSecret) {
-            const trimmedNickname = nickname.trim();
-            if (trimmedNickname) {
-              localStorage.setItem(
-                `guestSecret:${trimmedNickname}`,
-                data.guestSecret,
-              );
-            }
-            if (data.user.username && data.user.username !== trimmedNickname) {
-              localStorage.setItem(
-                `guestSecret:${data.user.username}`,
-                data.guestSecret,
-              );
-            }
-          }
-        } catch {
-          // ignore storage error
-        }
-      }
+      const data = await requestGuestLogin(nickname, avatar);
+      persistGuestUserId(data.user.id);
 
       set({
         accessToken: data.accessToken,

@@ -1,9 +1,7 @@
 // ============================================================
 // Daily Challenge API client — consumes the three endpoints
-// added by 1a (PR #84). Type definitions live in
-// `@/types/daily` so the web tree doesn't depend on the API
-// tree directly. The mirrors here are intentionally local:
-// promoting them to @arena/shared is Phase 2 scope.
+// added by 1a (PR #84). Wire contracts live in `@arena/shared`
+// (re-exported via `@/types/daily`).
 //
 // Endpoints (base = NEXT_PUBLIC_API_URL, prefix = /api/v1):
 //   GET  /daily/today
@@ -11,6 +9,10 @@
 //   GET  /daily/leaderboard?dateKey=&limit=
 // ============================================================
 
+import {
+  DAILY_LEADERBOARD_LIMIT_MAX,
+  DAILY_LEADERBOARD_LIMIT_MIN,
+} from "@arena/shared";
 import { apiGetJson, apiSendJson } from "@/lib/api-client";
 import type { DailyTodayResponse } from "@arena/shared";
 import type {
@@ -38,10 +40,6 @@ export async function submitDaily(
   );
 }
 
-/** Bounds mirror `dailyLeaderboardQuerySchema` on the API side. */
-const LEADERBOARD_LIMIT_MIN = 1;
-const LEADERBOARD_LIMIT_MAX = 100;
-
 /**
  * Builds the leaderboard querystring, omitting empty/undefined
  * values so we never send `dateKey=` (which would fail the
@@ -61,8 +59,8 @@ function buildLeaderboardQuery(query: DailyLeaderboardQuery): string {
   if (
     limit !== undefined &&
     Number.isInteger(limit) &&
-    limit >= LEADERBOARD_LIMIT_MIN &&
-    limit <= LEADERBOARD_LIMIT_MAX
+    limit >= DAILY_LEADERBOARD_LIMIT_MIN &&
+    limit <= DAILY_LEADERBOARD_LIMIT_MAX
   ) {
     search.set("limit", String(limit));
   }

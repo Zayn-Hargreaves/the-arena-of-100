@@ -39,7 +39,7 @@ function intEnv(name, fallback) {
   const raw = __ENV[name];
   if (raw === undefined || raw === "") return fallback;
   const trimmed = String(raw).trim();
-  if (!/^[0-9]+$/.test(trimmed)) {
+  if (!/^\d+$/.test(trimmed)) {
     throw new Error(
       `multi-room: ${name}=${JSON.stringify(raw)} must be a positive integer`,
     );
@@ -62,9 +62,10 @@ const SPECTATORS_PER_ROOM = intEnv("SPECTATORS_PER_ROOM", 30);
 
 // Host is always one seat; player roster cannot exceed the server cap.
 const MAX_PLAYERS = 100;
-if (PLAYERS_PER_ROOM > MAX_PLAYERS) {
+const MAX_JOINING_PLAYERS = MAX_PLAYERS - 1;
+if (PLAYERS_PER_ROOM > MAX_JOINING_PLAYERS) {
   throw new Error(
-    `multi-room: PLAYERS_PER_ROOM=${PLAYERS_PER_ROOM} exceeds maxPlayers ${MAX_PLAYERS}`,
+    `multi-room: PLAYERS_PER_ROOM=${PLAYERS_PER_ROOM} exceeds available player seats ${MAX_JOINING_PLAYERS}`,
   );
 }
 
@@ -107,7 +108,7 @@ function nodeForSlot(slot) {
 // Prefer k6's per-scenario VU id (1-based). Fall back to iterationInTest
 // for older k6 builds that lack idInScenario.
 function roleSlot() {
-  const idInScenario = exec.vu && exec.vu.idInScenario;
+  const idInScenario = exec.vu?.idInScenario;
   if (typeof idInScenario === "number" && idInScenario >= 1) {
     return idInScenario - 1;
   }

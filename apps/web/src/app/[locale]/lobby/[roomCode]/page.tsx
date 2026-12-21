@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState, use, useCallback } from "react";
+import React, { useEffect, useRef, useState, use } from "react";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { Users, AlertCircle, Eye, Trophy } from "lucide-react";
@@ -186,6 +186,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   // and bounce the user back to the home page. useRef guards against
   // React strict-mode double-invoke and any future re-renders.
   const terminationNotifiedRef = useRef(false);
+  const terminationRedirectRef = useRef<number | null>(null);
   useEffect(() => {
     if (!roomTerminated || terminationNotifiedRef.current) return;
     terminationNotifiedRef.current = true;
@@ -196,18 +197,24 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
       variant: "error",
     });
 
-    const redirectTimer = window.setTimeout(() => {
+    terminationRedirectRef.current = window.setTimeout(() => {
       router.push("/");
     }, 1500);
+  }, [roomTerminated, roomTerminationMessage, router, toast, tTermination]);
 
-    return () => {
-      window.clearTimeout(redirectTimer);
+  useEffect(
+    () => () => {
+      if (terminationRedirectRef.current !== null) {
+        window.clearTimeout(terminationRedirectRef.current);
+        terminationRedirectRef.current = null;
+      }
       useSocketStore.setState({
         roomTerminated: false,
         roomTerminationMessage: null,
       });
-    };
-  }, [roomTerminated, roomTerminationMessage, router, toast, tTermination]);
+    },
+    [],
+  );
 
   const handleStartGame = () => {
     if (room?.id) {
@@ -227,17 +234,17 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   // FINISHED rooms is auto-handled by a separate useEffect above; this
   // button is for the IN_GAME case where the spectator wants to watch
   // the live match.
-  const handleWatchMatch = useCallback(() => {
+  const handleWatchMatch = () => {
     if (room?.currentMatchId) {
       router.push(`/game/${room.currentMatchId}`);
     }
-  }, [room?.currentMatchId, router]);
+  };
 
-  const handleViewResult = useCallback(() => {
+  const handleViewResult = () => {
     if (room?.currentMatchId) {
       router.push(`/result/${room.currentMatchId}`);
     }
-  }, [room?.currentMatchId, router]);
+  };
 
   // The hook surfaces either a real Error.message or the sentinel key
   // "lobby.unknownError" (when the thrown value is not an Error instance).

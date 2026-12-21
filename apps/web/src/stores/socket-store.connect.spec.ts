@@ -1177,6 +1177,134 @@ describe("socket-store connect heartbeat ownership", () => {
         socket?.disconnect();
       }
     });
+
+    it("clears pending topic vote state on socket disconnect so SNAPSHOT reconnect and rejected vote roll back to null", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      const {
+        pendingTopicVoteCommandsByMatch,
+        confirmedTopicVoteBaselineByMatch,
+      } = await import("./socket-store.state-maps");
+
+      try {
+        const setup = await setupConnectedSocket();
+        socket = setup.socket;
+        const { emitSpy } = setup;
+
+        useSocketStore.setState({
+          topicVoting: {
+            matchId: "m1",
+            candidateTopics: ["SCIENCE", "HISTORY"],
+            endsAt: Date.now() + 10_000,
+            durationMs: 10_000,
+            voteCounts: { SCIENCE: 0, HISTORY: 0 },
+            myVotedTopic: null,
+            totalVotes: 0,
+            bannedTopics: [],
+            activeTopics: [],
+            isFinished: false,
+          },
+        });
+
+        // 1. Cast optimistic vote A before socket drops
+        useSocketStore.getState().voteBanTopic("m1", "SCIENCE");
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "SCIENCE",
+        );
+        expect(pendingTopicVoteCommandsByMatch.get("m1")).toHaveLength(1);
+        expect(confirmedTopicVoteBaselineByMatch.get("m1")).toBeNull();
+
+        // 2. Socket disconnects before vote A reaches server
+        triggerSocketEvent(socket, "disconnect");
+        expect(pendingTopicVoteCommandsByMatch.size).toBe(0);
+        expect(confirmedTopicVoteBaselineByMatch.size).toBe(0);
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBeNull();
+
+        // 3. Reconnect and receive SNAPSHOT from server
+        socket.connected = true;
+        triggerSocketEvent(socket, ServerEvent.SNAPSHOT, {
+          matchId: "m1",
+          status: MatchStatus.TOPIC_VOTING,
+          currentRoundNo: 0,
+          players: [],
+          currentQuestion: null,
+          roundEndTime: null,
+          lastEventSeqNo: 1,
+          candidateTopics: ["SCIENCE", "HISTORY"],
+          voteCounts: { SCIENCE: 0, HISTORY: 0 },
+          phaseEndsAt: Date.now() + 10_000,
+        });
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBeNull();
+
+        // 4. Cast new vote B after reconnect
+        emitSpy.mockClear();
+        useSocketStore.getState().voteBanTopic("m1", "HISTORY");
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "HISTORY",
+        );
+        const commandId2 = extractVoteCommandId(emitSpy, "HISTORY");
+
+        // 5. Server rejects vote B -> must roll back to null, not phantom vote A
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.INTERNAL_ERROR,
+          message: "vote rejected",
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+          commandId: commandId2,
+        });
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBeNull();
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+
+    it.each([ErrorCode.UNAUTHORIZED, ErrorCode.INVALID_TOKEN])(
+      "clears pending topic vote state on %s error",
+      async (authErrorCode) => {
+        waitForSocketAckMock.mockResolvedValueOnce(undefined);
+        let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+        const {
+          pendingTopicVoteCommandsByMatch,
+          confirmedTopicVoteBaselineByMatch,
+        } = await import("./socket-store.state-maps");
+
+        try {
+          const setup = await setupConnectedSocket();
+          socket = setup.socket;
+
+          useSocketStore.setState({
+            topicVoting: {
+              matchId: "m1",
+              candidateTopics: ["SCIENCE", "HISTORY"],
+              endsAt: Date.now() + 10_000,
+              durationMs: 10_000,
+              voteCounts: { SCIENCE: 0, HISTORY: 0 },
+              myVotedTopic: null,
+              totalVotes: 0,
+              bannedTopics: [],
+              activeTopics: [],
+              isFinished: false,
+            },
+          });
+
+          useSocketStore.getState().voteBanTopic("m1", "SCIENCE");
+          expect(pendingTopicVoteCommandsByMatch.get("m1")).toHaveLength(1);
+          expect(confirmedTopicVoteBaselineByMatch.get("m1")).toBeNull();
+
+          triggerSocketEvent(socket, ServerEvent.ERROR, {
+            code: authErrorCode,
+            message: "session expired",
+          });
+
+          expect(pendingTopicVoteCommandsByMatch.size).toBe(0);
+          expect(confirmedTopicVoteBaselineByMatch.size).toBe(0);
+          expect(useSocketStore.getState().topicVoting).toBeNull();
+        } finally {
+          socket?.removeAllListeners();
+          socket?.disconnect();
+        }
+      },
+    );
   });
 
   describe("matchmaking actions", () => {

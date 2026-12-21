@@ -27,11 +27,13 @@ interface UseMatchHistoryOptions {
 }
 
 export function useMatchHistory({ limit = 20 }: UseMatchHistoryOptions = {}) {
-  const accessToken = useSocketStore((state) => state.accessToken);
+  const userId = useSocketStore((state) => state.userId);
+  const hasAccessToken = useSocketStore((state) => Boolean(state.accessToken));
 
   const query = useInfiniteQuery({
-    queryKey: ["profile", "history", accessToken, limit],
+    queryKey: ["profile", "history", userId, limit],
     queryFn: ({ pageParam }) => {
+      const token = useSocketStore.getState().accessToken;
       const params = new URLSearchParams({ limit: String(limit) });
 
       if (pageParam) {
@@ -40,13 +42,13 @@ export function useMatchHistory({ limit = 20 }: UseMatchHistoryOptions = {}) {
 
       return apiGetJson<MatchHistoryPage>(
         `/api/v1/users/me/history?${params.toString()}`,
-        accessToken ?? undefined,
+        token ?? undefined,
       );
     },
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) =>
       lastPage.hasMore ? lastPage.nextCursor : undefined,
-    enabled: Boolean(accessToken),
+    enabled: Boolean(userId && hasAccessToken),
     staleTime: 30_000,
   });
 
