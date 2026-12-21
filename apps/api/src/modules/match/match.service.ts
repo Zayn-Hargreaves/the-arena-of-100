@@ -845,8 +845,10 @@ export class MatchService implements OnModuleDestroy {
           count: 0,
           correctByRoundId: new Map<string, boolean>(),
         };
-        entry.totalTimeMs += answer.responseTimeMs;
-        entry.count += 1;
+        if (answer.isCorrect) {
+          entry.totalTimeMs += answer.responseTimeMs;
+          entry.count += 1;
+        }
         entry.correctByRoundId.set(answer.roundId, answer.isCorrect);
         statsByUserId.set(answer.userId, entry);
       }

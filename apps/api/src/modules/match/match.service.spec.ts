@@ -1000,6 +1000,63 @@ describe("MatchService", () => {
       ]);
     });
 
+    it("ignores wrong-answer response times when computing ranking tie-breaks", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m-tie-wrong",
+        status: "FINISHED",
+        winnerId: "u3",
+        rounds: [{ id: "r1", roundNo: 1 }],
+        answers: [
+          {
+            userId: "u1",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 1000,
+          },
+          {
+            userId: "u2",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 100,
+          },
+          { userId: "u3", roundId: "r1", isCorrect: true, responseTimeMs: 500 },
+        ],
+        players: [
+          {
+            userId: "u2",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: { id: "u2", username: "Bob", avatar: null },
+          },
+          {
+            userId: "u1",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u3",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 1020,
+            eloDelta: 20,
+            user: { id: "u3", username: "Carol", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-tie-wrong");
+
+      // u1 and u2 both answered wrong with score 0 -> avgResponseMs stays 0 for both,
+      // matching MatchStateMachine.getPlayerScores so tie-break uses userId (u1 before u2).
+      expect(results.players.map((p) => p.userId)).toEqual(["u3", "u1", "u2"]);
+    });
+
     it("returns null placement/rank and empty answers when match is not FINISHED", async () => {
       vi.mocked(redis.mget).mockResolvedValue([null, null]);
       vi.mocked(prisma.match.findUnique).mockResolvedValue({
