@@ -413,7 +413,7 @@ export class RoomService {
 
     const uniqueRoomIds = Array.from(
       new Set(activeRooms.map((entry) => entry.roomId)),
-    ).sort();
+    ).sort((a, b) => a.localeCompare(b));
     if (uniqueRoomIds.length === 0) {
       return [];
     }

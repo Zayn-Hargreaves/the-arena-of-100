@@ -129,6 +129,9 @@ describe("socket-store connect heartbeat ownership", () => {
     vi.resetModules();
     ({ pendingCardCommands, resetSocketStateMaps } =
       await import("./socket-store.state-maps"));
+    vi.resetModules();
+    ({ pendingCardCommands, resetSocketStateMaps } =
+      await import("./socket-store.state-maps"));
     resetSocketStateMaps();
     ({ useSocketStore } = await import("./socket-store"));
     vi.clearAllMocks();
