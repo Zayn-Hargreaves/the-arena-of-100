@@ -33,67 +33,80 @@ function buildOrderedGuestSecretState(rawEntries: Array<[string, string]>): {
   return { entries, map };
 }
 
-export function parseGuestSecretCookie(raw: string | null): {
+type GuestSecretState = {
   entries: Array<[string, string]>;
   map: Record<string, string>;
   legacySecret?: string;
-} {
-  if (!raw) {
-    return { entries: [], map: Object.create(null) as Record<string, string> };
-  }
+};
 
-  if (raw.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const tupleEntries: Array<[string, string]> = [];
-        for (const item of parsed) {
-          if (
-            Array.isArray(item) &&
-            item.length === 2 &&
-            typeof item[0] === "string" &&
-            typeof item[1] === "string"
-          ) {
-            tupleEntries.push([item[0], item[1]]);
-          }
-        }
-        return buildOrderedGuestSecretState(tupleEntries);
-      }
-    } catch {
-      return {
-        entries: [],
-        map: Object.create(null) as Record<string, string>,
-      };
-    }
-    return { entries: [], map: Object.create(null) as Record<string, string> };
-  }
-
-  if (raw.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const objEntries: Array<[string, string]> = [];
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "string") {
-            objEntries.push([k, v]);
-          }
-        }
-        return buildOrderedGuestSecretState(objEntries);
-      }
-    } catch {
-      return {
-        entries: [],
-        map: Object.create(null) as Record<string, string>,
-      };
-    }
-    return { entries: [], map: Object.create(null) as Record<string, string> };
-  }
-
-  return {
+function createEmptyGuestSecretState(legacySecret?: string): GuestSecretState {
+  const base: GuestSecretState = {
     entries: [],
     map: Object.create(null) as Record<string, string>,
-    legacySecret: raw,
   };
+  return legacySecret !== undefined ? { ...base, legacySecret } : base;
+}
+
+function tryParseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractTupleGuestSecretEntries(
+  parsed: unknown[],
+): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
+  for (const item of parsed) {
+    if (
+      Array.isArray(item) &&
+      item.length === 2 &&
+      typeof item[0] === "string" &&
+      typeof item[1] === "string"
+    ) {
+      entries.push([item[0], item[1]]);
+    }
+  }
+  return entries;
+}
+
+function extractObjectGuestSecretEntries(
+  parsed: Record<string, unknown>,
+): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === "string") {
+      entries.push([k, v]);
+    }
+  }
+  return entries;
+}
+
+export function parseGuestSecretCookie(raw: string | null): GuestSecretState {
+  if (!raw) {
+    return createEmptyGuestSecretState();
+  }
+
+  if (!raw.startsWith("[") && !raw.startsWith("{")) {
+    return createEmptyGuestSecretState(raw);
+  }
+
+  const parsed = tryParseJson(raw);
+  if (raw.startsWith("[")) {
+    return Array.isArray(parsed)
+      ? buildOrderedGuestSecretState(extractTupleGuestSecretEntries(parsed))
+      : createEmptyGuestSecretState();
+  }
+
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return buildOrderedGuestSecretState(
+      extractObjectGuestSecretEntries(parsed as Record<string, unknown>),
+    );
+  }
+
+  return createEmptyGuestSecretState();
 }
 
 export function getGuestSecretForUsername(

@@ -16,6 +16,7 @@ import {
   GAME_CONFIG,
   MATCHMAKING_CONFIG,
   RoomError,
+  type CardId,
 } from "@arena/shared";
 import { Server } from "socket.io";
 import { vi, beforeEach, afterEach, it, expect, describe } from "vitest";
@@ -1555,8 +1556,8 @@ describe("MatchRoundRunner", () => {
           runner as any as unknown as {
             finishMatchLoop: (...args: unknown[]) => unknown;
           }
-        ).finishMatchLoop.length,
-      ).toBe(3);
+        ).finishMatchLoop,
+      ).toHaveLength(3);
     });
 
     // B1 fix: idempotency guard for finishMatchLoop. Two callers
@@ -3399,8 +3400,24 @@ describe("MatchRoundRunner", () => {
       vi.setSystemTime(new Date("2026-08-24T00:00:00.000Z"));
 
       const sm = new MatchStateMachine("match-offer-expiry", "room-1", [
-        { id: "p1", name: "Alice" },
-        { id: "p2", name: "Bob" },
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
       ]);
       sm.transition(MatchStatus.COUNTDOWN);
       sm.transition(MatchStatus.ROUND_ACTIVE);

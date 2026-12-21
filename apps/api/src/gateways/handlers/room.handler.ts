@@ -146,157 +146,187 @@ export class RoomHandler extends BaseHandler {
   async handleJoinRoom(client: Socket, payload: JoinRoomPayload) {
     return this.runSafely(
       client,
-      async () => {
-        const userId = this.requireAuth(client);
-
-        if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
-
-        const useSharedAutoLeaveHook =
-          this.roomService.hasOnAutoLeftRooms?.() ?? false;
-        const priorRoomIds = useSharedAutoLeaveHook
-          ? []
-          : await this.getPriorActiveRoomIds(userId);
-        const room = await this.roomService.joinRoom(payload.roomCode, userId);
-
-        // Spectators still join the Socket.io room channel so they receive
-        // the same ROUND_STARTED / ROUND_ENDED / MATCH_FINISHED events as
-        // players. We do NOT broadcast a PLAYER_JOINED to other players for
-        // a spectator (it would look like a new participant) and we do NOT
-        // call maybeStartPublicCountdown (spectators never start a match).
-        const isSpectator = room.joinedAs === "SPECTATOR";
-
-        // Spectators do not transfer active room membership, so keep their
-        // existing socket room subscriptions intact when spectating another room.
-        if (!isSpectator) {
-          for (const roomName of Array.from(client.rooms ?? [])) {
-            if (roomName === client.id) continue;
-            if (
-              roomName.startsWith("room:") &&
-              roomName !== `room:${room.id}`
-            ) {
-              void client.leave(roomName);
-            }
-          }
-        }
-
-        if (!useSharedAutoLeaveHook && room.joined && !isSpectator) {
-          await this.notifyPriorRoomsLeft(
-            client.nsp.server,
-            userId,
-            room.id,
-            priorRoomIds,
-          );
-        }
-
-        await client.join(`room:${room.id}`);
-
-        // The presence sweep (every 5s) only sees a player as online once
-        // this key exists — otherwise a player who joins and is still
-        // waiting for their first heartbeat can be swept as "stale"
-        // seconds after joining. We already accept their socket as online
-        // below (isOnline: true for the joiner), so make that true in
-        // Redis too instead of leaving it to the first heartbeat.
-        await this.presenceService
-          .updatePresence(room.id, userId)
-          .catch((error) => {
-            this.logger.warn(
-              `Presence update failed for user ${userId} in room ${room.id}: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            );
-          });
-
-        if (room.joined && !isSpectator) {
-          client.to(`room:${room.id}`).emit(ServerEvent.PLAYER_JOINED, {
-            roomId: room.id,
-            playerId: userId,
-            playerName: client.data.username,
-            isOnline: true,
-          } satisfies RoomPlayerJoinedPayload);
-        }
-        client.emit(ServerEvent.ROOM_JOINED, {
-          roomId: room.id,
-          code: room.code,
-          hostId: room.hostId,
-          roomType: room.type,
-          roomStatus: room.status,
-          maxPlayers: room.maxPlayers,
-          currentMatchId: room.currentMatchId,
-          countdownEndsAt: await this.lobbyCountdownService.getCountdownEnd(
-            room.id,
-          ),
-          joinedAs: room.joinedAs,
-          players: await Promise.all(
-            room.players.map(async (player) => {
-              // RoomService.getRoom() always joins the user relation, so
-              // `player.user` is guaranteed to be present. If it ever isn't, that
-              // is a state-corruption bug — fail fast so the caller gets a
-              // descriptive error and tests surface the regression immediately,
-              // rather than silently emitting an empty playerName that clients
-              // would render as a blank tile in the lobby.
-              if (!player.user) {
-                const message = `RoomPlayer ${player.userId} in room ${room.id} is missing its user relation; cannot resolve username`;
-                this.logger.error(message);
-                throw new Error(message);
-              }
-              return {
-                playerId: player.userId,
-                playerName:
-                  player.userId === userId
-                    ? client.data.username
-                    : player.user.username,
-                // Resolve the authoritative online status from the presence
-                // service. The joining user is online by definition (we just
-                // accepted their socket) so we short-circuit that case. For
-                // other players, a presence lookup failure (e.g. Redis
-                // timeout) must not reject the whole ROOM_JOINED payload —
-                // we degrade to isOnline=false for that one player and log a
-                // warning so the operator can investigate.
-                isOnline:
-                  player.userId === userId
-                    ? true
-                    : await this.presenceService
-                        .isPresent(room.id, player.userId)
-                        .catch((error) => {
-                          this.logger.warn(
-                            `Presence lookup failed for player ${player.userId} in room ${room.id}; defaulting isOnline=false: ${
-                              error instanceof Error
-                                ? error.message
-                                : String(error)
-                            }`,
-                          );
-                          return false;
-                        }),
-              };
-            }),
-          ),
-        } satisfies RoomJoinedPayload);
-
-        if (room.joined && !isSpectator) {
-          await this.lobbyCountdownService.maybeStartPublicCountdown(
-            room.id,
-            client.nsp.server,
-          );
-        }
-
-        this.logger.log(
-          `${isSpectator ? "Spectator" : "Player"} ${userId} joined room ${room.code} via socket (mode=${room.joinedAs})`,
-        );
-      },
-      (error) => {
-        const code = this.getErrorCode(error);
-        let msg =
-          error instanceof RoomError
-            ? /* c8 ignore next */
-              (ERROR_MESSAGE_KEYS[error.code] ?? this.getErrorMessage(error))
-            : this.getErrorMessage(error);
-        if (code === ErrorCode.INTERNAL_ERROR) {
-          this.logger.error("Error joining room:", error);
-          msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
-        }
-        this.emitError(client, code, msg);
-      },
+      () => this.joinRoomInternal(client, payload),
+      (error) => this.handleRoomError(client, error, "Error joining room:"),
     );
+  }
+
+  private async joinRoomInternal(
+    client: Socket,
+    payload: JoinRoomPayload,
+  ): Promise<void> {
+    const userId = this.requireAuth(client);
+
+    if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
+
+    const useSharedAutoLeaveHook =
+      this.roomService.hasOnAutoLeftRooms?.() ?? false;
+    const priorRoomIds = useSharedAutoLeaveHook
+      ? []
+      : await this.getPriorActiveRoomIds(userId);
+    const room = await this.roomService.joinRoom(payload.roomCode, userId);
+
+    // Spectators still join the Socket.io room channel so they receive
+    // the same ROUND_STARTED / ROUND_ENDED / MATCH_FINISHED events as
+    // players. We do NOT broadcast a PLAYER_JOINED to other players for
+    // a spectator (it would look like a new participant) and we do NOT
+    // call maybeStartPublicCountdown (spectators never start a match).
+    const isSpectator = room.joinedAs === "SPECTATOR";
+    const isActiveJoin = room.joined && !isSpectator;
+
+    // Spectators do not transfer active room membership, so keep their
+    // existing socket room subscriptions intact when spectating another room.
+    if (!isSpectator) {
+      this.leaveOtherSocketRooms(client, room.id);
+    }
+
+    if (!useSharedAutoLeaveHook && isActiveJoin) {
+      await this.notifyPriorRoomsLeft(
+        client.nsp.server,
+        userId,
+        room.id,
+        priorRoomIds,
+      );
+    }
+
+    await client.join(`room:${room.id}`);
+
+    // The presence sweep (every 5s) only sees a player as online once
+    // this key exists — otherwise a player who joins and is still
+    // waiting for their first heartbeat can be swept as "stale"
+    // seconds after joining. We already accept their socket as online
+    // below (isOnline: true for the joiner), so make that true in
+    // Redis too instead of leaving it to the first heartbeat.
+    await this.updatePresenceBestEffort(room.id, userId);
+
+    if (isActiveJoin) {
+      client.to(`room:${room.id}`).emit(ServerEvent.PLAYER_JOINED, {
+        roomId: room.id,
+        playerId: userId,
+        playerName: client.data.username,
+        isOnline: true,
+      } satisfies RoomPlayerJoinedPayload);
+    }
+    client.emit(ServerEvent.ROOM_JOINED, {
+      roomId: room.id,
+      code: room.code,
+      hostId: room.hostId,
+      roomType: room.type,
+      roomStatus: room.status,
+      maxPlayers: room.maxPlayers,
+      currentMatchId: room.currentMatchId,
+      countdownEndsAt: await this.lobbyCountdownService.getCountdownEnd(
+        room.id,
+      ),
+      joinedAs: room.joinedAs,
+      players: await this.buildRoomJoinedPlayers(
+        room,
+        userId,
+        client.data.username,
+      ),
+    } satisfies RoomJoinedPayload);
+
+    if (isActiveJoin) {
+      await this.lobbyCountdownService.maybeStartPublicCountdown(
+        room.id,
+        client.nsp.server,
+      );
+    }
+
+    this.logger.log(
+      `${isSpectator ? "Spectator" : "Player"} ${userId} joined room ${room.code} via socket (mode=${room.joinedAs})`,
+    );
+  }
+
+  private leaveOtherSocketRooms(client: Socket, activeRoomId: string): void {
+    for (const roomName of Array.from(client.rooms ?? [])) {
+      if (roomName === client.id) continue;
+      if (roomName.startsWith("room:") && roomName !== `room:${activeRoomId}`) {
+        void client.leave(roomName);
+      }
+    }
+  }
+
+  private async updatePresenceBestEffort(
+    roomId: string,
+    userId: string,
+  ): Promise<void> {
+    await this.presenceService.updatePresence(roomId, userId).catch((error) => {
+      this.logger.warn(
+        `Presence update failed for user ${userId} in room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  private async buildRoomJoinedPlayers(
+    room: Awaited<ReturnType<RoomService["joinRoom"]>>,
+    joiningUserId: string,
+    joiningUsername: string,
+  ): Promise<RoomJoinedPayload["players"]> {
+    return Promise.all(
+      room.players.map(async (player) => {
+        // RoomService.getRoom() always joins the user relation, so
+        // `player.user` is guaranteed to be present. If it ever isn't, that
+        // is a state-corruption bug — fail fast so the caller gets a
+        // descriptive error and tests surface the regression immediately,
+        // rather than silently emitting an empty playerName that clients
+        // would render as a blank tile in the lobby.
+        if (!player.user) {
+          const message = `RoomPlayer ${player.userId} in room ${room.id} is missing its user relation; cannot resolve username`;
+          this.logger.error(message);
+          throw new Error(message);
+        }
+        const isJoiningUser = player.userId === joiningUserId;
+        return {
+          playerId: player.userId,
+          playerName: isJoiningUser ? joiningUsername : player.user.username,
+          // Resolve the authoritative online status from the presence
+          // service. The joining user is online by definition (we just
+          // accepted their socket) so we short-circuit that case. For
+          // other players, a presence lookup failure (e.g. Redis
+          // timeout) must not reject the whole ROOM_JOINED payload —
+          // we degrade to isOnline=false for that one player and log a
+          // warning so the operator can investigate.
+          isOnline: isJoiningUser
+            ? true
+            : await this.lookupPlayerOnline(room.id, player.userId),
+        };
+      }),
+    );
+  }
+
+  private async lookupPlayerOnline(
+    roomId: string,
+    userId: string,
+  ): Promise<boolean> {
+    return this.presenceService.isPresent(roomId, userId).catch((error) => {
+      this.logger.warn(
+        `Presence lookup failed for player ${userId} in room ${roomId}; defaulting isOnline=false: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    });
+  }
+
+  private handleRoomError(
+    client: Socket,
+    error: unknown,
+    logMessage: string,
+  ): void {
+    const code = this.getErrorCode(error);
+    let msg =
+      error instanceof RoomError
+        ? /* c8 ignore next */
+          (ERROR_MESSAGE_KEYS[error.code] ?? this.getErrorMessage(error))
+        : this.getErrorMessage(error);
+    if (code === ErrorCode.INTERNAL_ERROR) {
+      this.logger.error(logMessage, error);
+      msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
+    }
+    this.emitError(client, code, msg);
   }
 
   async handleLeaveRoom(

@@ -1,17 +1,4 @@
-import type {
-  UnlockableCardVariantKey,
-  DailyDifficulty,
-  PublicDailyQuestion,
-  DailyQuestionPublic,
-  DailyTodayResponse,
-} from "@arena/shared";
-
-export type {
-  DailyDifficulty,
-  PublicDailyQuestion,
-  DailyQuestionPublic,
-  DailyTodayResponse,
-};
+import type { UnlockableCardVariantKey } from "@arena/shared";
 
 export interface DailyAnswerInput {
   answer: string;

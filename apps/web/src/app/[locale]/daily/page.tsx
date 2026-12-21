@@ -13,12 +13,8 @@ import {
 } from "@/hooks/use-daily-challenge";
 import { useSocketStore } from "@/stores/socket-store";
 import { ApiError } from "@/lib/api-client";
-import type {
-  DailyAnswerInput,
-  DailyQuestionPublic,
-  DailySubmitResponse,
-  DailyTodayResponse,
-} from "@/types/daily";
+import type { DailyTodayResponse, PublicDailyQuestion } from "@arena/shared";
+import type { DailyAnswerInput, DailySubmitResponse } from "@/types/daily";
 import { DailyResultPanel } from "@/components/daily/daily-result-panel";
 import { DailyLeaderboard } from "@/components/daily/daily-leaderboard";
 import { DailyNicknameGate } from "@/components/daily/daily-nickname-gate";
@@ -93,7 +89,7 @@ export default function DailyPage() {
   const startedAtRef = React.useRef<number | null>(null);
 
   const questionCount = data?.questions.length ?? 0;
-  const currentQuestion: DailyQuestionPublic | undefined =
+  const currentQuestion: PublicDailyQuestion | undefined =
     data?.questions[questionIndex];
 
   React.useEffect(() => {

@@ -2056,6 +2056,20 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.room?.players[0].id).toBe("p2");
     });
 
+    it("applyPlayerLeftState updates hostId when provided", () => {
+      const state = makeState({
+        room: makeRoom({ hostId: "p1", players: basePlayers }),
+      });
+      const res = applyPlayerLeftState(state, {
+        roomId: "r1",
+        playerId: "p1",
+        reason: "LEFT",
+        hostId: "p2",
+      });
+      expect(res.room?.hostId).toBe("p2");
+      expect(res.room?.players.map((p) => p.id)).toEqual(["p2"]);
+    });
+
     it("applyPlayerLeftState returns state unchanged when roomId does not match", () => {
       const state = makeState({ room: makeRoom() });
       const res = applyPlayerLeftState(state, {
