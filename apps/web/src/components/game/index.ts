@@ -2,7 +2,6 @@
 // composes these organisms and owns all match state/effects/handlers.
 export { Timer, type TimerProps } from "./timer";
 export { AnswerTile, type AnswerTileProps } from "./answer-tile";
-export { PlayerGrid, type PlayerGridProps } from "./player-grid";
 export { LeaveMatchModal } from "./leave-match-modal";
 export { EliminatedOverlay } from "./eliminated-overlay";
 export { SpectatorBanner } from "./spectator-banner";

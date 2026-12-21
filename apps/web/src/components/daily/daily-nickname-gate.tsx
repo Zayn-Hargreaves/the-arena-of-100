@@ -44,12 +44,15 @@ export function DailyNicknameGate({
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
-  React.useEffect(() => {
+  const [prevOpen, setPrevOpen] = React.useState(open);
+
+  if (open !== prevOpen) {
+    setPrevOpen(open);
     if (!open) {
       setError(null);
       setSubmitting(false);
     }
-  }, [open]);
+  }
 
   const submit = async () => {
     const trimmed = nickname.trim();
@@ -124,7 +127,6 @@ export function DailyNicknameGate({
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? NICKNAME_ERROR_ID : undefined}
             className="w-full border-[2px] border-candy-ink rounded-xl px-3 py-2 font-body text-sm text-candy-ink bg-white focus:outline-none focus:ring-2 focus:ring-candy-yellow disabled:opacity-60"
-            autoFocus
           />
         </label>
         {error ? (

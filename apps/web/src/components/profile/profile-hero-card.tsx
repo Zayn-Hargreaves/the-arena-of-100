@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { SpriteFrame } from "@/components/ui/sprite-frame";
 import { RankBadge } from "@/components/atoms/rank-badge";
@@ -13,6 +13,7 @@ import {
   DEFAULT_ELO,
 } from "@arena/shared";
 import { formatPlayedAt } from "@/lib/formatters";
+import { copyToClipboard } from "@/lib/clipboard";
 import type { useProfileStats } from "@/hooks/use-profile-stats";
 import type { Locale } from "@/i18n/routing";
 import {
@@ -36,6 +37,33 @@ function getActiveAvatar(
   return findAvatarBySeed(DEFAULT_AVATAR_SEED) ?? catalog[0];
 }
 
+function canUseClipboard(): boolean {
+  const hasClipboardApi =
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.writeText === "function";
+  const hasLegacyExecCommand =
+    typeof document !== "undefined" &&
+    typeof Reflect.get(document, "execCommand") === "function";
+  return hasClipboardApi || hasLegacyExecCommand;
+}
+
+function getUidCopyLabel(
+  uid: string,
+  copied: boolean,
+  copyFailed: boolean,
+  t: ReturnType<typeof useTranslations<"profile">>,
+): string {
+  if (copied) return t("hero.copied");
+  if (copyFailed) return t("hero.copyFailed");
+  return `UID: ${uid}`;
+}
+
+function renderUidCopyIcon(copied: boolean, copyFailed: boolean) {
+  if (copied) return <CheckmarkCheckSvg size={14} />;
+  if (copyFailed) return <SkullDefeatSvg size={14} />;
+  return <CopyClipboardSvg size={14} />;
+}
+
 interface ProfileHeroCardProps {
   profile: ReturnType<typeof useProfileStats>["data"];
   username?: string | null;
@@ -56,15 +84,7 @@ export function ProfileHeroCard({
 
   useEffect(() => {
     isMountedRef.current = true;
-    setHasClipboard(
-      typeof navigator !== "undefined" &&
-        (Boolean(
-          navigator.clipboard &&
-          typeof navigator.clipboard.writeText === "function",
-        ) ||
-          (typeof document !== "undefined" &&
-            typeof document.execCommand === "function")),
-    );
+    setHasClipboard(canUseClipboard());
     return () => {
       isMountedRef.current = false;
       if (copyTimerRef.current != null) {
@@ -77,67 +97,27 @@ export function ProfileHeroCard({
   const activeName = profile?.user.username || username || t("hero.guestName");
   const activeAvatar = getActiveAvatar(profile, avatars);
   const uid = profile?.user.id ?? null;
+  const uidLabel = uid ? getUidCopyLabel(uid, copied, copyFailed, t) : "";
 
-  const copyWithFallback = useCallback((text: string): boolean => {
-    try {
-      if (typeof document === "undefined") return false;
-      const textarea = document.createElement("textarea");
-      textarea.value = text;
-      textarea.style.position = "fixed";
-      textarea.style.top = "0";
-      textarea.style.left = "0";
-      textarea.style.opacity = "0";
-      textarea.style.pointerEvents = "none";
-      document.body.appendChild(textarea);
-      try {
-        textarea.focus();
-        textarea.select();
-        return document.execCommand("copy");
-      } finally {
-        document.body.removeChild(textarea);
-      }
-    } catch {
-      return false;
+  const applyCopyResult = (success: boolean) => {
+    if (!isMountedRef.current) return;
+    setCopied(success);
+    setCopyFailed(!success);
+    if (copyTimerRef.current != null) {
+      clearTimeout(copyTimerRef.current);
     }
-  }, []);
-
-  const handleCopyUid = useCallback(() => {
-    if (!uid) return;
-
-    const setCopyStatus = (success: boolean) => {
+    copyTimerRef.current = setTimeout(() => {
       if (!isMountedRef.current) return;
-      setCopied(success);
-      setCopyFailed(!success);
-      if (copyTimerRef.current != null) {
-        clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = setTimeout(() => {
-        if (!isMountedRef.current) return;
-        setCopied(false);
-        setCopyFailed(false);
-        copyTimerRef.current = null;
-      }, 2000);
-    };
+      setCopied(false);
+      setCopyFailed(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
 
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.clipboard &&
-      typeof navigator.clipboard.writeText === "function"
-    ) {
-      navigator.clipboard
-        .writeText(uid)
-        .then(() => {
-          setCopyStatus(true);
-        })
-        .catch(() => {
-          const fallbackSuccess = copyWithFallback(uid);
-          setCopyStatus(fallbackSuccess);
-        });
-    } else {
-      const fallbackSuccess = copyWithFallback(uid);
-      setCopyStatus(fallbackSuccess);
-    }
-  }, [uid, copyWithFallback]);
+  const handleCopyUid = () => {
+    if (!uid) return;
+    void copyToClipboard(uid).then(applyCopyResult);
+  };
 
   return (
     <div className="relative bg-candy-yellow border-[3.5px] border-candy-ink rounded-3xl p-6 md:p-8 shadow-[7px_7px_0_0_#2B2D42] overflow-hidden flex flex-col md:flex-row items-center gap-6 md:gap-8">
@@ -204,11 +184,7 @@ export function ProfileHeroCard({
           {uid ? (
             <>
               <span className="sr-only" aria-live="polite" aria-atomic="true">
-                {copied
-                  ? t("hero.copied")
-                  : copyFailed
-                    ? t("hero.copyFailed")
-                    : `UID: ${uid}`}
+                {uidLabel}
               </span>
               {hasClipboard ? (
                 <button
@@ -217,22 +193,8 @@ export function ProfileHeroCard({
                   className="flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-xl border border-candy-ink shadow-[1.5px_1.5px_0_0_#2B2D42] text-candy-pink hover:bg-candy-pink hover:text-white transition-colors cursor-pointer"
                   title={t("hero.copyUid")}
                 >
-                  {copied ? (
-                    <>
-                      <CheckmarkCheckSvg size={14} />
-                      <span>{t("hero.copied")}</span>
-                    </>
-                  ) : copyFailed ? (
-                    <>
-                      <SkullDefeatSvg size={14} />
-                      <span>{t("hero.copyFailed")}</span>
-                    </>
-                  ) : (
-                    <>
-                      <CopyClipboardSvg size={14} />
-                      <span>UID: {uid}</span>
-                    </>
-                  )}
+                  {renderUidCopyIcon(copied, copyFailed)}
+                  <span>{uidLabel}</span>
                 </button>
               ) : (
                 <span className="flex items-center gap-1.5 bg-white/80 px-2.5 py-1 rounded-xl border border-candy-ink shadow-[1.5px_1.5px_0_0_#2B2D42] text-candy-ink">

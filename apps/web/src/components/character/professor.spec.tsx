@@ -7,6 +7,7 @@ import { ProfessorDialogueBox } from "./professor-dialogue-box";
 import { ProfessorHudWidget } from "./professor-hud-widget";
 import {
   getRandomProfessorDialogue,
+  getDeterministicProfessorDialogue,
   PROFESSOR_DIALOGUES,
 } from "./professor-roast-engine";
 import * as roastEngine from "./professor-roast-engine";
@@ -59,6 +60,21 @@ describe("professor-roast-engine", () => {
     expect(result.key).toMatch(/^dialogues\.home_greeting\.\d+$/);
   });
 
+  it("returns deterministic DialogueData for the same seed with codePointAt hashing", () => {
+    const seed = "player-seed-🔥";
+    const result1 = getDeterministicProfessorDialogue(
+      "game_correct_answer",
+      seed,
+    );
+    const result2 = getDeterministicProfessorDialogue(
+      "game_correct_answer",
+      seed,
+    );
+    expect(result1).toEqual(result2);
+    expect(result1).toHaveProperty("key");
+    expect(result1).toHaveProperty("mood");
+  });
+
   it("ensures all dialogue keys in PROFESSOR_DIALOGUES exist in both message catalogs", () => {
     const allDialogueKeys = Object.values(PROFESSOR_DIALOGUES)
       .flat()
@@ -90,6 +106,50 @@ describe("professor-roast-engine", () => {
         ],
       ).toBeDefined();
     }
+  });
+
+  it("ensures Professor namespace has identical non-empty keys across en/vi catalogs and no orphaned dialogue keys", () => {
+    const collectLeafEntries = (
+      obj: Record<string, unknown>,
+      prefix = "",
+    ): Array<[string, string]> => {
+      const entries: Array<[string, string]> = [];
+      for (const [key, value] of Object.entries(obj)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (
+          value !== null &&
+          typeof value === "object" &&
+          !Array.isArray(value)
+        ) {
+          entries.push(
+            ...collectLeafEntries(value as Record<string, unknown>, path),
+          );
+        } else {
+          expect(typeof value).toBe("string");
+          expect((value as string).trim().length).toBeGreaterThan(0);
+          entries.push([path, value as string]);
+        }
+      }
+      return entries;
+    };
+
+    const enKeys = collectLeafEntries(enMessages.Professor)
+      .map(([k]) => k)
+      .sort();
+    const viKeys = collectLeafEntries(viMessages.Professor)
+      .map(([k]) => k)
+      .sort();
+    expect(enKeys).toEqual(viKeys);
+
+    const tsDialogueKeys = new Set<string>(
+      Object.values(PROFESSOR_DIALOGUES)
+        .flat()
+        .map((d) => d.key),
+    );
+    const jsonDialogueKeys = enKeys
+      .filter((k) => k.startsWith("dialogues."))
+      .sort();
+    expect(jsonDialogueKeys).toEqual([...tsDialogueKeys].sort());
   });
 });
 
@@ -315,5 +375,82 @@ describe("ProfessorHudWidget", () => {
 
     // Default round hint dialogue is restored
     expect(screen.getByText(/defaultRoundHint/)).toBeInTheDocument();
+  });
+
+  it("resets at t=4 when poked once before countdown without a second poke", () => {
+    const { rerender } = render(
+      <ProfessorHudWidget timeLeft={10} hasAnswered={false} />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=1s: enters countdown (isLastSeconds=true)
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    rerender(<ProfessorHudWidget timeLeft={4} hasAnswered={false} />);
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=3.9s: still within initial 4s cooldown
+    act(() => {
+      vi.advanceTimersByTime(2900);
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=4s: original reset time fires panic dialogue
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(
+      screen.getByText(/dialogues\.game_last_seconds/),
+    ).toBeInTheDocument();
+  });
+
+  it("cancels effect countdown timer when poked a second time during active cooldown", () => {
+    const { rerender } = render(
+      <ProfessorHudWidget timeLeft={10} hasAnswered={false} />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+
+    // t=0s: first poke
+    act(() => {
+      pokeButton.click();
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=1s: enters countdown -> effect schedules remaining 3s timer (for t=4s)
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    rerender(<ProfessorHudWidget timeLeft={4} hasAnswered={false} />);
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=2s: second poke -> must cancel the t=4s effect timer and reset to t=6s
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=4s: old t=4s timer must NOT overwrite the second poke's dialogue
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
+
+    // t=6s (4s after second poke): transitions to panic dialogue
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(
+      screen.getByText(/dialogues\.game_last_seconds/),
+    ).toBeInTheDocument();
   });
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FC } from "react";
+import { useEffect, useRef, useState, type FC } from "react";
 import { useTranslations } from "next-intl";
 import { ArrowLeft, Loader2, LogOut, Radio } from "lucide-react";
 import { RoomStatus } from "@arena/shared";
@@ -40,12 +40,17 @@ export const LobbyHeader: FC<LobbyHeaderProps> = ({
   const t = useTranslations("lobby");
   const [isLeaving, setIsLeaving] = useState(false);
 
-  const [controller] = useState(() => new AbortController());
+  const controllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
+    const controller = new AbortController();
+    controllerRef.current = controller;
     return () => {
       controller.abort();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
     };
-  }, [controller]);
+  }, []);
 
   const lobbyHeading = t(HEADING_KEYS[roomStatus] ?? "heading.waiting");
   const lobbySubLabel = t(SUB_LABEL_KEYS[roomStatus] ?? "sublabel.waiting");
@@ -53,6 +58,8 @@ export const LobbyHeader: FC<LobbyHeaderProps> = ({
   const handleLeave = async () => {
     if (isLeaving) return;
     setIsLeaving(true);
+    const controller = controllerRef.current ?? new AbortController();
+    controllerRef.current = controller;
     try {
       await onLeave(controller.signal);
     } catch (error) {

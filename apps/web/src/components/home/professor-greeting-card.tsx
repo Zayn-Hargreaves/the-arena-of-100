@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { useTranslations } from "next-intl";
 import { ProfessorAvatar } from "@/components/character/professor-avatar";
 import { ProfessorDialogueBox } from "@/components/character/professor-dialogue-box";
@@ -21,36 +21,43 @@ export const ProfessorGreetingCard: React.FC<ProfessorGreetingCardProps> = ({
 }) => {
   const t = useTranslations("HomePage");
   const tProf = useTranslations("Professor");
-  const [mood, setMood] = useState<ProfessorMood>("idle");
-  const [dialogueKey, setDialogueKey] = useState<ProfessorDialogueKey | null>(
-    null,
-  );
+  const [pokeOverride, setPokeOverride] = useState<{
+    mood: ProfessorMood;
+    dialogueKey: ProfessorDialogueKey;
+    nickname: string;
+    avatarName: string;
+  } | null>(null);
 
-  // Update dialogue and mood when nickname changes
-  useEffect(() => {
-    if (!nickname.trim()) {
-      setMood("idle");
-      setDialogueKey(null);
-    } else {
-      setMood("proud_cheer");
-      setDialogueKey(null);
-    }
-  }, [nickname, avatarName]);
+  const isActivePoke =
+    pokeOverride !== null &&
+    pokeOverride.nickname === nickname &&
+    pokeOverride.avatarName === avatarName;
+
+  const defaultMood: ProfessorMood = nickname.trim() ? "proud_cheer" : "idle";
+  const mood: ProfessorMood = isActivePoke ? pokeOverride.mood : defaultMood;
+  const dialogueKey = isActivePoke ? pokeOverride.dialogueKey : null;
 
   const handlePoke = () => {
     const d = getRandomProfessorDialogue(
       nickname.trim() ? "home_nickname_typed" : "home_greeting",
     );
-    setMood(d.mood);
-    setDialogueKey(d.key);
+    setPokeOverride({
+      mood: d.mood,
+      dialogueKey: d.key,
+      nickname,
+      avatarName,
+    });
   };
 
   const avatarNote = avatarName ? ` (${avatarName})` : "";
-  const dialogue = dialogueKey
-    ? tProf(dialogueKey)
-    : !nickname.trim()
-      ? tProf("greetingIdle")
-      : tProf("greetingNickname", { nickname, avatarNote });
+  let dialogue: string;
+  if (dialogueKey) {
+    dialogue = tProf(dialogueKey);
+  } else if (nickname.trim()) {
+    dialogue = tProf("greetingNickname", { nickname, avatarNote });
+  } else {
+    dialogue = tProf("greetingIdle");
+  }
 
   return (
     <aside

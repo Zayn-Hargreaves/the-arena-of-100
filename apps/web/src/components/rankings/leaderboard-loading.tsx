@@ -8,7 +8,7 @@ export function LeaderboardLoading() {
   const t = useTranslations("rankings");
 
   return (
-    <div role="status" aria-busy="true" className="space-y-6">
+    <output aria-busy="true" className="space-y-6">
       <span className="sr-only">{t("loading")}</span>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-4 items-end">
         {Array.from({ length: 3 }).map((_, index) => (
@@ -32,6 +32,6 @@ export function LeaderboardLoading() {
           <Skeleton key={index} height="56px" />
         ))}
       </div>
-    </div>
+    </output>
   );
 }
