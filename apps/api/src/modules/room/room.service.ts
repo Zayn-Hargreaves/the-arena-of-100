@@ -600,7 +600,7 @@ export class RoomService {
       include: {
         players: {
           include: {
-            user: { select: { isBot: true } },
+            user: { select: { isBot: true, guestId: true } },
           },
         },
       },

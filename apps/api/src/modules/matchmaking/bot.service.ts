@@ -87,8 +87,11 @@ export class BotService implements OnModuleInit {
    * `isBot = false` by draining older pods during a rolling deploy.
    */
   async onModuleInit(): Promise<void> {
+    await this.ensureStartupBackfill();
+  }
+
+  private async ensureStartupBackfill(): Promise<void> {
     if (this.startupBackfillDone) return;
-    this.startupBackfillDone = true;
     try {
       const result = await this.prisma.user.updateMany({
         where: {
@@ -97,6 +100,7 @@ export class BotService implements OnModuleInit {
         },
         data: { isBot: true },
       });
+      this.startupBackfillDone = true;
       if (result.count > 0) {
         this.logger.log(
           `Backfilled isBot=true on ${result.count} legacy bot user(s)`,
@@ -104,7 +108,7 @@ export class BotService implements OnModuleInit {
       }
     } catch (err) {
       this.logger.warn(
-        "Best-effort startup isBot backfill failed; follow-up migration will reconcile",
+        "Best-effort startup isBot backfill failed; will retry on next call",
         err,
       );
     }
@@ -121,6 +125,7 @@ export class BotService implements OnModuleInit {
     reservationId?: string,
   ): Promise<BotUserRecord[]> {
     if (count <= 0) return [];
+    await this.ensureStartupBackfill();
 
     const ownerId = reservationId ?? `bot_res_${nanoid(12)}`;
     const reservedBots: BotUserRecord[] = [];

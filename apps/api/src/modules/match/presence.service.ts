@@ -15,6 +15,7 @@ import {
   makeCommandEnvelope,
 } from "./match-command.service";
 import {
+  BOT_GUEST_ID_PREFIX,
   ServerEvent,
   RoomStatus,
   type RoomPlayerLeftPayload,
@@ -220,9 +221,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   private async getRoomStalePlayers(
     room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number],
   ): Promise<{ stalePlayerIds: string[]; isHostStale: boolean }> {
-    // Exclude bot players from presence sweep: bots are simulated on-server and do not maintain socket heartbeats
+    // Exclude bot players from presence sweep: bots are simulated on-server and do not maintain socket heartbeats.
+    // Keep the legacy guestId prefix fallback while rolling deploys may still create rows with isBot=false.
     const humanPlayers = room.players.filter(
-      (rp: { user?: { isBot?: boolean | null } | null }) => !rp.user?.isBot,
+      (rp: {
+        user?: { isBot?: boolean | null; guestId?: string | null } | null;
+      }) =>
+        !rp.user?.isBot && !rp.user?.guestId?.startsWith(BOT_GUEST_ID_PREFIX),
     );
 
     // Check all human players' presence in parallel (single round-trip per player

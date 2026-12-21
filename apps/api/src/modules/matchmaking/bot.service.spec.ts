@@ -481,10 +481,16 @@ describe("BotService", () => {
     });
   });
 
-  it("logs a warning and does not throw when isBot startup backfill fails", async () => {
-    mockPrisma.user.updateMany.mockRejectedValueOnce(new Error("db offline"));
+  it("logs a warning and does not throw when isBot startup backfill fails, then retries on next init", async () => {
+    mockPrisma.user.updateMany
+      .mockRejectedValueOnce(new Error("db offline"))
+      .mockResolvedValueOnce({ count: 1 });
 
     await expect(service.onModuleInit()).resolves.toBeUndefined();
+    await expect(service.onModuleInit()).resolves.toBeUndefined();
+    await expect(service.onModuleInit()).resolves.toBeUndefined();
+
+    expect(mockPrisma.user.updateMany).toHaveBeenCalledTimes(2);
   });
 
   it("releases reserved bots and rethrows when post-reservation roomPlayer check fails", async () => {

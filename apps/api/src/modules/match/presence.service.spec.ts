@@ -232,6 +232,30 @@ describe("PresenceService", () => {
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
     });
 
+    it("excludes legacy bots with bot_ guestId prefix even when isBot is false", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rLegacyBots",
+          hostId: "host1",
+          players: [
+            { userId: "host1", user: { isBot: false, guestId: "guest_1" } },
+            { userId: "bot-legacy", user: { isBot: false, guestId: "bot_99" } },
+          ] as never,
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockResolvedValue(true);
+
+      await (service as any).sweep();
+
+      expect(roomService.checkPresence).toHaveBeenCalledTimes(1);
+      expect(roomService.checkPresence).toHaveBeenCalledWith(
+        "rLegacyBots",
+        "host1",
+      );
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+    });
+
     it("serializes stale in-game player disconnects within the same match", async () => {
       const order: string[] = [];
       let releaseFirst!: () => void;
