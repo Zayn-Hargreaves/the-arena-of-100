@@ -1,10 +1,12 @@
-import { randomBytes } from "crypto";
+import { randomBytes } from "node:crypto";
 
 const ONE_DAY_SECONDS = 24 * 60 * 60;
 
 export const ACCESS_TOKEN_COOKIE = "arena_access_token";
 export const REFRESH_TOKEN_COOKIE = "arena_refresh_token";
+export const GUEST_SECRET_COOKIE = "arena_guest_secret";
 export const CSRF_TOKEN_COOKIE = "csrf_token";
+export const GUEST_SECRET_COOKIE_MAX_AGE_SECONDS = 30 * ONE_DAY_SECONDS;
 
 interface SerializeCookieOptions {
   maxAge: number;

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback } from "react";
+import React from "react";
 import { useFormatter, useTranslations } from "next-intl";
 import { MessageCard } from "@/components/ui/message-card";
 import { StatValue, QueryErrorCard } from "./profile-stat-common";
@@ -30,9 +30,9 @@ export function ProfileStatsGrid({
   const format = useFormatter();
   const profile = statsQuery.data;
 
-  const handleRetry = useCallback(() => {
-    statsQuery.refetch();
-  }, [statsQuery]);
+  const handleRetry = () => {
+    void statsQuery.refetch();
+  };
 
   if (isUnauthorized) {
     return <MessageCard message={t("error.signinRequired")} />;

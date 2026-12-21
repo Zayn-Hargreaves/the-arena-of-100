@@ -47,6 +47,9 @@ const RAMP_UP = strEnv("RAMP_UP", "20s");
 // the orchestrator will abort the run INCONCLUSIVE with an incomplete summary.
 const HOLD = strEnv("HOLD", "6m");
 const SPEC_RAMP_UP = strEnv("SPEC_RAMP_UP", "15s");
+const rawWarmupMs = Number(config.warmupMs);
+const warmupMs =
+  Number.isFinite(rawWarmupMs) && rawWarmupMs > 0 ? rawWarmupMs : 0;
 
 export const options = {
   setupTimeout: "30s",
@@ -72,7 +75,7 @@ export const options = {
     spectators: {
       executor: "ramping-vus",
       exec: "spectator",
-      startTime: `${Math.round(config.warmupMs / 1000) + 5}s`,
+      startTime: `${Math.round(warmupMs / 1000) + 5}s`,
       startVUs: 0,
       gracefulStop: "20s",
       stages: [

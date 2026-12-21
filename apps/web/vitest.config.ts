@@ -1,5 +1,5 @@
 import { defineConfig } from "vitest/config";
-import path from "path";
+import path from "node:path";
 
 export default defineConfig({
   resolve: {
@@ -31,7 +31,7 @@ export default defineConfig({
         "src/hooks/use-daily-challenge.ts",
         "src/hooks/use-daily-countdown.ts",
         "src/lib/api/daily.ts",
-        "src/app/\\[locale\\]/daily/page.tsx",
+        "src/app/[locale]/daily/page.tsx",
       ],
       exclude: ["node_modules", ".next", "dist", "**/*.d.ts", "**/*.spec.*"],
       thresholds: {

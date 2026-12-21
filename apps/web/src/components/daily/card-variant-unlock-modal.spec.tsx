@@ -5,22 +5,6 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { CardVariantUnlockModal } from "./card-variant-unlock-modal";
 import type { DailySubmitResponse } from "../../types/daily";
 
-vi.mock("@arena/shared", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@arena/shared")>();
-  return {
-    ...actual,
-    getCardDefinition: vi.fn((id: string) => ({
-      id,
-      name: `Card ${id}`,
-      classId: "ATTACK" as const,
-      tier: "COMMON" as const,
-      backfireRate: 0.1,
-      effectType: "DAMAGE" as const,
-      basePower: 10,
-    })),
-  };
-});
-
 const mockResult: DailySubmitResponse = {
   dateKey: "2026-01-01",
   version: 1,
@@ -33,7 +17,7 @@ const mockResult: DailySubmitResponse = {
   results: [],
   completedAt: "2026-01-01T12:00:00Z",
   unlockedVariant: {
-    cardId: "ATK-1",
+    cardId: "CB-1",
     variantKey: "GOLD",
   },
 };
@@ -122,7 +106,9 @@ describe("CardVariantUnlockModal", () => {
     expect(dialog).toHaveAttribute("aria-modal", "true");
     expect(screen.getByText("Unlock Title")).toBeInTheDocument();
     expect(screen.getByText("Unlock Subtitle")).toBeInTheDocument();
-    expect(screen.getByText("Unlocked GOLD Card ATK-1!")).toBeInTheDocument();
+    expect(
+      screen.getByText("Unlocked GOLD byId.CB-1.name!"),
+    ).toBeInTheDocument();
   });
 
   it("renders all action buttons", () => {
@@ -147,7 +133,7 @@ describe("CardVariantUnlockModal", () => {
         {...makeProps({
           result: {
             ...mockResult,
-            unlockedVariant: { cardId: "ATK-1", variantKey: "NEON" },
+            unlockedVariant: { cardId: "CB-1", variantKey: "NEON" },
           },
         })}
       />,
@@ -180,7 +166,7 @@ describe("CardVariantUnlockModal", () => {
     await user.click(screen.getByRole("button", { name: "Share" }));
 
     expect(shareMock).toHaveBeenCalledWith({
-      title: "Card ATK-1 GOLD",
+      title: "byId.CB-1.name GOLD",
       text: expect.stringContaining("I unlocked a card!"),
       url: expect.stringContaining("://"),
     });

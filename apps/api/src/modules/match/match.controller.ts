@@ -14,6 +14,11 @@ export class MatchController {
     return this.matchService.createMatch(roomId);
   }
 
+  @Get(":matchId/results")
+  async getMatchResults(@Param("matchId") matchId: string) {
+    return this.matchService.getMatchResults(matchId);
+  }
+
   @Get(":matchId")
   async getMatch(@Param("matchId") matchId: string) {
     return this.matchService.getMatch(matchId);

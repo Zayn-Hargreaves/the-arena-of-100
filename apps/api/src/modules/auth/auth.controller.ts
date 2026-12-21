@@ -23,6 +23,8 @@ import { FastifyReply, FastifyRequest } from "fastify";
 import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
+  GUEST_SECRET_COOKIE,
+  GUEST_SECRET_COOKIE_MAX_AGE_SECONDS,
   CSRF_TOKEN_COOKIE,
   clearCookie,
   getCookieValue,
@@ -37,7 +39,7 @@ import {
 const guestLoginPipe = new ZodValidationPipe(guestLoginSchema);
 const adminLoginPipe = new ZodValidationPipe(adminLoginSchema);
 
-type AuthResponse = Omit<AuthResult, "refreshToken">;
+type AuthResponse = Omit<AuthResult, "refreshToken" | "guestSecret">;
 
 @ApiTags("Authentication")
 @Controller("auth")
@@ -57,22 +59,25 @@ export class AuthController {
   async guestLogin(
     @Body(guestLoginPipe)
     guestLoginDto: GuestLoginDto,
+    @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
+    const guestSecret =
+      getCookieValue(request.headers.cookie, GUEST_SECRET_COOKIE) ?? undefined;
     const authResult = await this.authService.guestLogin(
       guestLoginDto.username,
-      guestLoginDto.guestSecret,
+      guestSecret,
       guestLoginDto.avatar,
     );
     this.writeAuthCookies(
       reply,
       authResult.accessToken,
       authResult.refreshToken,
+      authResult.guestSecret,
     );
 
     return {
       accessToken: authResult.accessToken,
-      guestSecret: authResult.guestSecret,
       user: authResult.user,
     };
   }
@@ -108,9 +113,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Get CSRF token" })
   @ApiResponse({ status: 200, description: "CSRF token returned" })
-  async getCsrfToken(
-    @Res({ passthrough: true }) reply: FastifyReply,
-  ): Promise<{ csrfToken: string }> {
+  getCsrfToken(@Res({ passthrough: true }) reply: FastifyReply): {
+    csrfToken: string;
+  } {
     const token = generateCsrfToken();
     const secure =
       shouldUseSecureCookies(process.env.NODE_ENV) ||
@@ -154,6 +159,7 @@ export class AuthController {
       reply,
       authResult.accessToken,
       authResult.refreshToken,
+      authResult.guestSecret,
     );
 
     return {
@@ -190,6 +196,7 @@ export class AuthController {
     reply: FastifyReply,
     accessToken: string,
     refreshToken: string,
+    guestSecret?: string,
   ) {
     const secure =
       shouldUseSecureCookies(process.env.NODE_ENV) ||
@@ -201,7 +208,7 @@ export class AuthController {
     const refreshMaxAge = this.authService.getRefreshTokenTtlSeconds();
     const csrfToken = generateCsrfToken();
 
-    reply.header("Set-Cookie", [
+    const cookies = [
       serializeCookie(ACCESS_TOKEN_COOKIE, accessToken, {
         httpOnly: true,
         secure,
@@ -223,7 +230,21 @@ export class AuthController {
         path: "/",
         maxAge: Math.min(accessMaxAge, 24 * 60 * 60),
       }),
-    ]);
+    ];
+
+    if (guestSecret) {
+      cookies.push(
+        serializeCookie(GUEST_SECRET_COOKIE, guestSecret, {
+          httpOnly: true,
+          secure,
+          sameSite,
+          path: "/",
+          maxAge: GUEST_SECRET_COOKIE_MAX_AGE_SECONDS,
+        }),
+      );
+    }
+
+    reply.header("Set-Cookie", cookies);
   }
 
   private clearAuthCookies(reply: FastifyReply) {

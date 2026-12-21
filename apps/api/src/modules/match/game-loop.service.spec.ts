@@ -955,9 +955,9 @@ describe("GameLoopService", () => {
         await svc.stopRoomRuntime("r2", "m1");
 
         // match-level state was cleared
-        expect((svc as any).roundRunner.timers.hasUsedQuestions("m1")).toBe(
-          false,
-        );
+        expect(
+          (svc as any).roundRunner.timers.getUsedQuestions("m1"),
+        ).toBeUndefined();
         expect((svc as any).roundRunner.timers.hasTimers("m1")).toBe(false);
       });
 
@@ -983,9 +983,9 @@ describe("GameLoopService", () => {
         expect((svc as any).lobbyCountdown.lobbyCountdowns.has("r4")).toBe(
           false,
         );
-        expect((svc as any).roundRunner.timers.hasUsedQuestions("m4")).toBe(
-          false,
-        );
+        expect(
+          (svc as any).roundRunner.timers.getUsedQuestions("m4"),
+        ).toBeUndefined();
       });
     });
 

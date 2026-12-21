@@ -14,11 +14,7 @@ import type { RequeueDeadLetterKeys } from "./redis.lease";
 
 export type { RequeueDeadLetterKeys } from "./redis.lease";
 export type { OpMarker, MessageHandler } from "./redis.internal";
-export type {
-  StreamEntry,
-  XPendingSummary,
-  XPendingEntry,
-} from "./redis.streams";
+export type { StreamEntry } from "./redis.streams";
 
 @Injectable()
 export class RedisService implements OnModuleDestroy {
@@ -174,6 +170,35 @@ export class RedisService implements OnModuleDestroy {
 
   setJSON(key: string, value: unknown, ttl?: number): Promise<void> {
     return core.setJSON(this.client, key, value, ttl);
+  }
+
+  // Hash operations (for flat structured objects)
+  hget(key: string, field: string): Promise<string | null> {
+    return core.hget(this.client, key, field);
+  }
+
+  hgetall(key: string): Promise<Record<string, string>> {
+    return core.hgetall(this.client, key);
+  }
+
+  hset(
+    key: string,
+    fields: Record<string, string>,
+    ttl?: number,
+  ): Promise<void> {
+    return core.hset(this.client, key, fields, ttl);
+  }
+
+  hsetnx(key: string, field: string, value: string): Promise<boolean> {
+    return core.hsetnx(this.client, key, field, value);
+  }
+
+  hincrby(key: string, field: string, increment: number): Promise<number> {
+    return core.hincrby(this.client, key, field, increment);
+  }
+
+  hdel(key: string, ...fields: string[]): Promise<number> {
+    return core.hdel(this.client, key, ...fields);
   }
 
   // Set operations (for player lists, etc.)
@@ -368,11 +393,7 @@ export class RedisService implements OnModuleDestroy {
   ): Promise<"FINALIZED" | "STALE"> {
     return lease.finalizeMatchTombstone(
       this,
-      ownerKey,
-      fenceKey,
-      tombstoneKey,
-      indexKey,
-      deadLetterSet,
+      { ownerKey, fenceKey, tombstoneKey, indexKey, deadLetterSet },
       member,
       opts,
     );
@@ -478,18 +499,6 @@ export class RedisService implements OnModuleDestroy {
       startId,
       count,
     );
-  }
-
-  xpending(stream: string, group: string): Promise<streams.XPendingSummary> {
-    return streams.xpending(this, stream, group);
-  }
-
-  xpendingDetail(
-    stream: string,
-    group: string,
-    opts: { start?: string; end?: string; count: number; minIdleMs?: number },
-  ): Promise<streams.XPendingEntry[]> {
-    return streams.xpendingDetail(this, stream, group, opts);
   }
 
   xclaim(

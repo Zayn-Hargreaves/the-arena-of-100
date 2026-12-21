@@ -52,18 +52,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     mobileToggleRef.current?.focus();
   };
 
-  const [resolvedAvatarSeed, setResolvedAvatarSeed] = useState<AvatarSeed>(
-    () => {
-      if (avatarSeed && isValidAvatarSeed(avatarSeed)) {
-        return avatarSeed as AvatarSeed;
-      }
-      return DEFAULT_AVATAR_SEED;
-    },
+  const hasValidAvatarProp = Boolean(
+    avatarSeed && isValidAvatarSeed(avatarSeed),
   );
+  const [storedAvatarSeed, setStoredAvatarSeed] =
+    useState<AvatarSeed>(DEFAULT_AVATAR_SEED);
 
   useEffect(() => {
-    if (avatarSeed && isValidAvatarSeed(avatarSeed)) {
-      setResolvedAvatarSeed(avatarSeed as AvatarSeed);
+    if (hasValidAvatarProp) {
       return;
     }
 
@@ -71,20 +67,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
       try {
         const stored = localStorage.getItem("avatarSeed");
         if (stored && isValidAvatarSeed(stored)) {
-          setResolvedAvatarSeed(stored as AvatarSeed);
+          setStoredAvatarSeed(stored as AvatarSeed);
         } else {
-          setResolvedAvatarSeed(DEFAULT_AVATAR_SEED);
+          setStoredAvatarSeed(DEFAULT_AVATAR_SEED);
         }
       } catch {
         // Reset to default on storage errors
-        setResolvedAvatarSeed(DEFAULT_AVATAR_SEED);
+        setStoredAvatarSeed(DEFAULT_AVATAR_SEED);
       }
     };
 
     updateFromStorage();
     window.addEventListener("storage", updateFromStorage);
     return () => window.removeEventListener("storage", updateFromStorage);
-  }, [avatarSeed]);
+  }, [hasValidAvatarProp]);
+
+  const resolvedAvatarSeed = hasValidAvatarProp
+    ? (avatarSeed as AvatarSeed)
+    : storedAvatarSeed;
 
   const avatarOption = findAvatarBySeed(resolvedAvatarSeed);
 
@@ -104,9 +104,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Close mobile menu on Escape key
   useEffect(() => {
+    if (!mobileOpen) return;
+
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && mobileOpen) {
-        closeMobileMenu();
+      if (e.key === "Escape") {
+        setMobileOpen(false);
+        mobileToggleRef.current?.focus();
       }
     };
     window.addEventListener("keydown", handleEscape);

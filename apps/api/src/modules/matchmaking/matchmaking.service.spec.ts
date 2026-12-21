@@ -90,6 +90,17 @@ describe("MatchmakingService", () => {
     expect(result).toBe(true);
   });
 
+  it("assigns a distinct ticketId on each joinQueue call", async () => {
+    await service.joinQueue({ id: "u1", username: "Alice", elo: 1400 }, "s1");
+    await service.joinQueue({ id: "u1", username: "Alice", elo: 1400 }, "s2");
+
+    const firstTicket = mockQueueStore.addTicket.mock.calls[0][0];
+    const secondTicket = mockQueueStore.addTicket.mock.calls[1][0];
+    expect(firstTicket.ticketId).toEqual(expect.any(String));
+    expect(secondTicket.ticketId).toEqual(expect.any(String));
+    expect(firstTicket.ticketId).not.toBe(secondTicket.ticketId);
+  });
+
   it("returns unqueued status when ticket does not exist", async () => {
     mockQueueStore.getTicket.mockResolvedValue(null);
     mockQueueStore.getQueueCount.mockResolvedValue(5);

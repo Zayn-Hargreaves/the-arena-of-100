@@ -2,15 +2,29 @@
 // Bot Service - AI Opponent Simulation for Matchmaking
 // ============================================================
 
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
+import { RedisService } from "../redis/redis.service";
 import {
   AVATAR_SEEDS,
   MATCHMAKING_CONFIG,
   DEFAULT_ELO,
   BOT_GUEST_ID_PREFIX,
+  RoomStatus,
+  MatchStatus,
 } from "@arena/shared";
 import { nanoid } from "nanoid";
+import {
+  reserveAvailableBots,
+  releaseBotReservations,
+  releaseRoomBotReservations,
+  releaseBotReservationsBestEffort,
+} from "./bot-reservation.store";
+
+const BOT_SCAN_BATCH_MIN = 50;
+const BOT_SCAN_BATCH_MAX = 200;
+const MAX_BOT_SCAN_PAGES = 20;
+const MAX_BOT_CREATE_ROUNDS = 3;
 
 export interface BotAnswerSimulation {
   userId: string;
@@ -38,14 +52,6 @@ export const BOT_NAME_PREFIXES = [
   "BấtBại",
 ] as const;
 
-export const BOT_NAME_PREFIX_SET = new Set<string>(BOT_NAME_PREFIXES);
-
-export function isBotName(name?: string | null): boolean {
-  if (!name) return false;
-  const prefix = name.split("_")[0];
-  return prefix ? BOT_NAME_PREFIX_SET.has(prefix) : false;
-}
-
 const BOT_NAME_SUFFIXES = [
   "99",
   "Pro",
@@ -64,89 +70,304 @@ const BOT_NAME_SUFFIXES = [
   "One",
 ];
 
-@Injectable()
-export class BotService {
-  private readonly logger = new Logger(BotService.name);
+type BotUserRecord = Awaited<ReturnType<PrismaService["user"]["create"]>>;
 
-  constructor(private readonly prisma: PrismaService) {}
+@Injectable()
+export class BotService implements OnModuleInit {
+  private readonly logger = new Logger(BotService.name);
+  private startupBackfillDone = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly redis: RedisService,
+  ) {}
 
   /**
-   * Generates or fetches existing bot users to fill matchmaking slots.
+   * One-time idempotent startup backfill for bot rows created with default
+   * `isBot = false` by draining older pods during a rolling deploy.
    */
-  async ensureBotUsers(count: number, baseElo = DEFAULT_ELO) {
+  async onModuleInit(): Promise<void> {
+    if (this.startupBackfillDone) return;
+    this.startupBackfillDone = true;
+    try {
+      const result = await this.prisma.user.updateMany({
+        where: {
+          guestId: { startsWith: BOT_GUEST_ID_PREFIX },
+          isBot: false,
+        },
+        data: { isBot: true },
+      });
+      if (result.count > 0) {
+        this.logger.log(
+          `Backfilled isBot=true on ${result.count} legacy bot user(s)`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn(
+        "Best-effort startup isBot backfill failed; follow-up migration will reconcile",
+        err,
+      );
+    }
+  }
+
+  /**
+   * Generates or fetches existing unreserved bot users and atomically reserves
+   * them for `reservationId` before returning so concurrent workers/matches
+   * cannot select the same bot.
+   */
+  async ensureBotUsers(
+    count: number,
+    baseElo = DEFAULT_ELO,
+    reservationId?: string,
+  ): Promise<BotUserRecord[]> {
     if (count <= 0) return [];
 
-    // Query existing bot accounts
-    const existingBots = await this.prisma.user.findMany({
-      where: {
-        guestId: { startsWith: BOT_GUEST_ID_PREFIX },
-      },
-      take: count,
-    });
+    const ownerId = reservationId ?? `bot_res_${nanoid(12)}`;
+    const reservedBots: BotUserRecord[] = [];
 
-    const needed = count - existingBots.length;
-    const createdBots = [];
+    try {
+      await this.reserveExistingBots(count, ownerId, reservedBots);
+      await this.createAndReserveBots(count, baseElo, ownerId, reservedBots);
+      return reservedBots.slice(0, count);
+    } catch (err) {
+      await releaseBotReservationsBestEffort(
+        this.redis,
+        reservedBots.map((bot) => bot.id),
+        ownerId,
+        this.logger,
+      );
+      throw err;
+    }
+  }
 
-    for (let i = 0; i < needed; i++) {
-      const prefix =
-        BOT_NAME_PREFIXES[Math.floor(Math.random() * BOT_NAME_PREFIXES.length)];
-      const suffix =
-        BOT_NAME_SUFFIXES[Math.floor(Math.random() * BOT_NAME_SUFFIXES.length)];
-      const randomNum = Math.floor(Math.random() * 900) + 100;
-      let username = `${prefix}_${suffix}_${randomNum}`;
-      const guestId = `${BOT_GUEST_ID_PREFIX}${nanoid(12)}`;
-      const avatar =
-        AVATAR_SEEDS[Math.floor(Math.random() * AVATAR_SEEDS.length)];
+  async releaseBotReservations(
+    botIds: string[],
+    reservationId: string,
+  ): Promise<number> {
+    return releaseBotReservations(this.redis, botIds, reservationId);
+  }
 
-      // Vary bot ELO around baseElo ± 100
-      const eloVariance = Math.floor(Math.random() * 200) - 100;
-      const botElo = Math.max(800, baseElo + eloVariance);
+  async releaseRoomBotReservations(roomId: string): Promise<number> {
+    return releaseRoomBotReservations(this.redis, roomId);
+  }
 
-      let created = false;
-      let attempts = 0;
-      while (!created && attempts < 3) {
-        attempts++;
-        try {
-          const bot = await this.prisma.user.create({
-            data: {
-              username,
-              guestId,
-              avatar,
-              elo: botElo,
-            },
-          });
-          createdBots.push(bot);
-          created = true;
-        } catch (err) {
-          const isP2002 =
-            err &&
-            typeof err === "object" &&
-            (err as { code?: string }).code === "P2002";
-          const target = (err as { meta?: { target?: unknown } })?.meta?.target;
-          const isUsernameConflict =
-            isP2002 &&
-            ((Array.isArray(target) && target.includes("username")) ||
-              target === "username" ||
-              (typeof target === "string" && target.includes("username")));
+  private async reserveExistingBots(
+    targetCount: number,
+    ownerId: string,
+    reservedBots: BotUserRecord[],
+  ): Promise<void> {
+    let lastId: string | undefined;
 
-          if (!isUsernameConflict) {
-            throw err;
-          }
+    for (
+      let page = 0;
+      page < MAX_BOT_SCAN_PAGES && reservedBots.length < targetCount;
+      page++
+    ) {
+      const remaining = targetCount - reservedBots.length;
+      const take = Math.min(
+        Math.max(remaining * 2, BOT_SCAN_BATCH_MIN),
+        BOT_SCAN_BATCH_MAX,
+      );
 
-          const failedUsername = username;
-          if (attempts >= 3) {
-            this.logger.warn(
-              `Failed to create bot user ${failedUsername} after ${attempts} attempts`,
-              err,
-            );
-            break;
-          }
-          username = `${prefix}_${suffix}_${Math.floor(Math.random() * 9000) + 1000}`;
-        }
+      const batch = await this.fetchCandidateBots(take, lastId);
+      if (batch.length === 0) break;
+
+      const eligibleIds = await this.reserveEligibleBatch(
+        batch,
+        ownerId,
+        remaining,
+      );
+      reservedBots.push(...batch.filter((bot) => eligibleIds.has(bot.id)));
+
+      const nextLastId = batch.at(-1)?.id;
+      if (batch.length < take || !nextLastId || nextLastId === lastId) {
+        break;
       }
+      lastId = nextLastId;
+    }
+  }
+
+  private fetchCandidateBots(
+    take: number,
+    lastId?: string,
+  ): Promise<BotUserRecord[]> {
+    return this.prisma.user.findMany({
+      where: {
+        isBot: true,
+        roomPlayers: {
+          none: {
+            room: { status: { not: RoomStatus.FINISHED } },
+          },
+        },
+        matchPlayers: {
+          none: {
+            match: { status: { not: MatchStatus.FINISHED } },
+          },
+        },
+        ...(lastId ? { id: { gt: lastId } } : {}),
+      },
+      orderBy: { id: "asc" },
+      take,
+    });
+  }
+
+  private async reserveEligibleBatch(
+    batch: BotUserRecord[],
+    ownerId: string,
+    remaining: number,
+  ): Promise<Set<string>> {
+    const reservedIds = await reserveAvailableBots(
+      this.redis,
+      batch.map((bot) => bot.id),
+      ownerId,
+      remaining,
+    );
+    if (reservedIds.length === 0) return new Set();
+
+    const activeRoomPlayers = await this.findActiveRoomPlayersOrRelease(
+      reservedIds,
+      ownerId,
+    );
+    const busyBotIds = activeRoomPlayers.map((rp) => rp.userId);
+    if (busyBotIds.length > 0) {
+      await releaseBotReservationsBestEffort(
+        this.redis,
+        busyBotIds,
+        ownerId,
+        this.logger,
+      );
     }
 
-    return [...existingBots, ...createdBots].slice(0, count);
+    const busySet = new Set(busyBotIds);
+    return new Set(reservedIds.filter((id) => !busySet.has(id)));
+  }
+
+  private async findActiveRoomPlayersOrRelease(
+    reservedIds: string[],
+    ownerId: string,
+  ): Promise<Array<{ userId: string }>> {
+    try {
+      // Re-check DB after acquiring Redis reservations so bots that joined
+      // an active room concurrently (or via a stale lease) are never
+      // assigned to another room.
+      return await this.prisma.roomPlayer.findMany({
+        where: {
+          userId: { in: reservedIds },
+          room: { status: { not: RoomStatus.FINISHED } },
+        },
+        select: { userId: true },
+      });
+    } catch (err) {
+      await releaseBotReservationsBestEffort(
+        this.redis,
+        reservedIds,
+        ownerId,
+        this.logger,
+      );
+      throw err;
+    }
+  }
+
+  private async createAndReserveBots(
+    targetCount: number,
+    baseElo: number,
+    ownerId: string,
+    reservedBots: BotUserRecord[],
+  ): Promise<void> {
+    for (
+      let round = 0;
+      round < MAX_BOT_CREATE_ROUNDS && reservedBots.length < targetCount;
+      round++
+    ) {
+      const needed = targetCount - reservedBots.length;
+      const createdBots = (
+        await Promise.all(
+          Array.from({ length: needed }, () =>
+            this.createBotUserWithRetry(baseElo),
+          ),
+        )
+      ).filter((bot): bot is BotUserRecord => bot !== null);
+
+      if (createdBots.length === 0) break;
+
+      const reservedIds = new Set(
+        await reserveAvailableBots(
+          this.redis,
+          createdBots.map((bot) => bot.id),
+          ownerId,
+          needed,
+        ),
+      );
+
+      let addedCount = 0;
+      for (const bot of createdBots) {
+        if (reservedIds.has(bot.id)) {
+          reservedBots.push(bot);
+          addedCount++;
+        }
+      }
+
+      if (addedCount === 0) break;
+    }
+  }
+
+  private async createBotUserWithRetry(baseElo: number) {
+    const prefix =
+      BOT_NAME_PREFIXES[Math.floor(Math.random() * BOT_NAME_PREFIXES.length)];
+    const suffix =
+      BOT_NAME_SUFFIXES[Math.floor(Math.random() * BOT_NAME_SUFFIXES.length)];
+    const guestId = `${BOT_GUEST_ID_PREFIX}${nanoid(12)}`;
+    const avatar =
+      AVATAR_SEEDS[Math.floor(Math.random() * AVATAR_SEEDS.length)];
+
+    // Vary bot ELO around baseElo ± 100
+    const eloVariance = Math.floor(Math.random() * 200) - 100;
+    const botElo = Math.max(800, baseElo + eloVariance);
+    const initialUsername = `${prefix}_${suffix}_${Math.floor(Math.random() * 900) + 100}`;
+
+    return this.attemptCreateBotUser(
+      { prefix, suffix, guestId, avatar, elo: botElo },
+      initialUsername,
+      1,
+    );
+  }
+
+  private async attemptCreateBotUser(
+    seed: {
+      prefix: string;
+      suffix: string;
+      guestId: string;
+      avatar: string;
+      elo: number;
+    },
+    username: string,
+    attempt: number,
+  ): Promise<Awaited<ReturnType<PrismaService["user"]["create"]>> | null> {
+    try {
+      return await this.prisma.user.create({
+        data: {
+          username,
+          // Keep bot_ prefix alongside isBot=true for rolling-deploy compatibility with older pods
+          guestId: seed.guestId,
+          isBot: true,
+          avatar: seed.avatar,
+          elo: seed.elo,
+        },
+      });
+    } catch (err) {
+      if (!isUsernameUniqueViolation(err)) {
+        throw err;
+      }
+      if (attempt >= 3) {
+        this.logger.warn(
+          `Failed to create bot user ${username} after ${attempt} attempts`,
+          err,
+        );
+        return null;
+      }
+      const retryUsername = `${seed.prefix}_${seed.suffix}_${Math.floor(Math.random() * 9000) + 1000}`;
+      return this.attemptCreateBotUser(seed, retryUsername, attempt + 1);
+    }
   }
 
   /**
@@ -159,7 +380,16 @@ export class BotService {
     return simulateBotAnswers(question, botUserIds);
   }
 
-  static simulateBotAnswers = simulateBotAnswers;
+  static readonly simulateBotAnswers = simulateBotAnswers;
+}
+
+function isUsernameUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const prismaErr = err as { code?: string; meta?: { target?: unknown } };
+  if (prismaErr.code !== "P2002") return false;
+  const target = prismaErr.meta?.target;
+  if (Array.isArray(target)) return target.includes("username");
+  return typeof target === "string" && target.includes("username");
 }
 
 export type BotQuestionInput = {

@@ -12,7 +12,7 @@
 # ============================================================
 
 # ---- base: pnpm + prisma runtime libs ----
-FROM node@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d AS base
+FROM node@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0 AS base
 # Keep pnpm 9 pinned: `pnpm deploy` on pnpm v10+ requires
 # `inject-workspace-packages=true` (or injected workspace deps) unless `--legacy`
 # is used. Preserve the existing pnpm 9 + deploy flow unchanged here.
@@ -23,8 +23,9 @@ RUN apt-get update \
 WORKDIR /app
 
 # ---- runtime-base: minimal runtime environment without build tools ----
-FROM node@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d AS runtime-base
+FROM node@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0 AS runtime-base
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends openssl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && corepack disable \

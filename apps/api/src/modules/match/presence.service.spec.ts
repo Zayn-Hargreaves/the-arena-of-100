@@ -47,7 +47,13 @@ function makeActiveRoom(
     createdAt: Date;
     updatedAt: Date;
     players: Array<
-      Partial<{ id: string; roomId: string; userId: string; joinedAt: Date }>
+      Partial<{
+        id: string;
+        roomId: string;
+        userId: string;
+        joinedAt: Date;
+        user: { isBot?: boolean | null } | null;
+      }>
     >;
   }> = {},
 ) {
@@ -59,6 +65,7 @@ function makeActiveRoom(
     roomId: p.roomId || roomId,
     userId: p.userId || `p-${idx}`,
     joinedAt: p.joinedAt || new Date(),
+    ...(p.user !== undefined ? { user: p.user } : {}),
   }));
   return {
     id: roomId,
@@ -202,6 +209,27 @@ describe("PresenceService", () => {
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
       expect(mockServer.to).not.toHaveBeenCalled();
       expect(lobbyCountdownService.handleRoomPlayerLeft).not.toHaveBeenCalled();
+    });
+
+    it("excludes isBot=true players from presence checks even if guestId does not start with bot_", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rBots",
+          hostId: "host1",
+          players: [
+            { userId: "host1", user: { isBot: false } },
+            { userId: "bot-user", user: { isBot: true } },
+          ] as never,
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockResolvedValue(true);
+
+      await (service as any).sweep();
+
+      expect(roomService.checkPresence).toHaveBeenCalledTimes(1);
+      expect(roomService.checkPresence).toHaveBeenCalledWith("rBots", "host1");
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
     });
 
     it("removes stale non-host players, emits PLAYER_LEFT (STALE), and triggers handleRoomPlayerLeft", async () => {

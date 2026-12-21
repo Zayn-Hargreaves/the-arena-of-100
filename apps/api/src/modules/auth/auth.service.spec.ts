@@ -454,6 +454,22 @@ describe("AuthService.guestLogin", () => {
     expect(prisma.user.findUnique).not.toHaveBeenCalled();
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
+
+  it("rejects login attempts for bot accounts (isBot=true)", async () => {
+    const { service, prisma } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "bot-1",
+      username: "Bot_Pro_99",
+      guestId: "bot_secret_123",
+      isBot: true,
+      role: Role.GUEST,
+    } as never);
+
+    await expect(
+      service.guestLogin("Bot_Pro_99", "bot_secret_123"),
+    ).rejects.toThrow(UnauthorizedException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
 });
 
 describe("AuthService.verifyToken", () => {
@@ -683,6 +699,22 @@ describe("AuthService.refreshAccessToken", () => {
     expect(result.user.id).toBe("u-1");
     expect(result.accessToken).toBeTruthy();
     expect(result.refreshToken).toBeTruthy();
+    expect(result.guestSecret).toBe("gid");
+  });
+
+  it("omits guestSecret on refresh for non-GUEST users", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    vi.mocked(redis.get).mockResolvedValueOnce("admin-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "admin-1",
+      username: "admin",
+      guestId: "should-not-leak",
+      role: Role.ADMIN,
+    } as never);
+
+    const result = await service.refreshAccessToken("admin-refresh");
+
+    expect(result.guestSecret).toBeUndefined();
   });
 
   it("throws UnauthorizedException when the refresh token is unknown", async () => {
@@ -898,6 +930,17 @@ describe("AuthService.adminLogin", () => {
     expect(result.user.role).toBe(Role.ADMIN);
   });
 
+  it("rethrows unexpected non-P2002 errors during admin user creation", async () => {
+    const { service, prisma } = buildAdminService();
+    const dbError = new Error("connection lost");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
+    vi.mocked(prisma.user.create).mockRejectedValueOnce(dbError);
+
+    await expect(service.adminLogin("strong-admin-password")).rejects.toThrow(
+      "connection lost",
+    );
+  });
+
   it("rejects default password when NODE_ENV is unset or unconfigured", async () => {
     for (const password of EXPECTED_REJECTED_ADMIN_PASSWORDS) {
       const { service } = buildAdminService({
@@ -947,6 +990,16 @@ describe("AuthService.generateTokens", () => {
       username: "p1",
       role: Role.GUEST,
     });
+  });
+});
+
+describe("AuthService.verifyDailySession", () => {
+  it("throws UnauthorizedException when the JWT is invalid or expired", () => {
+    const service = buildService("1h");
+
+    expect(() => service.verifyDailySession("not-a-valid-jwt")).toThrow(
+      UnauthorizedException,
+    );
   });
 });
 

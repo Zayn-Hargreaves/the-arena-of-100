@@ -43,32 +43,58 @@ describe("AuthController", () => {
   describe("guestLogin", () => {
     const guestLoginDto = {
       username: "guest_player",
-      guestSecret: "guest-secret-abc",
     };
+    const requestWithCookie = {
+      headers: { cookie: "arena_guest_secret=guest-secret-abc" },
+    } as unknown as { headers: { cookie?: string } };
     const reply = { header: vi.fn() } as unknown as {
       header: (name: string, value: string[]) => void;
     };
 
-    it("should login guest user successfully", async () => {
+    it("should read guestSecret from cookie, omit it from body, and set HttpOnly cookie", async () => {
       vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
 
-      const result = await controller.guestLogin(guestLoginDto, reply as never);
+      const result = await controller.guestLogin(
+        guestLoginDto,
+        requestWithCookie as never,
+        reply as never,
+      );
 
       expect(service.guestLogin).toHaveBeenCalledWith(
         guestLoginDto.username,
-        guestLoginDto.guestSecret,
+        "guest-secret-abc",
         undefined,
       );
       expect(result).toEqual({
         accessToken: mockAuthResult.accessToken,
-        guestSecret: mockAuthResult.guestSecret,
         user: mockAuthResult.user,
       });
+      expect(result).not.toHaveProperty("guestSecret");
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
           expect.stringContaining("arena_refresh_token="),
+          expect.stringMatching(
+            /arena_guest_secret=guest-secret-abc;.*SameSite=lax; HttpOnly/,
+          ),
         ]),
+      );
+    });
+
+    it("should pass undefined guestSecret when cookie is absent", async () => {
+      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
+      const requestWithoutCookie = { headers: {} };
+
+      await controller.guestLogin(
+        guestLoginDto,
+        requestWithoutCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        guestLoginDto.username,
+        undefined,
+        undefined,
       );
     });
 
@@ -77,11 +103,15 @@ describe("AuthController", () => {
       vi.mocked(service.guestLogin).mockRejectedValue(error);
 
       await expect(
-        controller.guestLogin(guestLoginDto, reply as never),
+        controller.guestLogin(
+          guestLoginDto,
+          requestWithCookie as never,
+          reply as never,
+        ),
       ).rejects.toThrow("Failed to login guest");
       expect(service.guestLogin).toHaveBeenCalledWith(
         guestLoginDto.username,
-        guestLoginDto.guestSecret,
+        "guest-secret-abc",
         undefined,
       );
     });
@@ -145,12 +175,21 @@ describe("AuthController", () => {
     };
 
     it("should refresh access token successfully", async () => {
-      vi.mocked(service.refreshAccessToken).mockResolvedValue(mockAuthResult);
+      vi.mocked(service.refreshAccessToken).mockResolvedValue({
+        ...mockAuthResult,
+        guestSecret: "guest-secret-789",
+      });
 
       const result = await controller.refresh(request as never, reply as never);
 
       expect(service.refreshAccessToken).toHaveBeenCalledWith(
         "refresh-token-456",
+      );
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.arrayContaining([
+          expect.stringContaining("arena_guest_secret=guest-secret-789"),
+        ]),
       );
       expect(result).toEqual({
         accessToken: mockAuthResult.accessToken,
@@ -232,6 +271,23 @@ describe("AuthController", () => {
           expect.stringContaining("arena_access_token="),
           expect.stringContaining("arena_refresh_token="),
         ]),
+      );
+    });
+  });
+
+  describe("getCsrfToken", () => {
+    it("should set CSRF cookie and return token", () => {
+      const reply = { header: vi.fn() } as unknown as {
+        header: (name: string, value: string) => void;
+      };
+
+      const result = controller.getCsrfToken(reply as never);
+
+      expect(result.csrfToken).toEqual(expect.any(String));
+      expect(result.csrfToken.length).toBeGreaterThan(0);
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.stringContaining(`csrf_token=${result.csrfToken}`),
       );
     });
   });

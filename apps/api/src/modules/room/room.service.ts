@@ -3,6 +3,7 @@
 // ============================================================
 
 import { Injectable, Logger } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import {
@@ -17,11 +18,10 @@ import {
 import {
   RoomCacheStore,
   roomSnapshotKey,
-  roomPlayerCountKey,
   roomPlayersKey,
-  ROOM_CACHE_TTL_SECONDS,
 } from "./room-cache.store";
 import { clearPersistedCountdown } from "../match/game-loop.countdown-store";
+import { releaseRoomBotReservations } from "../matchmaking/bot-reservation.store";
 
 @Injectable()
 export class RoomService {
@@ -60,36 +60,46 @@ export class RoomService {
     );
 
     const code = generateRoomCode();
-    const room = await this.prisma.room.create({
-      data: {
-        code,
-        type: roomType,
-        status: RoomStatus.WAITING,
-        hostId,
-        maxPlayers: safeMaxPlayers,
-        timeLimit: timeLimit ?? 15,
-        category: category ?? "ALL",
+
+    // Enforce 1 active room per user atomically: create the new room, add
+    // the host, and remove prior active memberships in the same transaction
+    // so a failed create rolls back and preserves the host's old room.
+    const { room, removedRooms } = await this.prisma.$transaction(
+      async (tx) => {
+        const createdRoom = await tx.room.create({
+          data: {
+            code,
+            type: roomType,
+            status: RoomStatus.WAITING,
+            hostId,
+            maxPlayers: safeMaxPlayers,
+            timeLimit: timeLimit ?? 15,
+            category: category ?? "ALL",
+          },
+        });
+
+        await tx.roomPlayer.create({
+          data: {
+            roomId: createdRoom.id,
+            userId: hostId,
+          },
+        });
+
+        const removed = await this.removeOtherActiveRoomsInTx(
+          tx,
+          hostId,
+          createdRoom.id,
+        );
+
+        return { room: createdRoom, removedRooms: removed };
       },
-    });
-
-    // Add host to room players
-    await this.prisma.roomPlayer.create({
-      data: {
-        roomId: room.id,
-        userId: hostId,
-      },
-    });
-
-    // Cache room in Redis
-    await this.cache.setSnapshot(room, 1);
-
-    // Initialize the atomic player-count counter so concurrent joins/leaves
-    // don't read a missing key.
-    await this.redis.set(
-      roomPlayerCountKey(room.id),
-      "1",
-      ROOM_CACHE_TTL_SECONDS,
     );
+
+    // Clean up Redis/presence for auto-left rooms only after DB commit.
+    await this.cleanupAutoLeftRooms(removedRooms, hostId);
+
+    // Cache room Hash snapshot (including playerCount = 1) in Redis
+    await this.cache.setSnapshot(room, 1);
 
     // Add to player set
     await this.redis.sadd(roomPlayersKey(room.id), hostId);
@@ -163,92 +173,7 @@ export class RoomService {
     // the lock turns the second insert into a no-op rejoin (same
     // outcome as the early-return path for an existing player).
     if (room.status === RoomStatus.WAITING) {
-      let didCreate = false;
-      await this.prisma.$transaction(async (tx) => {
-        // Acquire a row-level lock on the Room. Tagged-template
-        // parameter binding escapes the cuid safely; we never
-        // interpolate user input.
-        const lockedRoom = await tx.$queryRaw<
-          Array<{ id: string; maxPlayers: number }>
-        >`
-          SELECT id, "maxPlayers"
-          FROM "rooms"
-          WHERE id = ${room.id}
-          FOR UPDATE
-        `;
-        if (lockedRoom.length === 0) {
-          // Room was deleted between the outer read and the
-          // in-transaction lock acquisition. Treat as not-found so
-          // the caller gets a typed error.
-          throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
-        }
-        const maxPlayers = lockedRoom[0].maxPlayers;
-
-        // Re-check membership under the row lock. Handles the
-        // double-join race: a concurrent transaction may have
-        // inserted the same (roomId, userId) between our outer
-        // read and the lock acquisition.
-        const existing = await tx.roomPlayer.findFirst({
-          where: { roomId: room.id, userId },
-          select: { id: true },
-        });
-        if (existing) {
-          // No-op rejoin under the lock. Fall through with
-          // didCreate = false; the caller will see `joined: false`
-          // (same shape as the early-return reconnect path above).
-          return;
-        }
-
-        // Count players under the row lock. Counting is cheaper
-        // than re-fetching the include graph and is sufficient for
-        // the capacity check.
-        const currentPlayers = await tx.roomPlayer.count({
-          where: { roomId: room.id },
-        });
-        if (currentPlayers >= maxPlayers) {
-          throw new RoomError(ErrorCode.ROOM_FULL);
-        }
-
-        await tx.roomPlayer.create({
-          data: {
-            roomId: room.id,
-            userId,
-          },
-        });
-        didCreate = true;
-      });
-
-      // Only update Redis state if this transaction actually created
-      // a RoomPlayer row. The no-op rejoin path (double-join race)
-      // deliberately skips the sadd/incr/mirror to keep the cached
-      // playerCount consistent with the authoritative DB.
-      if (didCreate) {
-        await this.redis.sadd(roomPlayersKey(room.id), userId);
-
-        // Atomically bump the player-count counter. Safe under concurrent
-        // joins, and ensures that if the key is recreated due to eviction or
-        // expiry, a proper TTL is set to prevent key leakage.
-        const newCount = await this.cache.incrementPlayerCount(room.id);
-
-        // incrementPlayerCount returns NaN (best-effort) when Redis is
-        // unavailable — skip mirroring a NaN into the cached snapshot.
-        if (!Number.isNaN(newCount)) {
-          await this.cache.syncPlayerCount(room.id, newCount);
-        }
-
-        this.logger.log(`Player ${userId} joined room ${roomCode}`);
-      } else {
-        this.logger.log(
-          `Player ${userId} no-op rejoin room ${roomCode} (concurrent insert won the race)`,
-        );
-      }
-
-      const updatedRoom = await this.getRoom(room.id);
-      return {
-        ...updatedRoom,
-        joined: didCreate,
-        joinedAs: "PLAYER" as JoinMode,
-      };
+      return this.joinWaitingRoom(room, userId);
     }
 
     // 3. IN_GAME / FINISHED — drop-in spectator path. No DB write, no
@@ -276,12 +201,176 @@ export class RoomService {
     throw new RoomError(ErrorCode.ROOM_ALREADY_STARTED);
   }
 
+  private async joinWaitingRoom(
+    room: { id: string; code: string },
+    userId: string,
+  ) {
+    let didCreate = false;
+    let removedRooms: Array<{ roomId: string; count: number }> = [];
+    await this.prisma.$transaction(async (tx) => {
+      // Acquire a row-level lock on the Room. Tagged-template
+      // parameter binding escapes the cuid safely; we never
+      // interpolate user input.
+      const lockedRoom = await tx.$queryRaw<
+        Array<{ id: string; maxPlayers: number }>
+      >`
+        SELECT id, "maxPlayers"
+        FROM "rooms"
+        WHERE id = ${room.id}
+        FOR UPDATE
+      `;
+      if (lockedRoom.length === 0) {
+        // Room was deleted between the outer read and the
+        // in-transaction lock acquisition. Treat as not-found so
+        // the caller gets a typed error.
+        throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
+      }
+      const maxPlayers = lockedRoom[0].maxPlayers;
+
+      // Re-check membership under the row lock. Handles the
+      // double-join race: a concurrent transaction may have
+      // inserted the same (roomId, userId) between our outer
+      // read and the lock acquisition.
+      const existing = await tx.roomPlayer.findFirst({
+        where: { roomId: room.id, userId },
+        select: { id: true },
+      });
+      if (existing) {
+        // No-op rejoin under the lock. Fall through with
+        // didCreate = false; the caller will see `joined: false`
+        // (same shape as the early-return reconnect path above).
+        return;
+      }
+
+      // Count players under the row lock. Counting is cheaper
+      // than re-fetching the include graph and is sufficient for
+      // the capacity check.
+      const currentPlayers = await tx.roomPlayer.count({
+        where: { roomId: room.id },
+      });
+      if (currentPlayers >= maxPlayers) {
+        throw new RoomError(ErrorCode.ROOM_FULL);
+      }
+
+      // Remove prior active room memberships only after target validation
+      // succeeds, inside the same transaction so ROOM_FULL / errors keep
+      // the user's previous room membership intact.
+      removedRooms = await this.removeOtherActiveRoomsInTx(tx, userId, room.id);
+
+      await tx.roomPlayer.create({
+        data: {
+          roomId: room.id,
+          userId,
+        },
+      });
+      didCreate = true;
+    });
+
+    // Only update Redis state if this transaction actually created
+    // a RoomPlayer row. The no-op rejoin path (double-join race)
+    // deliberately skips the sadd/hincrby to keep the cached
+    // playerCount consistent with the authoritative DB.
+    if (didCreate) {
+      await this.cleanupAutoLeftRooms(removedRooms, userId);
+
+      await this.redis.sadd(roomPlayersKey(room.id), userId);
+
+      // Atomically bump the room Hash's `playerCount` field. Safe under
+      // concurrent joins, and ensures that if the Hash key was recreated
+      // due to eviction or expiry, a proper TTL is set to prevent leakage.
+      await this.cache.incrementPlayerCount(room.id);
+
+      this.logger.log(`Player ${userId} joined room ${room.code}`);
+    } else {
+      this.logger.log(
+        `Player ${userId} no-op rejoin room ${room.code} (concurrent insert won the race)`,
+      );
+    }
+
+    const updatedRoom = await this.getRoom(room.id);
+    return {
+      ...updatedRoom,
+      joined: didCreate,
+      joinedAs: "PLAYER" as JoinMode,
+    };
+  }
+
   // Leave room
   async leaveRoom(roomId: string, userId: string) {
     const result = await this.prisma.roomPlayer.deleteMany({
       where: { roomId, userId },
     });
 
+    await this.cleanupLeftRoomRedis(roomId, userId, result?.count ?? 0);
+
+    this.logger.log(`Player ${userId} left room ${roomId}`);
+
+    return this.getRoom(roomId);
+  }
+
+  private async removeOtherActiveRoomsInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    excludeRoomId: string,
+  ): Promise<Array<{ roomId: string; count: number }>> {
+    const activeRooms =
+      (await tx.roomPlayer.findMany({
+        where: {
+          userId,
+          roomId: { not: excludeRoomId },
+          room: {
+            status: {
+              not: RoomStatus.FINISHED,
+            },
+          },
+        },
+        select: { roomId: true },
+      })) ?? [];
+
+    const uniqueRoomIds = Array.from(new Set(activeRooms.map((r) => r.roomId)));
+    if (uniqueRoomIds.length === 0) {
+      return [];
+    }
+
+    const deleted = (await tx.roomPlayer.deleteMany({
+      where: { userId, roomId: { in: uniqueRoomIds } },
+    })) ?? { count: 0 };
+
+    if (deleted.count <= 0) {
+      return [];
+    }
+
+    // RoomPlayer has a unique (roomId, userId) constraint, so each room loses 1 row.
+    return uniqueRoomIds.map((roomId) => ({ roomId, count: 1 }));
+  }
+
+  private async cleanupAutoLeftRooms(
+    removedRooms: Array<{ roomId: string; count: number }>,
+    userId: string,
+  ): Promise<void> {
+    if (removedRooms.length === 0) return;
+
+    await Promise.all(
+      removedRooms.map(async ({ roomId, count }) => {
+        try {
+          await this.cleanupLeftRoomRedis(roomId, userId, count);
+          this.logger.log(`Player ${userId} auto-left room ${roomId}`);
+        } catch (error) {
+          this.logger.warn(
+            `Failed to clean up Redis state for auto-left room ${roomId} (user ${userId}): ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }),
+    );
+  }
+
+  private async cleanupLeftRoomRedis(
+    roomId: string,
+    userId: string,
+    removedCount: number,
+  ): Promise<void> {
     await this.redis.srem(roomPlayersKey(roomId), userId);
 
     // Clear the per-(room,user) presence key immediately so the sweeper does
@@ -296,24 +385,10 @@ export class RoomService {
       );
     }
 
-    // Atomically decrement the player-count counter (clamped at 0) and
-    // mirror the new value into the cached room JSON. The counter is the
-    // source of truth; the JSON cache is updated best-effort from it.
-    if (result.count > 0) {
-      const newCount = await this.cache.decrementPlayerCountClamped(
-        roomId,
-        result.count,
-      );
-      // decrementPlayerCountClamped returns NaN (best-effort) when Redis
-      // failed — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(roomId, newCount);
-      }
+    // Atomically decrement the room Hash's `playerCount` field (clamped at 0).
+    if (removedCount > 0) {
+      await this.cache.decrementPlayerCountClamped(roomId, removedCount);
     }
-
-    this.logger.log(`Player ${userId} left room ${roomId}`);
-
-    return this.getRoom(roomId);
   }
 
   // Get room details
@@ -354,7 +429,7 @@ export class RoomService {
 
   // List public rooms
   async listPublicRooms() {
-    return this.prisma.room.findMany({
+    return await this.prisma.room.findMany({
       where: {
         type: "PUBLIC",
         status: RoomStatus.WAITING,
@@ -377,6 +452,9 @@ export class RoomService {
       expectedCurrentMatchId?: string | null;
     },
   ) {
+    const consumedDelta =
+      await this.cache.readPendingDeltaIfUninitialized(roomId);
+
     if (options) {
       const room = await this.prisma.$transaction(async (tx) => {
         const updateResult = await tx.room.updateMany({
@@ -406,7 +484,7 @@ export class RoomService {
       });
 
       if (!room) return null;
-      await this.cache.syncRoomState(room);
+      await this.cache.syncRoomState(room, consumedDelta);
       return room;
     }
 
@@ -419,7 +497,7 @@ export class RoomService {
       include: { players: true },
     });
 
-    await this.cache.syncRoomState(room);
+    await this.cache.syncRoomState(room, consumedDelta);
     return room;
   }
 
@@ -428,9 +506,32 @@ export class RoomService {
     return this.redis.smembers(roomPlayersKey(roomId));
   }
 
-  // Find active rooms for a user
+  // Lightweight lookup for room IDs and match IDs (e.g. auto-cleanup / leaveRoom)
+  async getUserActiveRoomIds(userId: string) {
+    return await this.prisma.roomPlayer.findMany({
+      where: {
+        userId,
+        room: {
+          status: {
+            not: RoomStatus.FINISHED,
+          },
+        },
+      },
+      select: {
+        roomId: true,
+        room: {
+          select: {
+            id: true,
+            currentMatchId: true,
+          },
+        },
+      },
+    });
+  }
+
+  // Find active rooms for a user (includes full player list for reconnection rehydration)
   async getUserActiveRooms(userId: string) {
-    return this.prisma.roomPlayer.findMany({
+    return await this.prisma.roomPlayer.findMany({
       where: {
         userId,
         room: {
@@ -485,7 +586,7 @@ export class RoomService {
     // FINISHED rooms are excluded: once a room has finished it will never
     // have stale players that need sweeping, and including it would cause
     // the sweep to track FINISHED rooms in hostStaleStrikes indefinitely.
-    return this.prisma.room.findMany({
+    return await this.prisma.room.findMany({
       where: {
         status: {
           in: [
@@ -499,7 +600,7 @@ export class RoomService {
       include: {
         players: {
           include: {
-            user: { select: { guestId: true } },
+            user: { select: { isBot: true } },
           },
         },
       },
@@ -556,7 +657,7 @@ export class RoomService {
         const nonFinishedMatches = await tx.$queryRaw<Array<{ id: string }>>`
           SELECT id
           FROM "matches"
-          WHERE "roomId" = ${roomId} AND status != ${MatchStatus.FINISHED}
+          WHERE "roomId" = ${roomId} AND status != ${MatchStatus.FINISHED}::"MatchStatus"
           FOR UPDATE
         `;
         const terminatedIds = nonFinishedMatches.map((m) => m.id);
@@ -606,12 +707,12 @@ export class RoomService {
     const cleanupResults = await Promise.allSettled([
       this.redis.del(roomPlayersKey(roomId)),
       this.redis.del(roomSnapshotKey(roomId)),
-      this.redis.del(roomPlayerCountKey(roomId)),
       ...userIds.map((userId) => this.clearPresence(roomId, userId)),
       // Mirrors the admin kill-switch's Redis cleanup so both teardown
       // paths leave no room:countdown:<id> key or room:countdowns
       // membership behind.
       clearPersistedCountdown(this.redis.getClient(), roomId),
+      releaseRoomBotReservations(this.redis, roomId),
     ]);
     for (const result of cleanupResults) {
       if (result.status === "rejected") {
@@ -640,19 +741,10 @@ export class RoomService {
     await this.redis.srem(roomPlayersKey(roomId), userId);
     await this.clearPresence(roomId, userId);
 
-    // Atomically decrement (clamped at 0) and mirror the new value into
-    // the cached room JSON. The Lua-backed counter is the source of truth,
+    // Atomically decrement the room Hash's `playerCount` field (clamped at 0)
     // so concurrent leave/remove paths don't lose updates.
     if (result.count > 0) {
-      const newCount = await this.cache.decrementPlayerCountClamped(
-        roomId,
-        result.count,
-      );
-      // decrementPlayerCountClamped returns NaN (best-effort) when Redis
-      // failed — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(roomId, newCount);
-      }
+      await this.cache.decrementPlayerCountClamped(roomId, result.count);
     }
   }
 
@@ -674,18 +766,9 @@ export class RoomService {
       ...presenceKeys.map((key) => this.redis.del(key)),
     ]);
 
-    // Atomic clamped decrement for the batch, then mirror the new value
-    // into the cached room JSON. See removePlayer above.
+    // Atomic clamped decrement for the batch on the room Hash. See removePlayer above.
     if (result.count > 0) {
-      const newCount = await this.cache.decrementPlayerCountClamped(
-        roomId,
-        result.count,
-      );
-      // decrementPlayerCountClamped returns NaN (best-effort) when Redis
-      // failed — skip mirroring a NaN into the cached snapshot.
-      if (!Number.isNaN(newCount)) {
-        await this.cache.syncPlayerCount(roomId, newCount);
-      }
+      await this.cache.decrementPlayerCountClamped(roomId, result.count);
     }
   }
 }

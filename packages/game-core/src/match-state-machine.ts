@@ -119,6 +119,19 @@ export class MatchStateMachine {
   private readonly aoeCountByRound: Map<number, number> = new Map();
   // Per-round second chance active players.
   private readonly secondChancePlayers: Set<string> = new Set();
+  // Latest milestone card offer metadata per player (roundNo, offerSeqNo,
+  // 3-card tuple, authoritative server deadline, and whether a pick landed).
+  // Maintained incrementally and rebuilt on rehydrate.
+  private readonly playerOffers: Map<
+    string,
+    {
+      roundNo: number;
+      offerSeqNo: number;
+      offeredCardIds: readonly [CardId, CardId, CardId];
+      expiresAt: number | null;
+      picked: boolean;
+    }
+  > = new Map();
 
   constructor(matchId: string, roomId: string, players: PlayerInfo[]) {
     this.state = {
@@ -685,7 +698,10 @@ export class MatchStateMachine {
       currentRoundNo: this.state.currentRoundNo,
       players: Array.from(this.state.players.values()),
       currentQuestion: this.currentRound?.question ?? null,
-      roundEndTime: this.currentRound?.endsAt ?? null,
+      roundEndTime:
+        this.state.status === MatchStatus.ROUND_ACTIVE
+          ? (this.currentRound?.endsAt ?? null)
+          : null,
       lastEventSeqNo,
       candidateTopics: candidateTopics ? [...candidateTopics] : undefined,
       voteCounts,
@@ -865,7 +881,7 @@ export class MatchStateMachine {
     }
 
     const player = this.state.players.get(playerId);
-    if (!player || player.status !== PlayerStatus.ACTIVE) {
+    if (player?.status !== PlayerStatus.ACTIVE) {
       throw new RoomError(ErrorCode.PLAYER_NOT_IN_ROOM);
     }
 
@@ -873,9 +889,7 @@ export class MatchStateMachine {
       throw new RoomError(ErrorCode.INVALID_TOPIC);
     }
 
-    if (!this.state.topicVotes) {
-      this.state.topicVotes = {};
-    }
+    this.state.topicVotes ??= {};
 
     const previousVote = this.state.topicVotes[playerId];
     if (previousVote === topic) {
@@ -981,6 +995,7 @@ export class MatchStateMachine {
     playerId: string,
     roundNo: number,
     seedUsed: string,
+    expiresAt?: number,
   ): [CardId, CardId, CardId] {
     const classId = this.playerClasses.get(playerId);
     if (!classId) {
@@ -999,17 +1014,28 @@ export class MatchStateMachine {
       );
     }
     const [a, b, c] = cards as [CardId, CardId, CardId];
-    this.logEvent("CARD_OFFER", {
+    const offerPayload: Record<string, unknown> = {
       roundNo,
       playerId,
       offeredCardIds: [a, b, c],
       seedUsed,
-    });
+    };
+    if (expiresAt !== undefined) {
+      offerPayload.expiresAt = expiresAt;
+    }
+    const offerSeqNo = this.logEvent("CARD_OFFER", offerPayload);
     this.playerHands.set(playerId, [a, b, c]);
     // Reset the picked-cards cache: a fresh offer supersedes
     // any prior pick that did not resolve. Played cards stay
     // (they survive across offers — single-use per match).
     this.playerPickedCards.delete(playerId);
+    this.playerOffers.set(playerId, {
+      roundNo,
+      offerSeqNo,
+      offeredCardIds: [a, b, c],
+      expiresAt: expiresAt ?? null,
+      picked: false,
+    });
     return [a, b, c];
   }
 
@@ -1029,10 +1055,17 @@ export class MatchStateMachine {
     cardId: CardId,
     offerSeqNo: number,
     metadata?: { eventId?: string; commandId?: string },
+    serverNow?: number,
   ): void {
     const hand = this.playerHands.get(pickedByPlayerId);
     if (!hand?.includes(cardId)) {
       throw new RoomError(ErrorCode.CARD_NOT_IN_HAND);
+    }
+    if (serverNow !== undefined) {
+      const expiresAt = this.getCardOfferDeadline(pickedByPlayerId, offerSeqNo);
+      if (expiresAt !== null && serverNow > expiresAt) {
+        throw new RoomError(ErrorCode.CARD_OFFER_EXPIRED);
+      }
     }
     const payload: Record<string, unknown> = {
       roundNo: this.currentRound?.roundNo ?? 0,
@@ -1058,6 +1091,10 @@ export class MatchStateMachine {
       this.playerPickedCards.set(pickedByPlayerId, set);
     }
     set.add(cardId);
+    const activeOffer = this.playerOffers.get(pickedByPlayerId);
+    if (activeOffer?.offerSeqNo === offerSeqNo) {
+      activeOffer.picked = true;
+    }
   }
 
   // `playCard` — apply a resolved card effect. The resolver
@@ -1090,8 +1127,7 @@ export class MatchStateMachine {
   } {
     if (
       this.state.status !== MatchStatus.ROUND_ACTIVE ||
-      !this.currentRound ||
-      this.currentRound.status !== "ACTIVE"
+      this.currentRound?.status !== "ACTIVE"
     ) {
       throw new RoomError(ErrorCode.ROUND_NOT_ACTIVE);
     }
@@ -1141,6 +1177,44 @@ export class MatchStateMachine {
       );
     }
 
+    this.applyCardResolutionSideEffects({
+      playedByPlayerId,
+      cardId,
+      resolvedEffect,
+      targetPlayerIds,
+      seqNo,
+      expiresAtServer,
+      isTemporary,
+      roundNo: currentRoundNo,
+    });
+
+    return {
+      seqNo,
+      expiresAtServer: isTemporary ? expiresAtServer : null,
+      remainingMs: isTemporary ? remainingMs : null,
+    };
+  }
+
+  private applyCardResolutionSideEffects(params: {
+    playedByPlayerId: string;
+    cardId: CardId;
+    resolvedEffect: CardEffect;
+    targetPlayerIds: readonly string[];
+    seqNo: number;
+    expiresAtServer: number;
+    isTemporary: boolean;
+    roundNo: number;
+  }): void {
+    const {
+      playedByPlayerId,
+      cardId,
+      resolvedEffect,
+      targetPlayerIds,
+      seqNo,
+      expiresAtServer,
+      isTemporary,
+      roundNo,
+    } = params;
     if (isTemporary) {
       const list = this.activeEffects.get(playedByPlayerId) ?? [];
       list.push({
@@ -1159,7 +1233,7 @@ export class MatchStateMachine {
       this.secondChancePlayers.add(playedByPlayerId);
       this.logEvent("SECOND_CHANCE_GRANTED", {
         playerId: playedByPlayerId,
-        roundNo: this.currentRound.roundNo,
+        roundNo,
       });
     }
 
@@ -1168,7 +1242,6 @@ export class MatchStateMachine {
     // only resolutions with `targetPlayerIds.length > 1` do,
     // matching the spec's `AOE_CAP_PER_ROUND` rule (spec §3.3).
     if (targetPlayerIds.length > 1) {
-      const roundNo = this.currentRound.roundNo;
       const current = this.aoeCountByRound.get(roundNo) ?? 0;
       this.aoeCountByRound.set(roundNo, current + 1);
     }
@@ -1187,12 +1260,6 @@ export class MatchStateMachine {
     }
     played.add(cardId);
     this.playerPickedCards.get(playedByPlayerId)?.delete(cardId);
-
-    return {
-      seqNo,
-      expiresAtServer: isTemporary ? expiresAtServer : null,
-      remainingMs: isTemporary ? remainingMs : null,
-    };
   }
 
   // Get a player's current hand (off the in-memory mirror —
@@ -1223,6 +1290,48 @@ export class MatchStateMachine {
       return ids;
     }
     return null;
+  }
+
+  getCardOfferDeadline(playerId: string, offerSeqNo: number): number | null {
+    const cached = this.playerOffers.get(playerId);
+    if (cached?.offerSeqNo === offerSeqNo) {
+      return cached.expiresAt;
+    }
+    for (const e of this.eventLog) {
+      if (e.type !== "CARD_OFFER") continue;
+      if (e.seqNo !== offerSeqNo) continue;
+      const payload = (e.payload ?? {}) as Record<string, unknown>;
+      if (payload.playerId !== playerId) continue;
+      return typeof payload.expiresAt === "number" ? payload.expiresAt : null;
+    }
+    return null;
+  }
+
+  getPendingCardOffers(): Array<{
+    playerId: string;
+    roundNo: number;
+    offerSeqNo: number;
+    offeredCardIds: readonly [CardId, CardId, CardId];
+    expiresAt: number | null;
+  }> {
+    const pending: Array<{
+      playerId: string;
+      roundNo: number;
+      offerSeqNo: number;
+      offeredCardIds: readonly [CardId, CardId, CardId];
+      expiresAt: number | null;
+    }> = [];
+    for (const [playerId, offer] of this.playerOffers.entries()) {
+      if (offer.picked) continue;
+      pending.push({
+        playerId,
+        roundNo: offer.roundNo,
+        offerSeqNo: offer.offerSeqNo,
+        offeredCardIds: offer.offeredCardIds,
+        expiresAt: offer.expiresAt,
+      });
+    }
+    return pending;
   }
 
   // Get the set of cardIds the player has picked but not yet
@@ -1294,6 +1403,7 @@ export class MatchStateMachine {
     this.playerPickedCards.clear();
     this.aoeCountByRound.clear();
     this.secondChancePlayers.clear();
+    this.playerOffers.clear();
     for (const e of this.eventLog) {
       this.rehydrateEvent(e);
     }
@@ -1323,7 +1433,7 @@ export class MatchStateMachine {
         this.rehydrateClassAssigned(payload);
         break;
       case "CARD_OFFER":
-        this.rehydrateCardOffer(payload);
+        this.rehydrateCardOffer(e.seqNo, payload);
         break;
       case "CARD_PICKED":
         this.rehydrateCardPicked(payload);
@@ -1344,12 +1454,23 @@ export class MatchStateMachine {
     }
   }
 
-  private rehydrateCardOffer(payload: Record<string, unknown>): void {
+  private rehydrateCardOffer(
+    seqNo: number,
+    payload: Record<string, unknown>,
+  ): void {
     const playerId = payload.playerId as string;
     const ids = (payload.offeredCardIds ?? []) as CardId[];
     if (ids.length === 3) {
       this.playerHands.set(playerId, ids);
       this.playerPickedCards.delete(playerId);
+      this.playerOffers.set(playerId, {
+        roundNo: Number(payload.roundNo ?? 0),
+        offerSeqNo: seqNo,
+        offeredCardIds: ids as [CardId, CardId, CardId],
+        expiresAt:
+          typeof payload.expiresAt === "number" ? payload.expiresAt : null,
+        picked: false,
+      });
     }
   }
 
@@ -1367,6 +1488,14 @@ export class MatchStateMachine {
       this.playerPickedCards.set(playerId, set);
     }
     set.add(cardId);
+    const activeOffer = this.playerOffers.get(playerId);
+    if (
+      activeOffer &&
+      (payload.offerSeqNo === undefined ||
+        activeOffer.offerSeqNo === payload.offerSeqNo)
+    ) {
+      activeOffer.picked = true;
+    }
   }
 
   private rehydrateCardResolved(

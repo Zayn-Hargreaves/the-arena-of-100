@@ -172,7 +172,9 @@ export function dedupeEffects(raw) {
   return canonical.sort((a, b) => {
     if (a.t !== b.t) return a.t - b.t;
     if (a.seqNo !== b.seqNo) return a.seqNo - b.seqNo;
-    return a.effectId < b.effectId ? -1 : a.effectId > b.effectId ? 1 : 0;
+    if (a.effectId < b.effectId) return -1;
+    if (a.effectId > b.effectId) return 1;
+    return 0;
   });
 }
 
@@ -322,18 +324,18 @@ function checkCohortInvariant(artifact, canonical) {
       continue;
     }
     const { playerId, effectId } = cohortId;
-    const pre = expected.find(
+    const hasPre = expected.some(
       (e) => e && e.playerId === playerId && e.effectId === effectId && e.t < tKill,
     );
-    const postCanonical = canonical.find(
+    const hasPostCanonical = canonical.some(
       (e) => e && e.playerId === playerId && e.effectId === effectId && e.t >= tOwnerFlip,
     );
-    if (!pre) {
+    if (!hasPre) {
       failures.push(
         `cohort ${playerId}:${effectId} has no pre-kill expected record (t < t_kill=${tKill})`,
       );
     }
-    if (!postCanonical) {
+    if (!hasPostCanonical) {
       failures.push(
         `cohort ${playerId}:${effectId} has no post-flip canonical observed record (t >= t_owner_flip=${tOwnerFlip})`,
       );
@@ -342,67 +344,59 @@ function checkCohortInvariant(artifact, canonical) {
   return { failures, invalidArtifact: null };
 }
 
-// Evaluate a *.card-batch.json artifact. Returns
-//   { verdict, reasons: [{code, detail}], derived: {...} }
-export function evaluateCardBatchFailover(artifact) {
-  const reasons = [];
-  const fail = (code, detail) => reasons.push({ code, detail });
+const ALLOWED_CHECKPOINTS = new Set([
+  "append_pre_emit",
+  "mid_batch_flush",
+  "pre_ack",
+]);
 
-  // ---- Step 0a: artifact itself must be a non-null object ----
-  if (
-    artifact === null ||
-    typeof artifact !== "object" ||
-    Array.isArray(artifact)
-  ) {
-    fail("invalid_artifact", "artifact must be a non-null object");
-    return {
-      verdict: CARD_BATCH_VERDICT.FAIL,
-      reasons,
-      derived: null,
-    };
-  }
-
-  // ---- Step 0b: timeline sanity ----
+function validateTimeline(artifact, fail) {
   const required = ["t_start", "t_kill", "t_owner_flip", "t_recover"];
   let timelineOk = true;
   for (const name of required) {
-    const val = artifact[name];
-    if (!isFiniteNumber(val)) {
+    if (!isFiniteNumber(artifact[name])) {
       fail("invalid_artifact", `${name} missing or not finite`);
       timelineOk = false;
     }
   }
-  const allowedCheckpoints = new Set([
-    "append_pre_emit",
-    "mid_batch_flush",
-    "pre_ack",
-  ]);
-  if (!allowedCheckpoints.has(artifact.t_kill_checkpoint)) {
+  if (!ALLOWED_CHECKPOINTS.has(artifact.t_kill_checkpoint)) {
     fail(
       "invalid_artifact",
       `t_kill_checkpoint must be one of append_pre_emit|mid_batch_flush|pre_ack (got ${artifact.t_kill_checkpoint})`,
     );
     timelineOk = false;
   }
-  if (
-    timelineOk &&
-    !(artifact.t_start <= artifact.t_kill && artifact.t_kill < artifact.t_owner_flip)
-  ) {
+  if (!timelineOk) return;
+  if (artifact.t_start > artifact.t_kill || artifact.t_kill >= artifact.t_owner_flip) {
     fail(
       "invalid_artifact",
       `t_start(${artifact.t_start}) <= t_kill(${artifact.t_kill}) < t_owner_flip(${artifact.t_owner_flip}) violated`,
     );
-    timelineOk = false;
+    return;
   }
   // Recovery cannot precede the owner flip — otherwise the artifact
   // describes an impossible timeline.
-  if (timelineOk && !(artifact.t_owner_flip <= artifact.t_recover)) {
+  if (artifact.t_owner_flip > artifact.t_recover) {
     fail(
       "invalid_artifact",
       `t_owner_flip(${artifact.t_owner_flip}) <= t_recover(${artifact.t_recover}) violated`,
     );
-    timelineOk = false;
   }
+}
+
+function findFirstInvalidEffect(effects, prefix, fail) {
+  for (let i = 0; i < effects.length; i++) {
+    const violation = validateEffectElement(effects[i], i);
+    if (violation) {
+      fail("invalid_artifact", `${prefix}${violation}`);
+      return;
+    }
+  }
+}
+
+function validateArtifactInputs(artifact, reasons, fail) {
+  // ---- Step 0b: timeline sanity ----
+  validateTimeline(artifact, fail);
 
   // ---- Step 1: validate inputs ----
   const observed = Array.isArray(artifact.observed_effects)
@@ -422,11 +416,7 @@ export function evaluateCardBatchFailover(artifact) {
   // explode on `null`. The shape failure is more useful to the
   // operator than a downstream TypeError.
   if (reasons.some((r) => r.code === "invalid_artifact")) {
-    return {
-      verdict: CARD_BATCH_VERDICT.FAIL,
-      reasons,
-      derived: null,
-    };
+    return null;
   }
 
   // ---- Step 1b: per-element validation (every effect must look
@@ -435,37 +425,18 @@ export function evaluateCardBatchFailover(artifact) {
   //               Array.isArray guard and surface as `extra`/dropped`.
   //               Reject the artifact up-front with `invalid_artifact`
   //               so the oracle never degrades into silent acceptance.
-  for (let i = 0; i < observed.length; i++) {
-    const violation = validateEffectElement(observed[i], i);
-    if (violation) {
-      fail("invalid_artifact", `observed_${violation}`);
-      break;
-    }
-  }
-  for (let i = 0; i < expected.length; i++) {
-    const violation = validateEffectElement(expected[i], i);
-    if (violation) {
-      fail("invalid_artifact", `expected_${violation}`);
-      break;
-    }
-  }
+  findFirstInvalidEffect(observed, "observed_", fail);
+  findFirstInvalidEffect(expected, "expected_", fail);
 
   if (reasons.some((r) => r.code === "invalid_artifact")) {
-    return {
-      verdict: CARD_BATCH_VERDICT.FAIL,
-      reasons,
-      derived: null,
-    };
+    return null;
   }
 
-  // ---- Step 2: dedupe + conflict + duplicate detection ----
-  const canonical = dedupeEffects(observed);
-  const conflicts = detectEffectConflicts(observed);
-  const duplicates = findDuplicateObservations(observed);
+  return { observed, expected };
+}
 
+function reportEffectViolations(diff, conflicts, duplicates, fail) {
   // ---- Step 3: the invariant — every expected effect was observed ----
-  const diff = diffEffects(expected, canonical);
-
   if (diff.dropped.length > 0) {
     fail(
       "lost_effect",
@@ -506,6 +477,46 @@ export function evaluateCardBatchFailover(artifact) {
         .join(", ")}`,
     );
   }
+}
+
+// Evaluate a *.card-batch.json artifact. Returns
+//   { verdict, reasons: [{code, detail}], derived: {...} }
+export function evaluateCardBatchFailover(artifact) {
+  const reasons = [];
+  const fail = (code, detail) => reasons.push({ code, detail });
+
+  // ---- Step 0a: artifact itself must be a non-null object ----
+  if (
+    artifact === null ||
+    typeof artifact !== "object" ||
+    Array.isArray(artifact)
+  ) {
+    fail("invalid_artifact", "artifact must be a non-null object");
+    return {
+      verdict: CARD_BATCH_VERDICT.FAIL,
+      reasons,
+      derived: null,
+    };
+  }
+
+  const inputs = validateArtifactInputs(artifact, reasons, fail);
+  if (!inputs) {
+    return {
+      verdict: CARD_BATCH_VERDICT.FAIL,
+      reasons,
+      derived: null,
+    };
+  }
+  const { observed, expected } = inputs;
+
+  // ---- Step 2: dedupe + conflict + duplicate detection ----
+  const canonical = dedupeEffects(observed);
+  const conflicts = detectEffectConflicts(observed);
+  const duplicates = findDuplicateObservations(observed);
+
+  // ---- Steps 3-5: diff, conflict, and duplicate reporting ----
+  const diff = diffEffects(expected, canonical);
+  reportEffectViolations(diff, conflicts, duplicates, fail);
 
   // ---- Step 6: cohort invariant (chaos-only). Each cohort_effects
   //               member must round-trip: persisted BEFORE the kill,
@@ -527,24 +538,11 @@ export function evaluateCardBatchFailover(artifact) {
   }
 
   // ---- final verdict ----
-  if (reasons.length === 0) {
-    return {
-      verdict: CARD_BATCH_VERDICT.PASS,
-      reasons,
-      derived: {
-        canonicalEffectCount: canonical.length,
-        expectedEffectCount: expected.length,
-        conflicts: conflicts.length,
-        duplicates: duplicates.length,
-        dropped: diff.dropped.length,
-        extra: diff.extra.length,
-        checkpoint: artifact.t_kill_checkpoint,
-      },
-    };
-  }
-
   return {
-    verdict: CARD_BATCH_VERDICT.FAIL,
+    verdict:
+      reasons.length === 0
+        ? CARD_BATCH_VERDICT.PASS
+        : CARD_BATCH_VERDICT.FAIL,
     reasons,
     derived: {
       canonicalEffectCount: canonical.length,

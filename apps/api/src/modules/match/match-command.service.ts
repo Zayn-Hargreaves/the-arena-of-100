@@ -38,17 +38,8 @@ import {
   applyCardPickCommand,
   applyCardPlayCommand,
 } from "./match-card-command-authoritative";
-import { emitPlayerCommandError } from "./match-card-command.helpers";
+import { applyVoteBanTopicCommand } from "./match-vote-command-authoritative";
 import { appliedSetKey } from "./match-command.keys";
-import {
-  ClientEvent,
-  ErrorCode,
-  MatchStatus,
-  RoomError,
-  type MatchState,
-} from "@arena/shared";
-import { MatchStateMachine, tallyTopicVotes } from "@arena/game-core";
-import { emitTopicVotingSummary } from "./game-loop.events";
 
 export {
   type CommandEnvelope,
@@ -352,11 +343,12 @@ export class MatchCommandService implements OnModuleDestroy {
         BLOCK_MS,
         signal,
       );
-      for (const entry of entries) {
-        if (signal?.aborted) return processed;
-        await this.processEntry(matchId, entry, server);
-        processed++;
-      }
+      processed += await this.processEntryBatch(
+        matchId,
+        entries,
+        server,
+        signal,
+      );
     } catch (err) {
       this.logger.warn(
         `pollOnce failed for ${matchId}: ${
@@ -374,42 +366,82 @@ export class MatchCommandService implements OnModuleDestroy {
     signal?: AbortSignal,
   ): Promise<number> {
     const reg = this.registered.get(matchId);
-    if (!reg) {
+    if (!reg || Date.now() - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
       return 0;
     }
-    const now = Date.now();
-    if (now - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
-      return 0;
-    }
-    let processed = 0;
-    let cursor = "0-0";
-    let drained = false;
-    do {
-      if (signal?.aborted) return processed;
-      const { nextCursor, claimed } = await this.redis.xautoclaim(
-        stream,
-        OWNER_GROUP,
-        this.consumer,
-        CLAIM_MIN_IDLE_MS,
-        cursor,
-        BATCH,
-      );
-      for (const entry of claimed) {
-        if (signal?.aborted) return processed;
-        if (processed >= MAX_SWEEP_ENTRIES) {
-          cursor = nextCursor;
-          break;
-        }
-        await this.processEntry(matchId, entry, server);
-        processed++;
-      }
-      cursor = nextCursor;
-      if (cursor === "0-0") drained = true;
-    } while (cursor !== "0-0" && processed < MAX_SWEEP_ENTRIES);
-
+    const { processed, drained } = await this.claimIdlePage(
+      matchId,
+      stream,
+      server,
+      "0-0",
+      0,
+      signal,
+    );
     if (drained && !reg.abort.signal.aborted && !signal?.aborted) {
       reg.lastClaimAt = Date.now();
     }
+    return processed;
+  }
+
+  private async claimIdlePage(
+    matchId: string,
+    stream: string,
+    server: Server,
+    cursor: string,
+    processed: number,
+    signal?: AbortSignal,
+  ): Promise<{ processed: number; drained: boolean }> {
+    const remaining = MAX_SWEEP_ENTRIES - processed;
+    if (signal?.aborted || remaining <= 0) {
+      return { processed, drained: false };
+    }
+    const { nextCursor, claimed } = await this.redis.xautoclaim(
+      stream,
+      OWNER_GROUP,
+      this.consumer,
+      CLAIM_MIN_IDLE_MS,
+      cursor,
+      Math.min(BATCH, remaining),
+    );
+    let nextProcessed = processed;
+    if (claimed.length > 0) {
+      nextProcessed += await this.processEntryBatch(
+        matchId,
+        claimed,
+        server,
+        signal,
+      );
+    }
+    if (nextCursor === "0-0" || nextProcessed >= MAX_SWEEP_ENTRIES) {
+      return { processed: nextProcessed, drained: nextCursor === "0-0" };
+    }
+    return this.claimIdlePage(
+      matchId,
+      stream,
+      server,
+      nextCursor,
+      nextProcessed,
+      signal,
+    );
+  }
+
+  /**
+   * Process a batch of stream entries sequentially to preserve per-match FIFO
+   * command ordering without awaiting inside a loop.
+   */
+  private async processEntryBatch(
+    matchId: string,
+    entries: StreamEntry[],
+    server: Server,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    let processed = 0;
+    await entries.reduce<Promise<void>>(async (chain, entry) => {
+      await chain;
+      if (signal?.aborted) return;
+      await this.processEntry(matchId, entry, server);
+      processed++;
+    }, Promise.resolve());
     return processed;
   }
 
@@ -622,174 +654,7 @@ export class MatchCommandService implements OnModuleDestroy {
     _owner: { fence: number; leaseValue: string },
     server: Server,
   ): Promise<CommandOutcome> {
-    const applied = appliedSetKey(env.matchId);
-    let alreadyApplied: boolean;
-    try {
-      alreadyApplied = await this.redis.sismember(applied, env.eventId);
-    } catch (error) {
-      this.logger.warn(
-        `applyVoteBanTopicAuthoritative: dedup read failed for ${env.matchId} (RETRY): ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return "RETRY";
-    }
-    if (alreadyApplied) {
-      return this.recoverDuplicateVoteBanTopic(env, server);
-    }
-
-    const stateMachine = await this.matchService.getStateMachine(env.matchId);
-    if (!stateMachine) return "RETRY";
-
-    const state = stateMachine.getState();
-    if (this.isTopicVotingClosed(state)) {
-      this.logger.warn(
-        `applyVoteBanTopicAuthoritative: voteBanTopic rejected for ${env.matchId}/${env.body.userId} (TOPIC_VOTING_CLOSED)`,
-      );
-      emitPlayerCommandError(
-        this.logger,
-        server,
-        env.body.userId,
-        ClientEvent.VOTE_BAN_TOPIC,
-        env.body.commandId,
-        new RoomError(ErrorCode.TOPIC_VOTING_CLOSED),
-      );
-      return "DUPLICATE_SUBMISSION";
-    }
-
-    let hasExistingVoteEvent = false;
-    stateMachine.forEachEvent((entry) => {
-      if (entry.type === "TOPIC_VOTE_SUBMITTED") {
-        const payload = (entry.payload ?? {}) as Record<string, unknown>;
-        if (payload.eventId === env.eventId) {
-          hasExistingVoteEvent = true;
-          return false;
-        }
-      }
-      return true;
-    }, "reverse");
-
-    if (hasExistingVoteEvent) {
-      return this.recoverDuplicateVoteBanTopic(env, server);
-    }
-
-    const serialized = stateMachine.serialize();
-
-    try {
-      stateMachine.voteBanTopic(env.body.userId, env.body.topic, {
-        eventId: env.eventId,
-      });
-    } catch (error) {
-      this.logger.warn(
-        `applyVoteBanTopicAuthoritative: voteBanTopic rejected for ${env.matchId}/${env.body.userId} (acking as no-op): ${error instanceof Error ? error.message : String(error)}`,
-      );
-      emitPlayerCommandError(
-        this.logger,
-        server,
-        env.body.userId,
-        ClientEvent.VOTE_BAN_TOPIC,
-        env.body.commandId,
-        error,
-      );
-      return "DUPLICATE_SUBMISSION";
-    }
-
-    const persistOutcome = await this.matchService.persistStateMachine(
-      env.matchId,
-    );
-    if (persistOutcome !== "APPLIED") {
-      this.matchService.evictStateMachine(env.matchId);
-      const canonical = MatchStateMachine.deserialize(serialized);
-      Object.assign(stateMachine, canonical);
-      this.logger.warn(
-        `applyVoteBanTopicAuthoritative: persistStateMachine returned ${persistOutcome} for ${env.matchId} (RETRY)`,
-      );
-      return "RETRY";
-    }
-
-    await this.emitTopicVotingSummaryFromSM(env.matchId, stateMachine, server);
-
-    try {
-      await this.redis.sadd(applied, env.eventId);
-    } catch (error) {
-      this.logger.warn(
-        `applyVoteBanTopicAuthoritative: sadd applied failed for ${env.matchId}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-
-    return "APPLIED";
-  }
-
-  private isTopicVotingClosed(state: MatchState): boolean {
-    return (
-      state.status !== MatchStatus.TOPIC_VOTING ||
-      (typeof state.phaseEndsAt === "number" && state.phaseEndsAt <= Date.now())
-    );
-  }
-
-  private async emitTopicVotingSummaryFromSM(
-    matchId: string,
-    stateMachine: MatchStateMachine,
-    server: Server,
-  ): Promise<void> {
-    const updatedState = stateMachine.getState();
-    if (this.isTopicVotingClosed(updatedState)) {
-      return;
-    }
-
-    const candidateTopics = updatedState.candidateTopics ?? [];
-    const votes = updatedState.topicVotes ?? {};
-    const voteCounts = tallyTopicVotes(votes, candidateTopics);
-    const totalVotes = Object.values(voteCounts).reduce(
-      (sum: number, n: number) => sum + n,
-      0,
-    );
-
-    const roomId = await this.matchService.getRoomIdByMatchId(matchId);
-    if (!roomId) {
-      return;
-    }
-
-    const latestState = stateMachine.getState();
-    if (this.isTopicVotingClosed(latestState)) {
-      return;
-    }
-
-    emitTopicVotingSummary(server, roomId, matchId, voteCounts, totalVotes);
-  }
-
-  private async recoverDuplicateVoteBanTopic(
-    env: CommandEnvelope<VoteBanTopicBody>,
-    server: Server,
-  ): Promise<CommandOutcome> {
-    const stateMachine = await this.matchService.getStateMachine(env.matchId);
-    if (!stateMachine) return "DUPLICATE_EVENT";
-
-    const state = stateMachine.getState();
-    if (this.isTopicVotingClosed(state)) {
-      return "DUPLICATE_EVENT";
-    }
-
-    let hasCanonicalEvent = false;
-    stateMachine.forEachEvent((entry) => {
-      if (entry.type === "TOPIC_VOTE_SUBMITTED") {
-        const payload = (entry.payload ?? {}) as Record<string, unknown>;
-        if (
-          payload.eventId === env.eventId ||
-          payload.playerId === env.body.userId
-        ) {
-          hasCanonicalEvent = true;
-          return false;
-        }
-      }
-      return true;
-    }, "reverse");
-
-    if (!hasCanonicalEvent) {
-      return "DUPLICATE_EVENT";
-    }
-
-    await this.emitTopicVotingSummaryFromSM(env.matchId, stateMachine, server);
-
-    return "DUPLICATE_EVENT";
+    return applyVoteBanTopicCommand(this.authoritativeContext(), env, server);
   }
   /**
    * Runtime schema validation. Returns the typed envelope, or null when the
