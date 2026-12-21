@@ -67,9 +67,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   // B5: the leadership token `${nodeId}:${fence}` this node last acquired. Used
   // to renew (stay leader) and as the per-mutation fence CAS value.
   private leaderToken?: string;
-  // roomId -> consecutive sweep ticks where the host has been stale.
-  // Reset to absent whenever the host is seen present again.
-  private readonly hostStaleStrikes = new Map<string, number>();
+  // roomId -> consecutive sweep ticks where the tracked host has been stale.
+  // Scoped by hostId so a host transfer grants the new host a full grace window;
+  // reset to absent whenever the host is seen present again.
+  private readonly hostStaleStrikes = new Map<
+    string,
+    { hostId: string; strikes: number }
+  >();
 
   constructor(
     private readonly roomService: RoomService,
@@ -207,12 +211,22 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private cleanupObsoleteHostStrikes(activeRooms: Array<{ id: string }>): void {
+  private cleanupObsoleteHostStrikes(
+    activeRooms: Array<{ id: string; hostId?: string }>,
+  ): void {
     // Drop strike counters for rooms that are no longer active (finished,
-    // already disbanded, etc.) so this map can't grow unbounded.
-    const activeRoomIds = new Set(activeRooms.map((room) => room.id));
-    for (const roomId of this.hostStaleStrikes.keys()) {
-      if (!activeRoomIds.has(roomId)) {
+    // already disbanded, etc.) or whose host changed so this map can't grow
+    // unbounded or carry over strikes to a new host.
+    const activeHostByRoom = new Map(
+      activeRooms.map((room) => [room.id, room.hostId]),
+    );
+    for (const [roomId, entry] of this.hostStaleStrikes.entries()) {
+      if (!activeHostByRoom.has(roomId)) {
+        this.hostStaleStrikes.delete(roomId);
+        continue;
+      }
+      const currentHostId = activeHostByRoom.get(roomId);
+      if (currentHostId !== undefined && currentHostId !== entry.hostId) {
         this.hostStaleStrikes.delete(roomId);
       }
     }
@@ -257,9 +271,12 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   private async handleHostStalePrivateRoom(
     room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number],
   ): Promise<void> {
-    const strikes = (this.hostStaleStrikes.get(room.id) ?? 0) + 1;
+    const previousEntry = this.hostStaleStrikes.get(room.id);
+    const previousStrikes =
+      previousEntry?.hostId === room.hostId ? previousEntry.strikes : 0;
+    const strikes = previousStrikes + 1;
     if (strikes < HOST_STALE_CONSECUTIVE_SWEEPS) {
-      this.hostStaleStrikes.set(room.id, strikes);
+      this.hostStaleStrikes.set(room.id, { hostId: room.hostId, strikes });
       this.logger.log(
         `Host stale in private room ${room.code} (${strikes}/${HOST_STALE_CONSECUTIVE_SWEEPS} consecutive sweeps); giving the host one more cycle to reconnect before disbanding`,
       );

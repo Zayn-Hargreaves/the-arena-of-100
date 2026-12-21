@@ -209,26 +209,35 @@ describe("AuthController", () => {
       );
     });
 
-    it("does not fall back to body secret when an explicit per-username cookie fails", async () => {
+    it("falls back to body secret when an explicit per-username cookie fails with UnauthorizedException", async () => {
       const tupleCookie = JSON.stringify([["guest_a", "cookie-secret-a"]]);
       const requestWithTupleCookie = {
         headers: {
           cookie: `arena_guest_secret=${encodeURIComponent(tupleCookie)}`,
         },
       };
-      vi.mocked(service.guestLogin).mockRejectedValueOnce(
-        new UnauthorizedException("USERNAME_TAKEN"),
+      vi.mocked(service.guestLogin)
+        .mockRejectedValueOnce(new UnauthorizedException("USERNAME_TAKEN"))
+        .mockResolvedValueOnce(mockAuthResult);
+
+      await controller.guestLogin(
+        { username: "guest_a", guestSecret: "body-secret" },
+        requestWithTupleCookie as never,
+        reply as never,
       );
 
-      await expect(
-        controller.guestLogin(
-          { username: "guest_a", guestSecret: "body-secret" },
-          requestWithTupleCookie as never,
-          reply as never,
-        ),
-      ).rejects.toThrow(UnauthorizedException);
-
-      expect(service.guestLogin).toHaveBeenCalledTimes(1);
+      expect(service.guestLogin).toHaveBeenNthCalledWith(
+        1,
+        "guest_a",
+        "cookie-secret-a",
+        undefined,
+      );
+      expect(service.guestLogin).toHaveBeenNthCalledWith(
+        2,
+        "guest_a",
+        "body-secret",
+        undefined,
+      );
     });
 
     it("should handle guest login errors", async () => {

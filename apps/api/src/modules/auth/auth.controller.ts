@@ -62,11 +62,10 @@ export class AuthController {
     @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    // Prefer an explicit per-username HttpOnly cookie entry; when only an
-    // unscoped single-string legacy cookie is present, try it first and fall
-    // back to the verified legacy body secret if the cookie belongs to another
-    // nickname.
-    const { secret: cookieSecret, isLegacyUnscoped } = resolveGuestSecretCookie(
+    // Prefer the HttpOnly cookie secret, but if it is rejected (whether from
+    // an unscoped legacy cookie or a stale per-username cookie) and the client
+    // provided a different body secret, let AuthService verify the body secret.
+    const { secret: cookieSecret } = resolveGuestSecretCookie(
       request.headers.cookie,
       guestLoginDto.username,
     );
@@ -81,7 +80,6 @@ export class AuthController {
       );
     } catch (error) {
       if (
-        isLegacyUnscoped &&
         bodySecret &&
         bodySecret !== cookieSecret &&
         error instanceof UnauthorizedException

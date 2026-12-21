@@ -279,35 +279,30 @@ export class RoomService {
         new Set([room.id, ...priorActiveRoomIds]),
       ).sort((a, b) => a.localeCompare(b));
 
-      const preLockedRooms = new Map<
-        string,
-        {
-          id: string;
-          maxPlayers: number;
-          status: RoomStatus;
-          type: string;
-          hostId: string;
-        }
-      >();
-      for (const lockRoomId of roomIdsToLock) {
-        const rows = await tx.$queryRaw<
-          Array<{
-            id: string;
-            maxPlayers: number;
-            status: RoomStatus;
-            type: string;
-            hostId: string;
-          }>
-        >`
+      type LockedRoomRow = {
+        id: string;
+        maxPlayers: number;
+        status: RoomStatus;
+        type: string;
+        hostId: string;
+      };
+      // Lock sequentially (not Promise.all) to keep the ascending ID lock
+      // order deterministic and avoid concurrent queries on one Prisma tx.
+      const preLockedRooms = await roomIdsToLock.reduce<
+        Promise<Map<string, LockedRoomRow>>
+      >(async (accPromise, lockRoomId) => {
+        const lockedMap = await accPromise;
+        const rows = await tx.$queryRaw<LockedRoomRow[]>`
           SELECT id, "maxPlayers", status, type, "hostId"
           FROM "rooms"
           WHERE id = ${lockRoomId}
           FOR UPDATE
         `;
         if (rows[0]) {
-          preLockedRooms.set(lockRoomId, rows[0]);
+          lockedMap.set(lockRoomId, rows[0]);
         }
-      }
+        return lockedMap;
+      }, Promise.resolve(new Map<string, LockedRoomRow>()));
 
       const lockedTarget = preLockedRooms.get(room.id);
       if (!lockedTarget) {
