@@ -3777,7 +3777,7 @@ describe("MatchRoundRunner", () => {
           correctAnswer: "A",
           difficulty: "MEDIUM",
         });
-        sm.submitAnswer("p1", "A", 500, "sub-1", Date.now());
+        sm.submitAnswer("p1", "A", 500, "sub-1");
 
         const emit = vi.fn();
         const server = {
