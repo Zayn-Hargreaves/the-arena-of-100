@@ -480,4 +480,88 @@ describe("BotService", () => {
       data: { isBot: true },
     });
   });
+
+  it("logs a warning and does not throw when isBot startup backfill fails", async () => {
+    mockPrisma.user.updateMany.mockRejectedValueOnce(new Error("db offline"));
+
+    await expect(service.onModuleInit()).resolves.toBeUndefined();
+  });
+
+  it("releases reserved bots and rethrows when post-reservation roomPlayer check fails", async () => {
+    mockPrisma.user.findMany.mockResolvedValueOnce([
+      {
+        id: "b_check",
+        username: "Bot_Check",
+        guestId: `${BOT_GUEST_ID_PREFIX}check`,
+        isBot: true,
+        elo: 1200,
+      },
+    ]);
+    mockPrisma.roomPlayer.findMany.mockRejectedValueOnce(
+      new Error("roomPlayer check failed"),
+    );
+
+    await expect(service.ensureBotUsers(1, 1200, "room_err")).rejects.toThrow(
+      "roomPlayer check failed",
+    );
+    expect(redisState.reservations.has(botReservationKey("b_check"))).toBe(
+      false,
+    );
+  });
+
+  it("retries bot creation when P2002 meta.target is a string containing username", async () => {
+    mockPrisma.user.findMany.mockResolvedValueOnce([]);
+    const p2002StringTarget = Object.assign(
+      new Error("Unique constraint failed"),
+      {
+        code: "P2002",
+        meta: { target: "User_username_key" },
+      },
+    );
+    mockPrisma.user.create
+      .mockRejectedValueOnce(p2002StringTarget)
+      .mockResolvedValueOnce({
+        id: "b_after_retry",
+        username: "Bot_After_Retry",
+        guestId: `${BOT_GUEST_ID_PREFIX}retry`,
+        isBot: true,
+        elo: 1200,
+      });
+
+    const bots = await service.ensureBotUsers(1, 1200, "room_str_target");
+    expect(bots).toHaveLength(1);
+    expect(mockPrisma.user.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports HARD difficulty and falls back to correctAnswer when wrong option is empty", () => {
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.99);
+    try {
+      const answers = service.simulateBotAnswers(
+        {
+          id: "q_hard",
+          correctAnswer: "Exact",
+          options: ["Exact", ""],
+          difficulty: "HARD",
+        },
+        ["b1"],
+      );
+      expect(answers[0]?.answer).toBe("Exact");
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it("releases explicit bot reservation ids", async () => {
+    await service.ensureBotUsers(1, 1200, "room_explicit");
+    expect(redisState.reservations.get(botReservationKey("b1"))).toBe(
+      "room_explicit",
+    );
+
+    const released = await service.releaseBotReservations(
+      ["b1"],
+      "room_explicit",
+    );
+    expect(released).toBe(1);
+    expect(redisState.reservations.has(botReservationKey("b1"))).toBe(false);
+  });
 });

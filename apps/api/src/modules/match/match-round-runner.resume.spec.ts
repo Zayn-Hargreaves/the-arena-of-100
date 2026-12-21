@@ -486,4 +486,43 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(pickCard).not.toHaveBeenCalled();
   });
+
+  it("TOPIC_VOTING: arms topicVotingTimerCallback using phaseEndsAt and startedAt fallback", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const smWithStartedAt = fakeStateMachine({
+      status: MatchStatus.TOPIC_VOTING,
+      phaseEndsAt: null,
+      startedAt: now,
+    });
+    const armSpy = vi.spyOn(runner as any, "armPhaseTimer");
+
+    await runner.resumeMatchLoop(
+      "match-1",
+      smWithStartedAt,
+      "room-1",
+      mockServer,
+    );
+
+    expect(armSpy).toHaveBeenCalledWith(
+      "match-1",
+      expect.any(Function),
+      GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
+    );
+    runner.cancelMatchLoop("match-1");
+
+    const smNoStartedAt = fakeStateMachine({
+      status: MatchStatus.TOPIC_VOTING,
+      phaseEndsAt: null,
+      startedAt: Number.NaN,
+    });
+    await runner.resumeMatchLoop(
+      "match-1",
+      smNoStartedAt,
+      "room-1",
+      mockServer,
+    );
+    expect(armSpy).toHaveBeenCalledTimes(2);
+    runner.cancelMatchLoop("match-1");
+  });
 });

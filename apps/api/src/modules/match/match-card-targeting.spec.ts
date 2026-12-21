@@ -60,4 +60,43 @@ describe("expandCardTargets", () => {
     expect(result).not.toContain("p2");
     expect(result).not.toContain("p4");
   });
+
+  it("AOE path deterministically sorts unsorted eligible player ids", () => {
+    const sm1 = buildStubStateMachine({
+      p1: player(PlayerStatus.ACTIVE),
+      p9: player(PlayerStatus.ACTIVE),
+      p3: player(PlayerStatus.ACTIVE),
+      p5: player(PlayerStatus.ACTIVE),
+      p2: player(PlayerStatus.ACTIVE),
+    });
+    const sm2 = buildStubStateMachine({
+      p1: player(PlayerStatus.ACTIVE),
+      p2: player(PlayerStatus.ACTIVE),
+      p3: player(PlayerStatus.ACTIVE),
+      p5: player(PlayerStatus.ACTIVE),
+      p9: player(PlayerStatus.ACTIVE),
+    });
+
+    const result1 = expandCardTargets(
+      "m1",
+      "CB-8" as never,
+      "p1",
+      undefined,
+      1,
+      1,
+      sm1,
+    );
+    const result2 = expandCardTargets(
+      "m1",
+      "CB-8" as never,
+      "p1",
+      undefined,
+      1,
+      1,
+      sm2,
+    );
+
+    expect(result1).toEqual(result2);
+    expect(result1.every((id) => id !== "p1")).toBe(true);
+  });
 });

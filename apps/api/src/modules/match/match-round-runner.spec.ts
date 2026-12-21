@@ -3485,5 +3485,513 @@ describe("MatchRoundRunner", () => {
 
       vi.useRealTimers();
     });
+
+    it("triggerMilestoneCardOffers restores state and skips broadcasts on non-APPLIED persist or missing ownership", async () => {
+      const sm = new MatchStateMachine("match-offer-abort", "room-1", [
+        {
+          id: "p1",
+          name: "Player 1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      sm.transition(MatchStatus.COUNTDOWN);
+      sm.transition(MatchStatus.ROUND_ACTIVE);
+      sm.startRound({
+        id: "q5",
+        content: "Q5?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+        difficulty: "MEDIUM",
+      });
+
+      const emit = vi.fn();
+      const server = { to: () => ({ emit }) } as unknown as Server;
+
+      const ownershipMock = (runner as any).ownership;
+      vi.spyOn(ownershipMock, "assertOwnership").mockResolvedValueOnce(false);
+      const denied = await (runner as any).triggerMilestoneCardOffers(
+        "match-offer-abort",
+        "room-1",
+        server,
+        sm,
+        5,
+      );
+      expect(denied.size).toBe(0);
+      expect(emit).not.toHaveBeenCalled();
+
+      vi.spyOn(ownershipMock, "assertOwnership").mockResolvedValueOnce(true);
+      (matchService.getBotPlayerIds as any).mockRejectedValueOnce(
+        new Error("bot lookup down"),
+      );
+      (matchService.persistStateMachine as any).mockResolvedValueOnce("RETRY");
+      const retried = await (runner as any).triggerMilestoneCardOffers(
+        "match-offer-abort",
+        "room-1",
+        server,
+        sm,
+        5,
+      );
+      expect(retried.size).toBe(0);
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+        "match-offer-abort",
+      );
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it("cardOfferExpiryCallback restores state and skips emit when persistStateMachine returns RETRY", async () => {
+      vi.useFakeTimers();
+      try {
+        const sm = new MatchStateMachine("match-offer-retry", "room-1", [
+          {
+            id: "p1",
+            name: "Player 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q5",
+          content: "Q5?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "MEDIUM",
+        });
+
+        const channelEmits = new Map<string, Array<[string, unknown]>>();
+        const server = {
+          to: vi.fn((channel: string) => {
+            const emit = vi.fn((ev: string, payload: unknown) => {
+              const list = channelEmits.get(channel) ?? [];
+              list.push([ev, payload]);
+              channelEmits.set(channel, list);
+            });
+            return {
+              emit,
+              except: vi.fn(() => ({ emit })),
+            };
+          }),
+        } as unknown as Server;
+
+        (matchService.getStateMachine as any).mockResolvedValue(sm);
+        (matchService.persistStateMachine as any).mockResolvedValue("APPLIED");
+        (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+
+        await (runner as any).triggerMilestoneCardOffers(
+          "match-offer-retry",
+          "room-1",
+          server,
+          sm,
+          5,
+        );
+
+        (matchService.persistStateMachine as any).mockResolvedValueOnce(
+          "RETRY",
+        );
+        await vi.advanceTimersByTimeAsync(GAME_CONFIG.CARD_OFFER_DURATION_MS);
+
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+          "match-offer-retry",
+        );
+        const roomPicked = (channelEmits.get("room:room-1") ?? []).filter(
+          ([ev]) => ev === ServerEvent.CARD_PICKED,
+        );
+        expect(roomPicked).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("topicVotingTimerCallback and resume guards", () => {
+    it("handles ownership loss, missing state machine, wrong status, and success", async () => {
+      const executeCountdownSpy = vi
+        .spyOn(runner as any, "executeCountdown")
+        .mockImplementation(() => undefined);
+      const emit = vi.fn();
+      const server = { to: () => ({ emit }) } as unknown as Server;
+
+      const cb = (runner as any).topicVotingTimerCallback(
+        "match-tv",
+        "room-1",
+        server,
+      );
+
+      const ownershipMock = (runner as any).ownership;
+      const assertOwnershipSpy = vi.spyOn(ownershipMock, "assertOwnership");
+
+      // 1. Not owner
+      assertOwnershipSpy.mockResolvedValueOnce(false);
+      await cb();
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+
+      // 2. Missing state machine
+      assertOwnershipSpy.mockResolvedValueOnce(true);
+      (matchService.getStateMachine as any).mockResolvedValueOnce(null);
+      await cb();
+      expect(executeCountdownSpy).not.toHaveBeenCalled();
+
+      // 3. Wrong status
+      const smWrong = new MatchStateMachine("match-tv", "room-1", [
+        {
+          id: "p1",
+          name: "Player 1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smWrong.transition(MatchStatus.COUNTDOWN);
+      assertOwnershipSpy.mockResolvedValueOnce(true);
+      (matchService.getStateMachine as any).mockResolvedValueOnce(smWrong);
+      await cb();
+      expect(executeCountdownSpy).not.toHaveBeenCalled();
+
+      // 4. Success path
+      const smOk = new MatchStateMachine("match-tv", "room-1", [
+        {
+          id: "p1",
+          name: "Player 1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smOk.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"]);
+      assertOwnershipSpy.mockResolvedValueOnce(true);
+      (matchService.getStateMachine as any).mockResolvedValueOnce(smOk);
+      (matchService.persistStateMachine as any).mockResolvedValueOnce(
+        "APPLIED",
+      );
+      await cb();
+      expect(executeCountdownSpy).toHaveBeenCalledWith(
+        "match-tv",
+        "room-1",
+        server,
+      );
+      expect(emit).toHaveBeenCalled();
+
+      // 5. Unexpected error is caught and logged
+      assertOwnershipSpy.mockRejectedValueOnce(new Error("boom"));
+      await expect(cb()).resolves.toBeUndefined();
+    });
+
+    it("resumePendingCardOfferTimers returns early for FINISHED matches", () => {
+      const smFinished = new MatchStateMachine("match-fin", "room-1", [
+        {
+          id: "p1",
+          name: "Player 1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smFinished.transition(MatchStatus.COUNTDOWN);
+      smFinished.transition(MatchStatus.ROUND_ACTIVE);
+      smFinished.transition(MatchStatus.ROUND_EVALUATING);
+      smFinished.transition(MatchStatus.ROUND_RESULT);
+      smFinished.transition(MatchStatus.FINISHED);
+
+      const armSpy = vi.spyOn(runner as any, "armPhaseTimer");
+      (runner as any).resumePendingCardOfferTimers(
+        "match-fin",
+        smFinished,
+        "room-1",
+        mockServer,
+      );
+      expect(armSpy).not.toHaveBeenCalled();
+    });
+
+    it("startMatchLoop skips TOPIC_VOTING broadcast when persistStateMachine is not APPLIED", async () => {
+      const sm = new MatchStateMachine("match-tv-retry", "room-1", [
+        {
+          id: "p1",
+          name: "Player 1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      (roomService.getRoom as any).mockResolvedValueOnce({
+        id: "room-1",
+        category: "ALL",
+      });
+      (matchService.getStateMachine as any).mockResolvedValueOnce(sm);
+      (matchService.persistStateMachine as any).mockResolvedValueOnce("RETRY");
+
+      const emit = vi.fn();
+      const server = { to: () => ({ emit }) } as unknown as Server;
+
+      await runner.startMatchLoop("match-tv-retry", "room-1", server);
+      expect(emit).not.toHaveBeenCalledWith(
+        ServerEvent.TOPIC_VOTING_STARTED,
+        expect.anything(),
+      );
+    });
+
+    it("executeRound triggers milestone card offers on milestone rounds", async () => {
+      const sm = new MatchStateMachine("match-ms", "room-1", [
+        {
+          id: "p1",
+          name: "Player 1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Player 2",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      sm.transition(MatchStatus.COUNTDOWN);
+      const origGetState = sm.getState.bind(sm);
+      vi.spyOn(sm, "getState").mockImplementation(() => ({
+        ...origGetState(),
+        currentRoundNo: 5,
+      }));
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+      (questionService.getRandom as any).mockResolvedValueOnce({
+        id: "q-ms",
+        content: "Milestone Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+        difficulty: "MEDIUM",
+      });
+      const offerSpy = vi
+        .spyOn(runner as any, "triggerMilestoneCardOffers")
+        .mockResolvedValueOnce(new Map());
+      vi.spyOn(runner as any, "scheduleBotAnswers").mockResolvedValueOnce(
+        undefined,
+      );
+      const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+
+      await (runner as any).executeRound("match-ms", "room-1", server);
+      expect(offerSpy).toHaveBeenCalledWith(
+        "match-ms",
+        "room-1",
+        server,
+        sm,
+        5,
+      );
+      runner.cancelMatchLoop("match-ms");
+    });
+
+    it("cardOfferExpiryCallback handles pickCard throw and outer throw", async () => {
+      const warnSpy = vi.spyOn((runner as any).logger, "warn");
+      const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+
+      const smPickThrows = {
+        getState: () => ({
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 5,
+          survivingPlayerIds: ["p1"],
+        }),
+        getPendingCardOffers: () => [
+          {
+            playerId: "p1",
+            roundNo: 5,
+            offerSeqNo: 1,
+            offeredCardIds: ["CB-1", "CB-2", "CB-3"],
+            expiresAt: Date.now() - 10,
+          },
+        ],
+        serialize: () => "{}",
+        pickCard: vi.fn(() => {
+          throw new Error("pick fail");
+        }),
+      };
+      (matchService.getStateMachine as any).mockResolvedValueOnce(smPickThrows);
+      await (runner as any).cardOfferExpiryCallback(
+        "m-exp-1",
+        "r-1",
+        server,
+        5,
+      )();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("auto-pick failed"),
+      );
+
+      (matchService.getStateMachine as any).mockRejectedValueOnce(
+        new Error("redis boom"),
+      );
+      await (runner as any).cardOfferExpiryCallback(
+        "m-exp-2",
+        "r-1",
+        server,
+        5,
+      )();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("cardOfferExpiryCallback: failed"),
+      );
+    });
+
+    it("offerCardsToPlayer handles bot auto-pick, bot pickCard throw, and pickOffer throw", () => {
+      const warnSpy = vi.spyOn((runner as any).logger, "warn");
+      const botOfferSeqNos = new Map<string, number>();
+
+      const smPickFail = {
+        pickOffer: vi.fn(() => ["CB-1", "CB-2", "CB-3"] as const),
+        getHeadSeqNo: vi.fn(() => 42),
+        pickCard: vi.fn(() => {
+          throw new Error("bot pick fail");
+        }),
+      };
+      const res1 = (runner as any).offerCardsToPlayer(
+        smPickFail,
+        "m-offer",
+        5,
+        "bot_1",
+        true,
+        botOfferSeqNos,
+        Date.now() + 5000,
+      );
+      expect(res1?.offerSeqNo).toBe(42);
+      expect(botOfferSeqNos.get("bot_1")).toBe(42);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Bot auto-pick failed"),
+      );
+
+      const smOfferFail = {
+        pickOffer: vi.fn(() => {
+          throw new Error("offer fail");
+        }),
+      };
+      const res2 = (runner as any).offerCardsToPlayer(
+        smOfferFail,
+        "m-offer",
+        5,
+        "p1",
+        false,
+        botOfferSeqNos,
+        Date.now() + 5000,
+      );
+      expect(res2).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("failed to offer cards"),
+      );
+    });
+
+    it("scheduleBotAnswers logs warning when bot submission throws", async () => {
+      vi.useFakeTimers();
+      try {
+        const warnSpy = vi.spyOn((runner as any).logger, "warn");
+        const sm = new MatchStateMachine("match-bot-err", "room-1", [
+          {
+            id: "bot_1",
+            name: "Bot 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q1",
+          content: "Q?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "EASY",
+        });
+        (matchService.getBotPlayerIds as any).mockResolvedValueOnce(
+          new Set(["bot_1"]),
+        );
+        (
+          (runner as any).ownership.assertOwnership as ReturnType<typeof vi.fn>
+        ).mockRejectedValueOnce(new Error("ownership check boom"));
+        const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+
+        await (runner as any).scheduleBotAnswers(
+          "match-bot-err",
+          "room-1",
+          server,
+          sm,
+          {
+            id: "q1",
+            content: "Q?",
+            options: ["A", "B", "C", "D"],
+            correctAnswer: "A",
+            difficulty: "EASY",
+          },
+          ["bot_1"],
+        );
+        await vi.advanceTimersByTimeAsync(GAME_CONFIG.ROUND_DURATION_MS);
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("Bot submission failed"),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("scheduleBotCardPlays catches and logs errors per bot", () => {
+      const warnSpy = vi.spyOn((runner as any).logger, "warn");
+      const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+      const sm = {
+        getState: () => ({ survivingPlayerIds: ["bot_1", "p1"] }),
+        getPickedCards: () => {
+          throw new Error("picked read boom");
+        },
+        getPlayedCards: () => new Set(),
+      };
+
+      (runner as any).scheduleBotCardPlays(
+        "m-card-err",
+        "r-1",
+        server,
+        sm,
+        ["bot_1"],
+        { id: "q1", options: ["A", "B"], correctAnswer: "A" },
+        new Map([["bot_1", 1]]),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("scheduleBotCardPlays error"),
+      );
+    });
+
+    it("endRound calls scheduleMatchEndCheck when status is ROUND_RESULT", async () => {
+      const sm = {
+        getState: () => ({
+          status: MatchStatus.ROUND_RESULT,
+          currentRoundNo: 1,
+          survivingPlayerIds: ["p1", "p2"],
+        }),
+        getCurrentRound: () => ({ roundNo: 1, status: "ACTIVE" }),
+      };
+      (matchService.getStateMachine as any).mockResolvedValueOnce(sm);
+      const checkSpy = vi
+        .spyOn(runner as any, "scheduleMatchEndCheck")
+        .mockImplementationOnce(() => {});
+      const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+
+      await (runner as any).endRound("m-rr", "r-1", server);
+      expect(checkSpy).toHaveBeenCalledWith("m-rr", "r-1", server);
+    });
   });
 });

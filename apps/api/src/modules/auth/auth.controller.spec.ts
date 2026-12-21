@@ -274,4 +274,21 @@ describe("AuthController", () => {
       );
     });
   });
+
+  describe("getCsrfToken", () => {
+    it("should set CSRF cookie and return token", () => {
+      const reply = { header: vi.fn() } as unknown as {
+        header: (name: string, value: string) => void;
+      };
+
+      const result = controller.getCsrfToken(reply as never);
+
+      expect(result.csrfToken).toEqual(expect.any(String));
+      expect(result.csrfToken.length).toBeGreaterThan(0);
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.stringContaining(`csrf_token=${result.csrfToken}`),
+      );
+    });
+  });
 });

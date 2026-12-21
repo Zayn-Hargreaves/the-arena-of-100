@@ -930,6 +930,17 @@ describe("AuthService.adminLogin", () => {
     expect(result.user.role).toBe(Role.ADMIN);
   });
 
+  it("rethrows unexpected non-P2002 errors during admin user creation", async () => {
+    const { service, prisma } = buildAdminService();
+    const dbError = new Error("connection lost");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
+    vi.mocked(prisma.user.create).mockRejectedValueOnce(dbError);
+
+    await expect(service.adminLogin("strong-admin-password")).rejects.toThrow(
+      "connection lost",
+    );
+  });
+
   it("rejects default password when NODE_ENV is unset or unconfigured", async () => {
     for (const password of EXPECTED_REJECTED_ADMIN_PASSWORDS) {
       const { service } = buildAdminService({
@@ -979,6 +990,16 @@ describe("AuthService.generateTokens", () => {
       username: "p1",
       role: Role.GUEST,
     });
+  });
+});
+
+describe("AuthService.verifyDailySession", () => {
+  it("throws UnauthorizedException when the JWT is invalid or expired", () => {
+    const service = buildService("1h");
+
+    expect(() => service.verifyDailySession("not-a-valid-jwt")).toThrow(
+      UnauthorizedException,
+    );
   });
 });
 

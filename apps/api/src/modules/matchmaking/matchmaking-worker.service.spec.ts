@@ -1059,4 +1059,235 @@ describe("MatchmakingWorkerService", () => {
       ["room_123", "bot_1", "bot_2"],
     );
   });
+
+  it("manages polling timer and releases leader lease on module destroy", async () => {
+    vi.useFakeTimers();
+    try {
+      mockQueueStore.getAllTickets.mockResolvedValueOnce([]);
+      worker.onModuleInit();
+
+      await vi.advanceTimersByTimeAsync(MATCHMAKING_CONFIG.TICK_INTERVAL_MS);
+      expect(mockRedis.acquireLease).toHaveBeenCalled();
+
+      // Lease release error is swallowed best-effort
+      mockRedis.releaseLease.mockRejectedValueOnce(new Error("release failed"));
+      await expect(worker.onModuleDestroy()).resolves.toBeUndefined();
+      expect(mockRedis.releaseLease).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-enqueues matched tickets when room creation fails and logs per-ticket requeue failures", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1220,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 4000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+    mockRoomService.createRoom.mockRejectedValueOnce(
+      new Error("createRoom failed"),
+    );
+    mockQueueStore.addTicket
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("requeue failed"));
+
+    await worker.tick();
+
+    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
+    expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps bot reservations when smembers or deleteMany fails during rollback cleanup", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
+      new Error("Launch failed"),
+    );
+    mockRoomService.updateRoomStatus.mockRejectedValueOnce(
+      new Error("Close room failed"),
+    );
+    mockRedis.smembers.mockRejectedValueOnce(new Error("smembers failed"));
+
+    await worker.tick();
+    expect(mockPrisma.roomPlayer.deleteMany).not.toHaveBeenCalledWith({
+      where: {
+        roomId: "room_123",
+        userId: { in: expect.any(Array) },
+      },
+    });
+
+    mockRedis.eval.mockClear();
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
+      new Error("Launch failed 2"),
+    );
+    mockRoomService.updateRoomStatus.mockRejectedValueOnce(
+      new Error("Close room failed 2"),
+    );
+    mockRedis.smembers.mockResolvedValueOnce(["bot_1"]);
+    mockPrisma.roomPlayer.deleteMany.mockRejectedValue(
+      new Error("deleteMany failed"),
+    );
+
+    await worker.tick();
+    expect(mockRedis.eval).not.toHaveBeenCalledWith(
+      expect.any(String),
+      ["bot:room-reservations:room_123", "bot:reservation:bot_1"],
+      ["room_123", "bot_1"],
+    );
+    mockPrisma.roomPlayer.deleteMany
+      .mockReset()
+      .mockResolvedValue({ count: 1 });
+  });
+
+  it("falls back to queue count 1 when getQueueCount fails after requeue and handles server without in()", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+      },
+    ];
+
+    const serverNoIn = {
+      to: mockServer.to,
+    } as unknown as Server;
+    worker.setServer(serverNoIn);
+
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+    mockPrisma.roomPlayer.create.mockRejectedValueOnce(
+      new Error("RoomPlayer create DB error"),
+    );
+    mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
+    mockQueueStore.getQueueCount.mockRejectedValueOnce(
+      new Error("queue count unavailable"),
+    );
+
+    await worker.tick();
+
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({
+        isQueued: true,
+        playersInQueue: 1,
+      }),
+    );
+  });
+
+  it("returns early when server is unset or leader lease is not acquired", async () => {
+    const bareWorker = new MatchmakingWorkerService(
+      mockQueueStore as unknown as MatchmakingQueueStore,
+      mockRoomService as unknown as RoomService,
+      mockGameLoopService as unknown as GameLoopService,
+      mockBotService as unknown as BotService,
+      mockPrisma as unknown as PrismaService,
+      mockRedis as unknown as RedisService,
+      mockClusterService as unknown as ClusterService,
+    );
+    await bareWorker.tick();
+    expect(mockRedis.acquireLease).not.toHaveBeenCalled();
+
+    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    await worker.tick();
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+  });
+
+  it("logs error when processQueue throws during tick and resets isProcessing", async () => {
+    mockQueueStore.getAllTickets.mockRejectedValueOnce(new Error("queue down"));
+    await worker.tick();
+    expect((worker as any).isProcessing).toBe(false);
+  });
+
+  it("skips auto-filling bots when room already has TARGET_PLAYERS_PER_MATCH players", async () => {
+    const fullPlayers = Array.from(
+      { length: MATCHMAKING_CONFIG.TARGET_PLAYERS_PER_MATCH },
+      (_, idx) => ({
+        userId: `u_${idx}`,
+        username: `User_${idx}`,
+        elo: 1200,
+        socketId: `s_${idx}`,
+        joinedAt: Date.now(),
+      }),
+    );
+
+    await (worker as any).autoFillBotsForRoom(
+      "room_full",
+      "FULL01",
+      fullPlayers,
+    );
+    expect(mockBotService.ensureBotUsers).not.toHaveBeenCalled();
+  });
+
+  it("handles unexpected throw inside completePostCreationLaunch by releasing bot reservations", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockRoomService.createRoom.mockResolvedValueOnce({
+      id: "room_throw",
+      code: "THRW01",
+    });
+    vi.spyOn(worker as any, "joinPlayerSocketsToRoom").mockRejectedValueOnce(
+      new Error("unexpected join boom"),
+    );
+    const releaseSpy = vi
+      .spyOn(worker as any, "releaseRoomBotReservationsSafely")
+      .mockResolvedValueOnce(undefined);
+
+    await worker.tick();
+
+    expect(releaseSpy).toHaveBeenCalledWith("room_throw");
+  });
+
+  it("returns KEEP_RESERVATION when bot roomPlayer.create fails with unique violation", async () => {
+    const uniqueErr = Object.assign(new Error("Unique constraint"), {
+      code: "P2002",
+    });
+    mockPrisma.roomPlayer.create.mockRejectedValueOnce(uniqueErr);
+    const outcome = await (worker as any).addBotToRoom(
+      "room_u",
+      "bot_u",
+      "Bot_U",
+    );
+    expect(outcome).toBe("KEEP_RESERVATION");
+  });
 });

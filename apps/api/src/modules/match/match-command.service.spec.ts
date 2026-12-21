@@ -5,6 +5,7 @@ import {
   MatchCommandService,
   OWNER_GROUP,
   CMD_DEAD_LETTER_SET,
+  makeCommandEnvelope,
   type CommandEnvelope,
   type SubmitAnswerBody,
   type CardPickBody,
@@ -122,6 +123,25 @@ describe("submitEnv helper", () => {
     const env = submitEnv({ body: { answer: "Z" } });
     expect(env.body.commandId).toBe("cmd-1");
     expect(env.body.answer).toBe("Z");
+  });
+
+  it("makeCommandEnvelope stamps eventId, schemaVersion, and emittedAt", () => {
+    const env = makeCommandEnvelope({
+      matchId: "m-env",
+      emittedByNodeId: "node-x",
+      body: {
+        type: "vote_ban_topic",
+        userId: "u1",
+        topic: "SCIENCE",
+        clientTs: 123,
+      },
+    });
+    expect(env.eventId).toBeTruthy();
+    expect(env.schemaVersion).toBe(1);
+    expect(env.matchId).toBe("m-env");
+    expect(env.emittedByNodeId).toBe("node-x");
+    expect(typeof env.emittedAt).toBe("number");
+    expect(env.body.type).toBe("vote_ban_topic");
   });
 });
 
@@ -522,6 +542,30 @@ describe("MatchCommandService (B4a)", () => {
 
     await service.pollOnce("m-dereg", server);
     expect(reg.lastClaimAt).toBe(0);
+  });
+
+  it("claimIdlePage stops immediately when signal is aborted or sweep budget is exhausted", async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const resAborted = await (service as any).claimIdlePage(
+      "m1",
+      "match:cmd:m1",
+      server,
+      "0-0",
+      0,
+      aborted.signal,
+    );
+    expect(resAborted).toEqual({ processed: 0, drained: false });
+
+    const resExhausted = await (service as any).claimIdlePage(
+      "m1",
+      "match:cmd:m1",
+      server,
+      "0-0",
+      512,
+    );
+    expect(resExhausted).toEqual({ processed: 512, drained: false });
+    expect(redis.xautoclaim).not.toHaveBeenCalled();
   });
 
   it("pollOnce does not stamp lastClaimAt if the poll signal is independently aborted after the final empty XAUTOCLAIM page", async () => {
@@ -1392,7 +1436,81 @@ describe("MatchCommandService (B4a)", () => {
           .length,
       ).toBe(0);
 
-      // 5. Duplicate event where payload.playerId matches env.body.userId finds canonical event
+      // 5. Dedup read failure returns RETRY without touching state machine
+      redis.sismember.mockRejectedValueOnce(new Error("redis timeout"));
+      const outcomeDedupErr = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-dedup-err", "p1", "SCIENCE"),
+        OWNER,
+        makeMockServer().server,
+      );
+      expect(outcomeDedupErr).toBe("RETRY");
+
+      // 6. Event-log dedup catches redelivery when applied set misses it (and scans past non-matching events)
+      redis.sismember.mockResolvedValueOnce(false);
+      const smWithTwoVotes = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smWithTwoVotes.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"], 10_000);
+      smWithTwoVotes.voteBanTopic("p1", "SCIENCE", { eventId: "evt-vote-old" });
+      smWithTwoVotes.voteBanTopic("p2", "HISTORY", {
+        eventId: "evt-vote-other",
+      });
+      matchService.getStateMachine.mockResolvedValueOnce(smWithTwoVotes);
+      matchService.getStateMachine.mockResolvedValueOnce(smWithTwoVotes);
+      const recorderLogDedup = makeMockServer();
+      const outcomeLogDedup = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-old", "p1", "SCIENCE"),
+        OWNER,
+        recorderLogDedup.server,
+      );
+      expect(outcomeLogDedup).toBe("DUPLICATE_EVENT");
+      expect(
+        recorderLogDedup.callsByEvent(ServerEvent.TOPIC_VOTING_SUMMARY).length,
+      ).toBe(1);
+
+      // 7. sadd failure after successful persist still returns APPLIED
+      redis.sismember.mockResolvedValueOnce(false);
+      redis.sadd.mockRejectedValueOnce(new Error("sadd failed"));
+      const smSaddFail = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smSaddFail.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"], 10_000);
+      matchService.getStateMachine.mockResolvedValueOnce(smSaddFail);
+      matchService.persistStateMachine.mockResolvedValueOnce("APPLIED");
+      const recorderSaddFail = makeMockServer();
+      const outcomeSaddFail = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-sadd-fail", "p1", "SCIENCE"),
+        OWNER,
+        recorderSaddFail.server,
+      );
+      expect(outcomeSaddFail).toBe("APPLIED");
+
+      // 8. Duplicate event where payload.playerId matches env.body.userId finds canonical event
       const smPlayerMatch = new MatchStateMachine("m1", "r1", [
         {
           id: "p1",
