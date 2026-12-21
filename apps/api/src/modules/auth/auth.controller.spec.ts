@@ -71,7 +71,7 @@ describe("AuthController", () => {
       });
       expect(result).not.toHaveProperty("guestSecret");
       const expectedGuestCookie = encodeURIComponent(
-        JSON.stringify({ guest_player: "guest-secret-abc" }),
+        JSON.stringify([["guest_player", "guest-secret-abc"]]),
       );
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
@@ -119,7 +119,7 @@ describe("AuthController", () => {
         undefined,
       );
       const expectedGuestCookie = encodeURIComponent(
-        JSON.stringify({ guest_player: "guest-secret-abc" }),
+        JSON.stringify([["guest_player", "guest-secret-abc"]]),
       );
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
@@ -167,10 +167,10 @@ describe("AuthController", () => {
       const rawEncoded = guestCookieLine!
         .split(";")[0]
         .slice("arena_guest_secret=".length);
-      expect(JSON.parse(decodeURIComponent(rawEncoded))).toEqual({
-        guest_a: "secret-a",
-        guest_b: "secret-b",
-      });
+      expect(JSON.parse(decodeURIComponent(rawEncoded))).toEqual([
+        ["guest_a", "secret-a"],
+        ["guest_b", "secret-b"],
+      ]);
     });
 
     it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
@@ -277,7 +277,7 @@ describe("AuthController", () => {
         "refresh-token-456",
       );
       const expectedRefreshCookie = encodeURIComponent(
-        JSON.stringify({ guest_player: "guest-secret-789" }),
+        JSON.stringify([["guest_player", "guest-secret-789"]]),
       );
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",

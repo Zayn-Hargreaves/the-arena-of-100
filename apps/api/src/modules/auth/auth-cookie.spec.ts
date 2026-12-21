@@ -279,5 +279,35 @@ describe("auth-cookie", () => {
         "ctor-secret",
       );
     });
+
+    it("preserves explicit LRU order for numeric nicknames like '100'", () => {
+      let header: string | undefined;
+      for (let i = 0; i < MAX_STORED_GUEST_SECRETS - 1; i++) {
+        const value = upsertGuestSecretCookieValue(
+          header,
+          `guest_${i}`,
+          `secret_${i}`,
+        );
+        header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(value)}`;
+      }
+
+      const afterNumeric = upsertGuestSecretCookieValue(
+        header,
+        "100",
+        "secret_100",
+      );
+      header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterNumeric)}`;
+
+      const afterNew = upsertGuestSecretCookieValue(
+        header,
+        "guest_new",
+        "secret_new",
+      );
+      header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterNew)}`;
+
+      expect(getGuestSecretForUsername(header, "guest_0")).toBeUndefined();
+      expect(getGuestSecretForUsername(header, "100")).toBe("secret_100");
+      expect(getGuestSecretForUsername(header, "guest_new")).toBe("secret_new");
+    });
   });
 });

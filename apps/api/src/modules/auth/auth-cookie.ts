@@ -13,33 +13,84 @@ function normalizeGuestCookieKey(username: string): string {
   return username.trim();
 }
 
+function buildOrderedGuestSecretState(rawEntries: Array<[string, string]>): {
+  entries: Array<[string, string]>;
+  map: Record<string, string>;
+} {
+  const entries: Array<[string, string]> = [];
+  const map = Object.create(null) as Record<string, string>;
+  for (const [k, v] of rawEntries) {
+    if (typeof k === "string" && typeof v === "string" && v.length > 0) {
+      const key = normalizeGuestCookieKey(k);
+      const existingIdx = entries.findIndex(([ek]) => ek === key);
+      if (existingIdx !== -1) {
+        entries.splice(existingIdx, 1);
+      }
+      entries.push([key, v]);
+      map[key] = v;
+    }
+  }
+  return { entries, map };
+}
+
 export function parseGuestSecretCookie(raw: string | null): {
+  entries: Array<[string, string]>;
   map: Record<string, string>;
   legacySecret?: string;
 } {
   if (!raw) {
-    return { map: Object.create(null) as Record<string, string> };
+    return { entries: [], map: Object.create(null) as Record<string, string> };
+  }
+
+  if (raw.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const tupleEntries: Array<[string, string]> = [];
+        for (const item of parsed) {
+          if (
+            Array.isArray(item) &&
+            item.length === 2 &&
+            typeof item[0] === "string" &&
+            typeof item[1] === "string"
+          ) {
+            tupleEntries.push([item[0], item[1]]);
+          }
+        }
+        return buildOrderedGuestSecretState(tupleEntries);
+      }
+    } catch {
+      return {
+        entries: [],
+        map: Object.create(null) as Record<string, string>,
+      };
+    }
+    return { entries: [], map: Object.create(null) as Record<string, string> };
   }
 
   if (raw.startsWith("{")) {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const map = Object.create(null) as Record<string, string>;
+        const objEntries: Array<[string, string]> = [];
         for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "string" && v.length > 0) {
-            map[normalizeGuestCookieKey(k)] = v;
+          if (typeof v === "string") {
+            objEntries.push([k, v]);
           }
         }
-        return { map };
+        return buildOrderedGuestSecretState(objEntries);
       }
     } catch {
-      return { map: Object.create(null) as Record<string, string> };
+      return {
+        entries: [],
+        map: Object.create(null) as Record<string, string>,
+      };
     }
-    return { map: Object.create(null) as Record<string, string> };
+    return { entries: [], map: Object.create(null) as Record<string, string> };
   }
 
   return {
+    entries: [],
     map: Object.create(null) as Record<string, string>,
     legacySecret: raw,
   };
@@ -61,11 +112,12 @@ export function upsertGuestSecretCookieValue(
   secret: string,
 ): string {
   const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
-  const { map } = parseGuestSecretCookie(raw);
+  const { entries: existingEntries } = parseGuestSecretCookie(raw);
   const key = normalizeGuestCookieKey(username);
 
-  // Move updated identity to the end so eviction drops least-recently-used entries.
-  const entries = Object.entries(map).filter(([k]) => k !== key);
+  // Store explicit tuple order so numeric nicknames (e.g. "100") are not
+  // reordered to the front by JS object property enumeration rules.
+  const entries = existingEntries.filter(([k]) => k !== key);
   entries.push([key, secret]);
 
   const trimmed =
@@ -73,7 +125,7 @@ export function upsertGuestSecretCookieValue(
       ? entries.slice(entries.length - MAX_STORED_GUEST_SECRETS)
       : entries;
 
-  return JSON.stringify(Object.fromEntries(trimmed));
+  return JSON.stringify(trimmed);
 }
 
 interface SerializeCookieOptions {
