@@ -1022,6 +1022,59 @@ describe("RoomHandler", () => {
       });
     });
 
+    it("emits the fresh prevRoom.hostId instead of a stale newHostId on cascading host transfer", async () => {
+      let registeredHook:
+        | ((
+            removedRooms: Array<{
+              roomId: string;
+              count: number;
+              metadataChanged?: boolean;
+              newHostId?: string;
+            }>,
+            userId: string,
+          ) => Promise<void>)
+        | undefined;
+      roomService.setOnAutoLeftRooms = vi.fn((hook) => {
+        registeredHook = hook;
+      });
+      // Host A transferred to B, then B already transferred to C before A's cleanup read the room.
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-priv",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        hostId: "host-C",
+        players: [{ userId: "host-C", user: { username: "Charlie" } }],
+      });
+
+      const prevEmit = vi.fn();
+      const hookServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      } as unknown as Server;
+
+      handler.bindAutoLeftRoomsHook(hookServer);
+      expect(registeredHook).toBeDefined();
+
+      await registeredHook!(
+        [
+          {
+            roomId: "r-priv",
+            count: 1,
+            metadataChanged: true,
+            newHostId: "host-B",
+          },
+        ],
+        "host-A",
+      );
+
+      expect(hookServer.to).toHaveBeenCalledWith("room:r-priv");
+      expect(prevEmit).toHaveBeenCalledWith(ServerEvent.PLAYER_LEFT, {
+        roomId: "r-priv",
+        playerId: "host-A",
+        reason: "LEFT",
+        hostId: "host-C",
+      });
+    });
+
     it("keeps existing socket room channels when joining another room as SPECTATOR", async () => {
       (client as any).id = "sock-spec";
       (client as any).rooms = new Set(["sock-spec", "room:r-active"]);

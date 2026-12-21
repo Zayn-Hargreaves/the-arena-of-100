@@ -419,12 +419,15 @@ export class RoomHandler extends BaseHandler {
           if (prevRoom.players.some((p) => p.userId === userId)) {
             return;
           }
+          const nextHostId = newHostIdByRoom?.has(prevRoomId)
+            ? prevRoom.hostId
+            : undefined;
           await this.dispatchPlayerLeft(
             server,
             prevRoomId,
             userId,
             prevRoom,
-            newHostIdByRoom?.get(prevRoomId),
+            nextHostId,
           );
         } catch (error) {
           this.logger.warn(
