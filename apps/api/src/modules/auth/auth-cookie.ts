@@ -10,7 +10,7 @@ export const GUEST_SECRET_COOKIE_MAX_AGE_SECONDS = 30 * ONE_DAY_SECONDS;
 export const MAX_STORED_GUEST_SECRETS = 10;
 
 function normalizeGuestCookieKey(username: string): string {
-  return username.trim().toLowerCase();
+  return username.trim();
 }
 
 export function parseGuestSecretCookie(raw: string | null): {

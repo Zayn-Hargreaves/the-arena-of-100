@@ -187,15 +187,38 @@ describe("auth-cookie", () => {
       );
       const headerAfterB = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterB)}`;
 
-      expect(getGuestSecretForUsername(headerAfterB, "guesta")).toBe(
+      expect(getGuestSecretForUsername(headerAfterB, "GuestA")).toBe(
         "secret-a",
       );
+      expect(getGuestSecretForUsername(headerAfterB, "guesta")).toBeUndefined();
       expect(getGuestSecretForUsername(headerAfterB, "GuestB")).toBe(
         "secret-b",
       );
       expect(
         getGuestSecretForUsername(headerAfterB, "UnknownGuest"),
       ).toBeUndefined();
+    });
+
+    it("stores case-variant nicknames independently to match DB uniqueness", () => {
+      const afterUpper = upsertGuestSecretCookieValue(
+        undefined,
+        "GuestA",
+        "secret-upper",
+      );
+      const headerUpper = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterUpper)}`;
+      const afterLower = upsertGuestSecretCookieValue(
+        headerUpper,
+        "guesta",
+        "secret-lower",
+      );
+      const headerBoth = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterLower)}`;
+
+      expect(getGuestSecretForUsername(headerBoth, "GuestA")).toBe(
+        "secret-upper",
+      );
+      expect(getGuestSecretForUsername(headerBoth, "guesta")).toBe(
+        "secret-lower",
+      );
     });
 
     it("falls back to legacy plain-string guest cookie values", () => {
