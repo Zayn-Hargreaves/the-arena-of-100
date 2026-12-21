@@ -189,6 +189,53 @@ describe("AuthController", () => {
       );
     });
 
+    it("falls back to legacy body secret when an unscoped legacy cookie fails with UnauthorizedException", async () => {
+      vi.mocked(service.guestLogin)
+        .mockRejectedValueOnce(new UnauthorizedException("USERNAME_TAKEN"))
+        .mockResolvedValueOnce(mockAuthResult);
+
+      await controller.guestLogin(
+        { username: "guest_b", guestSecret: "legacy-local-secret" },
+        requestWithCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenNthCalledWith(
+        1,
+        "guest_b",
+        "guest-secret-abc",
+        undefined,
+      );
+      expect(service.guestLogin).toHaveBeenNthCalledWith(
+        2,
+        "guest_b",
+        "legacy-local-secret",
+        undefined,
+      );
+    });
+
+    it("does not fall back to body secret when an explicit per-username cookie fails", async () => {
+      const tupleCookie = JSON.stringify([["guest_a", "cookie-secret-a"]]);
+      const requestWithTupleCookie = {
+        headers: {
+          cookie: `arena_guest_secret=${encodeURIComponent(tupleCookie)}`,
+        },
+      };
+      vi.mocked(service.guestLogin).mockRejectedValueOnce(
+        new UnauthorizedException("USERNAME_TAKEN"),
+      );
+
+      await expect(
+        controller.guestLogin(
+          { username: "guest_a", guestSecret: "body-secret" },
+          requestWithTupleCookie as never,
+          reply as never,
+        ),
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(service.guestLogin).toHaveBeenCalledTimes(1);
+    });
+
     it("should handle guest login errors", async () => {
       const error = new Error("Failed to login guest");
       vi.mocked(service.guestLogin).mockRejectedValue(error);

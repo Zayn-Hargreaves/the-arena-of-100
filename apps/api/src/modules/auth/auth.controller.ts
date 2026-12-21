@@ -28,7 +28,7 @@ import {
   CSRF_TOKEN_COOKIE,
   clearCookie,
   getCookieValue,
-  getGuestSecretForUsername,
+  resolveGuestSecretCookie,
   upsertGuestSecretCookieValue,
   resolveAccessTokenCookieMaxAge,
   serializeCookie,
@@ -64,19 +64,39 @@ export class AuthController {
     @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    const cookieSecret = getGuestSecretForUsername(
+    // Prefer an explicit per-username HttpOnly cookie entry; when only an
+    // unscoped single-string legacy cookie is present, try it first and fall
+    // back to the verified legacy body secret if the cookie belongs to another
+    // nickname.
+    const { secret: cookieSecret, isLegacyUnscoped } = resolveGuestSecretCookie(
       request.headers.cookie,
       guestLoginDto.username,
     );
-    // Prefer the HttpOnly cookie; fall back to the legacy body field during
-    // migration so guests with localStorage secrets can still recover and
-    // receive the cookie (AuthService verifies the secret against user.guestId).
-    const guestSecret = cookieSecret ?? guestLoginDto.guestSecret;
-    const authResult = await this.authService.guestLogin(
-      guestLoginDto.username,
-      guestSecret,
-      guestLoginDto.avatar,
-    );
+    const bodySecret = guestLoginDto.guestSecret;
+    const primarySecret = cookieSecret ?? bodySecret;
+    let authResult: AuthResult;
+    try {
+      authResult = await this.authService.guestLogin(
+        guestLoginDto.username,
+        primarySecret,
+        guestLoginDto.avatar,
+      );
+    } catch (error) {
+      if (
+        isLegacyUnscoped &&
+        bodySecret &&
+        bodySecret !== cookieSecret &&
+        error instanceof UnauthorizedException
+      ) {
+        authResult = await this.authService.guestLogin(
+          guestLoginDto.username,
+          bodySecret,
+          guestLoginDto.avatar,
+        );
+      } else {
+        throw error;
+      }
+    }
     this.writeAuthCookies(
       reply,
       authResult.accessToken,

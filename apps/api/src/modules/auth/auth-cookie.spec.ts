@@ -5,6 +5,7 @@ import {
   GUEST_SECRET_COOKIE,
   MAX_STORED_GUEST_SECRETS,
   getGuestSecretForUsername,
+  resolveGuestSecretCookie,
   upsertGuestSecretCookieValue,
   serializeCookie,
   clearCookie,
@@ -335,6 +336,24 @@ describe("auth-cookie", () => {
           "GuestA",
         ),
       ).toBeUndefined();
+    });
+
+    it("distinguishes unscoped single-string legacy cookies from explicit per-username entries", () => {
+      const legacyHeader = `${GUEST_SECRET_COOKIE}=legacy-guest-a-secret`;
+      expect(resolveGuestSecretCookie(legacyHeader, "GuestB")).toEqual({
+        secret: "legacy-guest-a-secret",
+        isLegacyUnscoped: true,
+      });
+
+      const mapHeader = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(JSON.stringify([["GuestA", "cookie-a-secret"]]))}`;
+      expect(resolveGuestSecretCookie(mapHeader, "GuestA")).toEqual({
+        secret: "cookie-a-secret",
+        isLegacyUnscoped: false,
+      });
+      expect(resolveGuestSecretCookie(mapHeader, "GuestB")).toEqual({
+        secret: undefined,
+        isLegacyUnscoped: false,
+      });
     });
   });
 });

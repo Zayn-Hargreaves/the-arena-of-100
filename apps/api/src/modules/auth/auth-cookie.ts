@@ -109,14 +109,27 @@ export function parseGuestSecretCookie(raw: string | null): GuestSecretState {
   return createEmptyGuestSecretState();
 }
 
+export function resolveGuestSecretCookie(
+  cookieHeader: string | undefined,
+  username: string,
+): { secret: string | undefined; isLegacyUnscoped: boolean } {
+  const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
+  const { map, legacySecret } = parseGuestSecretCookie(raw);
+  const key = normalizeGuestCookieKey(username);
+  if (Object.hasOwn(map, key)) {
+    return { secret: map[key], isLegacyUnscoped: false };
+  }
+  return {
+    secret: legacySecret,
+    isLegacyUnscoped: legacySecret !== undefined,
+  };
+}
+
 export function getGuestSecretForUsername(
   cookieHeader: string | undefined,
   username: string,
 ): string | undefined {
-  const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
-  const { map, legacySecret } = parseGuestSecretCookie(raw);
-  const key = normalizeGuestCookieKey(username);
-  return Object.hasOwn(map, key) ? map[key] : legacySecret;
+  return resolveGuestSecretCookie(cookieHeader, username).secret;
 }
 
 export function upsertGuestSecretCookieValue(
