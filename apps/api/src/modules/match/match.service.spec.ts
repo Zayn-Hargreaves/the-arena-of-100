@@ -2975,5 +2975,225 @@ describe("MatchService", () => {
       // We must NOT have called create on the existing round.
       expect(prisma.matchRound.create).not.toHaveBeenCalled();
     });
+
+    it("getRoomIdByMatchId logs warnings when Redis get/set fail and falls back to DB", async () => {
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+      vi.mocked(redis.get).mockRejectedValueOnce(new Error("redis get fail"));
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        roomId: "r-db",
+      } as any);
+      vi.mocked(redis.set).mockRejectedValueOnce(new Error("redis set fail"));
+
+      const roomId = await service.getRoomIdByMatchId("m-cache-err");
+
+      expect(roomId).toBe("r-db");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to read match room cache for m-cache-err",
+        ),
+        expect.any(Error),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to set match room cache for m-cache-err",
+        ),
+        expect.any(Error),
+      );
+    });
+
+    it("getMatch restores createdAt and round dates from cached payload and skips write when invalidation is pending", async () => {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const roundStartedAt = "2026-01-01T00:01:00.000Z";
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({
+          gen: "1",
+          data: {
+            id: "m-cached",
+            status: "FINISHED",
+            createdAt,
+            startedAt: null,
+            endedAt: null,
+            rounds: [
+              {
+                id: "rnd-1",
+                startedAt: roundStartedAt,
+                endedAt: null,
+              },
+            ],
+            answers: [],
+          },
+        }),
+        "1",
+      ]);
+
+      const cached = await service.getMatch("m-cached");
+      expect(cached.createdAt).toBeInstanceOf(Date);
+      expect(cached.rounds[0].startedAt).toBeInstanceOf(Date);
+
+      // Pending invalidation skips trySetCachedMatch
+      (service as any).pendingGenerationInvalidations.add("m-pending");
+      await (service as any).trySetCachedMatch("m-pending", "1", {
+        id: "m-pending",
+      });
+      expect(redis.setIfGenMatches).not.toHaveBeenCalled();
+
+      // Redis error in trySetCachedMatch is logged as warning
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+      vi.mocked(redis.setIfGenMatches).mockRejectedValueOnce(
+        new Error("setIfGenMatches failed"),
+      );
+      await (service as any).trySetCachedMatch("m-set-err", "1", {
+        id: "m-set-err",
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Failed to set match cache for m-set-err"),
+        expect.any(Error),
+      );
+    });
+
+    it("invalidateMatchGeneration cancels existing timer, retries, purges best-effort caches, and stops at max attempts", async () => {
+      vi.useFakeTimers();
+      try {
+        const warnSpy = vi.spyOn((service as any).logger, "warn");
+        const errorSpy = vi.spyOn((service as any).logger, "error");
+
+        // Pre-seed a stale timer so invalidateMatchGeneration clears it.
+        const staleTimer = setTimeout(() => {}, 10_000);
+        (service as any).invalidationTimers.set("m-inv", staleTimer);
+
+        // First call fails -> schedules retry; second call succeeds -> purges caches (swallowing errors).
+        vi.mocked(redis.eval)
+          .mockRejectedValueOnce(new Error("redis eval attempt 1 fail"))
+          .mockResolvedValueOnce(2);
+        vi.mocked(redis.del)
+          .mockRejectedValueOnce(new Error("del match cache fail"))
+          .mockRejectedValueOnce(new Error("del room cache fail"));
+
+        await service.invalidateMatchGeneration("m-inv");
+        expect(service.hasPendingGenerationInvalidation("m-inv")).toBe(true);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            "failed to increment match cache generation for m-inv (attempt 1)",
+          ),
+          expect.any(Error),
+        );
+
+        await vi.advanceTimersByTimeAsync(150);
+        expect(service.hasPendingGenerationInvalidation("m-inv")).toBe(false);
+        expect(redis.del).toHaveBeenCalledWith("cache:match:v2:m-inv");
+        expect(redis.del).toHaveBeenCalledWith("cache:match:room:m-inv");
+
+        // Hit max attempts branch via executeGenerationInvalidation directly.
+        (service as any).invalidationEpochs.set("m-max", 99);
+        (service as any).pendingGenerationInvalidations.add("m-max");
+        const maxTimer = setTimeout(() => {}, 10_000);
+        (service as any).invalidationTimers.set("m-max", maxTimer);
+        vi.mocked(redis.eval).mockRejectedValueOnce(
+          new Error("permanent fail"),
+        );
+        await (service as any).executeGenerationInvalidation("m-max", 5, 99);
+
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining("exceeded max retry attempts"),
+          expect.any(Error),
+        );
+        expect(service.hasPendingGenerationInvalidation("m-max")).toBe(false);
+
+        // Stale timer callback returns early without calling eval again.
+        const evalCallsBefore = vi.mocked(redis.eval).mock.calls.length;
+        (service as any).invalidationEpochs.set("m-stale", 1);
+        (service as any).scheduleInvalidationRetry("m-stale", 1, 1);
+        (service as any).invalidationEpochs.set("m-stale", 2);
+        await vi.advanceTimersByTimeAsync(150);
+        expect(vi.mocked(redis.eval).mock.calls.length).toBe(evalCallsBefore);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("getMatchResults handles non-winner surviving all rounds and skips sorting when no placements exist", async () => {
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        id: "m-res-1",
+        winnerId: "u1",
+        status: "FINISHED",
+        rounds: [{ id: "rnd-1", roundNo: 1 }],
+        answers: [
+          {
+            roundId: "rnd-1",
+            userId: "u1",
+            isCorrect: true,
+            responseTimeMs: 100,
+          },
+          {
+            roundId: "rnd-1",
+            userId: "u2",
+            isCorrect: true,
+            responseTimeMs: 200,
+          },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 1010,
+            eloDelta: 10,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u2",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: null,
+          },
+        ],
+      } as any);
+
+      const res = await service.getMatchResults("m-res-1");
+      expect(res.players).toHaveLength(2);
+      expect(res.players[1].user).toBeNull();
+    });
+
+    it("cleanupMatchRedisState logs warning for Error and non-Error when deleting read caches fails", async () => {
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+      vi.mocked(redis.del)
+        .mockResolvedValueOnce(1) // stateKey
+        .mockResolvedValueOnce(1) // revisionKey
+        .mockRejectedValueOnce(new Error("cache del boom"));
+
+      await (service as any).cleanupMatchRedisState("m-clean-1");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to delete Redis read caches for match m-clean-1: cache del boom",
+        ),
+      );
+
+      vi.mocked(redis.del)
+        .mockResolvedValueOnce(1) // stateKey
+        .mockResolvedValueOnce(1) // revisionKey
+        .mockRejectedValueOnce("non-error-cache-del" as any);
+
+      await (service as any).cleanupMatchRedisState("m-clean-2");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to delete Redis read caches for match m-clean-2: non-error-cache-del",
+        ),
+      );
+    });
+
+    it("extractEventLogSummaries ignores malformed ROUND_EVALUATED payloads", () => {
+      const eliminatedRoundByUser = new Map<string, number>();
+      (service as any).recordRoundEvaluated(
+        { roundNo: "bad", eliminatedIds: ["u1"] },
+        eliminatedRoundByUser,
+      );
+      (service as any).recordRoundEvaluated(
+        { roundNo: 1, eliminatedIds: "not-an-array" },
+        eliminatedRoundByUser,
+      );
+      expect(eliminatedRoundByUser.size).toBe(0);
+    });
   });
 });

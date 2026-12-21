@@ -813,6 +813,42 @@ describe("AdminService", () => {
       expect(redisClient.srem).toHaveBeenCalledWith("room:countdowns", "r4");
     });
 
+    it("recursively paginates Redis SCAN when collecting presence keys across multiple cursors", async () => {
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r4-page",
+        currentMatchId: null,
+      });
+      redisClient.scan
+        .mockResolvedValueOnce(["42", ["room:presence:r4-page:u1"]])
+        .mockResolvedValueOnce(["0", ["room:presence:r4-page:u2"]]);
+
+      await service.terminateRoom("r4-page", "u-admin", undefined);
+
+      expect(redisClient.scan).toHaveBeenNthCalledWith(
+        1,
+        "0",
+        "MATCH",
+        "room:presence:r4-page:*",
+        "COUNT",
+        1000,
+      );
+      expect(redisClient.scan).toHaveBeenNthCalledWith(
+        2,
+        "42",
+        "MATCH",
+        "room:presence:r4-page:*",
+        "COUNT",
+        1000,
+      );
+      expect(redisClient.del).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(redisClient.del).mock.calls[0]).toEqual(
+        expect.arrayContaining([
+          "room:presence:r4-page:u1",
+          "room:presence:r4-page:u2",
+        ]),
+      );
+    });
+
     it("skips DEL when no keys to remove but still SREMs the index", async () => {
       roomService.getRoom.mockResolvedValueOnce({
         id: "r5",

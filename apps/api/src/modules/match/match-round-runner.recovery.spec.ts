@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { Server } from "socket.io";
+import { UNAVAILABLE } from "@arena/game-core";
 import {
   GAME_CONFIG,
   MatchStatus,
@@ -254,6 +255,130 @@ describe("MatchRoundRunner recovery event validation", () => {
     expect(emitSpy).toHaveBeenCalledWith(
       ServerEvent.ROUND_ENDED,
       expect.objectContaining({ eliminatedPlayerIds: ["p2"] }),
+    );
+  });
+
+  it("rehydrates correctAnswer from DB when missing on the recovery round snapshot", async () => {
+    const { round, stateMachine } = buildRecoveryContext([]);
+    (round as any).correctAnswer = "";
+    vi.mocked(questionService.findOne).mockResolvedValueOnce({
+      id: "q1",
+      correctAnswer: "A",
+    } as any);
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(questionService.findOne).toHaveBeenCalledWith("q1");
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({
+        correctAnswer: "A",
+        eliminatedPlayerIds: ["p2"],
+      }),
+    );
+  });
+
+  it("falls back to empty correctAnswer and surviving-diff eliminations when DB question is missing", async () => {
+    const { round, stateMachine } = buildRecoveryContext([]);
+    (round as any).correctAnswer = "";
+    vi.mocked(questionService.findOne).mockResolvedValueOnce(null as any);
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({
+        correctAnswer: "",
+        eliminatedPlayerIds: ["p2"],
+      }),
+    );
+  });
+
+  it("warns and falls back when questionService.findOne throws during recovery", async () => {
+    const { round, stateMachine } = buildRecoveryContext([]);
+    (round as any).correctAnswer = "";
+    vi.mocked(questionService.findOne).mockRejectedValueOnce(
+      new Error("db unavailable"),
+    );
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({
+        correctAnswer: "",
+        eliminatedPlayerIds: ["p2"],
+      }),
+    );
+  });
+
+  it("warns with String(error) when questionService.findOne rejects with a non-Error value", async () => {
+    const { round, stateMachine } = buildRecoveryContext([]);
+    (round as any).correctAnswer = "";
+    vi.mocked(questionService.findOne).mockRejectedValueOnce(
+      "non-error-db-fail" as any,
+    );
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({ correctAnswer: "" }),
+    );
+  });
+
+  it("falls back to getEventLog when stateMachine.forEachEvent is unavailable", async () => {
+    const { stateMachine } = buildRecoveryContext([
+      {
+        type: "ROUND_EVALUATED",
+        payload: { roundNo: 1, eliminatedIds: ["p2"] },
+        timestamp: 1,
+      },
+    ]);
+    delete (stateMachine as any).forEachEvent;
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(stateMachine.getEventLog).toHaveBeenCalled();
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({ eliminatedPlayerIds: ["p2"] }),
+    );
+  });
+
+  it("returns empty eliminatedIds when startingPlayers is UNAVAILABLE or missing", async () => {
+    const unavailableCtx = buildRecoveryContext([]);
+    (unavailableCtx.round as any).startingPlayers = UNAVAILABLE;
+    const unavailableRunner = buildRunner(
+      unavailableCtx.stateMachine,
+      questionService,
+      roomService,
+    ).runner;
+
+    await (unavailableRunner as any).endRound("match-1", "room-1", mockServer);
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({ eliminatedPlayerIds: [] }),
+    );
+
+    emitSpy.mockClear();
+    const missingCtx = buildRecoveryContext([]);
+    delete (missingCtx.round as any).startingPlayers;
+    const missingRunner = buildRunner(
+      missingCtx.stateMachine,
+      questionService,
+      roomService,
+    ).runner;
+
+    await (missingRunner as any).endRound("match-1", "room-1", mockServer);
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({ eliminatedPlayerIds: [] }),
     );
   });
 });
