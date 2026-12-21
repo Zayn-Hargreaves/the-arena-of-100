@@ -23,13 +23,11 @@ import { FastifyReply, FastifyRequest } from "fastify";
 import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
-  GUEST_SECRET_COOKIE,
-  GUEST_SECRET_COOKIE_MAX_AGE_SECONDS,
   CSRF_TOKEN_COOKIE,
+  buildGuestSecretSetCookies,
   clearCookie,
   getCookieValue,
   resolveGuestSecretCookie,
-  upsertGuestSecretCookieValue,
   resolveAccessTokenCookieMaxAge,
   serializeCookie,
   shouldUseSecureCookies,
@@ -267,20 +265,13 @@ export class AuthController {
     ];
 
     if (guestSecret) {
-      const cookieValue = guestUsername
-        ? upsertGuestSecretCookieValue(
-            existingCookieHeader,
-            guestUsername,
-            guestSecret,
-          )
-        : guestSecret;
       cookies.push(
-        serializeCookie(GUEST_SECRET_COOKIE, cookieValue, {
-          httpOnly: true,
+        ...buildGuestSecretSetCookies({
+          existingCookieHeader,
+          username: guestUsername,
+          secret: guestSecret,
           secure,
           sameSite,
-          path: "/",
-          maxAge: GUEST_SECRET_COOKIE_MAX_AGE_SECONDS,
         }),
       );
     }

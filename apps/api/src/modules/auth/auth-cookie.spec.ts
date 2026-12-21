@@ -3,7 +3,10 @@ import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
   GUEST_SECRET_COOKIE,
+  GUEST_SECRET_COOKIE_PREFIX,
   MAX_STORED_GUEST_SECRETS,
+  buildGuestSecretSetCookies,
+  getGuestSecretCookieName,
   getGuestSecretForUsername,
   resolveGuestSecretCookie,
   upsertGuestSecretCookieValue,
@@ -354,6 +357,121 @@ describe("auth-cookie", () => {
         secret: undefined,
         isLegacyUnscoped: false,
       });
+    });
+  });
+
+  describe("per-username guest secret cookies", () => {
+    function toCookieHeader(setCookies: string[]): string {
+      return setCookies
+        .filter((c) => !c.includes("Max-Age=0"))
+        .map((c) => c.split(";")[0])
+        .join("; ");
+    }
+
+    it("issues distinct cookie names per username so concurrent logins do not overwrite each other", () => {
+      const nameA = getGuestSecretCookieName("GuestA");
+      const nameB = getGuestSecretCookieName("GuestB");
+      expect(nameA.startsWith(GUEST_SECRET_COOKIE_PREFIX)).toBe(true);
+      expect(nameB.startsWith(GUEST_SECRET_COOKIE_PREFIX)).toBe(true);
+      expect(nameA).not.toBe(nameB);
+
+      const cookiesA = buildGuestSecretSetCookies({
+        existingCookieHeader: undefined,
+        username: "GuestA",
+        secret: "secret-a",
+        secure: false,
+        sameSite: "lax",
+        nowMs: 1000,
+      });
+      const cookiesB = buildGuestSecretSetCookies({
+        existingCookieHeader: undefined,
+        username: "GuestB",
+        secret: "secret-b",
+        secure: false,
+        sameSite: "lax",
+        nowMs: 1001,
+      });
+
+      const mergedHeader = toCookieHeader([...cookiesA, ...cookiesB]);
+      expect(resolveGuestSecretCookie(mergedHeader, "GuestA")).toEqual({
+        secret: "secret-a",
+        isLegacyUnscoped: false,
+      });
+      expect(resolveGuestSecretCookie(mergedHeader, "GuestB")).toEqual({
+        secret: "secret-b",
+        isLegacyUnscoped: false,
+      });
+      expect(resolveGuestSecretCookie(mergedHeader, "guesta")).toEqual({
+        secret: undefined,
+        isLegacyUnscoped: false,
+      });
+    });
+
+    it("keeps case-variant nicknames isolated", () => {
+      const cUpper = buildGuestSecretSetCookies({
+        username: "GuestA",
+        secret: "secret-upper",
+        secure: false,
+        sameSite: "lax",
+        nowMs: 100,
+      });
+      const cLower = buildGuestSecretSetCookies({
+        username: "guesta",
+        secret: "secret-lower",
+        secure: false,
+        sameSite: "lax",
+        nowMs: 200,
+      });
+      const header = toCookieHeader([...cUpper, ...cLower]);
+      expect(getGuestSecretForUsername(header, "GuestA")).toBe("secret-upper");
+      expect(getGuestSecretForUsername(header, "guesta")).toBe("secret-lower");
+    });
+
+    it("evicts oldest per-username cookies when exceeding MAX_STORED_GUEST_SECRETS", () => {
+      let header = "";
+      const allCookies: string[] = [];
+      for (let i = 0; i < MAX_STORED_GUEST_SECRETS; i++) {
+        const res = buildGuestSecretSetCookies({
+          existingCookieHeader: header || undefined,
+          username: `guest_${i}`,
+          secret: `secret_${i}`,
+          secure: true,
+          sameSite: "none",
+          nowMs: 1000 + i,
+        });
+        allCookies.push(...res);
+        header = toCookieHeader(allCookies);
+      }
+
+      const overflowRes = buildGuestSecretSetCookies({
+        existingCookieHeader: header,
+        username: "guest_new",
+        secret: "secret_new",
+        secure: true,
+        sameSite: "none",
+        nowMs: 5000,
+      });
+
+      const evictedName = getGuestSecretCookieName("guest_0");
+      expect(overflowRes).toHaveLength(2);
+      expect(overflowRes[1]).toContain(`${evictedName}=;`);
+      expect(overflowRes[1]).toContain("Max-Age=0");
+      expect(overflowRes[1]).toContain("HttpOnly");
+      expect(overflowRes[1]).toContain("Secure");
+      expect(overflowRes[1]).toContain("SameSite=none");
+    });
+
+    it("preserves raw GUEST_SECRET_COOKIE when username is omitted", () => {
+      const res = buildGuestSecretSetCookies({
+        secret: "raw-secret",
+        secure: false,
+        sameSite: "lax",
+      });
+      expect(res).toHaveLength(1);
+      expect(res[0]).toContain(`${GUEST_SECRET_COOKIE}=raw-secret;`);
+      expect(res[0]).toContain("HttpOnly");
+      expect(res[0]).toContain("SameSite=lax");
+      expect(res[0]).toContain("Path=/");
     });
   });
 });

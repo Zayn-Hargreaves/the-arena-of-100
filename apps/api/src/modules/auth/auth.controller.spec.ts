@@ -3,6 +3,7 @@ import { AuthService, AuthResult } from "./auth.service";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Role } from "@prisma/client";
 import { UnauthorizedException } from "@nestjs/common";
+import { getGuestSecretCookieName } from "./auth-cookie";
 
 describe("AuthController", () => {
   let controller: AuthController;
@@ -70,16 +71,14 @@ describe("AuthController", () => {
         user: mockAuthResult.user,
       });
       expect(result).not.toHaveProperty("guestSecret");
-      const expectedGuestCookie = encodeURIComponent(
-        JSON.stringify([["guest_player", "guest-secret-abc"]]),
-      );
+      const expectedCookieName = getGuestSecretCookieName("guest_player");
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
           expect.stringContaining("arena_refresh_token="),
           expect.stringMatching(
             new RegExp(
-              `arena_guest_secret=${expectedGuestCookie.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")};.*SameSite=lax; HttpOnly`,
+              `${expectedCookieName}=v1%3A\\d+%3Aguest-secret-abc;.*SameSite=lax; HttpOnly`,
             ),
           ),
         ]),
@@ -118,15 +117,13 @@ describe("AuthController", () => {
         "legacy-local-secret",
         undefined,
       );
-      const expectedGuestCookie = encodeURIComponent(
-        JSON.stringify([["guest_player", "guest-secret-abc"]]),
-      );
+      const expectedCookieName = getGuestSecretCookieName("guest_player");
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
           expect.stringMatching(
             new RegExp(
-              `arena_guest_secret=${expectedGuestCookie.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")};.*SameSite=lax; HttpOnly`,
+              `${expectedCookieName}=v1%3A\\d+%3Aguest-secret-abc;.*SameSite=lax; HttpOnly`,
             ),
           ),
         ]),
@@ -160,17 +157,15 @@ describe("AuthController", () => {
       const setCookieCall = vi.mocked(reply.header).mock.calls[0]?.[1] as
         | string[]
         | undefined;
+      const expectedCookieNameB = getGuestSecretCookieName("guest_b");
       const guestCookieLine = setCookieCall?.find((c) =>
-        c.startsWith("arena_guest_secret="),
+        c.startsWith(`${expectedCookieNameB}=`),
       );
       expect(guestCookieLine).toBeDefined();
       const rawEncoded = guestCookieLine!
         .split(";")[0]
-        .slice("arena_guest_secret=".length);
-      expect(JSON.parse(decodeURIComponent(rawEncoded))).toEqual([
-        ["guest_a", "secret-a"],
-        ["guest_b", "secret-b"],
-      ]);
+        .slice(`${expectedCookieNameB}=`.length);
+      expect(decodeURIComponent(rawEncoded)).toMatch(/^v1:\d+:secret-b$/);
     });
 
     it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
@@ -339,14 +334,12 @@ describe("AuthController", () => {
       expect(service.refreshAccessToken).toHaveBeenCalledWith(
         "refresh-token-456",
       );
-      const expectedRefreshCookie = encodeURIComponent(
-        JSON.stringify([["guest_player", "guest-secret-789"]]),
-      );
+      const expectedCookieName = getGuestSecretCookieName("guest_player");
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
-          expect.stringContaining(
-            `arena_guest_secret=${expectedRefreshCookie}`,
+          expect.stringMatching(
+            new RegExp(`${expectedCookieName}=v1%3A\\d+%3Aguest-secret-789`),
           ),
         ]),
       );
