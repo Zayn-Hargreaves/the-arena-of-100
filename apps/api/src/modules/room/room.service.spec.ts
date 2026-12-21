@@ -170,9 +170,35 @@ describe("RoomService", () => {
 
       expect(prisma.room.create).toHaveBeenCalled();
       expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
-        where: { userId: "u1", roomId: { in: ["r1"] } },
+        where: { userId: "u1", roomId: "r1" },
       });
       expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u1");
+    });
+
+    it("only cleans up rooms whose membership was actually deleted by this transaction", async () => {
+      const mockRoom = {
+        id: "r3",
+        code: "GHI789",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        { roomId: "r1" },
+        { roomId: "r2" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany)
+        .mockResolvedValueOnce({ count: 0 } as any)
+        .mockResolvedValueOnce({ count: 1 } as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("u1", "PUBLIC", 100);
+
+      expect(redis.srem).toHaveBeenCalledTimes(1);
+      expect(redis.srem).toHaveBeenCalledWith("room:r2:players", "u1");
+      expect(redis.srem).not.toHaveBeenCalledWith("room:r1:players", "u1");
     });
 
     it("skips Redis cleanup when atomic auto-leave deletes 0 rows", async () => {
@@ -211,9 +237,9 @@ describe("RoomService", () => {
         { roomId: "r-err" },
         { roomId: "r-str" },
       ] as any);
-      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
-        count: 2,
-      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany)
+        .mockResolvedValueOnce({ count: 1 } as any)
+        .mockResolvedValueOnce({ count: 1 } as any);
       vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
       vi.mocked(redis.srem)
@@ -263,7 +289,7 @@ describe("RoomService", () => {
       const result = await service.joinRoom("ABC", "u2");
 
       expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
-        where: { userId: "u2", roomId: { in: ["r1"] } },
+        where: { userId: "u2", roomId: "r1" },
       });
       expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u2");
       expect(result.joined).toBe(true);
@@ -1040,9 +1066,9 @@ describe("RoomService", () => {
         return [];
       }) as any);
       vi.mocked(prisma.room.update).mockResolvedValue({} as any);
-      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
-        count: 2,
-      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany)
+        .mockResolvedValueOnce({ count: 1 } as any)
+        .mockResolvedValueOnce({ count: 1 } as any);
 
       await service.disbandRoom("r1");
 
@@ -1266,9 +1292,9 @@ describe("RoomService", () => {
     });
 
     it("removes multiple players, clears presence, and updates room Hash playerCount atomically", async () => {
-      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
-        count: 2,
-      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany)
+        .mockResolvedValueOnce({ count: 1 } as any)
+        .mockResolvedValueOnce({ count: 1 } as any);
       vi.mocked(redis.eval).mockResolvedValue(3);
 
       await service.removePlayerBatch("r1", ["u2", "u3"]);

@@ -332,16 +332,17 @@ export class RoomService {
       return [];
     }
 
-    const deleted = (await tx.roomPlayer.deleteMany({
-      where: { userId, roomId: { in: uniqueRoomIds } },
-    })) ?? { count: 0 };
-
-    if (deleted.count <= 0) {
-      return [];
+    const removed: Array<{ roomId: string; count: number }> = [];
+    for (const roomId of uniqueRoomIds) {
+      const deleted = (await tx.roomPlayer.deleteMany({
+        where: { userId, roomId },
+      })) ?? { count: 0 };
+      if (deleted.count > 0) {
+        removed.push({ roomId, count: deleted.count });
+      }
     }
 
-    // RoomPlayer has a unique (roomId, userId) constraint, so each room loses 1 row.
-    return uniqueRoomIds.map((roomId) => ({ roomId, count: 1 }));
+    return removed;
   }
 
   private async cleanupAutoLeftRooms(
