@@ -497,9 +497,9 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     if (this.pendingBotCleanups.size === 0) return;
 
     const roomIds = Array.from(this.pendingBotCleanups.keys());
-    for (const roomId of roomIds) {
-      await this.releaseRoomBotReservationsSafely(roomId);
-    }
+    await Promise.all(
+      roomIds.map((roomId) => this.releaseRoomBotReservationsSafely(roomId)),
+    );
   }
 
   /**
