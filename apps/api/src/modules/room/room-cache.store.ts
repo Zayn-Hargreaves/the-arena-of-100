@@ -21,12 +21,23 @@ export function roomPlayersKey(roomId: string): string {
   return `room:${roomId}:players`;
 }
 
+const DROP_NON_HASH_LEGACY_KEY = `
+local keyType = redis.call('type', KEYS[1]).ok
+if keyType ~= 'none' and keyType ~= 'hash' then
+  redis.call('del', KEYS[1])
+end
+`;
+
+function isWrongTypeError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("WRONGTYPE");
+}
+
 // Atomic Lua script that decrements the `playerCount` field on a fully
 // initialized room Hash (HEXISTS id == 1) and clamps the result at 0.
 // When the Hash was evicted/expired (HEXISTS id == 0), accumulates the
 // negative change into `pendingDelta` instead of fabricating a partial
 // `playerCount`, returning nil so callers know no full baseline exists.
-const DECR_PLAYER_COUNT_SCRIPT = `
+const DECR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
 local existed = redis.call('exists', KEYS[1]) == 1
 local hasSnapshot = existed and redis.call('hexists', KEYS[1], 'id') == 1
 if hasSnapshot then
@@ -52,7 +63,7 @@ end
 // When the Hash was evicted/expired (HEXISTS id == 0), increments
 // `pendingDelta` instead and returns nil so a subsequent syncRoomState can
 // reconcile the DB baseline with pending deltas.
-const INCR_PLAYER_COUNT_SCRIPT = `
+const INCR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
 local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
 local field = hasSnapshot and 'playerCount' or 'pendingDelta'
 local v = redis.call('hincrby', KEYS[1], field, 1)
@@ -77,7 +88,7 @@ return nil
 //   so we return 0 without writing `id` or `playerCount` (avoiding double-count)
 //   and leave `pendingDelta` intact for a later clean sync.
 // Refreshes TTL to ARGV[9] (seconds).
-const SYNC_ROOM_STATE_SCRIPT = `
+const SYNC_ROOM_STATE_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
 local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
 if not hasSnapshot then
   local delta = tonumber(redis.call('hget', KEYS[1], 'pendingDelta') or '0') or 0
@@ -140,18 +151,34 @@ export class RoomCacheStore {
   constructor(private readonly redis: RedisService) {}
 
   async setSnapshot(room: RoomSnapshotInput, playerCount: number) {
-    await this.redis.hset(
-      roomSnapshotKey(room.id),
-      {
-        ...toRoomHashFields(room),
-        playerCount: String(playerCount),
-      },
-      ROOM_CACHE_TTL_SECONDS,
-    );
+    const key = roomSnapshotKey(room.id);
+    const fields = {
+      ...toRoomHashFields(room),
+      playerCount: String(playerCount),
+    };
+    try {
+      await this.redis.hset(key, fields, ROOM_CACHE_TTL_SECONDS);
+    } catch (error) {
+      if (!isWrongTypeError(error)) {
+        throw error;
+      }
+      await this.redis.del(key);
+      await this.redis.hset(key, fields, ROOM_CACHE_TTL_SECONDS);
+    }
   }
 
   async getSnapshot(roomId: string): Promise<RoomSnapshot | null> {
-    const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+    const key = roomSnapshotKey(roomId);
+    let raw: Record<string, string>;
+    try {
+      raw = await this.redis.hgetall(key);
+    } catch (error) {
+      if (!isWrongTypeError(error)) {
+        throw error;
+      }
+      await this.redis.del(key).catch(() => undefined);
+      return null;
+    }
     if (!raw || Object.keys(raw).length === 0 || !raw.id) {
       return null;
     }
@@ -177,7 +204,10 @@ export class RoomCacheStore {
       }
       const delta = Number(raw.pendingDelta);
       return Number.isFinite(delta) ? delta : 0;
-    } catch {
+    } catch (error) {
+      if (isWrongTypeError(error)) {
+        await this.redis.del(roomSnapshotKey(roomId)).catch(() => undefined);
+      }
       return 0;
     }
   }

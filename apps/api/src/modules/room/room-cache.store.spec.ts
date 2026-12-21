@@ -23,7 +23,7 @@ function makeRedis(): RedisService {
     get: vi.fn().mockResolvedValue(null),
     set: vi.fn(),
     setIfAbsent: vi.fn().mockResolvedValue(true),
-    del: vi.fn(),
+    del: vi.fn().mockResolvedValue(1),
     eval: vi.fn().mockResolvedValue(0),
     sadd: vi.fn(),
     srem: vi.fn(),
@@ -254,6 +254,24 @@ describe("RoomCacheStore", () => {
       const [script] = vi.mocked(redis.eval).mock.calls[0];
       expect(script).toContain("if delta ~= consumed then");
       expect(script).not.toContain("(delta - consumed)");
+      expect(script).toContain("redis.call('type', KEYS[1]).ok");
+    });
+
+    it("deletes legacy non-Hash keys on WRONGTYPE in setSnapshot and getSnapshot", async () => {
+      vi.mocked(redis.hset)
+        .mockRejectedValueOnce(
+          new Error("WRONGTYPE Operation against a key holding the wrong kind"),
+        )
+        .mockResolvedValueOnce(undefined);
+      await store.setSnapshot(baseRoom, 3);
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+      expect(redis.hset).toHaveBeenCalledTimes(2);
+
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(
+        new Error("WRONGTYPE Operation against a key holding the wrong kind"),
+      );
+      await expect(store.getSnapshot("r1")).resolves.toBeNull();
+      expect(redis.del).toHaveBeenCalledTimes(2);
     });
 
     it("passes non-null currentMatchId, empty players count, and default consumedDelta=0", async () => {
