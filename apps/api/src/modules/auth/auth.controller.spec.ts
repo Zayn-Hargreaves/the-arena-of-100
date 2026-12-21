@@ -98,6 +98,47 @@ describe("AuthController", () => {
       );
     });
 
+    it("falls back to legacy body guestSecret when cookie is absent and issues HttpOnly cookie", async () => {
+      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
+      const requestWithoutCookie = { headers: {} };
+
+      await controller.guestLogin(
+        { username: "guest_player", guestSecret: "legacy-local-secret" },
+        requestWithoutCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        "guest_player",
+        "legacy-local-secret",
+        undefined,
+      );
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.arrayContaining([
+          expect.stringMatching(
+            /arena_guest_secret=guest-secret-abc;.*SameSite=lax; HttpOnly/,
+          ),
+        ]),
+      );
+    });
+
+    it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
+      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
+
+      await controller.guestLogin(
+        { username: "guest_player", guestSecret: "legacy-local-secret" },
+        requestWithCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        "guest_player",
+        "guest-secret-abc",
+        undefined,
+      );
+    });
+
     it("should handle guest login errors", async () => {
       const error = new Error("Failed to login guest");
       vi.mocked(service.guestLogin).mockRejectedValue(error);

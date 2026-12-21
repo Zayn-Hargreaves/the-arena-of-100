@@ -62,8 +62,12 @@ export class AuthController {
     @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    const guestSecret =
+    const cookieSecret =
       getCookieValue(request.headers.cookie, GUEST_SECRET_COOKIE) ?? undefined;
+    // Prefer the HttpOnly cookie; fall back to the legacy body field during
+    // migration so guests with localStorage secrets can still recover and
+    // receive the cookie (AuthService verifies the secret against user.guestId).
+    const guestSecret = cookieSecret ?? guestLoginDto.guestSecret;
     const authResult = await this.authService.guestLogin(
       guestLoginDto.username,
       guestSecret,
