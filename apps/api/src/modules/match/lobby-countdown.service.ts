@@ -261,6 +261,14 @@ export class LobbyCountdownService implements OnModuleInit {
       return null;
     }
 
+    // Re-check after await: a concurrent call may have reserved the slot while
+    // we were fetching room state; return the existing entry instead of overwriting
+    // its timer handle.
+    const existing = this.lobbyCountdowns.get(roomId);
+    if (existing) {
+      return existing;
+    }
+
     // Reserve the slot atomically before any await to prevent race conditions
     const startedAt = Date.now();
     const countdownEndsAt = startedAt + GAME_CONFIG.COUNTDOWN_DURATION_MS;
