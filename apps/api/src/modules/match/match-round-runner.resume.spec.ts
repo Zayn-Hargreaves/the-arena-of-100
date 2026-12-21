@@ -388,4 +388,102 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       mockServer,
     );
   });
+
+  it("ROUND_RESULT: restores pending card-offer deadline using remaining time and fires overdue offers immediately", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const sm = fakeStateMachine({
+      status: MatchStatus.ROUND_RESULT,
+      phaseEndsAt: now + 5000,
+      survivingPlayerIds: ["p1", "p2"],
+    });
+    const pickCard = vi.fn();
+    (
+      sm as unknown as {
+        getPendingCardOffers: () => unknown[];
+        pickCard: typeof pickCard;
+        serialize: () => string;
+      }
+    ).getPendingCardOffers = () => [
+      {
+        playerId: "p1",
+        roundNo: 1,
+        offerSeqNo: 1,
+        offeredCardIds: ["CB-1", "CB-2", "CB-3"],
+        expiresAt: now - 200,
+      },
+      {
+        playerId: "p2",
+        roundNo: 2,
+        offerSeqNo: 2,
+        offeredCardIds: ["CB-4", "CB-5", "CB-6"],
+        expiresAt: now + 1500,
+      },
+    ];
+    (sm as unknown as { pickCard: typeof pickCard }).pickCard = pickCard;
+    (sm as unknown as { serialize: () => string }).serialize = () => "{}";
+    vi.mocked(matchService.getStateMachine).mockResolvedValue(sm);
+
+    await runner.resumeMatchLoop("match-1", sm, "room-1", mockServer);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pickCard).toHaveBeenCalledWith("p1", "CB-1", 1);
+    expect(pickCard).not.toHaveBeenCalledWith("p2", "CB-4", 2);
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pickCard).toHaveBeenCalledWith("p2", "CB-4", 2);
+    runner.cancelMatchLoop("match-1");
+  });
+
+  it("skips pending card-offer timers for eliminated players and FINISHED matches", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const pickCard = vi.fn();
+
+    const activeSm = fakeStateMachine({
+      status: MatchStatus.ROUND_ACTIVE,
+      phaseEndsAt: now + 5000,
+      survivingPlayerIds: ["p1"],
+    });
+    (
+      activeSm as unknown as { getPendingCardOffers: () => unknown[] }
+    ).getPendingCardOffers = () => [
+      {
+        playerId: "p2", // eliminated
+        roundNo: 1,
+        offerSeqNo: 1,
+        offeredCardIds: ["CB-1", "CB-2", "CB-3"],
+        expiresAt: now - 10,
+      },
+    ];
+    (activeSm as unknown as { pickCard: typeof pickCard }).pickCard = pickCard;
+    (activeSm as unknown as { serialize: () => string }).serialize = () => "{}";
+    vi.mocked(matchService.getStateMachine).mockResolvedValue(activeSm);
+
+    await runner.resumeMatchLoop("match-1", activeSm, "room-1", mockServer);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pickCard).not.toHaveBeenCalled();
+    runner.cancelMatchLoop("match-1");
+
+    const finishedSm = fakeStateMachine({
+      status: MatchStatus.FINISHED,
+      survivingPlayerIds: ["p1"],
+    });
+    (
+      finishedSm as unknown as { getPendingCardOffers: () => unknown[] }
+    ).getPendingCardOffers = () => [
+      {
+        playerId: "p1",
+        roundNo: 1,
+        offerSeqNo: 1,
+        offeredCardIds: ["CB-1", "CB-2", "CB-3"],
+        expiresAt: now - 10,
+      },
+    ];
+    (finishedSm as unknown as { pickCard: typeof pickCard }).pickCard =
+      pickCard;
+    await runner.resumeMatchLoop("match-1", finishedSm, "room-1", mockServer);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pickCard).not.toHaveBeenCalled();
+  });
 });

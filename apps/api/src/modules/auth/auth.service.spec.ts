@@ -699,6 +699,22 @@ describe("AuthService.refreshAccessToken", () => {
     expect(result.user.id).toBe("u-1");
     expect(result.accessToken).toBeTruthy();
     expect(result.refreshToken).toBeTruthy();
+    expect(result.guestSecret).toBe("gid");
+  });
+
+  it("omits guestSecret on refresh for non-GUEST users", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    vi.mocked(redis.get).mockResolvedValueOnce("admin-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "admin-1",
+      username: "admin",
+      guestId: "should-not-leak",
+      role: Role.ADMIN,
+    } as never);
+
+    const result = await service.refreshAccessToken("admin-refresh");
+
+    expect(result.guestSecret).toBeUndefined();
   });
 
   it("throws UnauthorizedException when the refresh token is unknown", async () => {

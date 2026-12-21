@@ -18,7 +18,6 @@ export const guestLoginSchema = z.object({
       }
       return sanitized;
     }),
-  guestSecret: z.string().max(128).optional(),
   avatar: z.enum(AVATAR_SEEDS).optional(),
 });
 
@@ -32,14 +31,6 @@ export class GuestLoginDto implements GuestLoginInput {
     maxLength: 256,
   })
   username!: string;
-
-  @ApiProperty({
-    example: "c7e8f9a0b1c2d3e4f5a6b7c8",
-    description:
-      "Optional persistent guest secret to claim ownership of existing guest user",
-    required: false,
-  })
-  guestSecret?: string;
 
   @ApiProperty({
     enum: AVATAR_SEEDS,

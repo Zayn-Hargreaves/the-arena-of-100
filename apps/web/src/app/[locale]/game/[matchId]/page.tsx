@@ -135,15 +135,55 @@ function getMyRoundEffects(
   return roundEffects.filter((eff) => isTargetedByEffect(eff, userId));
 }
 
+function isTimerDeltaEffect(effect: CardEffectEvent): boolean {
+  return (
+    effect.effect.kind === "TIMER_MODIFY" ||
+    effect.effect.kind === "QUESTION_REPLAY"
+  );
+}
+
+function getTimeDelta(
+  myRoundEffects: CardEffectEvent[],
+  activeEffect: CardEffectEvent | null,
+  currentRoundNo: number,
+  isTargetOfActiveEffect: boolean,
+): { deltaSeconds: number; key: number } | null {
+  const isSameRoundActive =
+    isTargetOfActiveEffect &&
+    activeEffect !== null &&
+    isTimerDeltaEffect(activeEffect) &&
+    (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo;
+
+  let latestEffect: CardEffectEvent | null = isSameRoundActive
+    ? activeEffect
+    : null;
+
+  if (!latestEffect) {
+    for (let i = myRoundEffects.length - 1; i >= 0; i -= 1) {
+      const eff = myRoundEffects[i];
+      if (eff && isTimerDeltaEffect(eff)) {
+        latestEffect = eff;
+        break;
+      }
+    }
+  }
+
+  if (!latestEffect) return null;
+  const deltaSeconds = getTimerDeltaSeconds(latestEffect);
+  if (deltaSeconds === 0) return null;
+
+  return {
+    deltaSeconds,
+    key: latestEffect.serverTimestamp,
+  };
+}
+
 function getTimeOffsetSeconds(
   roundEndTime: number | null | undefined,
   myRoundEffects: CardEffectEvent[],
 ): number {
   if (roundEndTime) return 0;
-  const timerEff = myRoundEffects.find(
-    (e) =>
-      e.effect.kind === "TIMER_MODIFY" || e.effect.kind === "QUESTION_REPLAY",
-  );
+  const timerEff = myRoundEffects.find(isTimerDeltaEffect);
   return timerEff ? getTimerDeltaSeconds(timerEff) : 0;
 }
 
@@ -251,26 +291,13 @@ function useGameCardEffects({
     isTargetedByEffect(activeEffect, userId),
   );
 
-  const [timeDelta, setTimeDelta] = useState<{
-    deltaSeconds: number;
-    key: number;
-  } | null>(null);
-
   const timeOffsetSeconds = getTimeOffsetSeconds(roundEndTime, myRoundEffects);
-
-  useEffect(() => {
-    if (!activeEffect || !userId || !isTargetedByEffect(activeEffect, userId)) {
-      return;
-    }
-    const isSameRound =
-      (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo;
-    if (!isSameRound) return;
-
-    const deltaSec = getTimerDeltaSeconds(activeEffect);
-    if (deltaSec !== 0) {
-      setTimeDelta({ deltaSeconds: deltaSec, key: Date.now() });
-    }
-  }, [activeEffect, userId, currentRoundNo]);
+  const timeDelta = getTimeDelta(
+    myRoundEffects,
+    activeEffect,
+    currentRoundNo,
+    isTargetOfActiveEffect,
+  );
 
   const isOptionLocked = useRoundEffectFlag(
     myRoundEffects,

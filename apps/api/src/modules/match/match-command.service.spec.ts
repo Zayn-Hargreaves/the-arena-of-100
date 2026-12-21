@@ -2627,6 +2627,50 @@ describe("MatchCommandService (B4a)", () => {
       // No new persistence — recovery only re-broadcasts.
       expect(matchService.persistStateMachine).not.toHaveBeenCalled();
     });
+
+    it("rejects late CARD_PICK after offer expiresAt with CARD_OFFER_EXPIRED", async () => {
+      const sm = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      sm.classAssignment(["p1", "p2"], "seed-expired");
+      const offered = sm.pickOffer("p1", 5, "offer-expired", Date.now() - 100);
+      const offerSeqNo = sm.getHeadSeqNo();
+      matchService.getStateMachine.mockResolvedValue(sm);
+      const recorder = makeMockServer();
+
+      const outcome = await applyPickAuthoritative(
+        service,
+        pickEnv("evt-late", "cmd-late", offerSeqNo, "p1", offered[0]),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_SUBMISSION");
+      const errEmits = recorder.callsByEvent(ServerEvent.ERROR);
+      expect(errEmits.length).toBe(1);
+      expect((errEmits[0]?.[1] as { code: string }).code).toBe(
+        ErrorCode.CARD_OFFER_EXPIRED,
+      );
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      expect(recorder.callsByEvent(ServerEvent.CARD_PICKED).length).toBe(0);
+    });
   });
 
   describe("applyCardPlayAuthoritative — full card play path", () => {

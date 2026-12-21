@@ -3392,4 +3392,98 @@ describe("MatchRoundRunner", () => {
       );
     });
   });
+
+  describe("milestone card offer deadline & server auto-pick", () => {
+    it("emits server expiresAt on CARD_OFFER and auto-picks default card when deadline expires", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-08-24T00:00:00.000Z"));
+
+      const sm = new MatchStateMachine("match-offer-expiry", "room-1", [
+        { id: "p1", name: "Alice" },
+        { id: "p2", name: "Bob" },
+      ]);
+      sm.transition(MatchStatus.COUNTDOWN);
+      sm.transition(MatchStatus.ROUND_ACTIVE);
+      sm.startRound({
+        id: "q5",
+        content: "Q5",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+      });
+
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+      (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+      (matchService.persistStateMachine as any).mockResolvedValue("APPLIED");
+
+      const channelEmits = new Map<string, Array<[string, unknown]>>();
+      const server = {
+        to: vi.fn((channel: string) => {
+          const emit = vi.fn((event: string, payload: unknown) => {
+            const list = channelEmits.get(channel) ?? [];
+            list.push([event, payload]);
+            channelEmits.set(channel, list);
+          });
+          return {
+            emit,
+            except: vi.fn(() => ({ emit: vi.fn() })),
+          };
+        }),
+      } as unknown as Server;
+
+      await (runner as any).triggerMilestoneCardOffers(
+        "match-offer-expiry",
+        "room-1",
+        server,
+        sm,
+        5,
+      );
+
+      const expectedDeadline = Date.now() + GAME_CONFIG.CARD_OFFER_DURATION_MS;
+      const p1Offers = (channelEmits.get("player:p1") ?? []).filter(
+        ([ev]) => ev === ServerEvent.CARD_OFFER,
+      );
+      expect(p1Offers).toHaveLength(1);
+      const p1OfferPayload = p1Offers[0]?.[1] as {
+        offeredCardIds: CardId[];
+        offerSeqNo: number;
+        expiresAt: number;
+      };
+      expect(p1OfferPayload.expiresAt).toBe(expectedDeadline);
+
+      // p1 picks manually before expiry; p2 never picks
+      const p2Offers = (channelEmits.get("player:p2") ?? []).filter(
+        ([ev]) => ev === ServerEvent.CARD_OFFER,
+      );
+      const p2OfferPayload = p2Offers[0]?.[1] as {
+        offeredCardIds: CardId[];
+        offerSeqNo: number;
+      };
+      sm.pickCard(
+        "p1",
+        p1OfferPayload.offeredCardIds[1]!,
+        p1OfferPayload.offerSeqNo,
+        undefined,
+        Date.now() + 1000,
+      );
+
+      await vi.advanceTimersByTimeAsync(GAME_CONFIG.CARD_OFFER_DURATION_MS);
+
+      expect(
+        sm.getPickedCards("p2").has(p2OfferPayload.offeredCardIds[0]!),
+      ).toBe(true);
+      const roomPicked = (channelEmits.get("room:room-1") ?? []).filter(
+        ([ev]) => ev === ServerEvent.CARD_PICKED,
+      );
+      expect(roomPicked).toHaveLength(1);
+      expect(roomPicked[0]?.[1]).toEqual({
+        matchId: "match-offer-expiry",
+        roundNo: 5,
+        playerId: "p2",
+        selectedCardId: p2OfferPayload.offeredCardIds[0],
+        offerSeqNo: p2OfferPayload.offerSeqNo,
+      });
+
+      vi.useRealTimers();
+    });
+  });
 });

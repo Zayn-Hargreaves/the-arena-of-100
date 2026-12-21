@@ -425,6 +425,56 @@ export function normalizeMatchStatus(status: unknown): MatchStatus | null {
   return null;
 }
 
+function normalizeSnapshotPlayers(
+  state: SocketState,
+  data: SnapshotPayload,
+): Player[] {
+  const previousPlayersById =
+    state.match?.id === data.matchId
+      ? new Map(state.match.players.map((p) => [p.id, p]))
+      : null;
+
+  const players: Player[] = [];
+  for (const player of data.players) {
+    const playerStatus = normalizePlayerStatus(player.status);
+    if (!playerStatus) {
+      const previousPlayer = previousPlayersById?.get(player.id);
+      if (previousPlayer) {
+        players.push(previousPlayer);
+      }
+      if (process.env.NODE_ENV !== "production") {
+        console.warn(
+          `⚠️ Snapshot hydration: invalid player status "${String(player.status)}" for player "${player.id}". Skipping player.`,
+        );
+      }
+      continue;
+    }
+    players.push({
+      id: player.id,
+      name: player.name,
+      status: playerStatus,
+      score: player.score,
+      isOnline: player.isOnline ?? true,
+    });
+  }
+  return players;
+}
+
+function resolveSelfEliminated(
+  state: SocketState,
+  matchId: string,
+  players: Player[],
+): boolean {
+  if (!state.userId) {
+    return false;
+  }
+  const selfPlayer = players.find((p) => p.id === state.userId);
+  if (selfPlayer) {
+    return selfPlayer.status === PlayerStatus.ELIMINATED;
+  }
+  return state.match?.id === matchId ? state.isEliminated : false;
+}
+
 export function applySnapshotState(
   state: SocketState,
   data: SnapshotPayload,
@@ -448,30 +498,8 @@ export function applySnapshotState(
     return {};
   }
 
-  const players: Player[] = [];
-  for (const player of data.players) {
-    const playerStatus = normalizePlayerStatus(player.status);
-    if (!playerStatus) {
-      if (process.env.NODE_ENV !== "production") {
-        console.warn(
-          `⚠️ Snapshot hydration failed: invalid player status "${String(player.status)}" for player "${player.id}". Dropping snapshot.`,
-        );
-      }
-      return {};
-    }
-    players.push({
-      id: player.id,
-      name: player.name,
-      status: playerStatus,
-      score: player.score,
-      isOnline: player.isOnline ?? true,
-    });
-  }
-
-  const selfEliminated = state.userId
-    ? players.find((p) => p.id === state.userId)?.status ===
-      PlayerStatus.ELIMINATED
-    : false;
+  const players = normalizeSnapshotPlayers(state, data);
+  const selfEliminated = resolveSelfEliminated(state, data.matchId, players);
 
   return {
     room: state.room
@@ -525,7 +553,7 @@ function mergeAccumulator(
 ): ReplayAccumulator {
   return {
     match: (res.match ?? acc.match) as NonNullable<SocketState["match"]>,
-    room: res.room !== undefined ? res.room : acc.room,
+    room: res.room ?? acc.room,
     remainingCount:
       res.remainingCount !== undefined
         ? res.remainingCount

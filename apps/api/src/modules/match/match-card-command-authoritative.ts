@@ -287,12 +287,24 @@ export async function applyCardPickCommand(
     const offeredCardIds =
       stateMachine.getCardOfferForPlayer(userId, env.body.offerSeqNo) ?? [];
     validateOfferCorrelation(env.body.cardId as CardId, offeredCardIds);
-    stateMachine.pickCard(userId, env.body.cardId, env.body.offerSeqNo, {
-      eventId: env.eventId,
-      commandId: env.body.commandId,
-    });
+    stateMachine.pickCard(
+      userId,
+      env.body.cardId,
+      env.body.offerSeqNo,
+      {
+        eventId: env.eventId,
+        commandId: env.body.commandId,
+      },
+      Date.now(),
+    );
   } catch (error) {
-    if (stateMachine.getPickedCards(userId).has(env.body.cardId as CardId)) {
+    if (
+      !(
+        error instanceof RoomError &&
+        error.code === ErrorCode.CARD_OFFER_EXPIRED
+      ) &&
+      stateMachine.getPickedCards(userId).has(env.body.cardId as CardId)
+    ) {
       return handleDuplicateCardRecovery(context, env, server, "PICK");
     }
     context.logger.warn(

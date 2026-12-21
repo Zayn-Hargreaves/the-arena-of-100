@@ -277,6 +277,8 @@ export interface CardOfferEvent {
   playerId: string;
   readonly offeredCardIds: readonly [CardId, CardId, CardId];
   seedUsed: string;
+  /** Authoritative server epoch ms when the offer window expires. */
+  expiresAt?: number;
 }
 
 export interface CardPickedEvent {

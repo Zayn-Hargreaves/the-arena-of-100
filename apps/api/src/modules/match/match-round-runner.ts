@@ -27,6 +27,7 @@ import {
   emitTopicVotingFinished,
   emitClassAssigned,
   emitCardOffer,
+  emitCardPicked,
 } from "./game-loop.events";
 import {
   isMilestoneRound,
@@ -419,6 +420,19 @@ export class MatchRoundRunner {
       this.timers.setExpectedAnswers(matchId, state.survivingPlayerIds.length);
     }
 
+    // Restore pending card-offer expiry timers independently of the current
+    // phase (including ROUND_RESULT and offers from earlier rounds), while
+    // skipping terminal/unexpected statuses.
+    if (
+      state.status === MatchStatus.TOPIC_VOTING ||
+      state.status === MatchStatus.COUNTDOWN ||
+      state.status === MatchStatus.ROUND_ACTIVE ||
+      state.status === MatchStatus.ROUND_EVALUATING ||
+      state.status === MatchStatus.ROUND_RESULT
+    ) {
+      this.resumePendingCardOfferTimers(matchId, hydratedSm, roomId, server);
+    }
+
     // Arm the next timer from status + the persisted deadline.
     switch (state.status) {
       case MatchStatus.TOPIC_VOTING:
@@ -498,6 +512,41 @@ export class MatchRoundRunner {
           await this.ownership.release(matchId);
         }
         return;
+    }
+  }
+
+  private resumePendingCardOfferTimers(
+    matchId: string,
+    hydratedSm: MatchStateMachine,
+    roomId: string,
+    server: Server,
+  ): void {
+    const state = hydratedSm.getState();
+    if (state.status === MatchStatus.FINISHED) {
+      return;
+    }
+
+    const survivingSet = new Set(state.survivingPlayerIds);
+    const earliestExpiryByRound = new Map<number, number>();
+    const pendingOffers = hydratedSm.getPendingCardOffers?.() ?? [];
+
+    for (const offer of pendingOffers) {
+      if (offer.expiresAt === null || !survivingSet.has(offer.playerId)) {
+        continue;
+      }
+      const existing = earliestExpiryByRound.get(offer.roundNo);
+      if (existing === undefined || offer.expiresAt < existing) {
+        earliestExpiryByRound.set(offer.roundNo, offer.expiresAt);
+      }
+    }
+
+    const now = Date.now();
+    for (const [roundNo, expiresAt] of earliestExpiryByRound.entries()) {
+      this.armPhaseTimer(
+        matchId,
+        this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
+        Math.max(0, expiresAt - now),
+      );
     }
   }
 
@@ -754,11 +803,13 @@ export class MatchRoundRunner {
       botIds = new Set();
     }
 
+    const offerExpiresAt = Date.now() + GAME_CONFIG.CARD_OFFER_DURATION_MS;
     const cardOffersToEmit: Array<{
       playerId: string;
       offeredCards: readonly [CardId, CardId, CardId];
       offerSeqNo: number;
       offerSeed: string;
+      expiresAt: number;
     }> = [];
 
     for (const playerId of survivingPlayerIds) {
@@ -769,6 +820,7 @@ export class MatchRoundRunner {
         playerId,
         botIds.has(playerId),
         botOfferSeqNos,
+        offerExpiresAt,
       );
       if (offer) {
         cardOffersToEmit.push(offer);
@@ -806,9 +858,97 @@ export class MatchRoundRunner {
         offeredCardIds: offer.offeredCards,
         offerSeqNo: offer.offerSeqNo,
         seedUsed: offer.offerSeed,
+        expiresAt: offer.expiresAt,
       });
     }
+
+    if (cardOffersToEmit.some((offer) => !botIds.has(offer.playerId))) {
+      this.armPhaseTimer(
+        matchId,
+        this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
+        GAME_CONFIG.CARD_OFFER_DURATION_MS,
+      );
+    }
     return botOfferSeqNos;
+  }
+
+  private cardOfferExpiryCallback(
+    matchId: string,
+    roomId: string,
+    server: Server,
+    expectedRoundNo: number,
+  ): () => Promise<void> {
+    return async () => {
+      try {
+        if (!(await this.ownership.assertOwnership(matchId))) return;
+        const sm = await this.matchService.getStateMachine(matchId);
+        if (!sm) return;
+        const state = sm.getState();
+        if (state.status === MatchStatus.FINISHED) return;
+
+        const survivingSet = new Set(state.survivingPlayerIds);
+        const pendingOffers = sm
+          .getPendingCardOffers()
+          .filter(
+            (offer) =>
+              offer.roundNo === expectedRoundNo &&
+              survivingSet.has(offer.playerId) &&
+              offer.offeredCardIds.length > 0,
+          );
+        if (pendingOffers.length === 0) return;
+
+        const serialized = sm.serialize();
+        const autoPicked: Array<{
+          playerId: string;
+          selectedCardId: CardId;
+          offerSeqNo: number;
+        }> = [];
+
+        for (const offer of pendingOffers) {
+          const defaultCard = offer.offeredCardIds[0];
+          try {
+            sm.pickCard(offer.playerId, defaultCard, offer.offerSeqNo);
+            autoPicked.push({
+              playerId: offer.playerId,
+              selectedCardId: defaultCard,
+              offerSeqNo: offer.offerSeqNo,
+            });
+          } catch (pickErr) {
+            this.logger.warn(
+              `cardOfferExpiryCallback: auto-pick failed for ${offer.playerId} in ${matchId}: ${pickErr}`,
+            );
+          }
+        }
+
+        if (autoPicked.length === 0) return;
+
+        const persistOutcome =
+          await this.matchService.persistStateMachine(matchId);
+        if (persistOutcome !== "APPLIED") {
+          this.logger.warn(
+            `cardOfferExpiryCallback: persistStateMachine returned ${persistOutcome} for ${matchId}, restoring state`,
+          );
+          this.matchService.evictStateMachine(matchId);
+          const canonical = MatchStateMachine.deserialize(serialized);
+          Object.assign(sm, canonical);
+          return;
+        }
+
+        for (const pick of autoPicked) {
+          emitCardPicked(server, roomId, {
+            matchId,
+            roundNo: expectedRoundNo,
+            playerId: pick.playerId,
+            selectedCardId: pick.selectedCardId,
+            offerSeqNo: pick.offerSeqNo,
+          });
+        }
+      } catch (err) {
+        this.logger.warn(
+          `cardOfferExpiryCallback: failed for ${matchId} round ${expectedRoundNo}: ${err}`,
+        );
+      }
+    };
   }
 
   private offerCardsToPlayer(
@@ -818,15 +958,22 @@ export class MatchRoundRunner {
     playerId: string,
     isBot: boolean,
     botOfferSeqNos: Map<string, number>,
+    expiresAt: number,
   ): {
     playerId: string;
     offeredCards: readonly [CardId, CardId, CardId];
     offerSeqNo: number;
     offerSeed: string;
+    expiresAt: number;
   } | null {
     try {
       const offerSeed = `${matchId}:offer:r${roundNo}:${playerId}`;
-      const offeredCards = stateMachine.pickOffer(playerId, roundNo, offerSeed);
+      const offeredCards = stateMachine.pickOffer(
+        playerId,
+        roundNo,
+        offerSeed,
+        expiresAt,
+      );
       const offerSeqNo = stateMachine.getHeadSeqNo();
 
       if (isBot) {
@@ -844,7 +991,7 @@ export class MatchRoundRunner {
         }
       }
 
-      return { playerId, offeredCards, offerSeqNo, offerSeed };
+      return { playerId, offeredCards, offerSeqNo, offerSeed, expiresAt };
     } catch (err) {
       this.logger.warn(
         `triggerMilestoneCardOffers: failed to offer cards to player ${playerId} in match ${matchId} round ${roundNo}: ${err}`,

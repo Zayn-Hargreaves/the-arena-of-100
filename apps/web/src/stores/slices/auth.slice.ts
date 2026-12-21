@@ -26,43 +26,19 @@ export interface AuthSlice {
   refreshAccessToken: () => Promise<string | null>;
 }
 
-function getStoredGuestCredentials(nickname: string): {
-  guestSecret?: string;
-  avatar?: string;
-} {
-  if (typeof window === "undefined") return {};
+function getStoredAvatarSeed(): string | undefined {
+  if (typeof window === "undefined") return undefined;
   try {
-    const guestSecret = localStorage.getItem(`guestSecret:${nickname.trim()}`);
-    const storedAvatar = localStorage.getItem("avatarSeed");
-    return {
-      guestSecret: guestSecret || undefined,
-      avatar: storedAvatar || undefined,
-    };
+    return localStorage.getItem("avatarSeed") || undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-function persistGuestAuthData(data: AuthResponse, nickname: string): void {
+function persistGuestUserId(userId: string): void {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem("userId", data.user.id);
-    localStorage.setItem("callsign", data.user.username);
-    if (data.guestSecret) {
-      const trimmedNickname = nickname.trim();
-      if (trimmedNickname) {
-        localStorage.setItem(
-          `guestSecret:${trimmedNickname}`,
-          data.guestSecret,
-        );
-      }
-      if (data.user.username && data.user.username !== trimmedNickname) {
-        localStorage.setItem(
-          `guestSecret:${data.user.username}`,
-          data.guestSecret,
-        );
-      }
-    }
+    localStorage.setItem("userId", userId);
   } catch {
     // ignore storage error
   }
@@ -83,15 +59,14 @@ async function extractAuthErrorMessage(response: Response): Promise<string> {
 
 async function requestGuestLogin(
   nickname: string,
-  credentials: { guestSecret?: string; avatar?: string },
+  avatar?: string,
 ): Promise<AuthResponse> {
   const response = await apiFetch("/api/v1/auth/guest", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       username: nickname,
-      guestSecret: credentials.guestSecret,
-      avatar: credentials.avatar,
+      avatar,
     }),
   });
 
@@ -206,11 +181,11 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
   authenticate: async (nickname: string): Promise<void> => {
     requireSocket(get().socket);
 
-    const credentials = getStoredGuestCredentials(nickname);
+    const avatar = getStoredAvatarSeed();
     let token: string;
     try {
-      const data = await requestGuestLogin(nickname, credentials);
-      persistGuestAuthData(data, nickname);
+      const data = await requestGuestLogin(nickname, avatar);
+      persistGuestUserId(data.user.id);
 
       set({
         accessToken: data.accessToken,

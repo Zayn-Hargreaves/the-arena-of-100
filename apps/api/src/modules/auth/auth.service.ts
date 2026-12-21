@@ -447,7 +447,12 @@ export class AuthService {
     // Delete old refresh token
     await this.redis.del(`refresh:${refreshToken}`);
 
-    return this.generateTokens(user.id, user.username, user.role);
+    const tokens = await this.generateTokens(user.id, user.username, user.role);
+    return {
+      ...tokens,
+      guestSecret:
+        user.role === Role.GUEST ? (user.guestId ?? undefined) : undefined,
+    };
   }
 
   // Logout

@@ -959,7 +959,8 @@
       "cardNotFound": "Không tìm thấy lá bài",
       "commandIdConflict": "Xung đột mã lệnh",
       "aoeCapExhausted": "Đã đạt giới hạn AOE",
-      "invalidCommandId": "Mã lệnh không hợp lệ"
+      "invalidCommandId": "Mã lệnh không hợp lệ",
+      "offerExpired": "Đã hết thời gian chọn thẻ"
     },
     "byId": {
       "CB-1": {

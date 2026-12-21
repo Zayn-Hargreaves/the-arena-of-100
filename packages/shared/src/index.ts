@@ -148,6 +148,7 @@ export const ERROR_MESSAGE_KEYS: Record<ErrorCode, string> = {
   [ErrorCode.CARD_NOT_IN_HAND]: "Cards.errors.cardNotInHand",
   [ErrorCode.CARD_NOT_FOUND]: "Cards.errors.cardNotFound",
   [ErrorCode.INVALID_COMMAND_ID]: "Cards.errors.invalidCommandId",
+  [ErrorCode.CARD_OFFER_EXPIRED]: "Cards.errors.offerExpired",
   [ErrorCode.TOPIC_VOTING_CLOSED]: "Errors.TOPIC_VOTING_CLOSED",
   [ErrorCode.INVALID_TOPIC]: "Errors.INVALID_TOPIC",
   [ErrorCode.USERNAME_TAKEN]: "Errors.USERNAME_TAKEN",
