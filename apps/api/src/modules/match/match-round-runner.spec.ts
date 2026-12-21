@@ -3677,6 +3677,71 @@ describe("MatchRoundRunner", () => {
         vi.useRealTimers();
       }
     });
+
+    it("keeps pending offer expiry timer alive when early round termination clears phase timers", async () => {
+      vi.useFakeTimers();
+      try {
+        const sm = new MatchStateMachine("match-offer-early-end", "room-1", [
+          {
+            id: "p1",
+            name: "Player 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q5",
+          content: "Q5?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "MEDIUM",
+        });
+        sm.submitAnswer("p1", "A", 500, "sub-1", Date.now());
+
+        const emit = vi.fn();
+        const server = {
+          to: vi.fn(() => ({ emit, except: vi.fn(() => ({ emit })) })),
+        } as unknown as Server;
+
+        (matchService.getStateMachine as any).mockResolvedValue(sm);
+        (matchService.persistStateMachine as any).mockResolvedValue("APPLIED");
+        (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+        vi.spyOn(runner as any, "endRound").mockResolvedValue(undefined);
+
+        await (runner as any).triggerMilestoneCardOffers(
+          "match-offer-early-end",
+          "room-1",
+          server,
+          sm,
+          5,
+        );
+
+        (runner as any).timers.setExpectedAnswers("match-offer-early-end", 1);
+        await runner.checkEarlyTermination(
+          "match-offer-early-end",
+          "room-1",
+          server,
+        );
+
+        await vi.advanceTimersByTimeAsync(GAME_CONFIG.CARD_OFFER_DURATION_MS);
+
+        expect(emit).toHaveBeenCalledWith(
+          ServerEvent.CARD_PICKED,
+          expect.objectContaining({
+            matchId: "match-offer-early-end",
+            roundNo: 5,
+            playerId: "p1",
+          }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe("topicVotingTimerCallback and resume guards", () => {

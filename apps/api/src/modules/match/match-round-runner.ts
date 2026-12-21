@@ -235,6 +235,19 @@ export class MatchRoundRunner {
     timerSet.add(timer);
   }
 
+  private armOfferTimer(
+    matchId: string,
+    callback: () => void,
+    remaining: number,
+  ): void {
+    const timerSet = this.timers.ensureOfferTimers(matchId);
+    const timer = setTimeout(() => {
+      timerSet.delete(timer);
+      callback();
+    }, remaining);
+    timerSet.add(timer);
+  }
+
   /**
    * TOPIC_VOTING expiry: resolve banned topics, transition to COUNTDOWN, and arm countdown timer.
    */
@@ -542,7 +555,7 @@ export class MatchRoundRunner {
 
     const now = Date.now();
     for (const [roundNo, expiresAt] of earliestExpiryByRound.entries()) {
-      this.armPhaseTimer(
+      this.armOfferTimer(
         matchId,
         this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
         Math.max(0, expiresAt - now),
@@ -863,7 +876,7 @@ export class MatchRoundRunner {
     }
 
     if (cardOffersToEmit.some((offer) => !botIds.has(offer.playerId))) {
-      this.armPhaseTimer(
+      this.armOfferTimer(
         matchId,
         this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
         Math.max(0, offerExpiresAt - Date.now()),

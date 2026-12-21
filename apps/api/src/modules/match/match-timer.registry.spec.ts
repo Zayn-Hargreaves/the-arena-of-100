@@ -32,6 +32,29 @@ describe("MatchTimerRegistry", () => {
       expect(spy).not.toHaveBeenCalled();
       expect(reg.hasTimers("m1")).toBe(false);
     });
+
+    it("keeps offer timers alive across clearTimers and cancels them on disposeMatch", () => {
+      const phaseSpy = vi.fn();
+      const offerSpy = vi.fn();
+      reg.addTimer(
+        "m1",
+        setTimeout(phaseSpy, 1000) as unknown as NodeJS.Timeout,
+      );
+      reg.addOfferTimer(
+        "m1",
+        setTimeout(offerSpy, 2000) as unknown as NodeJS.Timeout,
+      );
+
+      reg.clearTimers("m1");
+      vi.advanceTimersByTime(1500);
+      expect(phaseSpy).not.toHaveBeenCalled();
+      expect(reg.hasOfferTimers("m1")).toBe(true);
+
+      reg.disposeMatch("m1");
+      vi.advanceTimersByTime(2000);
+      expect(offerSpy).not.toHaveBeenCalled();
+      expect(reg.hasOfferTimers("m1")).toBe(false);
+    });
   });
 
   describe("used questions (F2)", () => {
