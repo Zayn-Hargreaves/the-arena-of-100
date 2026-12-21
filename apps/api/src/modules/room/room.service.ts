@@ -375,53 +375,71 @@ export class RoomService {
       return [];
     }
 
-    const removed: AutoLeftRoomRecord[] = [];
-    for (const roomId of uniqueRoomIds) {
-      const deleted = (await tx.roomPlayer.deleteMany({
-        where: { userId, roomId },
-      })) ?? { count: 0 };
-      if (deleted.count <= 0) {
-        continue;
-      }
-
-      let metadataChanged = false;
-      let newHostId: string | undefined;
-      const roomMeta = roomMetaById.get(roomId);
-      if (
-        roomMeta?.type === "PRIVATE" &&
-        roomMeta.status === RoomStatus.WAITING &&
-        roomMeta.hostId === userId
-      ) {
-        const nextHost = await tx.roomPlayer.findFirst({
-          where: { roomId },
-          orderBy: { joinedAt: "asc" },
-          select: { userId: true },
-        });
-        if (nextHost) {
-          await tx.room.update({
-            where: { id: roomId },
-            data: { hostId: nextHost.userId },
-          });
-          metadataChanged = true;
-          newHostId = nextHost.userId;
-        } else {
-          await tx.room.update({
-            where: { id: roomId },
-            data: { status: RoomStatus.FINISHED },
-          });
-          metadataChanged = true;
+    return uniqueRoomIds.reduce<Promise<AutoLeftRoomRecord[]>>(
+      async (accPromise, roomId) => {
+        const removed = await accPromise;
+        const record = await this.removeUserFromSingleActiveRoomInTx(
+          tx,
+          userId,
+          roomId,
+          roomMetaById.get(roomId),
+        );
+        if (record) {
+          removed.push(record);
         }
-      }
+        return removed;
+      },
+      Promise.resolve([]),
+    );
+  }
 
-      removed.push({
-        roomId,
-        count: deleted.count,
-        metadataChanged,
-        ...(newHostId ? { newHostId } : {}),
-      });
+  private async removeUserFromSingleActiveRoomInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    roomId: string,
+    roomMeta: { type?: string; status?: string; hostId?: string } | undefined,
+  ): Promise<AutoLeftRoomRecord | null> {
+    const deleted = (await tx.roomPlayer.deleteMany({
+      where: { userId, roomId },
+    })) ?? { count: 0 };
+    if (deleted.count <= 0) {
+      return null;
     }
 
-    return removed;
+    let metadataChanged = false;
+    let newHostId: string | undefined;
+    if (
+      roomMeta?.type === "PRIVATE" &&
+      roomMeta.status === RoomStatus.WAITING &&
+      roomMeta.hostId === userId
+    ) {
+      const nextHost = await tx.roomPlayer.findFirst({
+        where: { roomId },
+        orderBy: { joinedAt: "asc" },
+        select: { userId: true },
+      });
+      if (nextHost) {
+        await tx.room.update({
+          where: { id: roomId },
+          data: { hostId: nextHost.userId },
+        });
+        metadataChanged = true;
+        newHostId = nextHost.userId;
+      } else {
+        await tx.room.update({
+          where: { id: roomId },
+          data: { status: RoomStatus.FINISHED },
+        });
+        metadataChanged = true;
+      }
+    }
+
+    return {
+      roomId,
+      count: deleted.count,
+      metadataChanged,
+      ...(newHostId ? { newHostId } : {}),
+    };
   }
 
   private async cleanupAutoLeftRooms(
