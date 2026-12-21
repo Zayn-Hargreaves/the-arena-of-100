@@ -431,6 +431,7 @@ export class MatchService implements OnModuleDestroy {
     // fenced Lua CAS so a stale/resurrected owner (lease expired or fence
     // bumped by a takeover) cannot clobber match:state.
     const snapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
+    const isBlindBootstrap = !snapshot && Boolean(opts.allowBlindBootstrap);
     try {
       if (!snapshot) {
         // A node that does NOT own the match must not blind-write canonical
@@ -488,9 +489,13 @@ export class MatchService implements OnModuleDestroy {
       }
       return outcome;
     } catch (error) {
-      // Evict the dirty cached state machine before rejecting so a subsequent
-      // persist on the same match cannot commit unconfirmed mutations.
-      this.evictStateMachine(matchId);
+      // Evict the dirty cached state machine on fenced persist failure so a
+      // subsequent persist on the same match cannot commit unconfirmed mutations.
+      // Keep the in-memory instance on initial blind bootstrap failure because
+      // createMatch swallows that error and no canonical Redis copy exists yet.
+      if (!isBlindBootstrap) {
+        this.evictStateMachine(matchId);
+      }
       throw error;
     }
   }

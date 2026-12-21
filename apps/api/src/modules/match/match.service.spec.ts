@@ -2677,6 +2677,22 @@ describe("MatchService", () => {
       );
     });
 
+    it("keeps cached state machine when blind bootstrap write fails", async () => {
+      await loadMachine("m-boot-fail");
+      const sm = await service.getStateMachine("m-boot-fail");
+      expect(sm).toBeDefined();
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue(undefined);
+      vi.mocked(redis.set).mockRejectedValueOnce(new Error("redis down"));
+
+      await expect(
+        service.persistStateMachine("m-boot-fail", {
+          allowBlindBootstrap: true,
+        }),
+      ).rejects.toThrow("redis down");
+
+      await expect(service.getStateMachine("m-boot-fail")).resolves.toBe(sm);
+    });
+
     it("reloads the persisted revision when the ownership fence changes (new epoch)", async () => {
       await loadMachine("m1");
       // First persist under fence 4 → revision advances to 1, cached vs fence 4.
