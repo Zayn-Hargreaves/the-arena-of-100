@@ -256,6 +256,28 @@ describe("MatchOwnershipService (B2b)", () => {
     });
   });
 
+  describe("handoffForRecovery", () => {
+    it("releases only the lease and keeps match:active for recovery", async () => {
+      await service.acquireOnLaunch("m1", "r1");
+      redis.sadd.mockClear();
+
+      await service.handoffForRecovery("m1");
+
+      expect(service.isOwner("m1")).toBe(false);
+      expect(redis.sadd).toHaveBeenCalledWith(ACTIVE_SET, "m1");
+      expect(redis.releaseLease).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "node-a:1",
+      );
+      expect(redis.releaseLeaseAndIndex).not.toHaveBeenCalled();
+    });
+
+    it("is a no-op for a match this node does not own", async () => {
+      await service.handoffForRecovery("unknown");
+      expect(redis.releaseLease).not.toHaveBeenCalled();
+    });
+  });
+
   describe("assertOwnership (B2c)", () => {
     it("returns false for a match this node does not own", async () => {
       await expect(service.assertOwnership("m1")).resolves.toBe(false);

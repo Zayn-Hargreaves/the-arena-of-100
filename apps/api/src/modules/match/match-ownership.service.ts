@@ -527,6 +527,46 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Release local ownership and the Redis owner lease WITHOUT removing
+   * `matchId` from `match:active`. Used when handing off a still-running
+   * match for boot recovery / orphan sweep (unlike `release()`, which is
+   * for terminal/aborted matches).
+   */
+  async handoffForRecovery(matchId: string): Promise<void> {
+    const entry = this.owned.get(matchId);
+    this.owned.delete(matchId);
+    if (!entry) return;
+
+    try {
+      await addActiveMatch(this.redis, matchId);
+    } catch (err) {
+      this.logger.warn(
+        `handoffForRecovery: addActiveMatch failed for ${matchId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+
+    try {
+      const released = await this.redis.releaseLease(
+        ownerKey(matchId),
+        entry.leaseValue,
+      );
+      if (!released) {
+        this.logger.warn(
+          `handoffForRecovery: lease for ${matchId} no longer ours`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn(
+        `handoffForRecovery: releaseLease failed for ${matchId} (lease will self-expire): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  /**
    * Best-effort recovery handoff: ensure `matchId` is in match:active so B3b's
    * orphan sweep can adopt whatever lease exists once its TTL lapses. Logs at
    * error level if even this fails (the match is then neither driven nor

@@ -937,10 +937,10 @@ export class MatchRoundRunner {
           );
         } finally {
           try {
-            await this.ownership.release(matchId);
-          } catch (releaseErr) {
+            await this.ownership.handoffForRecovery(matchId);
+          } catch (handoffErr) {
             this.logger.warn(
-              `cardOfferExpiryCallback: failed to release lease for ${matchId}: ${releaseErr}`,
+              `cardOfferExpiryCallback: failed to hand off lease for ${matchId}: ${handoffErr}`,
             );
           }
         }

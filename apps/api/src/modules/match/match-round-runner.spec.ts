@@ -125,6 +125,7 @@ describe("MatchRoundRunner", () => {
       {
         assertOwnership: vi.fn().mockResolvedValue(true),
         release: vi.fn().mockResolvedValue(undefined),
+        handoffForRecovery: vi.fn().mockResolvedValue(undefined),
       } as unknown as import("./match-ownership.service").MatchOwnershipService,
     );
   });
@@ -1850,6 +1851,7 @@ describe("MatchRoundRunner", () => {
         {
           assertOwnership: vi.fn().mockResolvedValue(true),
           release: vi.fn().mockResolvedValue(undefined),
+          handoffForRecovery: vi.fn().mockResolvedValue(undefined),
           ...ownershipOverrides,
         } as unknown as import("./match-ownership.service").MatchOwnershipService,
         disposeCommandStream,
@@ -3698,9 +3700,10 @@ describe("MatchRoundRunner", () => {
         expect(matchService.evictStateMachine).toHaveBeenCalledWith(
           "match-offer-exhaust",
         );
-        expect((runner as any).ownership.release).toHaveBeenCalledWith(
-          "match-offer-exhaust",
-        );
+        expect(
+          (runner as any).ownership.handoffForRecovery,
+        ).toHaveBeenCalledWith("match-offer-exhaust");
+        expect((runner as any).ownership.release).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }
@@ -3712,6 +3715,7 @@ describe("MatchRoundRunner", () => {
         const disposeCommandStream = vi.fn().mockResolvedValue(undefined);
         const deregisterCommandConsumer = vi.fn();
         const release = vi.fn().mockResolvedValue(undefined);
+        const handoffForRecovery = vi.fn().mockResolvedValue(undefined);
         const handoffRunner = new MatchRoundRunner(
           matchService,
           questionService,
@@ -3719,6 +3723,7 @@ describe("MatchRoundRunner", () => {
           {
             assertOwnership: vi.fn().mockResolvedValue(true),
             release,
+            handoffForRecovery,
           } as unknown as import("./match-ownership.service").MatchOwnershipService,
           disposeCommandStream,
           deregisterCommandConsumer,
@@ -3776,6 +3781,8 @@ describe("MatchRoundRunner", () => {
           "match-offer-handoff",
         );
         expect(disposeCommandStream).not.toHaveBeenCalled();
+        expect(handoffForRecovery).toHaveBeenCalledWith("match-offer-handoff");
+        expect(release).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }
