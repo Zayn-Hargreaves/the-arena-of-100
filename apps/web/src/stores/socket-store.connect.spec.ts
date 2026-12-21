@@ -13,10 +13,6 @@ import {
 import { INITIAL_CARD_STATE } from "./socket-store.types";
 import { hasSecondChancePermission } from "./socket-store.helpers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  pendingCardCommands,
-  resetSocketStateMaps,
-} from "./socket-store.state-maps";
 
 const waitForSocketAckMock = vi.hoisted(() => vi.fn());
 
@@ -36,6 +32,8 @@ vi.mock("./socket-store.helpers", async () => {
 });
 
 let useSocketStore: typeof import("./socket-store").useSocketStore;
+let pendingCardCommands: typeof import("./socket-store.state-maps").pendingCardCommands;
+let resetSocketStateMaps: typeof import("./socket-store.state-maps").resetSocketStateMaps;
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -128,8 +126,10 @@ function createMockSocket() {
 
 describe("socket-store connect heartbeat ownership", () => {
   beforeEach(async () => {
-    resetSocketStateMaps();
     vi.resetModules();
+    ({ pendingCardCommands, resetSocketStateMaps } =
+      await import("./socket-store.state-maps"));
+    resetSocketStateMaps();
     ({ useSocketStore } = await import("./socket-store"));
     vi.clearAllMocks();
     useSocketStore.setState({
