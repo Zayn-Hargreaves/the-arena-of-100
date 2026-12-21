@@ -654,7 +654,7 @@ describe("emitCardResolved", () => {
 });
 
 describe("buildCardResolvedPayload", () => {
-  it("uses effect.expiresAtRound and TEMPORARY resolution for SHIELD cards", () => {
+  it("uses effect.expiresAtRound and MUTATION resolution for SHIELD cards", () => {
     const payload = buildCardResolvedPayload({
       seqNo: 12,
       matchId: "m1",
@@ -664,11 +664,10 @@ describe("buildCardResolvedPayload", () => {
       playedByPlayerId: "p1",
       targetPlayerIds: ["p1"],
       serverTimestamp: 1000,
-      expiresAtServer: 16000,
-      remainingMs: 15000,
+      expiresAtServer: null,
+      remainingMs: null,
       effect: {
         kind: "SHIELD",
-        scope: "NEXT_WRONG_ANSWER",
         expiresAtRound: 6,
       },
     });
@@ -678,7 +677,7 @@ describe("buildCardResolvedPayload", () => {
       matchId: "m1",
       roundNo: 5,
       targetRoundNo: 6,
-      resolution: "TEMPORARY",
+      resolution: "MUTATION",
       targetPlayerIds: ["p1"],
     });
   });
