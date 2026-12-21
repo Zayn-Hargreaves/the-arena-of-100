@@ -274,6 +274,25 @@ describe("RoomCacheStore", () => {
       expect(redis.del).toHaveBeenCalledTimes(2);
     });
 
+    it("rethrows non-WRONGTYPE errors in setSnapshot and getSnapshot", async () => {
+      const boom = new Error("Redis unavailable");
+      vi.mocked(redis.hset).mockRejectedValueOnce(boom);
+      await expect(store.setSnapshot(baseRoom, 3)).rejects.toThrow(boom);
+
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(boom);
+      await expect(store.getSnapshot("r1")).rejects.toThrow(boom);
+    });
+
+    it("deletes legacy non-Hash key on WRONGTYPE in readPendingDeltaIfUninitialized", async () => {
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(
+        new Error("WRONGTYPE Operation against a key holding the wrong kind"),
+      );
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        0,
+      );
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+    });
+
     it("passes non-null currentMatchId, empty players count, and default consumedDelta=0", async () => {
       await store.syncRoomState({
         ...baseRoom,

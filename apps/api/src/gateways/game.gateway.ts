@@ -110,7 +110,7 @@ export class GameGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
 {
   @WebSocketServer()
-  private _server!: Server;
+  private readonly _server!: Server;
 
   private readonly logger = new Logger(GameGateway.name);
 
@@ -166,7 +166,7 @@ export class GameGateway
     });
   }
 
-  async handleConnection(@ConnectedSocket() client: Socket) {
+  handleConnection(@ConnectedSocket() client: Socket) {
     this.logger.log(`Client connected: ${client.id}`);
   }
 

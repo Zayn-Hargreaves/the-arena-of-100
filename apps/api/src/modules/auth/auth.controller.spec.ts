@@ -206,6 +206,22 @@ describe("AuthController", () => {
         undefined,
       );
     });
+
+    it("stores raw guestSecret cookie when guestUsername is omitted", () => {
+      (controller as any).writeAuthCookies(
+        reply,
+        "access-tok",
+        "refresh-tok",
+        "raw-guest-secret",
+      );
+
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.arrayContaining([
+          expect.stringContaining("arena_guest_secret=raw-guest-secret;"),
+        ]),
+      );
+    });
   });
 
   describe("adminLogin", () => {

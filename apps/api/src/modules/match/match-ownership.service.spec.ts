@@ -162,6 +162,22 @@ describe("MatchOwnershipService (B2b)", () => {
       expect(saddCalls).toBeGreaterThan(3);
     });
 
+    it("hands off to match:active when tryReleaseLeaseAndIndex rejects and returns undefined", async () => {
+      let saddCalls = 0;
+      redis.sadd.mockImplementation(async () => {
+        saddCalls++;
+        if (saddCalls <= 3) throw new Error("index write failed");
+        return 1;
+      });
+      redis.releaseLeaseAndIndex.mockRejectedValue(
+        new Error("release script failed"),
+      );
+
+      await expect(service.acquireOnLaunch("m1", "r1")).resolves.toBe(false);
+      expect(service.isOwner("m1")).toBe(false);
+      expect(saddCalls).toBeGreaterThan(3);
+    });
+
     it("treats a thrown acquireMatchLease as a recovery handoff and returns false", async () => {
       redis.acquireMatchLease.mockRejectedValueOnce(
         new Error("truncated Lua payload"),

@@ -12,6 +12,19 @@ import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { Prisma, Role } from "@prisma/client";
 
+const nanoidMock = vi.hoisted(() => ({
+  impl: null as null | ((size?: number) => string),
+}));
+
+vi.mock("nanoid", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("nanoid")>();
+  return {
+    ...actual,
+    nanoid: (size?: number) =>
+      nanoidMock.impl ? nanoidMock.impl(size) : actual.nanoid(size),
+  };
+});
+
 const EXPECTED_REJECTED_ADMIN_PASSWORDS = [
   "arena100admin",
   "change-me-admin-password",
@@ -469,6 +482,34 @@ describe("AuthService.guestLogin", () => {
       service.guestLogin("Bot_Pro_99", "bot_secret_123"),
     ).rejects.toThrow(UnauthorizedException);
     expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it("retries guest secret generation when nanoid emits a bot-prefixed secret", async () => {
+    const { service, prisma } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
+    vi.mocked(prisma.user.create).mockImplementation(async ({ data }: any) => ({
+      id: "guest-non-bot",
+      username: data.username,
+      guestId: data.guestId,
+      isBot: false,
+      role: Role.GUEST,
+    }));
+    const calls: string[] = [];
+    nanoidMock.impl = () => {
+      const next = calls.length === 0 ? "bot_collision_123" : "safe_secret_456";
+      calls.push(next);
+      return next;
+    };
+    try {
+      const result = await service.guestLogin("FreshPlayer");
+      expect(calls.slice(0, 2)).toEqual([
+        "bot_collision_123",
+        "safe_secret_456",
+      ]);
+      expect(result.guestSecret).toBe("safe_secret_456");
+    } finally {
+      nanoidMock.impl = null;
+    }
   });
 });
 

@@ -3469,6 +3469,41 @@ describe("MatchCommandService (B4a)", () => {
       ).toBeGreaterThan(0);
     });
 
+    it("routes validation-phase duplicate recovery through handleDuplicateCardRecovery", async () => {
+      const { sm, offerSeqNo } = pickOfferSmForPlay({ pickedCardId: "CB-1" });
+      sm.playCard(
+        "p1",
+        "CB-1",
+        offerSeqNo,
+        { kind: "TIMER_MODIFY", deltaMs: -1000, targetCount: 1 },
+        ["p2"],
+        1000,
+        { eventId: "evt-val-recover", commandId: "cmd-val-recover" },
+      );
+      const originalGetPlayedCards = sm.getPlayedCards.bind(sm);
+      let callCount = 0;
+      vi.spyOn(sm, "getPlayedCards").mockImplementation((pid) => {
+        callCount++;
+        // First check (pre-validation) misses, second check (inside validateCardPlayInput) hits
+        if (callCount === 1) return new Set();
+        return originalGetPlayedCards(pid);
+      });
+      matchService.getStateMachine.mockResolvedValue(sm);
+      const recorder = makeMockServer();
+
+      const outcome = await applyPlayAuthoritative(
+        service,
+        playEnv("evt-val-recover", "cmd-val-recover", offerSeqNo),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_EVENT");
+      expect(
+        recorder.callsByEvent(ServerEvent.CARD_RESOLVED).length,
+      ).toBeGreaterThan(0);
+    });
+
     it("emits an error when already-played recovery has different canonical metadata", async () => {
       const { sm, offerSeqNo } = pickOfferSmForPlay({ pickedCardId: "CB-1" });
       sm.playCard(

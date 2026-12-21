@@ -99,4 +99,36 @@ describe("expandCardTargets", () => {
     expect(result1).toEqual(result2);
     expect(result1.every((id) => id !== "p1")).toBe(true);
   });
+
+  it("handles descending and duplicate player id comparisons deterministically", () => {
+    const entries: Array<[string, PseudoPlayer]> = [
+      ["p9", player(PlayerStatus.ACTIVE)],
+      ["p2", player(PlayerStatus.ACTIVE)],
+      ["p2", player(PlayerStatus.ACTIVE)],
+      ["p5", player(PlayerStatus.ACTIVE)],
+      ["p1", player(PlayerStatus.ACTIVE)],
+    ];
+    const lookup = new Map(entries);
+    const duplicateRoster = {
+      getState: () => ({
+        players: {
+          entries: () => entries,
+          get: (id: string) => lookup.get(id),
+        },
+      }),
+    } as unknown as MatchStateMachine;
+
+    const result = expandCardTargets(
+      "m1",
+      "CB-8" as never,
+      "p1",
+      undefined,
+      1,
+      1,
+      duplicateRoster,
+    );
+    expect(result.length).toBeGreaterThan(0);
+    expect(result.every((id) => ["p2", "p5", "p9"].includes(id))).toBe(true);
+    expect(result).not.toContain("p1");
+  });
 });

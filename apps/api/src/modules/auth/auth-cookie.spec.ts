@@ -309,5 +309,32 @@ describe("auth-cookie", () => {
       expect(getGuestSecretForUsername(header, "100")).toBe("secret_100");
       expect(getGuestSecretForUsername(header, "guest_new")).toBe("secret_new");
     });
+
+    it("deduplicates tuple entries and returns empty state for malformed JSON cookies", () => {
+      const dupTuple = JSON.stringify([
+        ["GuestA", "old-secret"],
+        ["GuestA", "new-secret"],
+      ]);
+      expect(
+        getGuestSecretForUsername(
+          `${GUEST_SECRET_COOKIE}=${encodeURIComponent(dupTuple)}`,
+          "GuestA",
+        ),
+      ).toBe("new-secret");
+
+      expect(
+        getGuestSecretForUsername(
+          `${GUEST_SECRET_COOKIE}=${encodeURIComponent("[not-json")}`,
+          "GuestA",
+        ),
+      ).toBeUndefined();
+
+      expect(
+        getGuestSecretForUsername(
+          `${GUEST_SECRET_COOKIE}=${encodeURIComponent("{not-json")}`,
+          "GuestA",
+        ),
+      ).toBeUndefined();
+    });
   });
 });

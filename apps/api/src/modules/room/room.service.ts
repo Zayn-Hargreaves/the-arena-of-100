@@ -229,15 +229,17 @@ export class RoomService {
     userId: string,
   ) {
     let didCreate = false;
+    let joinMode: JoinMode = "PLAYER";
+    let observedStatus: RoomStatus = RoomStatus.WAITING;
     let removedRooms: Array<{ roomId: string; count: number }> = [];
     await this.prisma.$transaction(async (tx) => {
       // Acquire a row-level lock on the Room. Tagged-template
       // parameter binding escapes the cuid safely; we never
       // interpolate user input.
       const lockedRoom = await tx.$queryRaw<
-        Array<{ id: string; maxPlayers: number }>
+        Array<{ id: string; maxPlayers: number; status: RoomStatus }>
       >`
-        SELECT id, "maxPlayers"
+        SELECT id, "maxPlayers", status
         FROM "rooms"
         WHERE id = ${room.id}
         FOR UPDATE
@@ -248,7 +250,8 @@ export class RoomService {
         // the caller gets a typed error.
         throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
       }
-      const maxPlayers = lockedRoom[0].maxPlayers;
+      const { maxPlayers, status: lockedStatus } = lockedRoom[0];
+      observedStatus = lockedStatus;
 
       // Re-check membership under the row lock. Handles the
       // double-join race: a concurrent transaction may have
@@ -263,6 +266,20 @@ export class RoomService {
         // didCreate = false; the caller will see `joined: false`
         // (same shape as the early-return reconnect path above).
         return;
+      }
+
+      // Re-check room status under the lock so a concurrent transition
+      // out of WAITING cannot strip the user's membership from another
+      // room or insert them as a PLAYER into a started/finished room.
+      if (
+        lockedStatus === RoomStatus.IN_GAME ||
+        lockedStatus === RoomStatus.FINISHED
+      ) {
+        joinMode = "SPECTATOR";
+        return;
+      }
+      if (lockedStatus !== RoomStatus.WAITING) {
+        throw new RoomError(ErrorCode.ROOM_ALREADY_STARTED);
       }
 
       // Count players under the row lock. Counting is cheaper
@@ -290,9 +307,9 @@ export class RoomService {
     });
 
     // Only update Redis state if this transaction actually created
-    // a RoomPlayer row. The no-op rejoin path (double-join race)
-    // deliberately skips the sadd/hincrby to keep the cached
-    // playerCount consistent with the authoritative DB.
+    // a RoomPlayer row. The no-op rejoin and spectator fallback paths
+    // deliberately skip sadd/hincrby to keep cached playerCount
+    // consistent with the authoritative DB.
     if (didCreate) {
       await this.cleanupAutoLeftRooms(removedRooms, userId);
 
@@ -304,6 +321,10 @@ export class RoomService {
       await this.cache.incrementPlayerCount(room.id);
 
       this.logger.log(`Player ${userId} joined room ${room.code}`);
+    } else if (joinMode === "SPECTATOR") {
+      this.logger.log(
+        `Spectator ${userId} joined room ${room.code} (status=${observedStatus})`,
+      );
     } else {
       this.logger.log(
         `Player ${userId} no-op rejoin room ${room.code} (concurrent insert won the race)`,
@@ -314,7 +335,7 @@ export class RoomService {
     return {
       ...updatedRoom,
       joined: didCreate,
-      joinedAs: "PLAYER" as JoinMode,
+      joinedAs: joinMode,
     };
   }
 

@@ -409,6 +409,55 @@ describe("RoomService", () => {
       expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
       expect(hook).not.toHaveBeenCalled();
     });
+
+    it("logs a warning and succeeds when onAutoLeftRooms hook throws", async () => {
+      const hook = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("hook boom"))
+        .mockRejectedValueOnce("hook string boom");
+      service.setOnAutoLeftRooms(hook);
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => undefined);
+
+      const mockRoom = {
+        id: "r-hook-fail",
+        code: "HF0001",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        {
+          roomId: "r-old-1",
+          room: {
+            type: "PUBLIC",
+            status: RoomStatus.IN_GAME,
+            hostId: "u-other",
+          },
+        },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await expect(
+        service.createRoom("u1", "PUBLIC", 100),
+      ).resolves.toMatchObject({ id: "r-hook-fail" });
+      await expect(
+        service.createRoom("u1", "PUBLIC", 100),
+      ).resolves.toMatchObject({ id: "r-hook-fail" });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("hook boom"),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("hook string boom"),
+      );
+    });
   });
 
   describe("joinRoom", () => {
@@ -428,7 +477,7 @@ describe("RoomService", () => {
       } as any);
       vi.mocked(prisma.room.findUnique).mockResolvedValue(mockRoom as any);
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
-        { id: "r2", maxPlayers: 100 },
+        { id: "r2", maxPlayers: 100, status: RoomStatus.WAITING },
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(0);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
@@ -456,7 +505,7 @@ describe("RoomService", () => {
       // WAITING branch: lock + count + create. The host is the only
       // existing RoomPlayer, so count returns 1.
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
-        { id: "r1", maxPlayers: 100 },
+        { id: "r1", maxPlayers: 100, status: RoomStatus.WAITING },
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(1);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
@@ -491,7 +540,7 @@ describe("RoomService", () => {
       };
       vi.mocked(prisma.room.findUnique).mockResolvedValue(mockRoom as any);
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
-        { id: "r1", maxPlayers: 100 },
+        { id: "r1", maxPlayers: 100, status: RoomStatus.WAITING },
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(1);
       vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
@@ -648,7 +697,7 @@ describe("RoomService", () => {
       // under that lock; the count is the source of truth for the
       // capacity check.
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
-        { id: "r1", maxPlayers: 1 },
+        { id: "r1", maxPlayers: 1, status: RoomStatus.WAITING },
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(1);
 
@@ -683,7 +732,7 @@ describe("RoomService", () => {
         players: [{ userId: "u1" }],
       } as any);
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
-        { id: "r1", maxPlayers: 2 },
+        { id: "r1", maxPlayers: 2, status: RoomStatus.WAITING },
       ] as any);
       vi.mocked(prisma.roomPlayer.count).mockResolvedValue(2); // full
 
@@ -741,7 +790,7 @@ describe("RoomService", () => {
       } as any);
       // The lock is acquired.
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
-        { id: "r1", maxPlayers: 100 },
+        { id: "r1", maxPlayers: 100, status: RoomStatus.WAITING },
       ] as any);
       // The in-tx membership re-check sees the row inserted by
       // the concurrent (first) request.
@@ -785,6 +834,93 @@ describe("RoomService", () => {
 
       expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
       expect(result).toEqual({ id: "r1", joined: false, joinedAs: "PLAYER" });
+    });
+
+    it.each([RoomStatus.IN_GAME, RoomStatus.FINISHED])(
+      "returns SPECTATOR without removing prior rooms when room transitions to %s before lock",
+      async (lockedStatus) => {
+        vi.mocked(prisma.room.findUnique).mockResolvedValue({
+          id: "r2",
+          code: "ABC",
+          status: RoomStatus.WAITING,
+          maxPlayers: 100,
+          players: [],
+        } as any);
+        vi.mocked(prisma.$queryRaw).mockResolvedValue([
+          { id: "r2", maxPlayers: 100, status: lockedStatus },
+        ] as any);
+        vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue(null);
+        vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r2" } as any);
+
+        const result = await service.joinRoom("ABC", "u2");
+
+        expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
+        expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
+        expect(prisma.roomPlayer.count).not.toHaveBeenCalled();
+        expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
+        expect(redis.sadd).not.toHaveBeenCalled();
+        expect(redis.srem).not.toHaveBeenCalled();
+        expect(result).toEqual({
+          id: "r2",
+          joined: false,
+          joinedAs: "SPECTATOR",
+        });
+      },
+    );
+
+    it.each([RoomStatus.COUNTDOWN, RoomStatus.STARTING])(
+      "throws ROOM_ALREADY_STARTED without removing prior rooms when room transitions to %s before lock",
+      async (lockedStatus) => {
+        vi.mocked(prisma.room.findUnique).mockResolvedValue({
+          id: "r2",
+          code: "ABC",
+          status: RoomStatus.WAITING,
+          maxPlayers: 100,
+          players: [],
+        } as any);
+        vi.mocked(prisma.$queryRaw).mockResolvedValue([
+          { id: "r2", maxPlayers: 100, status: lockedStatus },
+        ] as any);
+        vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue(null);
+
+        await expect(service.joinRoom("ABC", "u2")).rejects.toMatchObject({
+          code: ErrorCode.ROOM_ALREADY_STARTED,
+        });
+
+        expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
+        expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
+        expect(prisma.roomPlayer.count).not.toHaveBeenCalled();
+        expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
+        expect(redis.sadd).not.toHaveBeenCalled();
+        expect(redis.srem).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps existing member as PLAYER on double-join race even if room transitioned to IN_GAME before lock", async () => {
+      vi.mocked(prisma.room.findUnique).mockResolvedValue({
+        id: "r2",
+        code: "ABC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        players: [],
+      } as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { id: "r2", maxPlayers: 100, status: RoomStatus.IN_GAME },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue({
+        id: "rp-existing",
+      } as any);
+      vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r2" } as any);
+
+      const result = await service.joinRoom("ABC", "u2");
+
+      expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        id: "r2",
+        joined: false,
+        joinedAs: "PLAYER",
+      });
     });
   });
 
