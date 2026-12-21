@@ -409,8 +409,10 @@ export class RoomService {
     tx: Prisma.TransactionClient,
     userId: string,
   ): Promise<void> {
+    // Return an integer column rather than pg_advisory_xact_lock's `void`
+    // because @prisma/adapter-pg cannot decode PostgreSQL OID 2278 (`void`).
     await tx.$queryRaw`
-      SELECT pg_advisory_xact_lock(hashtextextended(${`room-membership:${userId}`}, 0))
+      SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${`room-membership:${userId}`}, 0))
     `;
   }
 
