@@ -228,11 +228,12 @@ export class RoomService {
     room: { id: string; code: string },
     userId: string,
   ) {
-    let didCreate = false;
-    let joinMode: JoinMode = "PLAYER";
-    let observedStatus: RoomStatus = RoomStatus.WAITING;
-    let removedRooms: Array<{ roomId: string; count: number }> = [];
-    await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.prisma.$transaction<{
+      didCreate: boolean;
+      joinMode: JoinMode;
+      observedStatus: RoomStatus;
+      removedRooms: AutoLeftRoomRecord[];
+    }>(async (tx) => {
       // Acquire a row-level lock on the Room. Tagged-template
       // parameter binding escapes the cuid safely; we never
       // interpolate user input.
@@ -251,7 +252,6 @@ export class RoomService {
         throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
       }
       const { maxPlayers, status: lockedStatus } = lockedRoom[0];
-      observedStatus = lockedStatus;
 
       // Re-check membership under the row lock. Handles the
       // double-join race: a concurrent transaction may have
@@ -262,10 +262,15 @@ export class RoomService {
         select: { id: true },
       });
       if (existing) {
-        // No-op rejoin under the lock. Fall through with
-        // didCreate = false; the caller will see `joined: false`
-        // (same shape as the early-return reconnect path above).
-        return;
+        // No-op rejoin under the lock. Return didCreate = false;
+        // the caller will see `joined: false` (same shape as the
+        // early-return reconnect path above).
+        return {
+          didCreate: false,
+          joinMode: "PLAYER",
+          observedStatus: lockedStatus,
+          removedRooms: [],
+        };
       }
 
       // Re-check room status under the lock so a concurrent transition
@@ -275,8 +280,12 @@ export class RoomService {
         lockedStatus === RoomStatus.IN_GAME ||
         lockedStatus === RoomStatus.FINISHED
       ) {
-        joinMode = "SPECTATOR";
-        return;
+        return {
+          didCreate: false,
+          joinMode: "SPECTATOR",
+          observedStatus: lockedStatus,
+          removedRooms: [],
+        };
       }
       if (lockedStatus !== RoomStatus.WAITING) {
         throw new RoomError(ErrorCode.ROOM_ALREADY_STARTED);
@@ -295,7 +304,11 @@ export class RoomService {
       // Remove prior active room memberships only after target validation
       // succeeds, inside the same transaction so ROOM_FULL / errors keep
       // the user's previous room membership intact.
-      removedRooms = await this.removeOtherActiveRoomsInTx(tx, userId, room.id);
+      const removedRooms = await this.removeOtherActiveRoomsInTx(
+        tx,
+        userId,
+        room.id,
+      );
 
       await tx.roomPlayer.create({
         data: {
@@ -303,8 +316,15 @@ export class RoomService {
           userId,
         },
       });
-      didCreate = true;
+      return {
+        didCreate: true,
+        joinMode: "PLAYER",
+        observedStatus: lockedStatus,
+        removedRooms,
+      };
     });
+
+    const { didCreate, joinMode, observedStatus, removedRooms } = outcome;
 
     // Only update Redis state if this transaction actually created
     // a RoomPlayer row. The no-op rejoin and spectator fallback paths
