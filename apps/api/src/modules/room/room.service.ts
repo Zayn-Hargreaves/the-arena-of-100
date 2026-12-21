@@ -408,27 +408,12 @@ export class RoomService {
         },
         select: {
           roomId: true,
-          room: {
-            select: {
-              type: true,
-              status: true,
-              hostId: true,
-            },
-          },
         },
       })) ?? [];
 
-    const roomMetaById = new Map<
-      string,
-      { type?: string; status?: string; hostId?: string } | undefined
-    >();
-    for (const entry of activeRooms) {
-      if (!roomMetaById.has(entry.roomId)) {
-        roomMetaById.set(entry.roomId, entry.room);
-      }
-    }
-
-    const uniqueRoomIds = Array.from(roomMetaById.keys());
+    const uniqueRoomIds = Array.from(
+      new Set(activeRooms.map((entry) => entry.roomId)),
+    ).sort();
     if (uniqueRoomIds.length === 0) {
       return [];
     }
@@ -440,7 +425,6 @@ export class RoomService {
           tx,
           userId,
           roomId,
-          roomMetaById.get(roomId),
         );
         if (record) {
           removed.push(record);
@@ -455,8 +439,23 @@ export class RoomService {
     tx: Prisma.TransactionClient,
     userId: string,
     roomId: string,
-    roomMeta: { type?: string; status?: string; hostId?: string } | undefined,
   ): Promise<AutoLeftRoomRecord | null> {
+    // Lock the room row before deleting membership and re-read its metadata
+    // under the lock so concurrent auto-leaves cannot race host transfer
+    // against another member's deletion or act on stale status/hostId.
+    const lockedRooms = await tx.$queryRaw<
+      Array<{ type: string; status: string; hostId: string }>
+    >`
+      SELECT type, status, "hostId"
+      FROM "rooms"
+      WHERE id = ${roomId}
+      FOR UPDATE
+    `;
+    const roomMeta = lockedRooms?.[0];
+    if (!roomMeta) {
+      return null;
+    }
+
     const deleted = (await tx.roomPlayer.deleteMany({
       where: { userId, roomId },
     })) ?? { count: 0 };
@@ -467,7 +466,7 @@ export class RoomService {
     let metadataChanged = false;
     let newHostId: string | undefined;
     if (
-      roomMeta?.type === "PRIVATE" &&
+      roomMeta.type === "PRIVATE" &&
       roomMeta.status === RoomStatus.WAITING &&
       roomMeta.hostId === userId
     ) {
