@@ -201,6 +201,80 @@ describe("RoomService", () => {
       expect(redis.srem).not.toHaveBeenCalledWith("room:r1:players", "u1");
     });
 
+    it("transfers hostId when host auto-leaves a PRIVATE WAITING room with remaining players", async () => {
+      const mockRoom = {
+        id: "r-new",
+        code: "NEW123",
+        status: RoomStatus.WAITING,
+        hostId: "host-1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        {
+          roomId: "r-priv",
+          room: {
+            type: "PRIVATE",
+            status: RoomStatus.WAITING,
+            hostId: "host-1",
+          },
+        },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValueOnce({
+        userId: "u-next",
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({} as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("host-1", "PUBLIC", 100);
+
+      expect(prisma.room.update).toHaveBeenCalledWith({
+        where: { id: "r-priv" },
+        data: { hostId: "u-next" },
+      });
+      expect(redis.del).toHaveBeenCalledWith("room:r-priv");
+    });
+
+    it("marks a PRIVATE WAITING room FINISHED when host auto-leaves with no remaining players", async () => {
+      const mockRoom = {
+        id: "r-new2",
+        code: "NEW456",
+        status: RoomStatus.WAITING,
+        hostId: "host-1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValue([
+        {
+          roomId: "r-empty",
+          room: {
+            type: "PRIVATE",
+            status: RoomStatus.WAITING,
+            hostId: "host-1",
+          },
+        },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValueOnce(null);
+      vi.mocked(prisma.room.update).mockResolvedValue({} as any);
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("host-1", "PUBLIC", 100);
+
+      expect(prisma.room.update).toHaveBeenCalledWith({
+        where: { id: "r-empty" },
+        data: { status: RoomStatus.FINISHED },
+      });
+      expect(redis.del).toHaveBeenCalledWith("room:r-empty");
+    });
+
     it("skips Redis cleanup when atomic auto-leave deletes 0 rows", async () => {
       const mockRoom = {
         id: "r2",

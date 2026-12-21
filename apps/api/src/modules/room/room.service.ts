@@ -312,7 +312,9 @@ export class RoomService {
     tx: Prisma.TransactionClient,
     userId: string,
     excludeRoomId: string,
-  ): Promise<Array<{ roomId: string; count: number }>> {
+  ): Promise<
+    Array<{ roomId: string; count: number; metadataChanged?: boolean }>
+  > {
     const activeRooms =
       (await tx.roomPlayer.findMany({
         where: {
@@ -324,37 +326,96 @@ export class RoomService {
             },
           },
         },
-        select: { roomId: true },
+        select: {
+          roomId: true,
+          room: {
+            select: {
+              type: true,
+              status: true,
+              hostId: true,
+            },
+          },
+        },
       })) ?? [];
 
-    const uniqueRoomIds = Array.from(new Set(activeRooms.map((r) => r.roomId)));
+    const roomMetaById = new Map<
+      string,
+      { type?: string; status?: string; hostId?: string } | undefined
+    >();
+    for (const entry of activeRooms) {
+      if (!roomMetaById.has(entry.roomId)) {
+        roomMetaById.set(entry.roomId, entry.room);
+      }
+    }
+
+    const uniqueRoomIds = Array.from(roomMetaById.keys());
     if (uniqueRoomIds.length === 0) {
       return [];
     }
 
-    const removed: Array<{ roomId: string; count: number }> = [];
+    const removed: Array<{
+      roomId: string;
+      count: number;
+      metadataChanged?: boolean;
+    }> = [];
     for (const roomId of uniqueRoomIds) {
       const deleted = (await tx.roomPlayer.deleteMany({
         where: { userId, roomId },
       })) ?? { count: 0 };
-      if (deleted.count > 0) {
-        removed.push({ roomId, count: deleted.count });
+      if (deleted.count <= 0) {
+        continue;
       }
+
+      let metadataChanged = false;
+      const roomMeta = roomMetaById.get(roomId);
+      if (
+        roomMeta?.type === "PRIVATE" &&
+        roomMeta.status === RoomStatus.WAITING &&
+        roomMeta.hostId === userId
+      ) {
+        const nextHost = await tx.roomPlayer.findFirst({
+          where: { roomId },
+          orderBy: { joinedAt: "asc" },
+          select: { userId: true },
+        });
+        if (nextHost) {
+          await tx.room.update({
+            where: { id: roomId },
+            data: { hostId: nextHost.userId },
+          });
+          metadataChanged = true;
+        } else {
+          await tx.room.update({
+            where: { id: roomId },
+            data: { status: RoomStatus.FINISHED },
+          });
+          metadataChanged = true;
+        }
+      }
+
+      removed.push({ roomId, count: deleted.count, metadataChanged });
     }
 
     return removed;
   }
 
   private async cleanupAutoLeftRooms(
-    removedRooms: Array<{ roomId: string; count: number }>,
+    removedRooms: Array<{
+      roomId: string;
+      count: number;
+      metadataChanged?: boolean;
+    }>,
     userId: string,
   ): Promise<void> {
     if (removedRooms.length === 0) return;
 
     await Promise.all(
-      removedRooms.map(async ({ roomId, count }) => {
+      removedRooms.map(async ({ roomId, count, metadataChanged }) => {
         try {
           await this.cleanupLeftRoomRedis(roomId, userId, count);
+          if (metadataChanged) {
+            await this.redis.del(roomSnapshotKey(roomId));
+          }
           this.logger.log(`Player ${userId} auto-left room ${roomId}`);
         } catch (error) {
           this.logger.warn(
