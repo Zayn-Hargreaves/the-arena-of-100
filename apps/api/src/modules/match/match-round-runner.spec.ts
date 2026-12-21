@@ -3621,6 +3621,71 @@ describe("MatchRoundRunner", () => {
       }
     });
 
+    it("cardOfferExpiryCallback does not re-arm offer retry timer after cancelMatchLoop", async () => {
+      vi.useFakeTimers();
+      try {
+        const sm = new MatchStateMachine("match-offer-cancel", "room-1", [
+          {
+            id: "p1",
+            name: "Player 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q5",
+          content: "Q5?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "MEDIUM",
+        });
+
+        const server = {
+          to: vi.fn(() => ({
+            emit: vi.fn(),
+            except: vi.fn(() => ({ emit: vi.fn() })),
+          })),
+        } as unknown as Server;
+
+        (matchService.getStateMachine as any).mockResolvedValue(sm);
+        (matchService.persistStateMachine as any).mockResolvedValue("APPLIED");
+        (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+
+        await (runner as any).triggerMilestoneCardOffers(
+          "match-offer-cancel",
+          "room-1",
+          server,
+          sm,
+          5,
+        );
+
+        let rejectPersist!: (err: Error) => void;
+        (matchService.persistStateMachine as any).mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectPersist = reject;
+            }),
+        );
+
+        await vi.advanceTimersByTimeAsync(GAME_CONFIG.CARD_OFFER_DURATION_MS);
+        runner.cancelMatchLoop("match-offer-cancel");
+        rejectPersist(new Error("persist failed after cancel"));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(
+          (runner as any).timers.hasOfferTimers("match-offer-cancel"),
+        ).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("arms offer expiry timer using remaining time until offerExpiresAt", async () => {
       vi.useFakeTimers();
       try {

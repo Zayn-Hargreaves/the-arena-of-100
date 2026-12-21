@@ -558,9 +558,17 @@ export class MatchRoundRunner {
 
     const now = Date.now();
     for (const [roundNo, expiresAt] of earliestExpiryByRound.entries()) {
+      const timerSet = this.timers.ensureOfferTimers(matchId);
       this.armOfferTimer(
         matchId,
-        this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
+        this.cardOfferExpiryCallback(
+          matchId,
+          roomId,
+          server,
+          roundNo,
+          0,
+          timerSet,
+        ),
         Math.max(0, expiresAt - now),
       );
     }
@@ -879,9 +887,17 @@ export class MatchRoundRunner {
     }
 
     if (cardOffersToEmit.some((offer) => !botIds.has(offer.playerId))) {
+      const timerSet = this.timers.ensureOfferTimers(matchId);
       this.armOfferTimer(
         matchId,
-        this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
+        this.cardOfferExpiryCallback(
+          matchId,
+          roomId,
+          server,
+          roundNo,
+          0,
+          timerSet,
+        ),
         Math.max(0, offerExpiresAt - Date.now()),
       );
     }
@@ -894,8 +910,15 @@ export class MatchRoundRunner {
     server: Server,
     expectedRoundNo: number,
     attempt = 0,
+    expectedTimerSet?: Set<NodeJS.Timeout>,
   ): () => Promise<void> {
     const scheduleRetry = () => {
+      if (
+        expectedTimerSet !== undefined &&
+        this.timers.getOfferTimerSet(matchId) !== expectedTimerSet
+      ) {
+        return;
+      }
       if (attempt >= MAX_OFFER_AUTO_PICK_RETRIES) {
         this.logger.warn(
           `cardOfferExpiryCallback: exhausted ${MAX_OFFER_AUTO_PICK_RETRIES} retries for ${matchId} round ${expectedRoundNo}`,
@@ -910,6 +933,7 @@ export class MatchRoundRunner {
           server,
           expectedRoundNo,
           attempt + 1,
+          expectedTimerSet,
         ),
         OFFER_AUTO_PICK_RETRY_DELAY_MS,
       );

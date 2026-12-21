@@ -106,6 +106,10 @@ export class MatchTimerRegistry {
     return this.activeOfferTimers.has(matchId);
   }
 
+  getOfferTimerSet(matchId: string): Set<NodeJS.Timeout> | undefined {
+    return this.activeOfferTimers.get(matchId);
+  }
+
   // ---- Used questions (F2) ------------------------------------
 
   initUsedQuestions(matchId: string): void {
