@@ -47,10 +47,11 @@ export const AnimatedSprite: React.FC<AnimatedSpriteProps> = ({
     }, speed);
 
     return () => clearInterval(timer);
-  }, [cols, speed, src]);
+  }, [activeRow, cols, speed, src]);
 
   // Compute background positions from provided sprite-sheet layout
-  const xPercent = columns > 1 ? (frame / (columns - 1)) * 100 : 0;
+  const safeFrame = frame % cols;
+  const xPercent = columns > 1 ? (safeFrame / (columns - 1)) * 100 : 0;
   const yPercent = rows > 1 ? (activeRow / (rows - 1)) * 100 : 0;
 
   const transform = mirror ? "scaleX(-1)" : "scaleX(1)";

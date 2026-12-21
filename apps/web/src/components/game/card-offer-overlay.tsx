@@ -36,7 +36,7 @@ export function CardOfferOverlay({
   const deadlineRef = useRef<number>(
     expiresAt ?? Date.now() + durationSeconds * 1000,
   );
-  const selectedRef = useRef<CardId | null>(null);
+  const selectedRef = useRef<{ seqNo: number; cardId: CardId } | null>(null);
   const offeredCardIdsRef = useRef(offeredCardIds);
   offeredCardIdsRef.current = offeredCardIds;
   const offerSeqNoRef = useRef(offerSeqNo);
@@ -52,10 +52,17 @@ export function CardOfferOverlay({
 
   const [timeLeft, setTimeLeft] = useState(computeInitialTimeLeft);
   const [selectedCardId, setSelectedCardId] = useState<CardId | null>(null);
+  const [prevOfferSeqNo, setPrevOfferSeqNo] = useState(offerSeqNo);
+
+  if (offerSeqNo !== prevOfferSeqNo) {
+    setPrevOfferSeqNo(offerSeqNo);
+    setSelectedCardId(null);
+    setTimeLeft(computeInitialTimeLeft());
+  }
 
   const handleSelect = (cardId: CardId) => {
-    if (selectedRef.current !== null) return;
-    selectedRef.current = cardId;
+    if (selectedRef.current?.seqNo === offerSeqNo) return;
+    selectedRef.current = { seqNo: offerSeqNo, cardId };
     setSelectedCardId(cardId);
     onPickCardRef.current(cardId, offerSeqNoRef.current);
   };
@@ -63,8 +70,6 @@ export function CardOfferOverlay({
   useEffect(() => {
     deadlineRef.current = expiresAt ?? Date.now() + durationSeconds * 1000;
     expiredRef.current = false;
-    selectedRef.current = null;
-    setSelectedCardId(null);
     setTimeLeft(
       Math.max(
         0,

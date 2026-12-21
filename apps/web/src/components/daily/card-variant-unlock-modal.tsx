@@ -26,6 +26,15 @@ interface CardVariantUnlockModalProps {
   shareStreakLine: (streak: number) => string;
 }
 
+const VARIANT_BADGE_STYLES: Record<string, string> = {
+  GOLD: "bg-amber-100 text-amber-700",
+  NEON: "bg-cyan-100 text-cyan-700",
+};
+
+function getVariantBadgeClasses(variantKey: string): string {
+  return VARIANT_BADGE_STYLES[variantKey] ?? "bg-slate-100 text-slate-700";
+}
+
 /**
  * Phase 3 — fires when `unlockedVariant` is present in the submit
  * response (i.e. the streak crossed a threshold of 7 / 14 / …).
@@ -51,7 +60,7 @@ export function CardVariantUnlockModal({
 }: Readonly<CardVariantUnlockModalProps>) {
   const [copied, setCopied] = React.useState(false);
   const t = useTranslations("Cards");
-  const containerRef = React.useRef<HTMLDivElement>(null);
+  const containerRef = React.useRef<HTMLDialogElement>(null);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
 
   // Focus management — move focus into the modal when it opens,
@@ -80,7 +89,7 @@ export function CardVariantUnlockModal({
       const items = getFocusables();
       if (items.length === 0) return;
       const first = items[0];
-      const last = items[items.length - 1];
+      const last = items.at(-1);
       const active = document.activeElement as HTMLElement | null;
       if (event.shiftKey && active === first) {
         event.preventDefault();
@@ -106,13 +115,7 @@ export function CardVariantUnlockModal({
   // render a minimal "nothing unlocked" state rather than throw.
   const cardId = unlocked?.cardId as CardId | undefined;
   const variantKey = unlocked?.variantKey ?? "DEFAULT";
-  const cardDef = cardId ? getCardDefinition(cardId) : null;
-  // Phase 3 — localize card name with the i18n catalog, falling back
-  // to the canonical English name when the translation is missing.
-  const cardName =
-    cardId && t.has(`byId.${cardId}.name`)
-      ? t(`byId.${cardId}.name`)
-      : (cardDef?.name ?? "");
+  const cardName = cardId ? t(`byId.${cardId}.name`) : "";
 
   const headline = unlockHeadlineTemplate
     .replace("{variant}", variantKey)
@@ -125,7 +128,7 @@ export function CardVariantUnlockModal({
     shareStreakLine(result.streakAfter),
   ].join("\n");
 
-  const handleShare = React.useCallback(async () => {
+  const handleShare = async () => {
     if (
       typeof navigator === "undefined" ||
       typeof navigator.share !== "function"
@@ -141,9 +144,9 @@ export function CardVariantUnlockModal({
     } catch {
       // User cancellation is not a failure — leave quietly.
     }
-  }, [cardName, variantKey, shareText]);
+  };
 
-  const handleCopy = React.useCallback(async () => {
+  const handleCopy = async () => {
     if (
       typeof navigator === "undefined" ||
       !navigator.clipboard ||
@@ -158,15 +161,15 @@ export function CardVariantUnlockModal({
     } catch {
       // Fall through silently — share modal stays open.
     }
-  }, [shareText]);
+  };
 
   return (
-    <div
+    <dialog
       ref={containerRef}
-      role="dialog"
+      open
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-candy-ink/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-candy-ink/50 p-4 border-none m-0 max-w-none max-h-none w-full h-full"
       data-testid="card-variant-unlock-modal"
     >
       <div className="bg-candy-yellow border-[3px] border-candy-ink rounded-2xl p-6 max-w-sm w-full shadow-[6px_6px_0_0_#2B2D42] space-y-4">
@@ -185,13 +188,7 @@ export function CardVariantUnlockModal({
             {cardName}
           </div>
           <div
-            className={`inline-block px-3 py-1 rounded-full font-mono font-black text-xs uppercase ${
-              variantKey === "GOLD"
-                ? "bg-amber-100 text-amber-700"
-                : variantKey === "NEON"
-                  ? "bg-cyan-100 text-cyan-700"
-                  : "bg-slate-100 text-slate-700"
-            }`}
+            className={`inline-block px-3 py-1 rounded-full font-mono font-black text-xs uppercase ${getVariantBadgeClasses(variantKey)}`}
           >
             {variantKey}
           </div>
@@ -225,6 +222,6 @@ export function CardVariantUnlockModal({
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
