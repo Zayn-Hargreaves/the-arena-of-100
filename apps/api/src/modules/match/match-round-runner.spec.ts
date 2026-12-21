@@ -3609,6 +3609,74 @@ describe("MatchRoundRunner", () => {
         vi.useRealTimers();
       }
     });
+
+    it("arms offer expiry timer using remaining time until offerExpiresAt", async () => {
+      vi.useFakeTimers();
+      try {
+        const startTime = Date.now();
+        vi.setSystemTime(startTime);
+
+        const sm = new MatchStateMachine("match-offer-remaining", "room-1", [
+          {
+            id: "p1",
+            name: "Player 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q5",
+          content: "Q5?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "MEDIUM",
+        });
+
+        const emit = vi.fn();
+        const server = {
+          to: vi.fn(() => ({ emit, except: vi.fn(() => ({ emit })) })),
+        } as unknown as Server;
+
+        (matchService.getStateMachine as any).mockResolvedValue(sm);
+        (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+        // Simulate persist taking 2s after offerExpiresAt was computed.
+        (matchService.persistStateMachine as any).mockImplementationOnce(
+          async () => {
+            vi.setSystemTime(startTime + 2000);
+            return "APPLIED";
+          },
+        );
+
+        await (runner as any).triggerMilestoneCardOffers(
+          "match-offer-remaining",
+          "room-1",
+          server,
+          sm,
+          5,
+        );
+
+        // Advance only the remaining duration (CARD_OFFER_DURATION_MS - 2000).
+        await vi.advanceTimersByTimeAsync(
+          GAME_CONFIG.CARD_OFFER_DURATION_MS - 2000,
+        );
+
+        expect(emit).toHaveBeenCalledWith(
+          ServerEvent.CARD_PICKED,
+          expect.objectContaining({
+            matchId: "match-offer-remaining",
+            roundNo: 5,
+            playerId: "p1",
+          }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe("topicVotingTimerCallback and resume guards", () => {

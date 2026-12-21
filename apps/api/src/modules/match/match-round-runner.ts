@@ -866,7 +866,7 @@ export class MatchRoundRunner {
       this.armPhaseTimer(
         matchId,
         this.cardOfferExpiryCallback(matchId, roomId, server, roundNo),
-        GAME_CONFIG.CARD_OFFER_DURATION_MS,
+        Math.max(0, offerExpiresAt - Date.now()),
       );
     }
     return botOfferSeqNos;
