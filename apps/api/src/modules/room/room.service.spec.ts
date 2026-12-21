@@ -407,7 +407,47 @@ describe("RoomService", () => {
 
       expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
       expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
       expect(hook).not.toHaveBeenCalled();
+    });
+
+    it("acquires a user-level advisory lock before reading prior active rooms", async () => {
+      const mockRoom = {
+        id: "r-lock-new",
+        code: "LCK001",
+        status: RoomStatus.WAITING,
+        hostId: "u-lock",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      const callOrder: string[] = [];
+      vi.mocked(prisma.$queryRaw).mockImplementation((async (
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ) => {
+        const sql = strings.join(" ");
+        if (sql.includes("pg_advisory_xact_lock")) {
+          callOrder.push(`lock:${String(values[0])}`);
+        }
+        return [];
+      }) as any);
+      vi.mocked(prisma.room.create).mockImplementation((async () => {
+        callOrder.push("createRoom");
+        return mockRoom;
+      }) as any);
+      vi.mocked(prisma.roomPlayer.findMany).mockImplementation((async () => {
+        callOrder.push("findMany");
+        return [];
+      }) as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("u-lock", "PUBLIC", 100);
+
+      expect(callOrder).toEqual([
+        "lock:room-membership:u-lock",
+        "createRoom",
+        "findMany",
+      ]);
     });
 
     it("logs a warning and succeeds when onAutoLeftRooms hook throws", async () => {
@@ -491,6 +531,48 @@ describe("RoomService", () => {
       expect(redis.srem).toHaveBeenCalledWith("room:r1:players", "u2");
       expect(result.joined).toBe(true);
       expect(result.joinedAs).toBe("PLAYER");
+    });
+
+    it("acquires the user-level advisory lock before locking the target room and removing prior rooms", async () => {
+      const mockRoom = {
+        id: "r2",
+        code: "ABC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        players: [],
+      };
+      const callOrder: string[] = [];
+      vi.mocked(prisma.room.findUnique).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.$queryRaw).mockImplementation((async (
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ) => {
+        const sql = strings.join(" ");
+        if (sql.includes("pg_advisory_xact_lock")) {
+          callOrder.push(`user-lock:${String(values[0])}`);
+          return [];
+        }
+        if (sql.includes('FROM "rooms"')) {
+          callOrder.push(`room-lock:${String(values[0])}`);
+          return [{ id: "r2", maxPlayers: 100, status: RoomStatus.WAITING }];
+        }
+        return [];
+      }) as any);
+      vi.mocked(prisma.roomPlayer.findMany).mockImplementation((async () => {
+        callOrder.push("findMany");
+        return [];
+      }) as any);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValue(0);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+      vi.spyOn(service, "getRoom").mockResolvedValue(mockRoom as any);
+
+      await service.joinRoom("ABC", "u2");
+
+      expect(callOrder).toEqual([
+        "user-lock:room-membership:u2",
+        "room-lock:r2",
+        "findMany",
+      ]);
     });
 
     it("joins WAITING room successfully as PLAYER", async () => {

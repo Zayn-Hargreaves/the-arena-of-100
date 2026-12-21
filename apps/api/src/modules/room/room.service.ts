@@ -91,6 +91,10 @@ export class RoomService {
     // so a failed create rolls back and preserves the host's old room.
     const { room, removedRooms } = await this.prisma.$transaction(
       async (tx) => {
+        if (!options?.skipAutoLeave) {
+          await this.lockUserForMembershipChangeInTx(tx, hostId);
+        }
+
         const createdRoom = await tx.room.create({
           data: {
             code,
@@ -234,6 +238,11 @@ export class RoomService {
       observedStatus: RoomStatus;
       removedRooms: AutoLeftRoomRecord[];
     }>(async (tx) => {
+      // Serialize concurrent create/join transitions for the same user so
+      // two transactions cannot both observe the same prior active room,
+      // race on deleteMany, and leave the user active in two rooms.
+      await this.lockUserForMembershipChangeInTx(tx, userId);
+
       // Acquire a row-level lock on the Room. Tagged-template
       // parameter binding escapes the cuid safely; we never
       // interpolate user input.
@@ -370,6 +379,15 @@ export class RoomService {
     this.logger.log(`Player ${userId} left room ${roomId}`);
 
     return this.getRoom(roomId);
+  }
+
+  private async lockUserForMembershipChangeInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ): Promise<void> {
+    await tx.$queryRaw`
+      SELECT pg_advisory_xact_lock(hashtextextended(${`room-membership:${userId}`}, 0))
+    `;
   }
 
   private async removeOtherActiveRoomsInTx(
