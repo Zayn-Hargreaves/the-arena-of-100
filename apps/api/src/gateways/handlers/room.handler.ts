@@ -70,12 +70,7 @@ export class RoomHandler extends BaseHandler {
         );
 
         // Leave any previous room socket channels to maintain 1 active room subscription
-        for (const roomName of Array.from(client.rooms ?? [])) {
-          if (roomName === client.id) continue;
-          if (roomName.startsWith("room:") && roomName !== `room:${room.id}`) {
-            void client.leave(roomName);
-          }
-        }
+        this.leaveOtherSocketRooms(client, room.id);
 
         if (!useSharedAutoLeaveHook) {
           await this.notifyPriorRoomsLeft(
@@ -95,15 +90,7 @@ export class RoomHandler extends BaseHandler {
         // Best-effort: room + socket channel already exist; a Redis blip
         // must not turn a successful create into ERROR after the fact.
         // Heartbeat + ROOM_SWEEP_GRACE_PERIOD cover a missing key.
-        try {
-          await this.presenceService.updatePresence(room.id, userId);
-        } catch (error) {
-          this.logger.warn(
-            `Presence update failed after room create ${room.id} for host ${userId}; host will rely on heartbeat/sweep grace: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-        }
+        await this.updatePresenceBestEffort(room.id, userId);
 
         client.emit(ServerEvent.ROOM_CREATED, {
           roomId: room.id,
