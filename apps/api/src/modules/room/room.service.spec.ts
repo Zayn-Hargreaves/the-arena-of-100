@@ -386,6 +386,29 @@ describe("RoomService", () => {
         "u1",
       );
     });
+
+    it("skips auto-leaving prior rooms when skipAutoLeave is true", async () => {
+      const hook = vi.fn().mockResolvedValue(undefined);
+      service.setOnAutoLeftRooms(hook);
+      const mockRoom = {
+        id: "r-mm-new",
+        code: "MM0001",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        maxPlayers: 100,
+        currentMatchId: null,
+      };
+      vi.mocked(prisma.room.create).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValue({} as any);
+
+      await service.createRoom("u1", "PUBLIC", 100, 15, "ALL", {
+        skipAutoLeave: true,
+      });
+
+      expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
+      expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
+      expect(hook).not.toHaveBeenCalled();
+    });
   });
 
   describe("joinRoom", () => {

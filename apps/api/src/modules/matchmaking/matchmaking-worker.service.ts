@@ -303,6 +303,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         GAME_CONFIG.MAX_PLAYERS,
         15,
         category,
+        { skipAutoLeave: true },
       );
     } catch (error) {
       this.logger.error("Failed to create room for matched players", error);

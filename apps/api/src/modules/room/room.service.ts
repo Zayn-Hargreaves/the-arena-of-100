@@ -66,6 +66,7 @@ export class RoomService {
     maxPlayers?: number,
     timeLimit?: number,
     category?: string,
+    options?: { skipAutoLeave?: boolean },
   ) {
     // M2 fix: defence-in-depth cap on maxPlayers. The C2 fix
     // already caps it at the WebSocket validation layer (Zod
@@ -109,11 +110,9 @@ export class RoomService {
           },
         });
 
-        const removed = await this.removeOtherActiveRoomsInTx(
-          tx,
-          hostId,
-          createdRoom.id,
-        );
+        const removed = options?.skipAutoLeave
+          ? []
+          : await this.removeOtherActiveRoomsInTx(tx, hostId, createdRoom.id);
 
         return { room: createdRoom, removedRooms: removed };
       },

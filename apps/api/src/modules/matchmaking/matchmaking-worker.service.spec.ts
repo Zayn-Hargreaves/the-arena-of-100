@@ -198,6 +198,7 @@ describe("MatchmakingWorkerService", () => {
       100,
       15,
       "ALL",
+      { skipAutoLeave: true },
     );
     expect(mockBotService.ensureBotUsers).toHaveBeenCalled();
     expect(mockServer.to).toHaveBeenCalledWith("s1");
@@ -233,6 +234,7 @@ describe("MatchmakingWorkerService", () => {
       100,
       15,
       "ALL",
+      { skipAutoLeave: true },
     );
     expect(mockBotService.ensureBotUsers).toHaveBeenCalled();
     expect(mockServer.to).toHaveBeenCalledWith("s1");
