@@ -84,24 +84,33 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
 
     // Clear active lobby/match Redis keys using non-blocking SCAN approach
     const client = redis.getClient();
+    const keyPrefix = client.options?.keyPrefix ?? "";
 
     // Helper function to scan and delete keys in batches (recursively to avoid await-in-loop)
+    // Note: ioredis does not auto-prefix SCAN MATCH patterns, and auto-prefixes DEL args,
+    // so prepend keyPrefix to MATCH and strip it from returned keys before calling DEL.
     const scanAndDelete = async (
       pattern: string,
       cursor = "0",
       deletedCount = 0,
     ): Promise<number> => {
+      const fullPattern = `${keyPrefix}${pattern}`;
       const [nextCursor, keys] = await client.scan(
         cursor,
         "MATCH",
-        pattern,
+        fullPattern,
         "COUNT",
         1000,
       );
 
       let nextDeletedCount = deletedCount;
       if (keys.length > 0) {
-        const deleted = await client.del(...keys);
+        const normalizedKeys = keyPrefix
+          ? keys.map((key) =>
+              key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key,
+            )
+          : keys;
+        const deleted = await client.del(...normalizedKeys);
         nextDeletedCount += deleted;
       }
 

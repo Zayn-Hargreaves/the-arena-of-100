@@ -493,6 +493,51 @@ describe("AdminService", () => {
       expect(result.success).toBe(true);
     });
 
+    it("prepends REDIS_KEY_PREFIX to SCAN patterns and strips it before DEL", async () => {
+      (redisClient as { options?: { keyPrefix?: string } }).options = {
+        keyPrefix: "arena:",
+      };
+      redisClient.scan
+        .mockResolvedValueOnce(["0", ["arena:room:abc"]])
+        .mockResolvedValueOnce(["0", ["arena:match:xyz"]])
+        .mockResolvedValueOnce(["0", ["arena:bot:reservation:1"]]);
+      redisClient.del
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1);
+
+      try {
+        await service.resetSystem("u-admin");
+
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:room:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:match:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:bot:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.del).toHaveBeenCalledWith("room:abc");
+        expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
+        expect(redisClient.del).toHaveBeenCalledWith("bot:reservation:1");
+      } finally {
+        delete (redisClient as { options?: { keyPrefix?: string } }).options;
+      }
+    });
+
     it("records partial redisKeysDeleted counts in audit row if a later scanAndDelete fails", async () => {
       redisClient.scan
         .mockResolvedValueOnce(["0", ["room:abc"]])
