@@ -912,7 +912,7 @@ export class MatchRoundRunner {
     attempt = 0,
     expectedTimerSet?: Set<NodeJS.Timeout>,
   ): () => Promise<void> {
-    const scheduleRetry = () => {
+    const scheduleRetry = async () => {
       if (
         expectedTimerSet !== undefined &&
         this.timers.getOfferTimerSet(matchId) !== expectedTimerSet
@@ -921,8 +921,27 @@ export class MatchRoundRunner {
       }
       if (attempt >= MAX_OFFER_AUTO_PICK_RETRIES) {
         this.logger.warn(
-          `cardOfferExpiryCallback: exhausted ${MAX_OFFER_AUTO_PICK_RETRIES} retries for ${matchId} round ${expectedRoundNo}`,
+          `cardOfferExpiryCallback: exhausted ${MAX_OFFER_AUTO_PICK_RETRIES} retries for ${matchId} round ${expectedRoundNo}; releasing match lease for recovery`,
         );
+        this.timers.disposeMatch(matchId);
+        this.matchService.evictStateMachine(matchId);
+        try {
+          if (this.disposeCommandStream) {
+            await this.disposeCommandStream(matchId);
+          }
+        } catch (disposeErr) {
+          this.logger.warn(
+            `cardOfferExpiryCallback: failed to dispose command stream for ${matchId}: ${disposeErr}`,
+          );
+        } finally {
+          try {
+            await this.ownership.release(matchId);
+          } catch (releaseErr) {
+            this.logger.warn(
+              `cardOfferExpiryCallback: failed to release lease for ${matchId}: ${releaseErr}`,
+            );
+          }
+        }
         return;
       }
       this.armOfferTimer(
@@ -993,7 +1012,7 @@ export class MatchRoundRunner {
           const canonical = MatchStateMachine.deserialize(serialized);
           Object.assign(sm, canonical);
           if (await this.ownership.assertOwnership(matchId)) {
-            scheduleRetry();
+            await scheduleRetry();
           }
           return;
         }
@@ -1011,7 +1030,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `cardOfferExpiryCallback: failed for ${matchId} round ${expectedRoundNo}: ${err}`,
         );
-        scheduleRetry();
+        await scheduleRetry();
       }
     };
   }

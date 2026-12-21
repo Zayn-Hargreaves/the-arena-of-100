@@ -3693,6 +3693,12 @@ describe("MatchRoundRunner", () => {
         expect(warnSpy).toHaveBeenCalledWith(
           expect.stringContaining("exhausted"),
         );
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+          "match-offer-exhaust",
+        );
+        expect((runner as any).ownership.release).toHaveBeenCalledWith(
+          "match-offer-exhaust",
+        );
       } finally {
         vi.useRealTimers();
       }
