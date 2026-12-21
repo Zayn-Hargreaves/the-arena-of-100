@@ -18,14 +18,14 @@ export function parseGuestSecretCookie(raw: string | null): {
   legacySecret?: string;
 } {
   if (!raw) {
-    return { map: {} };
+    return { map: Object.create(null) as Record<string, string> };
   }
 
   if (raw.startsWith("{")) {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const map: Record<string, string> = {};
+        const map = Object.create(null) as Record<string, string>;
         for (const [k, v] of Object.entries(parsed)) {
           if (typeof v === "string" && v.length > 0) {
             map[normalizeGuestCookieKey(k)] = v;
@@ -34,12 +34,15 @@ export function parseGuestSecretCookie(raw: string | null): {
         return { map };
       }
     } catch {
-      return { map: {} };
+      return { map: Object.create(null) as Record<string, string> };
     }
-    return { map: {} };
+    return { map: Object.create(null) as Record<string, string> };
   }
 
-  return { map: {}, legacySecret: raw };
+  return {
+    map: Object.create(null) as Record<string, string>,
+    legacySecret: raw,
+  };
 }
 
 export function getGuestSecretForUsername(
@@ -49,7 +52,7 @@ export function getGuestSecretForUsername(
   const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
   const { map, legacySecret } = parseGuestSecretCookie(raw);
   const key = normalizeGuestCookieKey(username);
-  return map[key] ?? legacySecret;
+  return Object.hasOwn(map, key) ? map[key] : legacySecret;
 }
 
 export function upsertGuestSecretCookieValue(

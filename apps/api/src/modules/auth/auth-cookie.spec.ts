@@ -249,5 +249,35 @@ describe("auth-cookie", () => {
         ),
       ).toBe(`secret_${MAX_STORED_GUEST_SECRETS + 1}`);
     });
+
+    it("ignores inherited prototype properties and safely stores __proto__ and constructor keys", () => {
+      const emptyHeader = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(JSON.stringify({ GuestA: "secret-a" }))}`;
+      expect(
+        getGuestSecretForUsername(emptyHeader, "constructor"),
+      ).toBeUndefined();
+      expect(
+        getGuestSecretForUsername(emptyHeader, "toString"),
+      ).toBeUndefined();
+
+      const afterProto = upsertGuestSecretCookieValue(
+        undefined,
+        "__proto__",
+        "proto-secret",
+      );
+      const headerProto = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterProto)}`;
+      const afterCtor = upsertGuestSecretCookieValue(
+        headerProto,
+        "constructor",
+        "ctor-secret",
+      );
+      const headerBoth = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterCtor)}`;
+
+      expect(getGuestSecretForUsername(headerBoth, "__proto__")).toBe(
+        "proto-secret",
+      );
+      expect(getGuestSecretForUsername(headerBoth, "constructor")).toBe(
+        "ctor-secret",
+      );
+    });
   });
 });
