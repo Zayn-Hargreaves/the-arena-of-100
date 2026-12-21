@@ -165,11 +165,17 @@ export class RoomHandler extends BaseHandler {
         // call maybeStartPublicCountdown (spectators never start a match).
         const isSpectator = room.joinedAs === "SPECTATOR";
 
-        // Leave any previous room socket channels to maintain 1 active room subscription
-        for (const roomName of Array.from(client.rooms ?? [])) {
-          if (roomName === client.id) continue;
-          if (roomName.startsWith("room:") && roomName !== `room:${room.id}`) {
-            void client.leave(roomName);
+        // Spectators do not transfer active room membership, so keep their
+        // existing socket room subscriptions intact when spectating another room.
+        if (!isSpectator) {
+          for (const roomName of Array.from(client.rooms ?? [])) {
+            if (roomName === client.id) continue;
+            if (
+              roomName.startsWith("room:") &&
+              roomName !== `room:${room.id}`
+            ) {
+              void client.leave(roomName);
+            }
           }
         }
 

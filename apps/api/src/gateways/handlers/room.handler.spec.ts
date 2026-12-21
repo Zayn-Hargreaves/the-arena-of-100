@@ -1021,5 +1021,27 @@ describe("RoomHandler", () => {
         hostId: "u-next",
       });
     });
+
+    it("keeps existing socket room channels when joining another room as SPECTATOR", async () => {
+      (client as any).id = "sock-spec";
+      (client as any).rooms = new Set(["sock-spec", "room:r-active"]);
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-spec",
+        code: "SPEC01",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.IN_GAME,
+        maxPlayers: 100,
+        currentMatchId: "m-spec",
+        joined: false,
+        joinedAs: "SPECTATOR",
+        players: [{ userId: "u9", user: { username: "Host" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "SPEC01" });
+
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-active");
+      expect(client.join).toHaveBeenCalledWith("room:r-spec");
+    });
   });
 });
