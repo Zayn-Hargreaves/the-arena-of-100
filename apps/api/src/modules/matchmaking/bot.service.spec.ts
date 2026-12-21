@@ -147,7 +147,7 @@ describe("BotService", () => {
     const bots = await service.ensureBotUsers(2, 1200, "room_1");
     expect(mockPrisma.user.findMany).toHaveBeenCalledWith({
       where: {
-        isBot: true,
+        OR: [{ isBot: true }, { guestId: { startsWith: BOT_GUEST_ID_PREFIX } }],
         roomPlayers: {
           none: {
             room: { status: { not: RoomStatus.FINISHED } },
@@ -173,6 +173,31 @@ describe("BotService", () => {
     expect(bots.every((b) => b.guestId?.startsWith(BOT_GUEST_ID_PREFIX))).toBe(
       true,
     );
+  });
+
+  it("reuses and reconciles late-created legacy bots (isBot=false) even after startup backfill succeeds", async () => {
+    await service.onModuleInit();
+    mockPrisma.user.updateMany.mockClear();
+
+    mockPrisma.user.findMany.mockResolvedValueOnce([
+      {
+        id: "b-legacy-late",
+        username: "Bot_Legacy",
+        guestId: `${BOT_GUEST_ID_PREFIX}late`,
+        isBot: false,
+        elo: 1200,
+      },
+    ]);
+
+    const bots = await service.ensureBotUsers(1, 1200, "room_legacy");
+    expect(bots.map((b) => b.id)).toEqual(["b-legacy-late"]);
+    expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: ["b-legacy-late"] },
+        isBot: false,
+      },
+      data: { isBot: true },
+    });
   });
 
   it("prevents concurrent callers from selecting the same bot and creates additional bots", async () => {

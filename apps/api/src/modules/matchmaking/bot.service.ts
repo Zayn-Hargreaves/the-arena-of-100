@@ -198,7 +198,9 @@ export class BotService implements OnModuleInit {
   ): Promise<BotUserRecord[]> {
     return this.prisma.user.findMany({
       where: {
-        isBot: true,
+        // Include legacy guestId-prefixed rows so bots created with isBot=false
+        // by draining older pods during a rolling deploy remain reusable.
+        OR: [{ isBot: true }, { guestId: { startsWith: BOT_GUEST_ID_PREFIX } }],
         roomPlayers: {
           none: {
             room: { status: { not: RoomStatus.FINISHED } },
@@ -244,7 +246,31 @@ export class BotService implements OnModuleInit {
     }
 
     const busySet = new Set(busyBotIds);
-    return new Set(reservedIds.filter((id) => !busySet.has(id)));
+    const eligibleIds = new Set(reservedIds.filter((id) => !busySet.has(id)));
+    const legacyBotIds = batch
+      .filter((bot) => eligibleIds.has(bot.id) && !bot.isBot)
+      .map((bot) => bot.id);
+    if (legacyBotIds.length > 0) {
+      await this.reconcileLegacyBotFlags(legacyBotIds);
+    }
+    return eligibleIds;
+  }
+
+  private async reconcileLegacyBotFlags(botIds: string[]): Promise<void> {
+    try {
+      await this.prisma.user.updateMany({
+        where: {
+          id: { in: botIds },
+          isBot: false,
+        },
+        data: { isBot: true },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Best-effort isBot reconciliation failed for ${botIds.length} legacy bot user(s)`,
+        err,
+      );
+    }
   }
 
   private async findActiveRoomPlayersOrRelease(
