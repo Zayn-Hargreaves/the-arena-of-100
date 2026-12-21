@@ -510,12 +510,12 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     activeRooms: Awaited<ReturnType<RoomService["getActiveRooms"]>>,
     token: string,
     now: number,
-    index = 0,
   ): Promise<void> {
-    if (index >= activeRooms.length) return;
+    for (const room of activeRooms) {
+      if (now - room.createdAt.getTime() < ROOM_SWEEP_GRACE_PERIOD_MS) {
+        continue;
+      }
 
-    const room = activeRooms[index];
-    if (now - room.createdAt.getTime() >= ROOM_SWEEP_GRACE_PERIOD_MS) {
       // B5: re-assert leadership as part of each room's mutation window. A sweep
       // can outlast the lease TTL; the moment we are no longer the current
       // leader, abort the rest of the sweep so a demoted ex-leader never
@@ -529,12 +529,5 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
 
       await this.sweepRoom(room);
     }
-
-    return this.sweepActiveRoomsSequentially(
-      activeRooms,
-      token,
-      now,
-      index + 1,
-    );
   }
 }

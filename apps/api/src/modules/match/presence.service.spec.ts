@@ -267,6 +267,18 @@ describe("PresenceService", () => {
       expect(disconnectSpy).toHaveBeenCalledTimes(2);
     });
 
+    it("handles a large list of young rooms without stack overflow", async () => {
+      service.setServer(mockServer as unknown as Server);
+      const youngCreatedAt = new Date();
+      const youngRooms = Array.from({ length: 12_000 }, (_, i) =>
+        makeActiveRoom({ id: `young-${i}`, createdAt: youngCreatedAt }),
+      );
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce(youngRooms);
+
+      await expect((service as any).sweep("tok-1")).resolves.toBeUndefined();
+      expect(roomService.checkPresence).not.toHaveBeenCalled();
+    });
+
     it("removes stale non-host players, emits PLAYER_LEFT (STALE), and triggers handleRoomPlayerLeft", async () => {
       service.setServer(mockServer as unknown as Server);
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
