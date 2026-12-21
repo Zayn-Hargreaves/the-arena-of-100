@@ -1293,10 +1293,17 @@ describe("MatchmakingWorkerService", () => {
     expect(outcome).toBe("KEEP_RESERVATION");
   });
 
-  it("keeps bot reservations and index when Redis SREM cleanup fails", async () => {
-    mockRedis.smembers.mockResolvedValueOnce(["bot_1", "bot_2"]);
-    mockPrisma.roomPlayer.deleteMany.mockResolvedValueOnce({ count: 2 });
-    mockRedis.srem.mockRejectedValueOnce(new Error("redis srem failed"));
+  it("keeps bot reservations and index when Redis SREM cleanup fails, then retries on subsequent tick", async () => {
+    mockRedis.smembers
+      .mockResolvedValueOnce(["bot_1", "bot_2"])
+      .mockResolvedValueOnce(["bot_1", "bot_2"]);
+    mockPrisma.roomPlayer.deleteMany
+      .mockResolvedValueOnce({ count: 2 })
+      .mockResolvedValueOnce({ count: 0 });
+    mockRedis.srem
+      .mockRejectedValueOnce(new Error("redis srem failed"))
+      .mockResolvedValueOnce(2);
+    mockRedis.eval.mockResolvedValueOnce(2);
 
     await (worker as any).releaseRoomBotReservationsSafely("room_srem_fail");
 
@@ -1306,5 +1313,12 @@ describe("MatchmakingWorkerService", () => {
       "bot_2",
     );
     expect(mockRedis.eval).not.toHaveBeenCalled();
+
+    // Retry on next worker tick syncs Redis membership and releases index.
+    await (worker as any).retryPendingBotCleanups();
+
+    expect(mockRedis.srem).toHaveBeenCalledTimes(2);
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+    expect((worker as any).pendingBotCleanups.size).toBe(0);
   });
 });

@@ -24,6 +24,7 @@ import {
 } from "./matchmaking-queue.store";
 import { BotService } from "./bot.service";
 import {
+  releaseBotReservations,
   releaseBotReservationsBestEffort,
   releaseRoomBotReservationsBestEffort,
   roomBotReservationsKey,
@@ -48,6 +49,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private isProcessing = false;
   private server?: Server;
   private leaderToken?: string;
+  private readonly pendingBotCleanups = new Map<string, string[]>();
 
   constructor(
     private readonly queueStore: MatchmakingQueueStore,
@@ -121,6 +123,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       const token = await this.acquireOrRenewLeadership();
       if (!token) return;
 
+      await this.retryPendingBotCleanups();
       await this.processQueue();
     } catch (err) {
       this.logger.error("Error during matchmaking worker tick", err);
@@ -490,15 +493,26 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async retryPendingBotCleanups(): Promise<void> {
+    if (this.pendingBotCleanups.size === 0) return;
+
+    const roomIds = Array.from(this.pendingBotCleanups.keys());
+    for (const roomId of roomIds) {
+      await this.releaseRoomBotReservationsSafely(roomId);
+    }
+  }
+
   /**
    * Release room bot reservations only when the room is closed (FINISHED) or
-   * the bots' active RoomPlayer rows have been confirmed deleted.
+   * the bots' active RoomPlayer rows and Redis room-player set entries have
+   * been confirmed deleted. Failures are retained for retry on subsequent ticks.
    */
   private async releaseRoomBotReservationsSafely(
     roomId: string,
     opts: { roomClosed?: boolean } = {},
   ): Promise<void> {
     if (opts.roomClosed) {
+      this.pendingBotCleanups.delete(roomId);
       await releaseRoomBotReservationsBestEffort(
         this.redis,
         roomId,
@@ -507,19 +521,28 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    const previouslyTracked = this.pendingBotCleanups.get(roomId) ?? [];
     let reservedBotIds: string[];
     try {
-      reservedBotIds = await this.redis.smembers(
+      const fromIndex = await this.redis.smembers(
         roomBotReservationsKey(roomId),
       );
+      reservedBotIds = Array.from(
+        new Set([
+          ...previouslyTracked,
+          ...(Array.isArray(fromIndex) ? fromIndex : []),
+        ]),
+      );
     } catch (err) {
+      this.pendingBotCleanups.set(roomId, previouslyTracked);
       this.logger.warn(
-        `Failed to inspect bot reservations for room ${roomId}; keeping reservations`,
+        `Failed to inspect bot reservations for room ${roomId}; keeping reservations for retry`,
         err,
       );
       return;
     }
-    if (!Array.isArray(reservedBotIds) || reservedBotIds.length === 0) {
+    if (reservedBotIds.length === 0) {
+      this.pendingBotCleanups.delete(roomId);
       return;
     }
 
@@ -533,20 +556,15 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       if (typeof this.redis.srem === "function") {
         await this.redis.srem(roomPlayersKey(roomId), ...reservedBotIds);
       }
+      await releaseBotReservations(this.redis, reservedBotIds, roomId);
+      this.pendingBotCleanups.delete(roomId);
     } catch (cleanupErr) {
+      this.pendingBotCleanups.set(roomId, reservedBotIds);
       this.logger.warn(
-        `Failed to clean up bot RoomPlayers for room ${roomId}; keeping bot reservations`,
+        `Failed to clean up bot RoomPlayers/Redis membership for room ${roomId}; keeping bot reservations for retry`,
         cleanupErr,
       );
-      return;
     }
-
-    await releaseBotReservationsBestEffort(
-      this.redis,
-      reservedBotIds,
-      roomId,
-      this.logger,
-    );
   }
 
   private async joinPlayerSocketsToRoom(
