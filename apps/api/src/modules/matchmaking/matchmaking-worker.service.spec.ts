@@ -1290,4 +1290,19 @@ describe("MatchmakingWorkerService", () => {
     );
     expect(outcome).toBe("KEEP_RESERVATION");
   });
+
+  it("keeps bot reservations and index when Redis SREM cleanup fails", async () => {
+    mockRedis.smembers.mockResolvedValueOnce(["bot_1", "bot_2"]);
+    mockPrisma.roomPlayer.deleteMany.mockResolvedValueOnce({ count: 2 });
+    mockRedis.srem.mockRejectedValueOnce(new Error("redis srem failed"));
+
+    await (worker as any).releaseRoomBotReservationsSafely("room_srem_fail");
+
+    expect(mockRedis.srem).toHaveBeenCalledWith(
+      "room:room_srem_fail:players",
+      "bot_1",
+      "bot_2",
+    );
+    expect(mockRedis.eval).not.toHaveBeenCalled();
+  });
 });

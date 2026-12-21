@@ -530,9 +530,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         },
       });
       if (typeof this.redis.srem === "function") {
-        await this.redis
-          .srem(roomPlayersKey(roomId), ...reservedBotIds)
-          .catch(() => undefined);
+        await this.redis.srem(roomPlayersKey(roomId), ...reservedBotIds);
       }
     } catch (cleanupErr) {
       this.logger.warn(
