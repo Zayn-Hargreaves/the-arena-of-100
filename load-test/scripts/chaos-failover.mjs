@@ -433,12 +433,16 @@ process.on("SIGINT", () => {
 // ---- main orchestration ----
 
 async function pollUntil(deadline, intervalMs, shouldStop, step) {
-  const res = await step();
-  if (res.done || Date.now() >= deadline || shouldStop()) {
-    return res.value;
+  let lastValue;
+  while (Date.now() < deadline && !shouldStop()) {
+    const res = await step();
+    lastValue = res.value;
+    if (res.done || Date.now() >= deadline || shouldStop()) {
+      return lastValue;
+    }
+    await sleep(intervalMs);
   }
-  await sleep(intervalMs);
-  return pollUntil(deadline, intervalMs, shouldStop, step);
+  return lastValue;
 }
 
 function spawnSamplers(topo, base) {
