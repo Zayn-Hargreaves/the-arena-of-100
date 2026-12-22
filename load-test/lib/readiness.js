@@ -31,7 +31,7 @@
 // ============================================================
 
 import http from "k6/http";
-import sleep from "k6";
+import { sleep } from "k6";
 
 const READY_KEY_PREFIX = "k6:ready:";
 const READY_TTL_SECONDS = 2 * 60 * 60; // 2h hard cap; coordinator always cleans up
