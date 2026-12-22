@@ -3,7 +3,6 @@ import {
   RoomCacheStore,
   ROOM_CACHE_TTL_SECONDS,
   roomSnapshotKey,
-  roomPlayerCountKey,
   roomPlayersKey,
 } from "./room-cache.store";
 
@@ -13,12 +12,18 @@ import {
 
 function makeRedis(): RedisService {
   return {
+    hget: vi.fn().mockResolvedValue(null),
+    hgetall: vi.fn().mockResolvedValue({}),
+    hset: vi.fn().mockResolvedValue(undefined),
+    hsetnx: vi.fn().mockResolvedValue(true),
+    hincrby: vi.fn().mockResolvedValue(1),
+    hdel: vi.fn().mockResolvedValue(0),
     setJSON: vi.fn(),
     getJSON: vi.fn(),
     get: vi.fn().mockResolvedValue(null),
     set: vi.fn(),
     setIfAbsent: vi.fn().mockResolvedValue(true),
-    del: vi.fn(),
+    del: vi.fn().mockResolvedValue(1),
     eval: vi.fn().mockResolvedValue(0),
     sadd: vi.fn(),
     srem: vi.fn(),
@@ -48,10 +53,6 @@ describe("key builders", () => {
     expect(roomSnapshotKey("r1")).toBe("room:r1");
   });
 
-  it("roomPlayerCountKey returns the expected format", () => {
-    expect(roomPlayerCountKey("r1")).toBe("room:r1:playerCount");
-  });
-
   it("roomPlayersKey returns the expected format", () => {
     expect(roomPlayersKey("r1")).toBe("room:r1:players");
   });
@@ -75,19 +76,19 @@ describe("RoomCacheStore", () => {
   // -------------------------------------------------------------------------
 
   describe("setSnapshot", () => {
-    it("writes a JSON snapshot with the correct shape and TTL", async () => {
+    it("writes a Redis Hash snapshot with stringified fields and TTL", async () => {
       await store.setSnapshot(baseRoom, 5);
 
-      expect(redis.setJSON).toHaveBeenCalledWith(
+      expect(redis.hset).toHaveBeenCalledWith(
         "room:r1",
         {
           id: "r1",
           code: "ABC123",
           status: "WAITING",
           hostId: "u1",
-          playerCount: 5,
-          currentMatchId: null,
-          timeLimit: 30,
+          playerCount: "5",
+          currentMatchId: "",
+          timeLimit: "30",
           category: "SCIENCE",
         },
         ROOM_CACHE_TTL_SECONDS,
@@ -97,40 +98,127 @@ describe("RoomCacheStore", () => {
     it("serialises a non-null currentMatchId", async () => {
       await store.setSnapshot({ ...baseRoom, currentMatchId: "m1" }, 2);
 
-      expect(redis.setJSON).toHaveBeenCalledWith(
+      expect(redis.hset).toHaveBeenCalledWith(
         "room:r1",
-        expect.objectContaining({ currentMatchId: "m1" }),
+        expect.objectContaining({
+          currentMatchId: "m1",
+          playerCount: "2",
+        }),
         ROOM_CACHE_TTL_SECONDS,
       );
     });
   });
 
   // -------------------------------------------------------------------------
-  // syncPlayerCount
+  // getSnapshot
   // -------------------------------------------------------------------------
 
-  describe("syncPlayerCount", () => {
-    it("calls the SET_PLAYER_COUNT_FIELD_SCRIPT via eval with the snapshot key and count", async () => {
-      await store.syncPlayerCount("r1", 7);
+  describe("getSnapshot", () => {
+    it("returns null when the Hash does not exist", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
 
-      expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("cjson"),
-        ["room:r1"],
-        ["7"],
+      await expect(store.getSnapshot("r1")).resolves.toBeNull();
+      expect(redis.hgetall).toHaveBeenCalledWith("room:r1");
+    });
+
+    it("returns null when the Hash lacks room metadata (e.g. post-eviction pendingDelta residue)", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "1" });
+
+      await expect(store.getSnapshot("r1")).resolves.toBeNull();
+    });
+
+    it("parses Hash string fields back into a typed RoomSnapshot", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        code: "ABC123",
+        status: "WAITING",
+        hostId: "u1",
+        playerCount: "5",
+        currentMatchId: "",
+        timeLimit: "30",
+        category: "SCIENCE",
+      });
+
+      await expect(store.getSnapshot("r1")).resolves.toEqual({
+        id: "r1",
+        code: "ABC123",
+        status: "WAITING",
+        hostId: "u1",
+        playerCount: 5,
+        currentMatchId: null,
+        timeLimit: 30,
+        category: "SCIENCE",
+      });
+    });
+
+    it("preserves a non-empty currentMatchId", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        code: "ABC123",
+        status: "IN_GAME",
+        hostId: "u1",
+        playerCount: "10",
+        currentMatchId: "m1",
+        timeLimit: "15",
+        category: "ALL",
+      });
+
+      await expect(store.getSnapshot("r1")).resolves.toEqual({
+        id: "r1",
+        code: "ABC123",
+        status: "IN_GAME",
+        hostId: "u1",
+        playerCount: 10,
+        currentMatchId: "m1",
+        timeLimit: 15,
+        category: "ALL",
+      });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // readPendingDeltaIfUninitialized
+  // -------------------------------------------------------------------------
+
+  describe("readPendingDeltaIfUninitialized", () => {
+    it("returns 0 when the Hash is missing or already initialized with id", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        0,
+      );
+
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        playerCount: "4",
+        pendingDelta: "2",
+      });
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        0,
       );
     });
 
-    it("swallows Redis errors and logs them without throwing", async () => {
-      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("Redis down"));
+    it("returns pendingDelta when the Hash is uninitialized (no id field)", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "2" });
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        2,
+      );
 
-      // Must not throw — best-effort operation
-      await expect(store.syncPlayerCount("r1", 3)).resolves.toBeUndefined();
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "-1" });
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        -1,
+      );
     });
 
-    it("swallows non-Error rejection values without throwing", async () => {
-      vi.mocked(redis.eval).mockRejectedValueOnce("string error");
+    it("returns 0 on non-finite pendingDelta or Redis error", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "NaN" });
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        0,
+      );
 
-      await expect(store.syncPlayerCount("r1", 3)).resolves.toBeUndefined();
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(new Error("Redis down"));
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        0,
+      );
     });
   });
 
@@ -144,78 +232,90 @@ describe("RoomCacheStore", () => {
       players: [{ userId: "u1" }, { userId: "u2" }],
     };
 
-    it("uses the live Redis counter when it already exists and is finite", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce("8");
+    it("runs atomic script distinguishing full Hash vs pendingDelta baseline recovery", async () => {
+      await store.syncRoomState(roomWithPlayers, 1);
 
-      await store.syncRoomState(roomWithPlayers);
-
-      // playerCount should come from the live counter (8), not players.length (2)
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 8 }),
-        ROOM_CACHE_TTL_SECONDS,
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("pendingDelta"),
+        ["room:r1"],
+        [
+          "r1",
+          "ABC123",
+          "WAITING",
+          "u1",
+          "",
+          "30",
+          "SCIENCE",
+          "2",
+          String(ROOM_CACHE_TTL_SECONDS),
+          "1",
+        ],
       );
-      // Counter key already exists — must NOT seed it again
-      expect(redis.setIfAbsent).not.toHaveBeenCalled();
+      const [script] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain("if delta ~= consumed then");
+      expect(script).not.toContain("(delta - consumed)");
+      expect(script).toContain("redis.call('type', KEYS[1]).ok");
     });
 
-    it("falls back to players.length and seeds the counter when the key is missing", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce(null);
+    it("deletes legacy non-Hash keys on WRONGTYPE in setSnapshot and getSnapshot", async () => {
+      vi.mocked(redis.hset)
+        .mockRejectedValueOnce(
+          new Error("WRONGTYPE Operation against a key holding the wrong kind"),
+        )
+        .mockResolvedValueOnce(undefined);
+      await store.setSnapshot(baseRoom, 3);
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+      expect(redis.hset).toHaveBeenCalledTimes(2);
 
-      await store.syncRoomState(roomWithPlayers);
-
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 2 }),
-        ROOM_CACHE_TTL_SECONDS,
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(
+        new Error("WRONGTYPE Operation against a key holding the wrong kind"),
       );
-      expect(redis.setIfAbsent).toHaveBeenCalledWith(
-        "room:r1:playerCount",
-        "2",
-        ROOM_CACHE_TTL_SECONDS,
-      );
+      await expect(store.getSnapshot("r1")).resolves.toBeNull();
+      expect(redis.del).toHaveBeenCalledTimes(2);
     });
 
-    it("falls back to players.length when the stored counter is not a finite number", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce("NaN");
+    it("rethrows non-WRONGTYPE errors in setSnapshot and getSnapshot", async () => {
+      const boom = new Error("Redis unavailable");
+      vi.mocked(redis.hset).mockRejectedValueOnce(boom);
+      await expect(store.setSnapshot(baseRoom, 3)).rejects.toThrow(boom);
 
-      await store.syncRoomState(roomWithPlayers);
-
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 2 }),
-        ROOM_CACHE_TTL_SECONDS,
-      );
-      // Key was present (not null) so we do NOT seed via setIfAbsent
-      expect(redis.setIfAbsent).not.toHaveBeenCalled();
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(boom);
+      await expect(store.getSnapshot("r1")).rejects.toThrow(boom);
     });
 
-    it("falls back to players.length when the stored counter is the string 'Infinity'", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce("Infinity");
-
-      await store.syncRoomState(roomWithPlayers);
-
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 2 }),
-        ROOM_CACHE_TTL_SECONDS,
+    it("deletes legacy non-Hash key on WRONGTYPE in readPendingDeltaIfUninitialized", async () => {
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(
+        new Error("WRONGTYPE Operation against a key holding the wrong kind"),
       );
+      await expect(store.readPendingDeltaIfUninitialized("r1")).resolves.toBe(
+        0,
+      );
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
     });
 
-    it("works correctly with an empty players array", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce(null);
+    it("passes non-null currentMatchId, empty players count, and default consumedDelta=0", async () => {
+      await store.syncRoomState({
+        ...baseRoom,
+        status: "IN_GAME",
+        currentMatchId: "m9",
+        players: [],
+      });
 
-      await store.syncRoomState({ ...baseRoom, players: [] });
-
-      expect(redis.setJSON).toHaveBeenCalledWith(
-        "room:r1",
-        expect.objectContaining({ playerCount: 0 }),
-        ROOM_CACHE_TTL_SECONDS,
-      );
-      expect(redis.setIfAbsent).toHaveBeenCalledWith(
-        "room:r1:playerCount",
-        "0",
-        ROOM_CACHE_TTL_SECONDS,
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("hexists"),
+        ["room:r1"],
+        [
+          "r1",
+          "ABC123",
+          "IN_GAME",
+          "u1",
+          "m9",
+          "30",
+          "SCIENCE",
+          "0",
+          String(ROOM_CACHE_TTL_SECONDS),
+          "0",
+        ],
       );
     });
   });
@@ -232,10 +332,18 @@ describe("RoomCacheStore", () => {
 
       expect(result).toBe(4);
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("KEEPTTL"),
-        ["room:r1:playerCount"],
+        expect.stringContaining("pendingDelta"),
+        ["room:r1"],
         ["1", String(ROOM_CACHE_TTL_SECONDS)],
       );
+    });
+
+    it("returns NaN when the Lua script returns nil (uninitialized post-eviction delta path)", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+
+      const result = await store.decrementPlayerCountClamped("r1", 1);
+
+      expect(Number.isNaN(result)).toBe(true);
     });
 
     it("passes the correct `by` decrement argument", async () => {
@@ -245,7 +353,7 @@ describe("RoomCacheStore", () => {
 
       expect(redis.eval).toHaveBeenCalledWith(
         expect.any(String),
-        ["room:r1:playerCount"],
+        ["room:r1"],
         ["2", String(ROOM_CACHE_TTL_SECONDS)],
       );
     });
@@ -279,10 +387,18 @@ describe("RoomCacheStore", () => {
 
       expect(result).toBe(5);
       expect(redis.eval).toHaveBeenCalledWith(
-        expect.stringContaining("incr"),
-        ["room:r1:playerCount"],
+        expect.stringContaining("hincrby"),
+        ["room:r1"],
         [String(ROOM_CACHE_TTL_SECONDS)],
       );
+    });
+
+    it("returns NaN when the Lua script returns nil (uninitialized post-eviction delta path)", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+
+      const result = await store.incrementPlayerCount("r1");
+
+      expect(Number.isNaN(result)).toBe(true);
     });
 
     it("passes ROOM_CACHE_TTL_SECONDS as the fallback TTL argument", async () => {
@@ -292,7 +408,7 @@ describe("RoomCacheStore", () => {
 
       expect(redis.eval).toHaveBeenCalledWith(
         expect.any(String),
-        ["room:r1:playerCount"],
+        ["room:r1"],
         [String(ROOM_CACHE_TTL_SECONDS)],
       );
     });

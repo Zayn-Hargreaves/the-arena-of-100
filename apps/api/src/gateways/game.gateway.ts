@@ -110,7 +110,7 @@ export class GameGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
 {
   @WebSocketServer()
-  private _server!: Server;
+  private readonly _server!: Server;
 
   private readonly logger = new Logger(GameGateway.name);
 
@@ -131,6 +131,7 @@ export class GameGateway
     this.gameLoopService.setServer(server);
     this.clusterService.setServer(server);
     this.matchmakingWorkerService.setServer(server);
+    this.roomHandler.bindAutoLeftRoomsHook(server);
 
     server.use((socket: Socket, next: (err?: Error) => void) => {
       let token = socket.handshake.auth?.token;
@@ -165,7 +166,7 @@ export class GameGateway
     });
   }
 
-  async handleConnection(@ConnectedSocket() client: Socket) {
+  handleConnection(@ConnectedSocket() client: Socket) {
     this.logger.log(`Client connected: ${client.id}`);
   }
 

@@ -23,10 +23,45 @@ import {
 } from "../socket-store.types";
 import { applyConsumeSecondChance } from "./card.updaters";
 
+export function shouldApplyMatchStarting(
+  state: SocketState,
+  data: MatchStartingRealtimePayload,
+): boolean {
+  if (state.room && data.roomId && state.room.id !== data.roomId) {
+    return false;
+  }
+  if (
+    state.room?.status === RoomStatus.IN_GAME &&
+    state.room.currentMatchId !== data.matchId
+  ) {
+    return false;
+  }
+  if (
+    !data.roomId &&
+    state.room?.currentMatchId &&
+    state.room.currentMatchId !== data.matchId
+  ) {
+    return false;
+  }
+  if (
+    !data.roomId &&
+    state.match?.id &&
+    state.match.id !== data.matchId &&
+    state.match.status !== MatchStatus.FINISHED
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function applyMatchStartingState(
   state: SocketState,
   data: MatchStartingRealtimePayload,
 ): Partial<SocketState> {
+  if (!shouldApplyMatchStarting(state, data)) {
+    return {};
+  }
+
   return {
     remainingCount: null,
     cardState: createInitialCardState(),
@@ -47,6 +82,10 @@ export function applyMatchStartedState(
   state: SocketState,
   data: MatchStartedRealtimePayload,
 ): Partial<SocketState> {
+  if (state.room && state.room.id !== data.roomId) {
+    return {};
+  }
+
   return {
     isEliminated: false,
     eliminationReason: null,
@@ -123,6 +162,44 @@ export function applyRoundStartedState(
   };
 }
 
+function updateRoundEndedPlayers(
+  basePlayers: Player[],
+  eliminatedSet: Set<string>,
+  survivingSet: Set<string> | null,
+): Player[] {
+  return basePlayers.map((player) => {
+    if (eliminatedSet.has(player.id)) {
+      return { ...player, status: PlayerStatus.ELIMINATED };
+    }
+    if (survivingSet === null) {
+      return player;
+    }
+    if (!survivingSet.has(player.id)) {
+      return { ...player, status: PlayerStatus.ELIMINATED };
+    }
+    return player.status === PlayerStatus.ELIMINATED
+      ? { ...player, status: PlayerStatus.ACTIVE }
+      : player;
+  });
+}
+
+function resolveRoundEndedIsEliminated(
+  userId: string | null,
+  fallback: boolean,
+  eliminatedSet: Set<string>,
+  survivingSet: Set<string> | null,
+  updatedPlayers: Player[],
+): boolean {
+  if (!userId) return fallback;
+  if (eliminatedSet.has(userId)) return true;
+  if (survivingSet?.has(userId)) return false;
+
+  const localPlayer = updatedPlayers.find((p) => p.id === userId);
+  return localPlayer
+    ? localPlayer.status === PlayerStatus.ELIMINATED
+    : fallback;
+}
+
 export function applyRoundEndedState(
   state: SocketState,
   data:
@@ -148,39 +225,24 @@ export function applyRoundEndedState(
       ? new Set(data.survivingPlayerIds)
       : null;
 
-  const updatedPlayers = basePlayers.map((player) => {
-    if (eliminatedSet.has(player.id)) {
-      return { ...player, status: PlayerStatus.ELIMINATED };
-    }
-    if (survivingSet !== null) {
-      if (!survivingSet.has(player.id)) {
-        return { ...player, status: PlayerStatus.ELIMINATED };
-      }
-      return player.status === PlayerStatus.ELIMINATED
-        ? { ...player, status: PlayerStatus.ACTIVE }
-        : player;
-    }
-    return player;
-  });
+  const updatedPlayers = updateRoundEndedPlayers(
+    basePlayers,
+    eliminatedSet,
+    survivingSet,
+  );
 
   const survivingCount =
     "survivingCount" in data && typeof data.survivingCount === "number"
       ? data.survivingCount
       : (survivingSet?.size ?? null);
 
-  let isEliminated = state.isEliminated;
-  if (state.userId) {
-    if (eliminatedSet.has(state.userId)) {
-      isEliminated = true;
-    } else if (survivingSet !== null && survivingSet.has(state.userId)) {
-      isEliminated = false;
-    } else {
-      const localPlayer = updatedPlayers.find((p) => p.id === state.userId);
-      if (localPlayer) {
-        isEliminated = localPlayer.status === PlayerStatus.ELIMINATED;
-      }
-    }
-  }
+  const isEliminated = resolveRoundEndedIsEliminated(
+    state.userId,
+    state.isEliminated,
+    eliminatedSet,
+    survivingSet,
+    updatedPlayers,
+  );
 
   const eliminationReason = isEliminated ? state.eliminationReason : null;
 
@@ -283,6 +345,26 @@ export function applyMatchFinishedState(
   };
 }
 
+function buildSnapshotTopicVoting(
+  data: SnapshotPayload,
+  matchStatus: MatchStatus,
+  totalVotes: number,
+  priorVoting: TopicVotingState | null,
+): TopicVotingState {
+  return {
+    matchId: data.matchId,
+    candidateTopics: data.candidateTopics ?? [],
+    endsAt: data.phaseEndsAt ?? data.roundEndTime ?? 0,
+    durationMs: GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
+    myVotedTopic: priorVoting?.myVotedTopic ?? null,
+    voteCounts: data.voteCounts ?? {},
+    totalVotes,
+    bannedTopics: data.bannedTopics ?? priorVoting?.bannedTopics ?? [],
+    activeTopics: data.activeTopics ?? priorVoting?.activeTopics ?? [],
+    isFinished: matchStatus !== MatchStatus.TOPIC_VOTING,
+  };
+}
+
 export function resolveSnapshotTopicVoting(
   state: SocketState,
   data: SnapshotPayload,
@@ -306,68 +388,30 @@ export function resolveSnapshotTopicVoting(
       )
     : 0;
 
+  const priorVoting =
+    state.topicVoting?.matchId === data.matchId ? state.topicVoting : null;
+
   if (data.candidateTopics && data.candidateTopics.length > 0) {
-    return {
-      matchId: data.matchId,
-      candidateTopics: data.candidateTopics,
-      endsAt: data.phaseEndsAt ?? data.roundEndTime ?? 0,
-      durationMs: GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
-      myVotedTopic:
-        state.topicVoting?.matchId === data.matchId
-          ? state.topicVoting.myVotedTopic
-          : null,
-      voteCounts: data.voteCounts ?? {},
-      totalVotes,
-      bannedTopics:
-        (data.bannedTopics !== undefined
-          ? data.bannedTopics
-          : state.topicVoting?.matchId === data.matchId
-            ? state.topicVoting.bannedTopics
-            : []) ?? [],
-      activeTopics:
-        (data.activeTopics !== undefined
-          ? data.activeTopics
-          : state.topicVoting?.matchId === data.matchId
-            ? state.topicVoting.activeTopics
-            : []) ?? [],
-      isFinished: matchStatus !== MatchStatus.TOPIC_VOTING,
-    };
+    return buildSnapshotTopicVoting(data, matchStatus, totalVotes, priorVoting);
   }
 
-  if (state.topicVoting?.matchId === data.matchId) {
+  if (priorVoting) {
     return {
-      ...state.topicVoting,
-      bannedTopics:
-        (data.bannedTopics !== undefined
-          ? data.bannedTopics
-          : state.topicVoting.bannedTopics) ?? [],
-      activeTopics:
-        (data.activeTopics !== undefined
-          ? data.activeTopics
-          : state.topicVoting.activeTopics) ?? [],
+      ...priorVoting,
+      bannedTopics: data.bannedTopics ?? priorVoting.bannedTopics ?? [],
+      activeTopics: data.activeTopics ?? priorVoting.activeTopics ?? [],
       isFinished:
         matchStatus !== MatchStatus.TOPIC_VOTING
           ? true
-          : state.topicVoting.isFinished,
+          : priorVoting.isFinished,
     };
   }
 
-  if (
-    (data.bannedTopics && data.bannedTopics.length > 0) ||
-    (data.activeTopics && data.activeTopics.length > 0)
-  ) {
-    return {
-      matchId: data.matchId,
-      candidateTopics: data.candidateTopics ?? [],
-      endsAt: data.phaseEndsAt ?? data.roundEndTime ?? 0,
-      durationMs: GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
-      myVotedTopic: null,
-      voteCounts: data.voteCounts ?? {},
-      totalVotes,
-      bannedTopics: data.bannedTopics ?? [],
-      activeTopics: data.activeTopics ?? [],
-      isFinished: matchStatus !== MatchStatus.TOPIC_VOTING,
-    };
+  const hasTopicResults =
+    (data.bannedTopics?.length ?? 0) > 0 ||
+    (data.activeTopics?.length ?? 0) > 0;
+  if (hasTopicResults) {
+    return buildSnapshotTopicVoting(data, matchStatus, totalVotes, null);
   }
 
   return null;
@@ -502,7 +546,7 @@ function mergeAccumulator(
       res.pendingAnswer !== undefined ? res.pendingAnswer : acc.pendingAnswer,
     topicVoting:
       res.topicVoting !== undefined ? res.topicVoting : acc.topicVoting,
-    cardState: res.cardState !== undefined ? res.cardState : acc.cardState,
+    cardState: res.cardState ?? acc.cardState,
   };
 }
 
@@ -636,16 +680,18 @@ export function applyAnswerResultState(
     state.pendingAnswer?.matchId === data.matchId &&
     state.pendingAnswer.roundNo === data.roundNo &&
     state.pendingAnswer.submissionId === data.submissionId;
-  const submittedAnswer = isPendingAnswer
-    ? state.pendingAnswer?.answer
-    : state.lastAnswerResult?.matchId === data.matchId &&
-        state.lastAnswerResult?.roundNo === data.roundNo
-      ? state.lastAnswerResult.submittedAnswer
-      : undefined;
+  let submittedAnswer: string | undefined;
+  if (isPendingAnswer) {
+    submittedAnswer = state.pendingAnswer?.answer;
+  } else if (
+    state.lastAnswerResult?.matchId === data.matchId &&
+    state.lastAnswerResult.roundNo === data.roundNo
+  ) {
+    submittedAnswer = state.lastAnswerResult.submittedAnswer;
+  }
 
   const isRetry = Boolean(
-    state.lastAnswerResult &&
-    state.lastAnswerResult.matchId === data.matchId &&
+    state.lastAnswerResult?.matchId === data.matchId &&
     state.lastAnswerResult.roundNo === data.roundNo &&
     state.lastAnswerResult.submissionId &&
     data.submissionId &&

@@ -18,8 +18,10 @@ export const guestLoginSchema = z.object({
       }
       return sanitized;
     }),
-  guestSecret: z.string().max(128).optional(),
   avatar: z.enum(AVATAR_SEEDS).optional(),
+  // Temporary migration field for legacy clients that still hold
+  // `guestSecret:<nickname>` in localStorage before receiving the HttpOnly cookie.
+  guestSecret: z.string().min(1).max(128).optional(),
 });
 
 export type GuestLoginInput = z.infer<typeof guestLoginSchema>;
@@ -34,18 +36,18 @@ export class GuestLoginDto implements GuestLoginInput {
   username!: string;
 
   @ApiProperty({
-    example: "c7e8f9a0b1c2d3e4f5a6b7c8",
-    description:
-      "Optional persistent guest secret to claim ownership of existing guest user",
-    required: false,
-  })
-  guestSecret?: string;
-
-  @ApiProperty({
     enum: AVATAR_SEEDS,
     example: "jellyfrog",
     description: "Optional avatar seed chosen by the user",
     required: false,
   })
   avatar?: AvatarSeed;
+
+  @ApiProperty({
+    description:
+      "Legacy guest secret accepted during migration when no HttpOnly cookie is present",
+    required: false,
+    maxLength: 128,
+  })
+  guestSecret?: string;
 }

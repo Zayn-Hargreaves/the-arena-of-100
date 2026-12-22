@@ -321,7 +321,7 @@ describe("GameLoopService", () => {
       });
       expect(emitSpy).toHaveBeenCalledWith(
         ServerEvent.MATCH_STARTING,
-        expect.objectContaining({ matchId: "m1" }),
+        expect.objectContaining({ matchId: "m1", roomId: "r1" }),
       );
       expect(startLoopSpy).toHaveBeenCalledWith("m1", "r1", mockServer);
     });
@@ -423,6 +423,34 @@ describe("GameLoopService", () => {
           isAutoStart: false,
         }),
       ).rejects.toMatchObject({ code: ErrorCode.ROOM_NOT_FOUND });
+    });
+
+    it("throws NOT_ROOM_HOST when host transferred before FOR UPDATE lock acquisition", async () => {
+      const prisma = (service as any).prisma;
+      matchService.createMatch = vi.fn();
+      vi.spyOn(roomService, "getRoom").mockResolvedValueOnce({
+        id: "r1",
+        status: RoomStatus.WAITING,
+        hostId: "host-old",
+        currentMatchId: null,
+        players: [{ userId: "host-old" }, { userId: "host-new" }],
+      } as any);
+      vi.spyOn(prisma.__tx, "$queryRaw").mockResolvedValueOnce([
+        {
+          id: "r1",
+          status: RoomStatus.WAITING,
+          currentMatchId: null,
+          hostId: "host-new",
+        },
+      ]);
+
+      await expect(
+        service.forceStartRoomMatch("r1", mockServer, {
+          expectedHostId: "host-old",
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.NOT_ROOM_HOST });
+      expect(matchService.createMatch).not.toHaveBeenCalled();
+      expect(roomService.updateRoomStatus).not.toHaveBeenCalled();
     });
 
     // B3 race-lost guard (finding from code review, 2026-06-14):
@@ -955,9 +983,9 @@ describe("GameLoopService", () => {
         await svc.stopRoomRuntime("r2", "m1");
 
         // match-level state was cleared
-        expect((svc as any).roundRunner.timers.hasUsedQuestions("m1")).toBe(
-          false,
-        );
+        expect(
+          (svc as any).roundRunner.timers.getUsedQuestions("m1"),
+        ).toBeUndefined();
         expect((svc as any).roundRunner.timers.hasTimers("m1")).toBe(false);
       });
 
@@ -983,9 +1011,9 @@ describe("GameLoopService", () => {
         expect((svc as any).lobbyCountdown.lobbyCountdowns.has("r4")).toBe(
           false,
         );
-        expect((svc as any).roundRunner.timers.hasUsedQuestions("m4")).toBe(
-          false,
-        );
+        expect(
+          (svc as any).roundRunner.timers.getUsedQuestions("m4"),
+        ).toBeUndefined();
       });
     });
 

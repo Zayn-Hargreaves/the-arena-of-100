@@ -30,6 +30,7 @@ describe("RoomHandler", () => {
   beforeEach(() => {
     roomService = {
       createRoom: vi.fn(),
+      createRoomWithMembership: vi.fn(),
       joinRoom: vi.fn(),
       leaveRoom: vi.fn(),
     } as unknown as RoomService;
@@ -66,12 +67,15 @@ describe("RoomHandler", () => {
 
   describe("handleCreateRoom", () => {
     it("creates room and emits ROOM_CREATED", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
 
       await handler.handleCreateRoom(client, {
@@ -79,7 +83,7 @@ describe("RoomHandler", () => {
         maxPlayers: 100,
       });
 
-      expect(roomService.createRoom).toHaveBeenCalledWith(
+      expect(roomService.createRoomWithMembership).toHaveBeenCalledWith(
         "u1",
         "PUBLIC",
         100,
@@ -108,12 +112,15 @@ describe("RoomHandler", () => {
     });
 
     it("still emits ROOM_CREATED when post-create presence update fails (Redis blip)", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
       vi.mocked(presenceService.updatePresence).mockRejectedValueOnce(
         new Error("Redis connection lost"),
@@ -141,12 +148,15 @@ describe("RoomHandler", () => {
     });
 
     it("warns with String(error) when post-create presence update rejects with a non-Error value", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
       vi.mocked(presenceService.updatePresence).mockRejectedValueOnce(
         "non-error-redis-failure" as unknown as Error,
@@ -185,7 +195,7 @@ describe("RoomHandler", () => {
     });
 
     it("emits error with RoomError code on service failure", async () => {
-      vi.mocked(roomService.createRoom).mockRejectedValue(
+      vi.mocked(roomService.createRoomWithMembership).mockRejectedValue(
         new RoomError(ErrorCode.ROOM_FULL),
       );
       await handler.handleCreateRoom(client, {
@@ -199,7 +209,9 @@ describe("RoomHandler", () => {
     });
 
     it("emits INTERNAL_ERROR for generic errors", async () => {
-      vi.mocked(roomService.createRoom).mockRejectedValue(new Error("db down"));
+      vi.mocked(roomService.createRoomWithMembership).mockRejectedValue(
+        new Error("db down"),
+      );
       await handler.handleCreateRoom(client, {
         roomType: "PUBLIC",
         maxPlayers: 10,
@@ -214,12 +226,15 @@ describe("RoomHandler", () => {
     });
 
     it("creates room with timeLimit and category", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
 
       await handler.handleCreateRoom(client, {
@@ -229,7 +244,7 @@ describe("RoomHandler", () => {
         category: "SCIENCE",
       });
 
-      expect(roomService.createRoom).toHaveBeenCalledWith(
+      expect(roomService.createRoomWithMembership).toHaveBeenCalledWith(
         "u1",
         "PUBLIC",
         100,
@@ -840,6 +855,482 @@ describe("RoomHandler", () => {
           code: ErrorCode.ROOM_NOT_FOUND,
         }),
       );
+    });
+  });
+
+  describe("single active room switching & prior room notification", () => {
+    it("leaves prior socket room channels and notifies auto-left room on handleCreateRoom", async () => {
+      const prevEmit = vi.fn();
+      const nspServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      };
+      (client as any).id = "sock-1";
+      (client as any).rooms = new Set([
+        "sock-1",
+        "room:r-old",
+        "room:r-new",
+        "player:u1",
+      ]);
+      (client as any).nsp = { server: nspServer };
+
+      roomService.getUserActiveRoomIds = vi
+        .fn()
+        .mockResolvedValue([{ roomId: "r-old" }, { roomId: "r-new" }]);
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-old",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        players: [{ userId: "u2" }],
+      });
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r-new",
+          code: "NEW123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
+      } as any);
+
+      await handler.handleCreateRoom(client, {
+        roomType: "PUBLIC",
+        maxPlayers: 100,
+      });
+
+      expect(client.leave).toHaveBeenCalledWith("room:r-old");
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-new");
+      expect(client.leave).not.toHaveBeenCalledWith("player:u1");
+      expect(roomService.getRoom).toHaveBeenCalledWith("r-old");
+      expect(roomService.getRoom).not.toHaveBeenCalledWith("r-new");
+      expect(nspServer.to).toHaveBeenCalledWith("room:r-old");
+      expect(prevEmit).toHaveBeenCalledWith(
+        ServerEvent.PLAYER_LEFT,
+        expect.objectContaining({ roomId: "r-old", playerId: "u1" }),
+      );
+    });
+
+    it("leaves prior socket room channels and skips PLAYER_LEFT when user is still in prior room on handleJoinRoom", async () => {
+      const prevEmit = vi.fn();
+      const nspServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      };
+      (client as any).id = "sock-1";
+      (client as any).rooms = new Set(["sock-1", "room:r-old", "room:r-next"]);
+      (client as any).nsp = { server: nspServer };
+
+      roomService.getUserActiveRoomIds = vi
+        .fn()
+        .mockResolvedValue([{ roomId: "r-old" }]);
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-old",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        players: [{ userId: "u1" }],
+      });
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-next",
+        code: "NEXT12",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [{ userId: "u1", user: { username: "Alice" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "NEXT12" });
+
+      expect(client.leave).toHaveBeenCalledWith("room:r-old");
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-next");
+      expect(nspServer.to).not.toHaveBeenCalledWith("room:r-old");
+    });
+
+    it("logs warning when notifying prior auto-left room fails with Error or non-Error", async () => {
+      const logger = (
+        handler as unknown as { logger: { warn: ReturnType<typeof vi.fn> } }
+      ).logger;
+      const warnSpy = vi.spyOn(logger, "warn");
+
+      roomService.getUserActiveRoomIds = vi
+        .fn()
+        .mockResolvedValue([{ roomId: "r-err" }, { roomId: "r-str" }]);
+      roomService.getRoom = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("db read failed"))
+        .mockRejectedValueOnce("string-failure");
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-next",
+        code: "NEXT12",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [{ userId: "u1", user: { username: "Alice" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "NEXT12" });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to dispatch PLAYER_LEFT for auto-left room r-err (user u1): db read failed",
+        ),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to dispatch PLAYER_LEFT for auto-left room r-str (user u1): string-failure",
+        ),
+      );
+    });
+
+    it("propagates newHostId in PLAYER_LEFT when bindAutoLeftRoomsHook handles host transfer", async () => {
+      let registeredHook:
+        | ((
+            removedRooms: Array<{
+              roomId: string;
+              count: number;
+              metadataChanged?: boolean;
+              newHostId?: string;
+              membershipId?: string;
+            }>,
+            userId: string,
+          ) => Promise<void>)
+        | undefined;
+      roomService.setOnAutoLeftRooms = vi.fn((hook) => {
+        registeredHook = hook;
+      });
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-priv",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        hostId: "u-next",
+        players: [{ userId: "u-next", user: { username: "Bob" } }],
+      });
+
+      const prevEmit = vi.fn();
+      const hookServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+      } as unknown as Server;
+
+      handler.bindAutoLeftRoomsHook(hookServer);
+      expect(registeredHook).toBeDefined();
+
+      await registeredHook!(
+        [
+          {
+            roomId: "r-priv",
+            count: 1,
+            metadataChanged: true,
+            newHostId: "u-next",
+          },
+        ],
+        "host-1",
+      );
+
+      expect(hookServer.to).toHaveBeenCalledWith("room:r-priv");
+      expect(prevEmit).toHaveBeenCalledWith(ServerEvent.PLAYER_LEFT, {
+        roomId: "r-priv",
+        playerId: "host-1",
+        reason: "LEFT",
+        hostId: "u-next",
+      });
+    });
+
+    it("emits the fresh prevRoom.hostId instead of a stale newHostId on cascading host transfer", async () => {
+      let registeredHook:
+        | ((
+            removedRooms: Array<{
+              roomId: string;
+              count: number;
+              metadataChanged?: boolean;
+              newHostId?: string;
+              membershipId?: string;
+            }>,
+            userId: string,
+          ) => Promise<void>)
+        | undefined;
+      roomService.setOnAutoLeftRooms = vi.fn((hook) => {
+        registeredHook = hook;
+      });
+      // Host A transferred to B, then B already transferred to C before A's cleanup read the room.
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-priv",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        hostId: "host-C",
+        players: [{ userId: "host-C", user: { username: "Charlie" } }],
+      });
+
+      const prevEmit = vi.fn();
+      const socketsLeave = vi.fn();
+      const hookServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+        in: vi.fn().mockReturnValue({ socketsLeave }),
+      } as unknown as Server;
+
+      handler.bindAutoLeftRoomsHook(hookServer);
+      expect(registeredHook).toBeDefined();
+
+      await registeredHook!(
+        [
+          {
+            roomId: "r-priv",
+            count: 1,
+            metadataChanged: true,
+            newHostId: "host-B",
+            membershipId: "rp-host-A",
+          },
+        ],
+        "host-A",
+      );
+
+      expect(hookServer.in).toHaveBeenCalledWith(
+        "room-sub:r-priv:host-A:rp-host-A",
+      );
+      expect(socketsLeave).toHaveBeenCalledWith("room:r-priv");
+      expect(socketsLeave).toHaveBeenCalledWith(
+        "room-sub:r-priv:host-A:rp-host-A",
+      );
+      expect(hookServer.to).toHaveBeenCalledWith("room:r-priv");
+      expect(prevEmit).toHaveBeenCalledWith(ServerEvent.PLAYER_LEFT, {
+        roomId: "r-priv",
+        playerId: "host-A",
+        reason: "LEFT",
+        hostId: "host-C",
+      });
+    });
+
+    it("does not revoke a concurrent rejoin's room subscription when a stale auto-leave fires", async () => {
+      let registeredHook:
+        | ((
+            removedRooms: Array<{
+              roomId: string;
+              count: number;
+              membershipId?: string;
+            }>,
+            userId: string,
+          ) => Promise<void>)
+        | undefined;
+      roomService.setOnAutoLeftRooms = vi.fn((hook) => {
+        registeredHook = hook;
+      });
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-priv",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        hostId: "host-B",
+        players: [{ userId: "host-B", user: { username: "Bob" } }],
+      });
+
+      // Simulated Socket.IO cluster room membership map
+      const socketRooms = new Map<string, Set<string>>([
+        [
+          "sock-rejoined",
+          new Set([
+            "sock-rejoined",
+            "room:r-priv",
+            "room-sub:r-priv:u1:rp-new",
+          ]),
+        ],
+        [
+          "sock-stale",
+          new Set(["sock-stale", "room:r-priv", "room-sub:r-priv:u1:rp-old"]),
+        ],
+      ]);
+      const prevEmit = vi.fn();
+      const hookServer = {
+        to: vi.fn().mockReturnValue({ emit: prevEmit }),
+        in: vi.fn((targetRoom: string) => ({
+          socketsLeave: (roomToLeave: string) => {
+            for (const rooms of socketRooms.values()) {
+              if (rooms.has(targetRoom)) {
+                rooms.delete(roomToLeave);
+              }
+            }
+          },
+        })),
+      } as unknown as Server;
+
+      handler.bindAutoLeftRoomsHook(hookServer);
+      await registeredHook!(
+        [{ roomId: "r-priv", count: 1, membershipId: "rp-old" }],
+        "u1",
+      );
+
+      // Rejoined socket with rp-new MUST retain room:r-priv
+      expect(socketRooms.get("sock-rejoined")?.has("room:r-priv")).toBe(true);
+      expect(
+        socketRooms.get("sock-rejoined")?.has("room-sub:r-priv:u1:rp-new"),
+      ).toBe(true);
+      // Stale socket with rp-old MUST be removed from both channels
+      expect(socketRooms.get("sock-stale")?.has("room:r-priv")).toBe(false);
+      expect(
+        socketRooms.get("sock-stale")?.has("room-sub:r-priv:u1:rp-old"),
+      ).toBe(false);
+    });
+
+    it("skips unversioned channel revocation when membershipId is missing", async () => {
+      let registeredHook:
+        | ((
+            removedRooms: Array<{ roomId: string; count: number }>,
+            userId: string,
+          ) => Promise<void>)
+        | undefined;
+      roomService.setOnAutoLeftRooms = vi.fn((hook) => {
+        registeredHook = hook;
+      });
+      roomService.getRoom = vi.fn().mockResolvedValue({
+        id: "r-priv",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        hostId: "host-B",
+        players: [{ userId: "host-B", user: { username: "Bob" } }],
+      });
+      const warnSpy = vi.spyOn(
+        (handler as unknown as { logger: { warn: ReturnType<typeof vi.fn> } })
+          .logger,
+        "warn",
+      );
+      const hookServer = {
+        to: vi.fn().mockReturnValue({ emit: vi.fn() }),
+        in: vi.fn(),
+      } as unknown as Server;
+
+      handler.bindAutoLeftRoomsHook(hookServer);
+      await registeredHook!([{ roomId: "r-priv", count: 1 }], "u1");
+
+      expect(hookServer.in).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("missing membershipId"),
+      );
+    });
+
+    it("binds versioned membership channel on handleCreateRoom and handleJoinRoom, and drops stale tag on rejoin/spectate", async () => {
+      const joinOrder: string[] = [];
+      (client as any).id = "sock-1";
+      (client as any).rooms = new Set([
+        "sock-1",
+        "room:r-old",
+        "room-sub:r-old:u1:rp-old",
+      ]);
+      client.join = vi.fn().mockImplementation(async (ch: string) => {
+        joinOrder.push(ch);
+      });
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValueOnce({
+        room: {
+          id: "r-created",
+          code: "CRT001",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-created",
+      } as any);
+
+      await handler.handleCreateRoom(client, {
+        roomType: "PUBLIC",
+        maxPlayers: 100,
+      });
+
+      expect(client.leave).toHaveBeenCalledWith("room:r-old");
+      expect(client.leave).toHaveBeenCalledWith("room-sub:r-old:u1:rp-old");
+      expect(joinOrder).toEqual([
+        "room-sub:r-created:u1:rp-created",
+        "room:r-created",
+      ]);
+
+      // Rejoin same room with a new membershipId -> drops stale membership tag first
+      joinOrder.length = 0;
+      (client as any).rooms = new Set([
+        "sock-1",
+        "room:r-created",
+        "room-sub:r-created:u1:rp-created",
+      ]);
+      vi.mocked(client.leave).mockClear();
+      vi.mocked(roomService.joinRoom).mockResolvedValueOnce({
+        id: "r-created",
+        code: "CRT001",
+        hostId: "u1",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [
+          { id: "rp-rejoin", userId: "u1", user: { username: "Alice" } },
+        ],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "CRT001" });
+
+      expect(client.leave).toHaveBeenCalledWith(
+        "room-sub:r-created:u1:rp-created",
+      );
+      expect(joinOrder).toEqual([
+        "room-sub:r-created:u1:rp-rejoin",
+        "room:r-created",
+      ]);
+
+      // Spectating a room drops stale player membership tag for that room only
+      joinOrder.length = 0;
+      (client as any).rooms = new Set([
+        "sock-1",
+        "room:r-active",
+        "room-sub:r-active:u1:rp-active",
+        "room-sub:r-spec:u1:rp-stale-spec",
+      ]);
+      vi.mocked(client.leave).mockClear();
+      vi.mocked(roomService.joinRoom).mockResolvedValueOnce({
+        id: "r-spec",
+        code: "SPC001",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.IN_GAME,
+        maxPlayers: 100,
+        currentMatchId: "m-spec",
+        joined: false,
+        joinedAs: "SPECTATOR",
+        players: [{ id: "rp-host", userId: "u9", user: { username: "Host" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "SPC001" });
+
+      expect(client.leave).toHaveBeenCalledWith(
+        "room-sub:r-spec:u1:rp-stale-spec",
+      );
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-active");
+      expect(client.leave).not.toHaveBeenCalledWith(
+        "room-sub:r-active:u1:rp-active",
+      );
+      expect(joinOrder).toEqual(["room:r-spec"]);
+    });
+
+    it("keeps existing socket room channels when joining another room as SPECTATOR", async () => {
+      (client as any).id = "sock-spec";
+      (client as any).rooms = new Set(["sock-spec", "room:r-active"]);
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-spec",
+        code: "SPEC01",
+        hostId: "u9",
+        type: "PUBLIC",
+        status: RoomStatus.IN_GAME,
+        maxPlayers: 100,
+        currentMatchId: "m-spec",
+        joined: false,
+        joinedAs: "SPECTATOR",
+        players: [{ userId: "u9", user: { username: "Host" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "SPEC01" });
+
+      expect(client.leave).not.toHaveBeenCalledWith("room:r-active");
+      expect(client.join).toHaveBeenCalledWith("room:r-spec");
     });
   });
 });

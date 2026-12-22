@@ -36,15 +36,17 @@ function newMarker(): OpMarker {
   return marker;
 }
 
-function runInFlight(
+async function runInFlight(
   refs: PubSubStateRefs,
   marker: OpMarker,
   fn: () => Promise<void>,
 ): Promise<void> {
   refs.inFlight.add(marker);
-  return fn().finally(() => {
+  try {
+    return await fn();
+  } finally {
     refs.inFlight.delete(marker);
-  });
+  }
 }
 
 function chain(
@@ -260,9 +262,10 @@ function resetSubscriber(ctx: PubSubContext, self?: OpMarker): Promise<void> {
       ctx.subscriber.current = null;
       const sub = ctx.ensureSubscriber();
       // Rebuild the wanted set from the handler map (the source of truth).
-      for (const [ch, list] of ctx.handlers) {
-        if (list.length > 0) await sub.subscribe(ch);
-      }
+      const channels = [...ctx.handlers.entries()]
+        .filter(([, list]) => list.length > 0)
+        .map(([ch]) => ch);
+      await Promise.all(channels.map((ch) => sub.subscribe(ch)));
       resolve();
     } catch (err) {
       // Do NOT leave the barrier permanently pending: record a retryable

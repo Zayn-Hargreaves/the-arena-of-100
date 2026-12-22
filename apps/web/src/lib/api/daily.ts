@@ -12,12 +12,12 @@
 // ============================================================
 
 import { apiGetJson, apiSendJson } from "@/lib/api-client";
+import type { DailyTodayResponse } from "@arena/shared";
 import type {
   DailyLeaderboardQuery,
   DailyLeaderboardResponse,
   DailySubmitInput,
   DailySubmitResponse,
-  DailyTodayResponse,
 } from "@/types/daily";
 
 export async function getDailyToday(

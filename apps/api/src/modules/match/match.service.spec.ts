@@ -4,6 +4,7 @@ import {
   matchGenerationKey,
   INCR_MATCH_GENERATION_SCRIPT,
   MATCH_CACHE_TTL_SEC,
+  GENERATION_INVALIDATION_TIMEOUT_MS,
 } from "./match.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
@@ -38,6 +39,7 @@ describe("MatchService", () => {
       },
       matchPlayer: {
         createMany: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       matchRound: { create: vi.fn(), findUnique: vi.fn() },
@@ -925,6 +927,248 @@ describe("MatchService", () => {
     });
   });
 
+  describe("getMatchResults", () => {
+    it("maps a finished match into MatchResultDto with server-computed placement and rank", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m1",
+        status: "FINISHED",
+        winnerId: "u2",
+        rounds: [
+          { id: "r1", roundNo: 1 },
+          { id: "r2", roundNo: 2 },
+        ],
+        answers: [
+          {
+            userId: "u1",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 400,
+          },
+          { userId: "u2", roundId: "r1", isCorrect: true, responseTimeMs: 300 },
+          { userId: "u2", roundId: "r2", isCorrect: true, responseTimeMs: 250 },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 985,
+            eloDelta: -15,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u2",
+            score: 250,
+            eloBefore: 1000,
+            eloAfter: 1020,
+            eloDelta: 20,
+            user: { id: "u2", username: "Bob", avatar: "prof" },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m1");
+
+      expect(results.winnerId).toBe("u2");
+      expect(results.status).toBe("FINISHED");
+      expect(results.rounds).toEqual([
+        { id: "r1", roundNo: 1 },
+        { id: "r2", roundNo: 2 },
+      ]);
+      expect(results.players).toEqual([
+        {
+          userId: "u2",
+          score: 250,
+          rank: 1,
+          placement: 1,
+          eloBefore: 1000,
+          eloAfter: 1020,
+          eloDelta: 20,
+          user: { id: "u2", username: "Bob", avatar: "prof" },
+        },
+        {
+          userId: "u1",
+          score: 100,
+          rank: 2,
+          placement: 2,
+          eloBefore: 1000,
+          eloAfter: 985,
+          eloDelta: -15,
+          user: { id: "u1", username: "Alice", avatar: null },
+        },
+      ]);
+    });
+
+    it("ignores wrong-answer response times when computing ranking tie-breaks", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m-tie-wrong",
+        status: "FINISHED",
+        winnerId: "u3",
+        rounds: [{ id: "r1", roundNo: 1 }],
+        answers: [
+          {
+            userId: "u1",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 1000,
+          },
+          {
+            userId: "u2",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 100,
+          },
+          { userId: "u3", roundId: "r1", isCorrect: true, responseTimeMs: 500 },
+        ],
+        players: [
+          {
+            userId: "u2",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: { id: "u2", username: "Bob", avatar: null },
+          },
+          {
+            userId: "u1",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u3",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 1020,
+            eloDelta: 20,
+            user: { id: "u3", username: "Carol", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-tie-wrong");
+
+      // u1 and u2 both answered wrong with score 0 -> avgResponseMs stays 0 for both,
+      // matching MatchStateMachine.getPlayerScores so tie-break uses userId (u1 before u2).
+      expect(results.players.map((p) => p.userId)).toEqual(["u3", "u1", "u2"]);
+    });
+
+    it("returns null placement/rank and empty answers when match is not FINISHED", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m-live",
+        status: "ROUND_ACTIVE",
+        winnerId: null,
+        rounds: [{ id: "r1", roundNo: 1 }],
+        answers: [
+          { userId: "u1", roundId: "r1", isCorrect: true, responseTimeMs: 100 },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 0,
+            eloBefore: null,
+            eloAfter: null,
+            eloDelta: null,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-live");
+
+      expect(results.winnerId).toBeNull();
+      expect(results.answers).toEqual([]);
+      expect(results.players[0]).toMatchObject({
+        userId: "u1",
+        rank: null,
+        placement: null,
+      });
+    });
+
+    it("ranks timeout eliminations by survival round consistently with ROUND_EVALUATED", async () => {
+      vi.mocked(redis.mget).mockResolvedValue([null, null]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m-timeout",
+        status: "FINISHED",
+        winnerId: "u2",
+        // Deliberately unsorted to ensure roundNo ordering is respected.
+        rounds: [
+          { id: "r2", roundNo: 2 },
+          { id: "r1", roundNo: 1 },
+        ],
+        answers: [
+          // u1 answered wrong in round 1 (eliminated round 1)
+          {
+            userId: "u1",
+            roundId: "r1",
+            isCorrect: false,
+            responseTimeMs: 400,
+          },
+          // u2 won (correct in rounds 1 & 2)
+          { userId: "u2", roundId: "r1", isCorrect: true, responseTimeMs: 300 },
+          { userId: "u2", roundId: "r2", isCorrect: true, responseTimeMs: 250 },
+          // u3 answered round 1 correctly, then timed out in round 2 (no r2 Answer row)
+          { userId: "u3", roundId: "r1", isCorrect: true, responseTimeMs: 500 },
+          // u4 timed out in round 1 (no Answer rows at all)
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u2",
+            score: 250,
+            eloBefore: 1000,
+            eloAfter: 1020,
+            eloDelta: 20,
+            user: { id: "u2", username: "Bob", avatar: null },
+          },
+          {
+            userId: "u3",
+            score: 145,
+            eloBefore: 1000,
+            eloAfter: 1005,
+            eloDelta: 5,
+            user: { id: "u3", username: "Carol", avatar: null },
+          },
+          {
+            userId: "u4",
+            score: 0,
+            eloBefore: 1000,
+            eloAfter: 985,
+            eloDelta: -15,
+            user: { id: "u4", username: "Dave", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-timeout");
+
+      expect(
+        results.players.map((p) => ({
+          userId: p.userId,
+          placement: p.placement,
+          rank: p.rank,
+        })),
+      ).toEqual([
+        { userId: "u2", placement: 1, rank: 1 },
+        { userId: "u3", placement: 2, rank: 2 },
+        { userId: "u1", placement: 3, rank: 3 },
+        { userId: "u4", placement: 4, rank: 4 },
+      ]);
+    });
+  });
+
   describe("getRoomIdByMatchId", () => {
     // L3-style: a hot match lives in `stateMachines` (set by createMatch);
     // the auth-gate caller in match.handler.ts MUST hit the cache to avoid
@@ -984,6 +1228,39 @@ describe("MatchService", () => {
       const roomId = await service.getRoomIdByMatchId("m-ghost");
 
       expect(roomId).toBeUndefined();
+    });
+  });
+
+  describe("getBotPlayerIds", () => {
+    it("queries matchPlayer with user.isBot=true and caches the result by matchId", async () => {
+      vi.mocked(prisma.matchPlayer.findMany).mockResolvedValueOnce([
+        { userId: "bot-1" },
+        { userId: "bot-2" },
+      ] as never);
+
+      const first = await service.getBotPlayerIds("m-bots");
+      const second = await service.getBotPlayerIds("m-bots");
+
+      expect(first).toEqual(new Set(["bot-1", "bot-2"]));
+      expect(second).toBe(first);
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledWith({
+        where: {
+          matchId: "m-bots",
+          user: {
+            isBot: true,
+          },
+        },
+        select: { userId: true },
+      });
+
+      service.evictStateMachine("m-bots");
+      vi.mocked(prisma.matchPlayer.findMany).mockResolvedValueOnce([
+        { userId: "bot-1" },
+      ] as never);
+      const afterEvict = await service.getBotPlayerIds("m-bots");
+      expect(afterEvict).toEqual(new Set(["bot-1"]));
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -1665,6 +1942,43 @@ describe("MatchService", () => {
       await vi.advanceTimersByTimeAsync(5000);
       // Redis.eval only called once for the initial attempt
       expect(redis.eval).toHaveBeenCalledTimes(1);
+    });
+
+    it("bounds a never-resolving redis.eval in finishMatch so cleanup still runs and retries recover", async () => {
+      setupMatchStateMachine("m_hang");
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        id: "m_hang",
+        roomId: "r_hang",
+      } as any);
+
+      // Simulate an EVAL command sent over TCP that never receives a response
+      vi.mocked(redis.eval).mockImplementationOnce(() => new Promise(() => {}));
+
+      let finished = false;
+      const finishPromise = service
+        .finishMatch("m_hang", "u1", "r_hang")
+        .then((res) => {
+          finished = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(GENERATION_INVALIDATION_TIMEOUT_MS - 1);
+      expect(finished).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await finishPromise;
+      expect(finished).toBe(true);
+
+      // Redis cleanup and in-memory cleanup still ran after the eval deadline expired
+      expect(redis.del).toHaveBeenCalledWith(matchCacheKey("m_hang"));
+      expect(redis.del).toHaveBeenCalledWith("cache:match:room:m_hang");
+      expect((service as any).stateMachines.has("m_hang")).toBe(false);
+      expect(service.hasPendingGenerationInvalidation("m_hang")).toBe(true);
+
+      // Background retry (attempt 2 at +100ms) recovers and clears pending invalidation
+      vi.mocked(redis.eval).mockResolvedValueOnce(1 as any);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(service.hasPendingGenerationInvalidation("m_hang")).toBe(false);
     });
   });
 
@@ -2420,6 +2734,22 @@ describe("MatchService", () => {
       );
     });
 
+    it("keeps cached state machine when blind bootstrap write fails", async () => {
+      await loadMachine("m-boot-fail");
+      const sm = await service.getStateMachine("m-boot-fail");
+      expect(sm).toBeDefined();
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue(undefined);
+      vi.mocked(redis.set).mockRejectedValueOnce(new Error("redis down"));
+
+      await expect(
+        service.persistStateMachine("m-boot-fail", {
+          allowBlindBootstrap: true,
+        }),
+      ).rejects.toThrow("redis down");
+
+      await expect(service.getStateMachine("m-boot-fail")).resolves.toBe(sm);
+    });
+
     it("reloads the persisted revision when the ownership fence changes (new epoch)", async () => {
       await loadMachine("m1");
       // First persist under fence 4 → revision advances to 1, cached vs fence 4.
@@ -2530,6 +2860,54 @@ describe("MatchService", () => {
         expectedRevision: 0,
         nextRevision: 1,
       });
+    });
+
+    it("evicts cached state machine when fencedStateSet rejects so unconfirmed effects are not persisted on a later save", async () => {
+      await loadMachine("m1");
+      const sm = await service.getStateMachine("m1");
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue({
+        fence: 5,
+        leaseValue: "node-a:5",
+      });
+      vi.mocked(redis.get).mockResolvedValueOnce(null);
+
+      // Simulate valid playCard mutation in memory before persist fails.
+      sm!.transition(MatchStatus.COUNTDOWN);
+      sm!.transition(MatchStatus.ROUND_ACTIVE);
+      sm!.startRound({
+        id: "q1",
+        content: "Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+        difficulty: "EASY",
+      });
+      const canonicalSnapshot = sm!.serialize();
+      sm!.playCard("u1", "TN-2", 1, { kind: "SECOND_CHANCE" }, ["u1"], 1000);
+
+      vi.mocked(redis.fencedStateSet).mockRejectedValueOnce(
+        new Error("redis connection lost"),
+      );
+
+      await expect(service.persistStateMachine("m1")).rejects.toThrow(
+        "redis connection lost",
+      );
+
+      // Cache must have been evicted before rejecting.
+      expect(
+        (
+          service as unknown as {
+            stateMachines: Map<string, MatchStateMachine>;
+          }
+        ).stateMachines.has("m1"),
+      ).toBe(false);
+
+      // Next getStateMachine reloads canonical state from Redis (no CARD_RESOLVED).
+      vi.mocked(redis.get).mockResolvedValueOnce(canonicalSnapshot);
+      const reloaded = await service.getStateMachine("m1");
+      expect(reloaded?.getPlayedCards("u1").has("TN-2")).toBe(false);
+      expect(
+        reloaded?.getEventLog().some((e) => e.type === "CARD_RESOLVED"),
+      ).toBe(false);
     });
   });
 
@@ -2669,6 +3047,226 @@ describe("MatchService", () => {
       );
       // We must NOT have called create on the existing round.
       expect(prisma.matchRound.create).not.toHaveBeenCalled();
+    });
+
+    it("getRoomIdByMatchId logs warnings when Redis get/set fail and falls back to DB", async () => {
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+      vi.mocked(redis.get).mockRejectedValueOnce(new Error("redis get fail"));
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        roomId: "r-db",
+      } as any);
+      vi.mocked(redis.set).mockRejectedValueOnce(new Error("redis set fail"));
+
+      const roomId = await service.getRoomIdByMatchId("m-cache-err");
+
+      expect(roomId).toBe("r-db");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to read match room cache for m-cache-err",
+        ),
+        expect.any(Error),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to set match room cache for m-cache-err",
+        ),
+        expect.any(Error),
+      );
+    });
+
+    it("getMatch restores createdAt and round dates from cached payload and skips write when invalidation is pending", async () => {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const roundStartedAt = "2026-01-01T00:01:00.000Z";
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({
+          gen: "1",
+          data: {
+            id: "m-cached",
+            status: "FINISHED",
+            createdAt,
+            startedAt: null,
+            endedAt: null,
+            rounds: [
+              {
+                id: "rnd-1",
+                startedAt: roundStartedAt,
+                endedAt: null,
+              },
+            ],
+            answers: [],
+          },
+        }),
+        "1",
+      ]);
+
+      const cached = await service.getMatch("m-cached");
+      expect(cached.createdAt).toBeInstanceOf(Date);
+      expect(cached.rounds[0].startedAt).toBeInstanceOf(Date);
+
+      // Pending invalidation skips trySetCachedMatch
+      (service as any).pendingGenerationInvalidations.add("m-pending");
+      await (service as any).trySetCachedMatch("m-pending", "1", {
+        id: "m-pending",
+      });
+      expect(redis.setIfGenMatches).not.toHaveBeenCalled();
+
+      // Redis error in trySetCachedMatch is logged as warning
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+      vi.mocked(redis.setIfGenMatches).mockRejectedValueOnce(
+        new Error("setIfGenMatches failed"),
+      );
+      await (service as any).trySetCachedMatch("m-set-err", "1", {
+        id: "m-set-err",
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Failed to set match cache for m-set-err"),
+        expect.any(Error),
+      );
+    });
+
+    it("invalidateMatchGeneration cancels existing timer, retries, purges best-effort caches, and stops at max attempts", async () => {
+      vi.useFakeTimers();
+      try {
+        const warnSpy = vi.spyOn((service as any).logger, "warn");
+        const errorSpy = vi.spyOn((service as any).logger, "error");
+
+        // Pre-seed a stale timer so invalidateMatchGeneration clears it.
+        const staleTimer = setTimeout(() => {}, 10_000);
+        (service as any).invalidationTimers.set("m-inv", staleTimer);
+
+        // First call fails -> schedules retry; second call succeeds -> purges caches (swallowing errors).
+        vi.mocked(redis.eval)
+          .mockRejectedValueOnce(new Error("redis eval attempt 1 fail"))
+          .mockResolvedValueOnce(2);
+        vi.mocked(redis.del)
+          .mockRejectedValueOnce(new Error("del match cache fail"))
+          .mockRejectedValueOnce(new Error("del room cache fail"));
+
+        await service.invalidateMatchGeneration("m-inv");
+        expect(service.hasPendingGenerationInvalidation("m-inv")).toBe(true);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            "failed to increment match cache generation for m-inv (attempt 1)",
+          ),
+          expect.any(Error),
+        );
+
+        await vi.advanceTimersByTimeAsync(150);
+        expect(service.hasPendingGenerationInvalidation("m-inv")).toBe(false);
+        expect(redis.del).toHaveBeenCalledWith("cache:match:v2:m-inv");
+        expect(redis.del).toHaveBeenCalledWith("cache:match:room:m-inv");
+
+        // Hit max attempts branch via executeGenerationInvalidation directly.
+        (service as any).invalidationEpochs.set("m-max", 99);
+        (service as any).pendingGenerationInvalidations.add("m-max");
+        const maxTimer = setTimeout(() => {}, 10_000);
+        (service as any).invalidationTimers.set("m-max", maxTimer);
+        vi.mocked(redis.eval).mockRejectedValueOnce(
+          new Error("permanent fail"),
+        );
+        await (service as any).executeGenerationInvalidation("m-max", 5, 99);
+
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining("exceeded max retry attempts"),
+          expect.any(Error),
+        );
+        expect(service.hasPendingGenerationInvalidation("m-max")).toBe(false);
+
+        // Stale timer callback returns early without calling eval again.
+        const evalCallsBefore = vi.mocked(redis.eval).mock.calls.length;
+        (service as any).invalidationEpochs.set("m-stale", 1);
+        (service as any).scheduleInvalidationRetry("m-stale", 1, 1);
+        (service as any).invalidationEpochs.set("m-stale", 2);
+        await vi.advanceTimersByTimeAsync(150);
+        expect(vi.mocked(redis.eval).mock.calls.length).toBe(evalCallsBefore);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("getMatchResults handles non-winner surviving all rounds and skips sorting when no placements exist", async () => {
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        id: "m-res-1",
+        winnerId: "u1",
+        status: "FINISHED",
+        rounds: [{ id: "rnd-1", roundNo: 1 }],
+        answers: [
+          {
+            roundId: "rnd-1",
+            userId: "u1",
+            isCorrect: true,
+            responseTimeMs: 100,
+          },
+          {
+            roundId: "rnd-1",
+            userId: "u2",
+            isCorrect: true,
+            responseTimeMs: 200,
+          },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 1010,
+            eloDelta: 10,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+          {
+            userId: "u2",
+            score: 100,
+            eloBefore: 1000,
+            eloAfter: 990,
+            eloDelta: -10,
+            user: null,
+          },
+        ],
+      } as any);
+
+      const res = await service.getMatchResults("m-res-1");
+      expect(res.players).toHaveLength(2);
+      expect(res.players[1].user).toBeNull();
+    });
+
+    it("cleanupMatchRedisState logs warning for Error and non-Error when deleting read caches fails", async () => {
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+      vi.mocked(redis.del)
+        .mockResolvedValueOnce(1) // stateKey
+        .mockResolvedValueOnce(1) // revisionKey
+        .mockRejectedValueOnce(new Error("cache del boom"));
+
+      await (service as any).cleanupMatchRedisState("m-clean-1");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to delete Redis read caches for match m-clean-1: cache del boom",
+        ),
+      );
+
+      vi.mocked(redis.del)
+        .mockResolvedValueOnce(1) // stateKey
+        .mockResolvedValueOnce(1) // revisionKey
+        .mockRejectedValueOnce("non-error-cache-del" as any);
+
+      await (service as any).cleanupMatchRedisState("m-clean-2");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to delete Redis read caches for match m-clean-2: non-error-cache-del",
+        ),
+      );
+    });
+
+    it("extractEventLogSummaries ignores malformed ROUND_EVALUATED payloads", () => {
+      const eliminatedRoundByUser = new Map<string, number>();
+      (service as any).recordRoundEvaluated(
+        { roundNo: "bad", eliminatedIds: ["u1"] },
+        eliminatedRoundByUser,
+      );
+      (service as any).recordRoundEvaluated(
+        { roundNo: 1, eliminatedIds: "not-an-array" },
+        eliminatedRoundByUser,
+      );
+      expect(eliminatedRoundByUser.size).toBe(0);
     });
   });
 });

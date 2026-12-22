@@ -15,9 +15,9 @@ import {
   makeCommandEnvelope,
 } from "./match-command.service";
 import {
+  BOT_GUEST_ID_PREFIX,
   ServerEvent,
   RoomStatus,
-  BOT_GUEST_ID_PREFIX,
   type RoomPlayerLeftPayload,
 } from "@arena/shared";
 import { GameLoopService, type FinishResult } from "./game-loop.service";
@@ -67,9 +67,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   // B5: the leadership token `${nodeId}:${fence}` this node last acquired. Used
   // to renew (stay leader) and as the per-mutation fence CAS value.
   private leaderToken?: string;
-  // roomId -> consecutive sweep ticks where the host has been stale.
-  // Reset to absent whenever the host is seen present again.
-  private readonly hostStaleStrikes = new Map<string, number>();
+  // roomId -> consecutive sweep ticks where the tracked host has been stale.
+  // Scoped by hostId so a host transfer grants the new host a full grace window;
+  // reset to absent whenever the host is seen present again.
+  private readonly hostStaleStrikes = new Map<
+    string,
+    { hostId: string; strikes: number }
+  >();
 
   constructor(
     private readonly roomService: RoomService,
@@ -160,7 +164,7 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   }
 
   async isPresent(roomId: string, userId: string): Promise<boolean> {
-    return this.roomService.checkPresence(roomId, userId);
+    return await this.roomService.checkPresence(roomId, userId);
   }
 
   /**
@@ -198,23 +202,31 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     retries = 3,
     delay = 50,
   ): Promise<T> {
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        return await fn();
-      } catch (error) {
-        if (attempt === retries) throw error;
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
+    try {
+      return await fn();
+    } catch (error) {
+      if (retries <= 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return this.executeWithRetry(fn, retries - 1, delay);
     }
-    throw new Error("executeWithRetry failed");
   }
 
-  private cleanupObsoleteHostStrikes(activeRooms: Array<{ id: string }>): void {
+  private cleanupObsoleteHostStrikes(
+    activeRooms: Array<{ id: string; hostId?: string }>,
+  ): void {
     // Drop strike counters for rooms that are no longer active (finished,
-    // already disbanded, etc.) so this map can't grow unbounded.
-    const activeRoomIds = new Set(activeRooms.map((room) => room.id));
-    for (const roomId of this.hostStaleStrikes.keys()) {
-      if (!activeRoomIds.has(roomId)) {
+    // already disbanded, etc.) or whose host changed so this map can't grow
+    // unbounded or carry over strikes to a new host.
+    const activeHostByRoom = new Map(
+      activeRooms.map((room) => [room.id, room.hostId]),
+    );
+    for (const [roomId, entry] of this.hostStaleStrikes.entries()) {
+      if (!activeHostByRoom.has(roomId)) {
+        this.hostStaleStrikes.delete(roomId);
+        continue;
+      }
+      const currentHostId = activeHostByRoom.get(roomId);
+      if (currentHostId !== undefined && currentHostId !== entry.hostId) {
         this.hostStaleStrikes.delete(roomId);
       }
     }
@@ -223,10 +235,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   private async getRoomStalePlayers(
     room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number],
   ): Promise<{ stalePlayerIds: string[]; isHostStale: boolean }> {
-    // Exclude bot players from presence sweep: bots are simulated on-server and do not maintain socket heartbeats
+    // Exclude bot players from presence sweep: bots are simulated on-server and do not maintain socket heartbeats.
+    // Keep the legacy guestId prefix fallback while rolling deploys may still create rows with isBot=false.
     const humanPlayers = room.players.filter(
-      (rp: { user?: { guestId?: string | null } | null }) =>
-        !rp.user?.guestId?.startsWith(BOT_GUEST_ID_PREFIX),
+      (rp: {
+        user?: { isBot?: boolean | null; guestId?: string | null } | null;
+      }) =>
+        !rp.user?.isBot && !rp.user?.guestId?.startsWith(BOT_GUEST_ID_PREFIX),
     );
 
     // Check all human players' presence in parallel (single round-trip per player
@@ -256,9 +271,12 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
   private async handleHostStalePrivateRoom(
     room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number],
   ): Promise<void> {
-    const strikes = (this.hostStaleStrikes.get(room.id) ?? 0) + 1;
+    const previousEntry = this.hostStaleStrikes.get(room.id);
+    const previousStrikes =
+      previousEntry?.hostId === room.hostId ? previousEntry.strikes : 0;
+    const strikes = previousStrikes + 1;
     if (strikes < HOST_STALE_CONSECUTIVE_SWEEPS) {
-      this.hostStaleStrikes.set(room.id, strikes);
+      this.hostStaleStrikes.set(room.id, { hostId: room.hostId, strikes });
       this.logger.log(
         `Host stale in private room ${room.code} (${strikes}/${HOST_STALE_CONSECUTIVE_SWEEPS} consecutive sweeps); giving the host one more cycle to reconnect before disbanding`,
       );
@@ -273,8 +291,18 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     // state-machine + finishMatch path before membership teardown;
     // disbandRoom alone only clears currentMatchId and would leave
     // an orphan non-FINISHED Match row without audit events.
+    // Re-check current host before force-finishing a live match so a host
+    // transfer committed after the sweep read cannot terminate the new host's
+    // room.
     let finishResult: FinishResult | null = null;
     if (room.currentMatchId) {
+      const currentRoom = await this.roomService.getRoom(room.id);
+      if (currentRoom.hostId !== room.hostId) {
+        this.logger.log(
+          `Skipping host-stale disband for room ${room.code}: host transferred from ${room.hostId} to ${currentRoom.hostId}`,
+        );
+        return;
+      }
       try {
         finishResult = await this.gameLoopService.forceFinishMatchForDisband(
           room.currentMatchId,
@@ -290,9 +318,23 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     }
     // Always disband after force-finish attempts (including failures):
     // disbandRoom's safety-net still terminalizes any non-FINISHED match.
-    const { safetyNetMatchIds } = await this.roomService.disbandRoom(room.id);
+    // Pass expectedHostId so a concurrent host transfer under the room row
+    // lock aborts the disband instead of tearing down the successor's room.
+    const disbandResult = await this.roomService.disbandRoom(room.id, {
+      expectedHostId: room.hostId,
+    });
+    if (disbandResult.disbanded === false) {
+      this.logger.log(
+        `Skipping host-stale disband events for room ${room.code}: host changed before room lock`,
+      );
+      return;
+    }
 
-    this.emitHostStaleDisbandEvents(room, finishResult, safetyNetMatchIds);
+    this.emitHostStaleDisbandEvents(
+      room,
+      finishResult,
+      disbandResult.safetyNetMatchIds,
+    );
   }
 
   private emitHostStaleDisbandEvents(
@@ -441,29 +483,21 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
       // excluded from getUserActiveRooms (nothing to preserve) and their
       // state machine is already gone.
       const DISCONNECT_TIMEOUT_MS = 3000;
-      let chain = Promise.resolve();
-      const promises = stalePlayerIds.map((userId) => {
-        const p = chain.then(() =>
-          this.disconnectSingleInGamePlayer(
+      await stalePlayerIds.reduce<Promise<void>>(async (chain, userId) => {
+        await chain;
+        try {
+          await this.disconnectSingleInGamePlayer(
             room.currentMatchId!,
             userId,
             DISCONNECT_TIMEOUT_MS,
-          ),
-        );
-        chain = p.catch(() => {});
-        return p;
-      });
-
-      const results = await Promise.allSettled(promises);
-      results.forEach((result, idx) => {
-        if (result.status === "rejected") {
-          const userId = stalePlayerIds[idx];
+          );
+        } catch (err) {
           this.logger.error(
             `Failed to mark stale player ${userId} disconnected in match room ${room.code}:`,
-            result.reason,
+            err,
           );
         }
-      });
+      }, Promise.resolve());
     } catch (err) {
       this.logger.error(
         `Unexpected error during stale players disconnection sweep in match room ${room.code}:`,
@@ -515,23 +549,39 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
 
     this.cleanupObsoleteHostStrikes(activeRooms);
 
-    for (const room of activeRooms) {
-      if (now - room.createdAt.getTime() < ROOM_SWEEP_GRACE_PERIOD_MS) {
-        continue;
-      }
+    await this.sweepActiveRoomsSequentially(activeRooms, token, now);
+  }
 
-      // B5: re-assert leadership as part of each room's mutation window. A sweep
-      // can outlast the lease TTL; the moment we are no longer the current
-      // leader, abort the rest of the sweep so a demoted ex-leader never
-      // disbands rooms / removes players while a new leader is also sweeping.
-      if (!(await this.stillLeader(token))) {
-        this.logger.warn(
-          `presence sweep: leadership lost mid-sweep (token ${token}); aborting before mutating room ${room.code}`,
-        );
-        return;
-      }
+  private async sweepActiveRoomsSequentially(
+    activeRooms: Awaited<ReturnType<RoomService["getActiveRooms"]>>,
+    token: string,
+    now: number,
+  ): Promise<void> {
+    const eligibleRooms = activeRooms.filter(
+      (room) => now - room.createdAt.getTime() >= ROOM_SWEEP_GRACE_PERIOD_MS,
+    );
 
-      await this.sweepRoom(room);
-    }
+    await eligibleRooms.reduce<Promise<boolean>>(
+      async (shouldContinuePromise, room) => {
+        if (!(await shouldContinuePromise)) {
+          return false;
+        }
+
+        // B5: re-assert leadership as part of each room's mutation window. A sweep
+        // can outlast the lease TTL; the moment we are no longer the current
+        // leader, abort the rest of the sweep so a demoted ex-leader never
+        // disbands rooms / removes players while a new leader is also sweeping.
+        if (!(await this.stillLeader(token))) {
+          this.logger.warn(
+            `presence sweep: leadership lost mid-sweep (token ${token}); aborting before mutating room ${room.code}`,
+          );
+          return false;
+        }
+
+        await this.sweepRoom(room);
+        return true;
+      },
+      Promise.resolve(true),
+    );
   }
 }

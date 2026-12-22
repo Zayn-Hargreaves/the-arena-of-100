@@ -56,6 +56,7 @@ describe("GameGateway", () => {
       handleCreateRoom: vi.fn(),
       handleJoinRoom: vi.fn(),
       handleLeaveRoom: vi.fn(),
+      bindAutoLeftRoomsHook: vi.fn(),
     } as unknown as RoomHandler;
     matchHandler = {
       handleStartMatch: vi.fn(),
@@ -681,6 +682,7 @@ describe("GameGateway", () => {
       handleCreateRoom: vi.fn(),
       handleJoinRoom: vi.fn(),
       handleLeaveRoom: vi.fn(),
+      bindAutoLeftRoomsHook: vi.fn(),
     };
     const mockMatchHandler = {
       handleStartMatch: vi.fn(),

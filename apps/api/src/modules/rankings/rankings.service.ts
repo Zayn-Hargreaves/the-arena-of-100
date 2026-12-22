@@ -117,7 +117,7 @@ export class RankingsService {
             WITH window_matches AS (
               SELECT id
               FROM "matches"
-              WHERE "status" = ${FINISHED}::text
+              WHERE "status" = ${FINISHED}::"MatchStatus"
                 AND "endedAt" >= NOW() - INTERVAL '7 days'
             ),
             player_match_agg AS (
@@ -164,7 +164,7 @@ export class RankingsService {
             WITH window_matches AS (
               SELECT id
               FROM "matches"
-              WHERE "status" = ${FINISHED}::text
+              WHERE "status" = ${FINISHED}::"MatchStatus"
             ),
             player_match_agg AS (
               SELECT mp."userId"           AS user_id,

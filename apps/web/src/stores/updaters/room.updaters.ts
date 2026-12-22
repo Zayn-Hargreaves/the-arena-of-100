@@ -1,6 +1,8 @@
 import {
   MatchStatus,
   PlayerStatus,
+  RoomStatus,
+  type RoomStatusValue,
   type MatchmakingMatchedPayload,
   type MatchmakingStatusPayload,
   type RoomCountdownCancelledPayload,
@@ -18,6 +20,18 @@ import {
   type Player,
   type SocketState,
 } from "../socket-store.types";
+
+const ROOM_STATUS_BY_VALUE: Record<RoomStatusValue, RoomStatus> = {
+  [RoomStatus.WAITING]: RoomStatus.WAITING,
+  [RoomStatus.COUNTDOWN]: RoomStatus.COUNTDOWN,
+  [RoomStatus.STARTING]: RoomStatus.STARTING,
+  [RoomStatus.IN_GAME]: RoomStatus.IN_GAME,
+  [RoomStatus.FINISHED]: RoomStatus.FINISHED,
+};
+
+function toRoomStatus(status: RoomStatus | RoomStatusValue): RoomStatus {
+  return ROOM_STATUS_BY_VALUE[status];
+}
 
 function mapSocketPlayers(
   players: Array<{ playerId: string; playerName: string; isOnline: boolean }>,
@@ -48,7 +62,7 @@ function createRoomEnteredState(
     room: {
       id: data.roomId,
       code: data.code,
-      status: data.roomStatus,
+      status: toRoomStatus(data.roomStatus),
       hostId: data.hostId,
       roomType: data.roomType,
       maxPlayers: data.maxPlayers,
@@ -122,6 +136,7 @@ export function applyPlayerLeftState(
   return {
     room: {
       ...state.room,
+      ...(data.hostId ? { hostId: data.hostId } : {}),
       players: state.room.players.filter(
         (player) => player.id !== data.playerId,
       ),
@@ -140,7 +155,7 @@ export function applyRoomStatusUpdatedState(
   return {
     room: {
       ...state.room,
-      status: data.roomStatus,
+      status: toRoomStatus(data.roomStatus),
       currentMatchId: data.currentMatchId,
       countdownEndsAt: null,
     },
@@ -175,7 +190,7 @@ export function applyRoomCountdownCancelledState(
   return {
     room: {
       ...state.room,
-      status: data.roomStatus,
+      status: toRoomStatus(data.roomStatus),
       countdownEndsAt: null,
     },
   };
@@ -248,19 +263,22 @@ export function applyMatchmakingMatchedState(
     data.matchId && state.topicVoting?.matchId === data.matchId,
   );
 
+  let nextMatch = state.match;
+  if (!isSameMatch) {
+    nextMatch = data.matchId
+      ? {
+          id: data.matchId,
+          status: MatchStatus.TOPIC_VOTING,
+          currentRoundNo: 0,
+          players: state.room?.players ?? [],
+          currentQuestion: null,
+          roundEndTime: null,
+        }
+      : null;
+  }
+
   return {
-    match: isSameMatch
-      ? state.match
-      : data.matchId
-        ? {
-            id: data.matchId,
-            status: MatchStatus.TOPIC_VOTING,
-            currentRoundNo: 0,
-            players: state.room?.players ?? [],
-            currentQuestion: null,
-            roundEndTime: null,
-          }
-        : null,
+    match: nextMatch,
     topicVoting: isSameTopicVoting ? state.topicVoting : null,
     cardState: isSameMatch ? state.cardState : createInitialCardState(),
     lastAnswerResult: isSameMatch ? state.lastAnswerResult : null,

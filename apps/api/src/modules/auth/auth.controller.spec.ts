@@ -3,6 +3,7 @@ import { AuthService, AuthResult } from "./auth.service";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Role } from "@prisma/client";
 import { UnauthorizedException } from "@nestjs/common";
+import { getGuestSecretCookieName } from "./auth-cookie";
 
 describe("AuthController", () => {
   let controller: AuthController;
@@ -43,32 +44,178 @@ describe("AuthController", () => {
   describe("guestLogin", () => {
     const guestLoginDto = {
       username: "guest_player",
-      guestSecret: "guest-secret-abc",
     };
+    const requestWithCookie = {
+      headers: {
+        cookie: `${getGuestSecretCookieName("guest_player")}=v1%3A1000%3Aguest-secret-abc`,
+      },
+    } as unknown as { headers: { cookie?: string } };
     const reply = { header: vi.fn() } as unknown as {
       header: (name: string, value: string[]) => void;
     };
 
-    it("should login guest user successfully", async () => {
+    it("should read guestSecret from cookie, omit it from body, and set HttpOnly cookie", async () => {
       vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
 
-      const result = await controller.guestLogin(guestLoginDto, reply as never);
+      const result = await controller.guestLogin(
+        guestLoginDto,
+        requestWithCookie as never,
+        reply as never,
+      );
 
       expect(service.guestLogin).toHaveBeenCalledWith(
         guestLoginDto.username,
-        guestLoginDto.guestSecret,
+        "guest-secret-abc",
         undefined,
       );
       expect(result).toEqual({
         accessToken: mockAuthResult.accessToken,
-        guestSecret: mockAuthResult.guestSecret,
         user: mockAuthResult.user,
       });
+      expect(result).not.toHaveProperty("guestSecret");
+      const expectedCookieName = getGuestSecretCookieName("guest_player");
       expect(reply.header).toHaveBeenCalledWith(
         "Set-Cookie",
         expect.arrayContaining([
           expect.stringContaining("arena_refresh_token="),
+          expect.stringMatching(
+            new RegExp(
+              `${expectedCookieName}=v1%3A\\d+%3Aguest-secret-abc;.*SameSite=lax; HttpOnly`,
+            ),
+          ),
         ]),
+      );
+    });
+
+    it("should pass undefined guestSecret when cookie is absent", async () => {
+      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
+      const requestWithoutCookie = { headers: {} };
+
+      await controller.guestLogin(
+        guestLoginDto,
+        requestWithoutCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        guestLoginDto.username,
+        undefined,
+        undefined,
+      );
+    });
+
+    it("falls back to legacy body guestSecret when cookie is absent and issues HttpOnly cookie", async () => {
+      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
+      const requestWithoutCookie = { headers: {} };
+
+      await controller.guestLogin(
+        { username: "guest_player", guestSecret: "legacy-local-secret" },
+        requestWithoutCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        "guest_player",
+        "legacy-local-secret",
+        undefined,
+      );
+      const expectedCookieName = getGuestSecretCookieName("guest_player");
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.arrayContaining([
+          expect.stringMatching(
+            new RegExp(
+              `${expectedCookieName}=v1%3A\\d+%3Aguest-secret-abc;.*SameSite=lax; HttpOnly`,
+            ),
+          ),
+        ]),
+      );
+    });
+
+    it("preserves prior guest secret when logging into a second nickname on the same browser", async () => {
+      const existingCookieNameA = getGuestSecretCookieName("guest_a");
+      const reqWithA = {
+        headers: {
+          cookie: `${existingCookieNameA}=v1%3A1000%3Asecret-a`,
+        },
+      };
+      vi.mocked(service.guestLogin).mockResolvedValueOnce({
+        ...mockAuthResult,
+        guestSecret: "secret-b",
+        user: { id: "id-b", username: "guest_b", role: Role.GUEST },
+      });
+
+      await controller.guestLogin(
+        { username: "guest_b" },
+        reqWithA as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        "guest_b",
+        undefined,
+        undefined,
+      );
+      const setCookieCall = vi.mocked(reply.header).mock.calls[0]?.[1] as
+        | string[]
+        | undefined;
+      const expectedCookieNameB = getGuestSecretCookieName("guest_b");
+      const guestCookieLine = setCookieCall?.find((c) =>
+        c.startsWith(`${expectedCookieNameB}=`),
+      );
+      expect(guestCookieLine).toBeDefined();
+      const rawEncoded = guestCookieLine!
+        .split(";")[0]
+        .slice(`${expectedCookieNameB}=`.length);
+      expect(decodeURIComponent(rawEncoded)).toMatch(/^v1:\d+:secret-b$/);
+      expect(
+        setCookieCall?.some((c) => c.startsWith(`${existingCookieNameA}=`)),
+      ).toBe(false);
+    });
+
+    it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
+      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
+
+      await controller.guestLogin(
+        { username: "guest_player", guestSecret: "legacy-local-secret" },
+        requestWithCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenCalledWith(
+        "guest_player",
+        "guest-secret-abc",
+        undefined,
+      );
+    });
+
+    it("falls back to body secret when an explicit per-username cookie fails with UnauthorizedException", async () => {
+      const requestWithPerUserCookie = {
+        headers: {
+          cookie: `${getGuestSecretCookieName("guest_a")}=v1%3A1000%3Acookie-secret-a`,
+        },
+      };
+      vi.mocked(service.guestLogin)
+        .mockRejectedValueOnce(new UnauthorizedException("USERNAME_TAKEN"))
+        .mockResolvedValueOnce(mockAuthResult);
+
+      await controller.guestLogin(
+        { username: "guest_a", guestSecret: "body-secret" },
+        requestWithPerUserCookie as never,
+        reply as never,
+      );
+
+      expect(service.guestLogin).toHaveBeenNthCalledWith(
+        1,
+        "guest_a",
+        "cookie-secret-a",
+        undefined,
+      );
+      expect(service.guestLogin).toHaveBeenNthCalledWith(
+        2,
+        "guest_a",
+        "body-secret",
+        undefined,
       );
     });
 
@@ -77,12 +224,30 @@ describe("AuthController", () => {
       vi.mocked(service.guestLogin).mockRejectedValue(error);
 
       await expect(
-        controller.guestLogin(guestLoginDto, reply as never),
+        controller.guestLogin(
+          guestLoginDto,
+          requestWithCookie as never,
+          reply as never,
+        ),
       ).rejects.toThrow("Failed to login guest");
       expect(service.guestLogin).toHaveBeenCalledWith(
         guestLoginDto.username,
-        guestLoginDto.guestSecret,
+        "guest-secret-abc",
         undefined,
+      );
+    });
+
+    it("skips guestSecret cookie when guestUsername is omitted", () => {
+      (controller as any).writeAuthCookies(
+        reply,
+        "access-tok",
+        "refresh-tok",
+        "raw-guest-secret",
+      );
+
+      const setCookies = vi.mocked(reply.header).mock.calls[0]?.[1] as string[];
+      expect(setCookies.some((c) => c.startsWith("arena_guest_secret"))).toBe(
+        false,
       );
     });
   });
@@ -145,12 +310,24 @@ describe("AuthController", () => {
     };
 
     it("should refresh access token successfully", async () => {
-      vi.mocked(service.refreshAccessToken).mockResolvedValue(mockAuthResult);
+      vi.mocked(service.refreshAccessToken).mockResolvedValue({
+        ...mockAuthResult,
+        guestSecret: "guest-secret-789",
+      });
 
       const result = await controller.refresh(request as never, reply as never);
 
       expect(service.refreshAccessToken).toHaveBeenCalledWith(
         "refresh-token-456",
+      );
+      const expectedCookieName = getGuestSecretCookieName("guest_player");
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.arrayContaining([
+          expect.stringMatching(
+            new RegExp(`${expectedCookieName}=v1%3A\\d+%3Aguest-secret-789`),
+          ),
+        ]),
       );
       expect(result).toEqual({
         accessToken: mockAuthResult.accessToken,
@@ -232,6 +409,23 @@ describe("AuthController", () => {
           expect.stringContaining("arena_access_token="),
           expect.stringContaining("arena_refresh_token="),
         ]),
+      );
+    });
+  });
+
+  describe("getCsrfToken", () => {
+    it("should set CSRF cookie and return token", () => {
+      const reply = { header: vi.fn() } as unknown as {
+        header: (name: string, value: string) => void;
+      };
+
+      const result = controller.getCsrfToken(reply as never);
+
+      expect(result.csrfToken).toEqual(expect.any(String));
+      expect(result.csrfToken.length).toBeGreaterThan(0);
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.stringContaining(`csrf_token=${result.csrfToken}`),
       );
     });
   });

@@ -24,8 +24,10 @@ import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
   CSRF_TOKEN_COOKIE,
+  buildGuestSecretSetCookies,
   clearCookie,
   getCookieValue,
+  getGuestSecretForUsername,
   resolveAccessTokenCookieMaxAge,
   serializeCookie,
   shouldUseSecureCookies,
@@ -37,7 +39,7 @@ import {
 const guestLoginPipe = new ZodValidationPipe(guestLoginSchema);
 const adminLoginPipe = new ZodValidationPipe(adminLoginSchema);
 
-type AuthResponse = Omit<AuthResult, "refreshToken">;
+type AuthResponse = Omit<AuthResult, "refreshToken" | "guestSecret">;
 
 @ApiTags("Authentication")
 @Controller("auth")
@@ -57,22 +59,51 @@ export class AuthController {
   async guestLogin(
     @Body(guestLoginPipe)
     guestLoginDto: GuestLoginDto,
+    @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    const authResult = await this.authService.guestLogin(
+    // Prefer the HttpOnly per-username cookie secret, but if it is rejected
+    // (e.g. stale cookie) and the client provided a different body secret, let
+    // AuthService verify the body secret.
+    const cookieSecret = getGuestSecretForUsername(
+      request.headers.cookie,
       guestLoginDto.username,
-      guestLoginDto.guestSecret,
-      guestLoginDto.avatar,
     );
+    const bodySecret = guestLoginDto.guestSecret;
+    const primarySecret = cookieSecret ?? bodySecret;
+    let authResult: AuthResult;
+    try {
+      authResult = await this.authService.guestLogin(
+        guestLoginDto.username,
+        primarySecret,
+        guestLoginDto.avatar,
+      );
+    } catch (error) {
+      if (
+        bodySecret &&
+        bodySecret !== cookieSecret &&
+        error instanceof UnauthorizedException
+      ) {
+        authResult = await this.authService.guestLogin(
+          guestLoginDto.username,
+          bodySecret,
+          guestLoginDto.avatar,
+        );
+      } else {
+        throw error;
+      }
+    }
     this.writeAuthCookies(
       reply,
       authResult.accessToken,
       authResult.refreshToken,
+      authResult.guestSecret,
+      authResult.user.username,
+      request.headers.cookie,
     );
 
     return {
       accessToken: authResult.accessToken,
-      guestSecret: authResult.guestSecret,
       user: authResult.user,
     };
   }
@@ -108,9 +139,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Get CSRF token" })
   @ApiResponse({ status: 200, description: "CSRF token returned" })
-  async getCsrfToken(
-    @Res({ passthrough: true }) reply: FastifyReply,
-  ): Promise<{ csrfToken: string }> {
+  getCsrfToken(@Res({ passthrough: true }) reply: FastifyReply): {
+    csrfToken: string;
+  } {
     const token = generateCsrfToken();
     const secure =
       shouldUseSecureCookies(process.env.NODE_ENV) ||
@@ -154,6 +185,9 @@ export class AuthController {
       reply,
       authResult.accessToken,
       authResult.refreshToken,
+      authResult.guestSecret,
+      authResult.user.username,
+      request.headers.cookie,
     );
 
     return {
@@ -190,6 +224,9 @@ export class AuthController {
     reply: FastifyReply,
     accessToken: string,
     refreshToken: string,
+    guestSecret?: string,
+    guestUsername?: string,
+    existingCookieHeader?: string,
   ) {
     const secure =
       shouldUseSecureCookies(process.env.NODE_ENV) ||
@@ -201,7 +238,7 @@ export class AuthController {
     const refreshMaxAge = this.authService.getRefreshTokenTtlSeconds();
     const csrfToken = generateCsrfToken();
 
-    reply.header("Set-Cookie", [
+    const cookies = [
       serializeCookie(ACCESS_TOKEN_COOKIE, accessToken, {
         httpOnly: true,
         secure,
@@ -223,7 +260,21 @@ export class AuthController {
         path: "/",
         maxAge: Math.min(accessMaxAge, 24 * 60 * 60),
       }),
-    ]);
+    ];
+
+    if (guestSecret && guestUsername) {
+      cookies.push(
+        ...buildGuestSecretSetCookies({
+          existingCookieHeader,
+          username: guestUsername,
+          secret: guestSecret,
+          secure,
+          sameSite,
+        }),
+      );
+    }
+
+    reply.header("Set-Cookie", cookies);
   }
 
   private clearAuthCookies(reply: FastifyReply) {

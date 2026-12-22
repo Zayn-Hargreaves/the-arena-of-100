@@ -4,14 +4,15 @@ import {
   ServerEvent,
   PlayerStatus,
   MatchStatus,
+  RoomStatus,
   type CardEffectEvent,
+  type CardId,
   type SnapshotPayload,
   type VoteBanTopicPayload,
 } from "@arena/shared";
 import { INITIAL_CARD_STATE } from "./socket-store.types";
 import { hasSecondChancePermission } from "./socket-store.helpers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resetSocketStateMaps } from "./socket-store.state-maps";
 
 const waitForSocketAckMock = vi.hoisted(() => vi.fn());
 
@@ -31,6 +32,8 @@ vi.mock("./socket-store.helpers", async () => {
 });
 
 let useSocketStore: typeof import("./socket-store").useSocketStore;
+let pendingCardCommands: typeof import("./socket-store.state-maps").pendingCardCommands;
+let resetSocketStateMaps: typeof import("./socket-store.state-maps").resetSocketStateMaps;
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -123,8 +126,10 @@ function createMockSocket() {
 
 describe("socket-store connect heartbeat ownership", () => {
   beforeEach(async () => {
-    resetSocketStateMaps();
     vi.resetModules();
+    ({ pendingCardCommands, resetSocketStateMaps } =
+      await import("./socket-store.state-maps"));
+    resetSocketStateMaps();
     ({ useSocketStore } = await import("./socket-store"));
     vi.clearAllMocks();
     useSocketStore.setState({
@@ -1371,6 +1376,84 @@ describe("socket-store connect heartbeat ownership", () => {
           userRole: "GUEST",
         }),
       ).rejects.toThrow("Connection refused");
+    });
+  });
+
+  describe("multi-channel room scoping for lifecycle events", () => {
+    it("ignores MATCH_STARTING, MATCH_STARTED, and ROOM_TERMINATED from another room without clearing active card commands", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+
+      try {
+        await useSocketStore.getState().connect();
+        socket = useSocketStore.getState().socket;
+
+        useSocketStore.setState({
+          room: {
+            id: "r-B",
+            code: "ROOM-B",
+            status: RoomStatus.IN_GAME,
+            hostId: "u1",
+            roomType: "PUBLIC",
+            maxPlayers: 100,
+            currentMatchId: "m-B",
+            countdownEndsAt: null,
+            joinMode: "SPECTATOR",
+            players: [],
+          },
+          match: {
+            id: "m-B",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 2,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+        });
+
+        pendingCardCommands.set("cmd-B", {
+          type: "PLAY",
+          commandId: "cmd-B",
+          matchId: "m-B",
+          cardId: "double_score" as CardId,
+          offerSeqNo: 1,
+          addedToPlayed: true,
+        });
+
+        triggerSocketEvent(socket, ServerEvent.MATCH_STARTING, {
+          matchId: "m-A",
+          roomId: "r-A",
+          countdown: 5,
+        });
+        triggerSocketEvent(socket, ServerEvent.MATCH_STARTING, {
+          matchId: "m-A",
+          countdown: 5,
+        });
+        triggerSocketEvent(socket, ServerEvent.MATCH_STARTED, {
+          matchId: "m-A",
+          roomId: "r-A",
+          status: MatchStatus.COUNTDOWN,
+          countdownMs: 3000,
+        });
+        triggerSocketEvent(socket, ServerEvent.ROOM_TERMINATED, {
+          roomId: "r-A",
+          reason: "ADMIN_TERMINATED",
+          matchId: "m-A",
+          terminatedAt: Date.now(),
+        });
+
+        const state = useSocketStore.getState();
+        expect(state.room?.id).toBe("r-B");
+        expect(state.room?.status).toBe(RoomStatus.IN_GAME);
+        expect(state.room?.currentMatchId).toBe("m-B");
+        expect(state.match?.id).toBe("m-B");
+        expect(state.match?.status).toBe(MatchStatus.ROUND_ACTIVE);
+        expect(state.roomTerminated).toBe(false);
+        expect(pendingCardCommands.has("cmd-B")).toBe(true);
+      } finally {
+        socket?.disconnect();
+        resetSocketStateMaps();
+      }
     });
   });
 });

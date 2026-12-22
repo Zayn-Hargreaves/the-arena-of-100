@@ -50,10 +50,6 @@ export enum MatchEventType {
   SECOND_CHANCE_CONSUMED = "SECOND_CHANCE_CONSUMED",
 }
 
-export enum TransportFrameType {
-  CARD_RESOLVED_BATCH = "CARD_RESOLVED_BATCH",
-}
-
 // Base Event Interface
 export interface BaseEvent<T = unknown> {
   id: string;
@@ -142,10 +138,11 @@ export interface MatchCreatedPayload {
 // Socket-event wire shape for `MATCH_STARTING`. Distinct from
 // `MatchStartedPayload` below: this is the "match is about to
 // begin" notification sent over the room channel (used by the
-// lobby UI to switch to a countdown view) and only carries the
-// data the lobby needs (matchId + seconds remaining).
+// lobby UI to switch to a countdown view). `roomId` lets clients
+// subscribed to multiple channels ignore events from other rooms.
 export interface MatchStartingRealtimePayload {
   matchId: string;
+  roomId?: string;
   countdown: number;
 }
 
@@ -281,6 +278,8 @@ export interface CardOfferEvent {
   playerId: string;
   readonly offeredCardIds: readonly [CardId, CardId, CardId];
   seedUsed: string;
+  /** Authoritative server epoch ms when the offer window expires. */
+  expiresAt?: number;
 }
 
 export interface CardPickedEvent {
@@ -384,15 +383,6 @@ export type _AssertAllKindsCovered = [CardEffect["kind"]] extends [
 // `_AssertAllKindsCovered`. If it resolves to `never` (missing
 // or overlapping kind), this assignment fails the build.
 export const _assertAllKindsCovered: _AssertAllKindsCovered = true;
-
-export interface CardResolvedBatchEvent {
-  type: "CARD_RESOLVED_BATCH";
-  matchId: string;
-  seqNo: number;
-  roundNo: number;
-  effects: CardEffectEvent[];
-  aoeCountInRound: number;
-}
 
 /**
  * `cardId` + `offerSeqNo` correlation: both fields are immutable

@@ -3,7 +3,8 @@ import React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DailyQuizRunner } from "./daily-quiz-runner";
-import type { DailyAnswerInput, DailyQuestionPublic } from "../../types/daily";
+import type { PublicDailyQuestion } from "@arena/shared";
+import type { DailyAnswerInput } from "../../types/daily";
 
 vi.mock("next-intl", async () => {
   const actual = await vi.importActual<typeof import("next-intl")>("next-intl");
@@ -15,7 +16,7 @@ vi.mock("next-intl", async () => {
   };
 });
 
-const sampleQuestion: DailyQuestionPublic = {
+const sampleQuestion: PublicDailyQuestion = {
   content: "What is the speed of light?",
   options: ["300,000 km/s", "150,000 km/s", "1,000 km/s", "Infinite"],
   difficulty: "MEDIUM",

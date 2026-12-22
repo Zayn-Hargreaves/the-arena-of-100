@@ -21,6 +21,12 @@
 export class MatchTimerRegistry {
   /** matchId -> set of live setTimeout handles for that match. */
   private readonly activeTimers = new Map<string, Set<NodeJS.Timeout>>();
+  /**
+   * matchId -> set of live card-offer expiry timers. Kept separate from
+   * `activeTimers` so early round termination (`clearTimers`) cancels only
+   * round phase timers without killing pending card-offer deadlines.
+   */
+  private readonly activeOfferTimers = new Map<string, Set<NodeJS.Timeout>>();
   /** matchId -> set of question ids already served (F2 anti-repeat). */
   private readonly usedQuestionIds = new Map<string, Set<string>>();
   /** matchId -> surviving player count expected to answer this round. */
@@ -71,6 +77,39 @@ export class MatchTimerRegistry {
     return this.activeTimers.has(matchId);
   }
 
+  // ---- Card-offer timers --------------------------------------
+
+  ensureOfferTimers(matchId: string): Set<NodeJS.Timeout> {
+    let set = this.activeOfferTimers.get(matchId);
+    if (!set) {
+      set = new Set();
+      this.activeOfferTimers.set(matchId, set);
+    }
+    return set;
+  }
+
+  addOfferTimer(matchId: string, timer: NodeJS.Timeout): void {
+    this.ensureOfferTimers(matchId).add(timer);
+  }
+
+  clearOfferTimers(matchId: string): void {
+    const timers = this.activeOfferTimers.get(matchId);
+    if (timers) {
+      for (const t of timers) {
+        clearTimeout(t);
+      }
+      this.activeOfferTimers.delete(matchId);
+    }
+  }
+
+  hasOfferTimers(matchId: string): boolean {
+    return this.activeOfferTimers.has(matchId);
+  }
+
+  getOfferTimerSet(matchId: string): Set<NodeJS.Timeout> | undefined {
+    return this.activeOfferTimers.get(matchId);
+  }
+
   // ---- Used questions (F2) ------------------------------------
 
   initUsedQuestions(matchId: string): void {
@@ -83,10 +122,6 @@ export class MatchTimerRegistry {
 
   getUsedQuestions(matchId: string): Set<string> | undefined {
     return this.usedQuestionIds.get(matchId);
-  }
-
-  hasUsedQuestions(matchId: string): boolean {
-    return this.usedQuestionIds.has(matchId);
   }
 
   private ensureUsedQuestions(matchId: string): Set<string> {
@@ -172,6 +207,7 @@ export class MatchTimerRegistry {
    */
   disposeMatch(matchId: string): void {
     this.clearTimers(matchId);
+    this.clearOfferTimers(matchId);
     this.usedQuestionIds.delete(matchId);
     this.expectedAnswers.delete(matchId);
     // NOTE: finishingPromises is intentionally NOT deleted here.

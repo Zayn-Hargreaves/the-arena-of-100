@@ -1,79 +1,116 @@
 // ============================================================
-// RoomCacheStore — Redis-backed cached room snapshot + atomic
+// RoomCacheStore — Redis Hash-backed cached room snapshot + atomic
 // player-count management. Extracted from RoomService as a plain
 // collaborator (constructed as a field, not a DI provider) so the
-// concurrency-sensitive Lua counter logic lives behind named methods
-// and is independently unit-testable. All logic is verbatim from the
-// former private RoomService methods.
+// concurrency-sensitive Hash/Lua counter logic lives behind named
+// methods and is independently unit-testable.
 // ============================================================
 
 import { Logger } from "@nestjs/common";
 import { RedisService } from "../redis/redis.service";
 
 // Shared key builders — the single source of truth for every room-related
-// Redis key format (snapshot, player-count counter, players set).
-// RoomService mirrors these exact formats for its own direct redis.*
-// calls (sadd/incr/del/srem/smembers on the players set and counter), so
-// both classes must go through these builders to avoid the formats
-// drifting apart.
+// Redis key format (room hash snapshot, players set).
+// RoomService and admin cleanup paths must go through these builders so
+// key formats never drift apart.
 export function roomSnapshotKey(roomId: string): string {
   return `room:${roomId}`;
-}
-
-export function roomPlayerCountKey(roomId: string): string {
-  return `room:${roomId}:playerCount`;
 }
 
 export function roomPlayersKey(roomId: string): string {
   return `room:${roomId}:players`;
 }
 
-// Atomic Lua script that decrements a player-count counter and clamps the
-// result at 0. Returns the new (clamped) value. Avoids the read-modify-write
-// race in concurrent join/leave/remove paths.
-//
-// KEEPTTL only preserves a TTL if the key still exists. If the counter key
-// already expired, `get` returns nil and the subsequent `set ... KEEPTTL`
-// creates a brand-new key with no TTL, leaking it forever. ARGV[2] carries
-// a fallback TTL (seconds) to apply via EXPIRE in that case.
-const DECR_PLAYER_COUNT_SCRIPT = `
-local existed = redis.call('exists', KEYS[1]) == 1
-local v = tonumber(redis.call('get', KEYS[1]) or '0')
-v = v - tonumber(ARGV[1])
-if v < 0 then v = 0 end
-if existed then
-  redis.call('set', KEYS[1], v, 'KEEPTTL')
-else
-  redis.call('set', KEYS[1], v)
-  redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+const DROP_NON_HASH_LEGACY_KEY = `
+local keyType = redis.call('type', KEYS[1]).ok
+if keyType ~= 'none' and keyType ~= 'hash' then
+  redis.call('del', KEYS[1])
 end
-return v
 `;
 
-// Atomic Lua script that increments a player-count counter.
-// If the counter key has no TTL (meaning ttl == -1 or ttl < 0), sets the TTL
-// to the fallback TTL (seconds) carried in ARGV[1].
-// Returns the new incremented value.
-const INCR_PLAYER_COUNT_SCRIPT = `
-local v = redis.call('incr', KEYS[1])
+function isWrongTypeError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("WRONGTYPE");
+}
+
+// Atomic Lua script that decrements the `playerCount` field on a fully
+// initialized room Hash (HEXISTS id == 1) and clamps the result at 0.
+// When the Hash was evicted/expired (HEXISTS id == 0), accumulates the
+// negative change into `pendingDelta` instead of fabricating a partial
+// `playerCount`, returning nil so callers know no full baseline exists.
+const DECR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
+local existed = redis.call('exists', KEYS[1]) == 1
+local hasSnapshot = existed and redis.call('hexists', KEYS[1], 'id') == 1
+if hasSnapshot then
+  local v = tonumber(redis.call('hget', KEYS[1], 'playerCount') or '0') or 0
+  v = v - tonumber(ARGV[1])
+  if v < 0 then v = 0 end
+  redis.call('hset', KEYS[1], 'playerCount', tostring(v))
+  if redis.call('ttl', KEYS[1]) < 0 then
+    redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+  end
+  return v
+else
+  redis.call('hincrby', KEYS[1], 'pendingDelta', -tonumber(ARGV[1]))
+  if not existed or redis.call('ttl', KEYS[1]) < 0 then
+    redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+  end
+  return nil
+end
+`;
+
+// Atomic Lua script that increments the `playerCount` field on a fully
+// initialized room Hash (HEXISTS id == 1) via HINCRBY.
+// When the Hash was evicted/expired (HEXISTS id == 0), increments
+// `pendingDelta` instead and returns nil so a subsequent syncRoomState can
+// reconcile the DB baseline with pending deltas.
+const INCR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
+local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
+local field = hasSnapshot and 'playerCount' or 'pendingDelta'
+local v = redis.call('hincrby', KEYS[1], field, 1)
 local ttl = redis.call('ttl', KEYS[1])
 if ttl < 0 then
   redis.call('expire', KEYS[1], tonumber(ARGV[1]))
 end
-return v
+if hasSnapshot then
+  return v
+end
+return nil
 `;
 
-// Atomic Lua script that updates only the playerCount field of the cached
-// room JSON snapshot, preserving all other fields and the existing TTL.
-// Returns nil if the key does not exist (caller should no-op). Avoids the
-// read-modify-write race where a concurrent setSnapshot could be
-// overwritten by a stale full-object setJSON.
-const SET_PLAYER_COUNT_FIELD_SCRIPT = `
-local val = redis.call('get', KEYS[1])
-if not val then return nil end
-local obj = cjson.decode(val)
-obj['playerCount'] = tonumber(ARGV[1])
-redis.call('set', KEYS[1], cjson.encode(obj), 'KEEPTTL')
+// Atomic Lua script that updates the room metadata fields on the Hash:
+// - If a full Hash already exists (HEXISTS id == 1), keeps `playerCount`
+//   untouched so concurrent joins/leaves are never overwritten.
+// - If the Hash was missing or only held post-eviction `pendingDelta`
+//   (HEXISTS id == 0), only initializes `playerCount` from the DB baseline
+//   (ARGV[8]) when `pendingDelta` still equals the pre-read snapshot
+//   (ARGV[10]). If a concurrent join/leave changed `pendingDelta` during the
+//   DB read window, we cannot know whether it is already included in ARGV[8],
+//   so we return 0 without writing `id` or `playerCount` (avoiding double-count)
+//   and leave `pendingDelta` intact for a later clean sync.
+// Refreshes TTL to ARGV[9] (seconds).
+const SYNC_ROOM_STATE_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
+local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
+if not hasSnapshot then
+  local delta = tonumber(redis.call('hget', KEYS[1], 'pendingDelta') or '0') or 0
+  local consumed = tonumber(ARGV[10] or '0') or 0
+  if delta ~= consumed then
+    return 0
+  end
+  local count = tonumber(ARGV[8])
+  if count < 0 then count = 0 end
+  redis.call('hset', KEYS[1], 'playerCount', tostring(count))
+end
+redis.call('hdel', KEYS[1], 'pendingDelta')
+redis.call('hset', KEYS[1],
+  'id', ARGV[1],
+  'code', ARGV[2],
+  'status', ARGV[3],
+  'hostId', ARGV[4],
+  'currentMatchId', ARGV[5],
+  'timeLimit', ARGV[6],
+  'category', ARGV[7]
+)
+redis.call('expire', KEYS[1], tonumber(ARGV[9]))
 return 1
 `;
 
@@ -87,10 +124,25 @@ interface RoomSnapshotInput {
   category: string;
 }
 
-// TTL applied to both the room snapshot and the player-count counter.
-// Also used as the DECR script's fallback EXPIRE when the counter key
-// had already expired before a decrement landed. Exported so RoomService
-// can use the same value when it initializes the counter directly.
+export interface RoomSnapshot extends RoomSnapshotInput {
+  playerCount: number;
+}
+
+function toRoomHashFields(room: RoomSnapshotInput): Record<string, string> {
+  return {
+    id: room.id,
+    code: room.code,
+    status: room.status,
+    hostId: room.hostId,
+    currentMatchId: room.currentMatchId ?? "",
+    timeLimit: String(room.timeLimit),
+    category: room.category,
+  };
+}
+
+// TTL applied to the room Hash snapshot.
+// Also used as the INCR/DECR scripts' fallback EXPIRE when the Hash key
+// had already expired or had no TTL.
 export const ROOM_CACHE_TTL_SECONDS = 3600;
 
 export class RoomCacheStore {
@@ -99,63 +151,93 @@ export class RoomCacheStore {
   constructor(private readonly redis: RedisService) {}
 
   async setSnapshot(room: RoomSnapshotInput, playerCount: number) {
-    await this.redis.setJSON(
-      roomSnapshotKey(room.id),
-      {
-        id: room.id,
-        code: room.code,
-        status: room.status,
-        hostId: room.hostId,
-        playerCount,
-        currentMatchId: room.currentMatchId,
-        timeLimit: room.timeLimit,
-        category: room.category,
-      },
-      ROOM_CACHE_TTL_SECONDS,
+    const key = roomSnapshotKey(room.id);
+    const fields = {
+      ...toRoomHashFields(room),
+      playerCount: String(playerCount),
+    };
+    try {
+      await this.redis.hset(key, fields, ROOM_CACHE_TTL_SECONDS);
+    } catch (error) {
+      if (!isWrongTypeError(error)) {
+        throw error;
+      }
+      await this.redis.del(key);
+      await this.redis.hset(key, fields, ROOM_CACHE_TTL_SECONDS);
+    }
+  }
+
+  async getSnapshot(roomId: string): Promise<RoomSnapshot | null> {
+    const key = roomSnapshotKey(roomId);
+    let raw: Record<string, string>;
+    try {
+      raw = await this.redis.hgetall(key);
+    } catch (error) {
+      if (!isWrongTypeError(error)) {
+        throw error;
+      }
+      await this.redis.del(key).catch(() => undefined);
+      return null;
+    }
+    if (!raw || Object.keys(raw).length === 0 || !raw.id) {
+      return null;
+    }
+    const parsedCount = Number(raw.playerCount);
+    const parsedTimeLimit = Number(raw.timeLimit);
+    return {
+      id: raw.id,
+      code: raw.code ?? "",
+      status: raw.status ?? "",
+      hostId: raw.hostId ?? "",
+      playerCount: Number.isFinite(parsedCount) ? parsedCount : 0,
+      currentMatchId: raw.currentMatchId ? raw.currentMatchId : null,
+      timeLimit: Number.isFinite(parsedTimeLimit) ? parsedTimeLimit : 0,
+      category: raw.category ?? "",
+    };
+  }
+
+  async readPendingDeltaIfUninitialized(roomId: string): Promise<number> {
+    try {
+      const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+      if (!raw || raw.id) {
+        return 0;
+      }
+      const delta = Number(raw.pendingDelta);
+      return Number.isFinite(delta) ? delta : 0;
+    } catch (error) {
+      if (isWrongTypeError(error)) {
+        await this.redis.del(roomSnapshotKey(roomId)).catch(() => undefined);
+      }
+      return 0;
+    }
+  }
+
+  async syncRoomState(
+    room: RoomSnapshotInput & { players: unknown[] },
+    consumedDelta = 0,
+  ) {
+    await this.redis.eval(
+      SYNC_ROOM_STATE_SCRIPT,
+      [roomSnapshotKey(room.id)],
+      [
+        room.id,
+        room.code,
+        room.status,
+        room.hostId,
+        room.currentMatchId ?? "",
+        String(room.timeLimit),
+        room.category,
+        String(room.players.length),
+        String(ROOM_CACHE_TTL_SECONDS),
+        String(consumedDelta),
+      ],
     );
   }
 
-  async syncPlayerCount(roomId: string, playerCount: number) {
-    try {
-      await this.redis.eval(
-        SET_PLAYER_COUNT_FIELD_SCRIPT,
-        [roomSnapshotKey(roomId)],
-        [String(playerCount)],
-      );
-    } catch (error) {
-      this.logger.error(
-        `Failed to sync cached player count for room ${roomId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-  }
-
-  async syncRoomState(room: RoomSnapshotInput & { players: unknown[] }) {
-    const counterKey = roomPlayerCountKey(room.id);
-    const existingCounter = await this.redis.get(counterKey);
-    const playerCount =
-      existingCounter !== null && Number.isFinite(Number(existingCounter))
-        ? Number(existingCounter)
-        : room.players.length;
-
-    await this.setSnapshot(room, playerCount);
-    if (existingCounter === null) {
-      await this.redis.setIfAbsent(
-        counterKey,
-        String(playerCount),
-        ROOM_CACHE_TTL_SECONDS,
-      );
-    }
-  }
-
-  // Atomically decrements the room's player-count counter and clamps the
-  // result at 0. Returns the new (clamped) value. Safe under concurrent
-  // join/leave/remove because the decrement+clamp happens inside a single
-  // Lua execution on Redis. Best-effort like syncPlayerCount: a Redis
-  // failure here must not fail the leave/remove flow it's called from, so
-  // errors are logged and NaN is returned as a sentinel — callers must
-  // skip syncPlayerCount when they see NaN back.
+  // Atomically decrements the room Hash's `playerCount` field and clamps
+  // the result at 0. Returns the new (clamped) value, or NaN if the Hash
+  // has no initialized snapshot (delta recorded in `pendingDelta`) or on
+  // Redis error.
   async decrementPlayerCountClamped(
     roomId: string,
     by: number,
@@ -163,10 +245,12 @@ export class RoomCacheStore {
     try {
       const result = await this.redis.eval(
         DECR_PLAYER_COUNT_SCRIPT,
-        [roomPlayerCountKey(roomId)],
+        [roomSnapshotKey(roomId)],
         [String(by), String(ROOM_CACHE_TTL_SECONDS)],
       );
-      return Number(result);
+      return result === null || result === undefined
+        ? Number.NaN
+        : Number(result);
     } catch (error) {
       this.logger.error(
         `Failed to decrement cached player count for room ${roomId}: ${
@@ -177,18 +261,19 @@ export class RoomCacheStore {
     }
   }
 
-  // Atomically increments the room's player-count counter. If the key has no
-  // TTL (e.g. was recreated after eviction/expiry), sets the TTL to
-  // ROOM_CACHE_TTL_SECONDS. Returns the new count. Safe under concurrent
-  // join paths.
+  // Atomically increments the room Hash's `playerCount` field. If the Hash
+  // has no initialized snapshot, records the delta in `pendingDelta` and
+  // returns NaN. Returns the new count (or NaN on Redis error).
   async incrementPlayerCount(roomId: string): Promise<number> {
     try {
       const result = await this.redis.eval(
         INCR_PLAYER_COUNT_SCRIPT,
-        [roomPlayerCountKey(roomId)],
+        [roomSnapshotKey(roomId)],
         [String(ROOM_CACHE_TTL_SECONDS)],
       );
-      return Number(result);
+      return result === null || result === undefined
+        ? Number.NaN
+        : Number(result);
     } catch (error) {
       this.logger.error(
         `Failed to increment cached player count for room ${roomId}: ${
