@@ -31,7 +31,7 @@ describe("MatchmakingWorkerService", () => {
   >;
   let mockBotService: Mocked<Pick<BotService, "ensureBotUsers">>;
   let mockRoomService: Mocked<
-    Pick<RoomService, "createRoom" | "updateRoomStatus">
+    Pick<RoomService, "createRoomWithMembership" | "updateRoomStatus">
   >;
   let mockGameLoopService: Mocked<Pick<GameLoopService, "forceStartRoomMatch">>;
   let mockPrisma: {
@@ -84,9 +84,11 @@ describe("MatchmakingWorkerService", () => {
     };
 
     mockRoomService = {
-      createRoom: vi.fn().mockResolvedValue({
-        id: "room_123",
-        code: "ARENA1",
+      createRoomWithMembership: vi.fn().mockResolvedValue({
+        room: {
+          id: "room_123",
+          code: "ARENA1",
+        },
       }),
       updateRoomStatus: vi.fn().mockResolvedValue({}),
     };
@@ -119,6 +121,7 @@ describe("MatchmakingWorkerService", () => {
     };
 
     socketEmitters = new Map();
+    const joinedByChannel = new Map<string, Set<string>>();
     mockServer = {
       to: vi.fn().mockImplementation((socketId: string) => {
         let emitter = socketEmitters.get(socketId);
@@ -128,8 +131,20 @@ describe("MatchmakingWorkerService", () => {
         }
         return emitter;
       }),
-      in: vi.fn().mockImplementation(() => ({
-        socketsJoin: vi.fn().mockResolvedValue(undefined),
+      in: vi.fn().mockImplementation((target: string) => ({
+        socketsJoin: vi.fn().mockImplementation(async (channel: string) => {
+          let members = joinedByChannel.get(channel);
+          if (!members) {
+            members = new Set();
+            joinedByChannel.set(channel, members);
+          }
+          members.add(target);
+        }),
+        fetchSockets: vi
+          .fn()
+          .mockImplementation(async () =>
+            [...(joinedByChannel.get(target) ?? [])].map((id) => ({ id })),
+          ),
       })),
     };
 
@@ -153,7 +168,7 @@ describe("MatchmakingWorkerService", () => {
   it("does nothing if queue is empty", async () => {
     mockQueueStore.getAllTickets.mockResolvedValueOnce([]);
     await worker.tick();
-    expect(mockRoomService.createRoom).not.toHaveBeenCalled();
+    expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
   });
 
   it("skips tick if leadership lease cannot be acquired", async () => {
@@ -163,7 +178,7 @@ describe("MatchmakingWorkerService", () => {
     await worker.tick();
 
     expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
-    expect(mockRoomService.createRoom).not.toHaveBeenCalled();
+    expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
   });
 
   it("matches players after timeout and auto-fills bots", async () => {
@@ -192,7 +207,7 @@ describe("MatchmakingWorkerService", () => {
       ["u1", "u2"],
       tickets,
     );
-    expect(mockRoomService.createRoom).toHaveBeenCalledWith(
+    expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledWith(
       "u1",
       "PUBLIC",
       100,
@@ -228,7 +243,7 @@ describe("MatchmakingWorkerService", () => {
       ["u1"],
       tickets,
     );
-    expect(mockRoomService.createRoom).toHaveBeenCalledWith(
+    expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledWith(
       "u1",
       "PUBLIC",
       100,
@@ -256,7 +271,7 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(mockRoomService.createRoom).not.toHaveBeenCalled();
+    expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
   });
 
   it("tracks successfully added human players when prisma.roomPlayer.create fails for second player", async () => {
@@ -325,7 +340,9 @@ describe("MatchmakingWorkerService", () => {
     ];
 
     mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
-    mockRoomService.createRoom.mockRejectedValueOnce(new Error("DB error"));
+    mockRoomService.createRoomWithMembership.mockRejectedValueOnce(
+      new Error("DB error"),
+    );
 
     await expect(worker.tick()).resolves.toBeUndefined();
     expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
@@ -355,7 +372,7 @@ describe("MatchmakingWorkerService", () => {
     );
 
     await expect(worker.tick()).resolves.toBeUndefined();
-    expect(mockRoomService.createRoom).toHaveBeenCalledTimes(1);
+    expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledTimes(1);
     expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
     expect(mockPrisma.roomPlayer.deleteMany).toHaveBeenCalled();
     expect(mockRedis.srem).toHaveBeenCalled();
@@ -388,7 +405,7 @@ describe("MatchmakingWorkerService", () => {
     }));
 
     await expect(worker.tick()).resolves.toBeUndefined();
-    expect(mockRoomService.createRoom).toHaveBeenCalledTimes(1);
+    expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledTimes(1);
     expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(1);
     expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
       "room_123",
@@ -552,7 +569,7 @@ describe("MatchmakingWorkerService", () => {
     );
 
     await expect(worker.tick()).resolves.toBeUndefined();
-    expect(mockRoomService.createRoom).toHaveBeenCalledTimes(1);
+    expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledTimes(1);
     expect(mockServer.to).toHaveBeenCalledWith("s1");
     expect(mockServer.to).toHaveBeenCalledWith("s2");
     expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
@@ -603,7 +620,7 @@ describe("MatchmakingWorkerService", () => {
     await worker.tick();
 
     expect(mockQueueStore.atomicPopTickets).not.toHaveBeenCalled();
-    expect(mockRoomService.createRoom).not.toHaveBeenCalled();
+    expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
   });
 
   it("does not match tickets with different categories", async () => {
@@ -632,7 +649,7 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(mockRoomService.createRoom).not.toHaveBeenCalled();
+    expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
   });
 
   it("recovers player state and sends matched notification if RoomPlayer already exists", async () => {
@@ -1100,7 +1117,7 @@ describe("MatchmakingWorkerService", () => {
 
     mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
     mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
-    mockRoomService.createRoom.mockRejectedValueOnce(
+    mockRoomService.createRoomWithMembership.mockRejectedValueOnce(
       new Error("createRoom failed"),
     );
     mockQueueStore.addTicket
@@ -1264,10 +1281,12 @@ describe("MatchmakingWorkerService", () => {
       },
     ];
     mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
-    mockRoomService.createRoom.mockResolvedValueOnce({
-      id: "room_throw",
-      code: "THRW01",
-    });
+    mockRoomService.createRoomWithMembership.mockResolvedValueOnce({
+      room: {
+        id: "room_throw",
+        code: "THRW01",
+      },
+    } as any);
     vi.spyOn(worker as any, "joinPlayerSocketsToRoom").mockRejectedValueOnce(
       new Error("unexpected join boom"),
     );
@@ -1328,20 +1347,25 @@ describe("MatchmakingWorkerService", () => {
       socketsJoin: vi.fn().mockImplementation(async (channel: string) => {
         joined.push({ target, channel });
       }),
+      fetchSockets: vi
+        .fn()
+        .mockImplementation(async () =>
+          joined
+            .filter((entry) => entry.channel === target)
+            .map((entry) => ({ id: entry.target })),
+        ),
     }));
-    (mockRoomService as any).createRoomWithMembership = vi
-      .fn()
-      .mockResolvedValueOnce({
-        room: {
-          id: "room_ver",
-          code: "VER123",
-          hostId: "u1",
-          type: "PUBLIC",
-          status: RoomStatus.WAITING,
-          maxPlayers: 100,
-        },
-        hostMembershipId: "rp-host",
-      });
+    mockRoomService.createRoomWithMembership.mockResolvedValueOnce({
+      room: {
+        id: "room_ver",
+        code: "VER123",
+        hostId: "u1",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+      },
+      hostMembershipId: "rp-host",
+    } as any);
     mockPrisma.roomPlayer.create.mockResolvedValueOnce({ id: "rp-p2" } as any);
     mockQueueStore.getAllTickets.mockResolvedValueOnce([
       {
@@ -1360,11 +1384,7 @@ describe("MatchmakingWorkerService", () => {
       },
     ]);
 
-    try {
-      await worker.tick();
-    } finally {
-      delete (mockRoomService as any).createRoomWithMembership;
-    }
+    await worker.tick();
 
     expect(joined).toEqual([
       { target: "s1", channel: "room-sub:room_ver:u1:rp-host" },

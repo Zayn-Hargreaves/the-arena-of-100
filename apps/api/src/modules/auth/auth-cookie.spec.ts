@@ -2,14 +2,11 @@ import { describe, it, expect, afterEach } from "vitest";
 import {
   ACCESS_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE,
-  GUEST_SECRET_COOKIE,
   GUEST_SECRET_COOKIE_PREFIX,
   MAX_STORED_GUEST_SECRETS,
   buildGuestSecretSetCookies,
   getGuestSecretCookieName,
   getGuestSecretForUsername,
-  resolveGuestSecretCookie,
-  upsertGuestSecretCookieValue,
   serializeCookie,
   clearCookie,
   getCookieValue,
@@ -26,10 +23,10 @@ describe("auth-cookie", () => {
   });
 
   describe("constants", () => {
-    it("exports access, refresh, and guest secret cookie names", () => {
+    it("exports access, refresh, and guest secret cookie prefix", () => {
       expect(ACCESS_TOKEN_COOKIE).toBe("arena_access_token");
       expect(REFRESH_TOKEN_COOKIE).toBe("arena_refresh_token");
-      expect(GUEST_SECRET_COOKIE).toBe("arena_guest_secret");
+      expect(GUEST_SECRET_COOKIE_PREFIX).toBe("arena_guest_secret_");
     });
   });
 
@@ -176,190 +173,6 @@ describe("auth-cookie", () => {
     });
   });
 
-  describe("multi-guest secret cookie helpers", () => {
-    it("preserves multiple nicknames in one HttpOnly cookie value and resolves each independently", () => {
-      const afterA = upsertGuestSecretCookieValue(
-        undefined,
-        "GuestA",
-        "secret-a",
-      );
-      const headerAfterA = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterA)}`;
-      const afterB = upsertGuestSecretCookieValue(
-        headerAfterA,
-        "GuestB",
-        "secret-b",
-      );
-      const headerAfterB = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterB)}`;
-
-      expect(getGuestSecretForUsername(headerAfterB, "GuestA")).toBe(
-        "secret-a",
-      );
-      expect(getGuestSecretForUsername(headerAfterB, "guesta")).toBeUndefined();
-      expect(getGuestSecretForUsername(headerAfterB, "GuestB")).toBe(
-        "secret-b",
-      );
-      expect(
-        getGuestSecretForUsername(headerAfterB, "UnknownGuest"),
-      ).toBeUndefined();
-    });
-
-    it("stores case-variant nicknames independently to match DB uniqueness", () => {
-      const afterUpper = upsertGuestSecretCookieValue(
-        undefined,
-        "GuestA",
-        "secret-upper",
-      );
-      const headerUpper = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterUpper)}`;
-      const afterLower = upsertGuestSecretCookieValue(
-        headerUpper,
-        "guesta",
-        "secret-lower",
-      );
-      const headerBoth = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterLower)}`;
-
-      expect(getGuestSecretForUsername(headerBoth, "GuestA")).toBe(
-        "secret-upper",
-      );
-      expect(getGuestSecretForUsername(headerBoth, "guesta")).toBe(
-        "secret-lower",
-      );
-    });
-
-    it("falls back to legacy plain-string guest cookie values", () => {
-      const legacyHeader = `${GUEST_SECRET_COOKIE}=legacy-secret-123`;
-      expect(getGuestSecretForUsername(legacyHeader, "GuestA")).toBe(
-        "legacy-secret-123",
-      );
-    });
-
-    it("caps stored entries at MAX_STORED_GUEST_SECRETS using LRU eviction", () => {
-      let header: string | undefined;
-      for (let i = 0; i < MAX_STORED_GUEST_SECRETS + 2; i++) {
-        const value = upsertGuestSecretCookieValue(
-          header,
-          `guest_${i}`,
-          `secret_${i}`,
-        );
-        header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(value)}`;
-      }
-
-      expect(getGuestSecretForUsername(header, "guest_0")).toBeUndefined();
-      expect(getGuestSecretForUsername(header, "guest_1")).toBeUndefined();
-      expect(getGuestSecretForUsername(header, "guest_2")).toBe("secret_2");
-      expect(
-        getGuestSecretForUsername(
-          header,
-          `guest_${MAX_STORED_GUEST_SECRETS + 1}`,
-        ),
-      ).toBe(`secret_${MAX_STORED_GUEST_SECRETS + 1}`);
-    });
-
-    it("ignores inherited prototype properties and safely stores __proto__ and constructor keys", () => {
-      const emptyHeader = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(JSON.stringify({ GuestA: "secret-a" }))}`;
-      expect(
-        getGuestSecretForUsername(emptyHeader, "constructor"),
-      ).toBeUndefined();
-      expect(
-        getGuestSecretForUsername(emptyHeader, "toString"),
-      ).toBeUndefined();
-
-      const afterProto = upsertGuestSecretCookieValue(
-        undefined,
-        "__proto__",
-        "proto-secret",
-      );
-      const headerProto = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterProto)}`;
-      const afterCtor = upsertGuestSecretCookieValue(
-        headerProto,
-        "constructor",
-        "ctor-secret",
-      );
-      const headerBoth = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterCtor)}`;
-
-      expect(getGuestSecretForUsername(headerBoth, "__proto__")).toBe(
-        "proto-secret",
-      );
-      expect(getGuestSecretForUsername(headerBoth, "constructor")).toBe(
-        "ctor-secret",
-      );
-    });
-
-    it("preserves explicit LRU order for numeric nicknames like '100'", () => {
-      let header: string | undefined;
-      for (let i = 0; i < MAX_STORED_GUEST_SECRETS - 1; i++) {
-        const value = upsertGuestSecretCookieValue(
-          header,
-          `guest_${i}`,
-          `secret_${i}`,
-        );
-        header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(value)}`;
-      }
-
-      const afterNumeric = upsertGuestSecretCookieValue(
-        header,
-        "100",
-        "secret_100",
-      );
-      header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterNumeric)}`;
-
-      const afterNew = upsertGuestSecretCookieValue(
-        header,
-        "guest_new",
-        "secret_new",
-      );
-      header = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(afterNew)}`;
-
-      expect(getGuestSecretForUsername(header, "guest_0")).toBeUndefined();
-      expect(getGuestSecretForUsername(header, "100")).toBe("secret_100");
-      expect(getGuestSecretForUsername(header, "guest_new")).toBe("secret_new");
-    });
-
-    it("deduplicates tuple entries and returns empty state for malformed JSON cookies", () => {
-      const dupTuple = JSON.stringify([
-        ["GuestA", "old-secret"],
-        ["GuestA", "new-secret"],
-      ]);
-      expect(
-        getGuestSecretForUsername(
-          `${GUEST_SECRET_COOKIE}=${encodeURIComponent(dupTuple)}`,
-          "GuestA",
-        ),
-      ).toBe("new-secret");
-
-      expect(
-        getGuestSecretForUsername(
-          `${GUEST_SECRET_COOKIE}=${encodeURIComponent("[not-json")}`,
-          "GuestA",
-        ),
-      ).toBeUndefined();
-
-      expect(
-        getGuestSecretForUsername(
-          `${GUEST_SECRET_COOKIE}=${encodeURIComponent("{not-json")}`,
-          "GuestA",
-        ),
-      ).toBeUndefined();
-    });
-
-    it("distinguishes unscoped single-string legacy cookies from explicit per-username entries", () => {
-      const legacyHeader = `${GUEST_SECRET_COOKIE}=legacy-guest-a-secret`;
-      expect(resolveGuestSecretCookie(legacyHeader, "GuestB")).toEqual({
-        secret: "legacy-guest-a-secret",
-        isLegacyUnscoped: true,
-      });
-
-      const mapHeader = `${GUEST_SECRET_COOKIE}=${encodeURIComponent(JSON.stringify([["GuestA", "cookie-a-secret"]]))}`;
-      expect(resolveGuestSecretCookie(mapHeader, "GuestA")).toEqual({
-        secret: "cookie-a-secret",
-        isLegacyUnscoped: false,
-      });
-      expect(resolveGuestSecretCookie(mapHeader, "GuestB")).toEqual({
-        secret: undefined,
-        isLegacyUnscoped: false,
-      });
-    });
-  });
-
   describe("per-username guest secret cookies", () => {
     function toCookieHeader(setCookies: string[]): string {
       return setCookies
@@ -393,18 +206,13 @@ describe("auth-cookie", () => {
       });
 
       const mergedHeader = toCookieHeader([...cookiesA, ...cookiesB]);
-      expect(resolveGuestSecretCookie(mergedHeader, "GuestA")).toEqual({
-        secret: "secret-a",
-        isLegacyUnscoped: false,
-      });
-      expect(resolveGuestSecretCookie(mergedHeader, "GuestB")).toEqual({
-        secret: "secret-b",
-        isLegacyUnscoped: false,
-      });
-      expect(resolveGuestSecretCookie(mergedHeader, "guesta")).toEqual({
-        secret: undefined,
-        isLegacyUnscoped: false,
-      });
+      expect(getGuestSecretForUsername(mergedHeader, "GuestA")).toBe(
+        "secret-a",
+      );
+      expect(getGuestSecretForUsername(mergedHeader, "GuestB")).toBe(
+        "secret-b",
+      );
+      expect(getGuestSecretForUsername(mergedHeader, "guesta")).toBeUndefined();
     });
 
     it("keeps case-variant nicknames isolated", () => {
@@ -461,17 +269,11 @@ describe("auth-cookie", () => {
       expect(overflowRes[1]).toContain("SameSite=none");
     });
 
-    it("preserves raw GUEST_SECRET_COOKIE when username is omitted", () => {
-      const res = buildGuestSecretSetCookies({
-        secret: "raw-secret",
-        secure: false,
-        sameSite: "lax",
-      });
-      expect(res).toHaveLength(1);
-      expect(res[0]).toContain(`${GUEST_SECRET_COOKIE}=raw-secret;`);
-      expect(res[0]).toContain("HttpOnly");
-      expect(res[0]).toContain("SameSite=lax");
-      expect(res[0]).toContain("Path=/");
+    it("returns undefined when no matching per-username cookie is present", () => {
+      expect(getGuestSecretForUsername(undefined, "GuestA")).toBeUndefined();
+      expect(
+        getGuestSecretForUsername("arena_guest_secret=old-value", "GuestA"),
+      ).toBeUndefined();
     });
   });
 });

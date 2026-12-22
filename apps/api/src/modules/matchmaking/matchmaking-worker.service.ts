@@ -309,17 +309,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   } | null> {
     const category = host.category ?? "ALL";
     try {
-      if (typeof this.roomService.createRoomWithMembership === "function") {
-        return await this.roomService.createRoomWithMembership(
-          host.userId,
-          "PUBLIC",
-          GAME_CONFIG.MAX_PLAYERS,
-          15,
-          category,
-          { skipAutoLeave: true },
-        );
-      }
-      const room = await this.roomService.createRoom(
+      return await this.roomService.createRoomWithMembership(
         host.userId,
         "PUBLIC",
         GAME_CONFIG.MAX_PLAYERS,
@@ -327,7 +317,6 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         category,
         { skipAutoLeave: true },
       );
-      return { room };
     } catch (error) {
       this.logger.error("Failed to create room for matched players", error);
       await this.requeueTicketsBestEffort(players);
@@ -596,9 +585,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           userId: { in: reservedBotIds },
         },
       });
-      if (typeof this.redis.srem === "function") {
-        await this.redis.srem(roomPlayersKey(roomId), ...reservedBotIds);
-      }
+      await this.redis.srem(roomPlayersKey(roomId), ...reservedBotIds);
       await releaseBotReservations(this.redis, reservedBotIds, roomId);
       this.pendingBotCleanups.delete(roomId);
     } catch (cleanupErr) {
@@ -662,8 +649,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
    * With @socket.io/redis-adapter, `socketsJoin` publishes asynchronously over
    * Redis and returns `void`. Poll `fetchSockets` up to a bounded timeout so
    * cross-node sockets are confirmed in `room:<id>` before `forceStartRoomMatch`
-   * broadcasts initial room/match events. Unsupported adapters/mocks without
-   * `fetchSockets` fall back to proceeding immediately.
+   * broadcasts initial room/match events.
    */
   private async confirmRoomSocketMembership(
     server: Server,
@@ -672,13 +658,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   ): Promise<void> {
     if (expectedSocketIds.length === 0) return;
 
-    const roomOperator = server.in(roomChannel) as {
-      fetchSockets?: () => Promise<Array<{ id: string }>>;
-    };
-    if (typeof roomOperator?.fetchSockets !== "function") {
-      return;
-    }
-
+    const roomOperator = server.in(roomChannel);
     const fetchSockets = roomOperator.fetchSockets.bind(roomOperator);
     const deadline = Date.now() + SOCKET_JOIN_CONFIRM_TIMEOUT_MS;
     const missingSocketIds = await this.pollMissingRoomSockets(

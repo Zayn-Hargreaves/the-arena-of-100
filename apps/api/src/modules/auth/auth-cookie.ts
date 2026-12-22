@@ -4,7 +4,6 @@ const ONE_DAY_SECONDS = 24 * 60 * 60;
 
 export const ACCESS_TOKEN_COOKIE = "arena_access_token";
 export const REFRESH_TOKEN_COOKIE = "arena_refresh_token";
-export const GUEST_SECRET_COOKIE = "arena_guest_secret";
 export const GUEST_SECRET_COOKIE_PREFIX = "arena_guest_secret_";
 export const CSRF_TOKEN_COOKIE = "csrf_token";
 export const GUEST_SECRET_COOKIE_MAX_AGE_SECONDS = 30 * ONE_DAY_SECONDS;
@@ -46,127 +45,20 @@ function decodePerUserGuestSecretValue(raw: string): {
   };
 }
 
-function buildOrderedGuestSecretState(rawEntries: Array<[string, string]>): {
-  entries: Array<[string, string]>;
-  map: Record<string, string>;
-} {
-  const entries: Array<[string, string]> = [];
-  const map = Object.create(null) as Record<string, string>;
-  for (const [k, v] of rawEntries) {
-    if (typeof k === "string" && typeof v === "string" && v.length > 0) {
-      const key = normalizeGuestCookieKey(k);
-      const existingIdx = entries.findIndex(([ek]) => ek === key);
-      if (existingIdx !== -1) {
-        entries.splice(existingIdx, 1);
-      }
-      entries.push([key, v]);
-      map[key] = v;
-    }
-  }
-  return { entries, map };
-}
-
-type GuestSecretState = {
-  entries: Array<[string, string]>;
-  map: Record<string, string>;
-  legacySecret?: string;
-};
-
-function createEmptyGuestSecretState(legacySecret?: string): GuestSecretState {
-  const base: GuestSecretState = {
-    entries: [],
-    map: Object.create(null) as Record<string, string>,
-  };
-  return legacySecret !== undefined ? { ...base, legacySecret } : base;
-}
-
-function tryParseJson(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-}
-
-function extractTupleGuestSecretEntries(
-  parsed: unknown[],
-): Array<[string, string]> {
-  const entries: Array<[string, string]> = [];
-  for (const item of parsed) {
-    if (
-      Array.isArray(item) &&
-      item.length === 2 &&
-      typeof item[0] === "string" &&
-      typeof item[1] === "string"
-    ) {
-      entries.push([item[0], item[1]]);
-    }
-  }
-  return entries;
-}
-
-function extractObjectGuestSecretEntries(
-  parsed: Record<string, unknown>,
-): Array<[string, string]> {
-  const entries: Array<[string, string]> = [];
-  for (const [k, v] of Object.entries(parsed)) {
-    if (typeof v === "string") {
-      entries.push([k, v]);
-    }
-  }
-  return entries;
-}
-
-export function parseGuestSecretCookie(raw: string | null): GuestSecretState {
-  if (!raw) {
-    return createEmptyGuestSecretState();
-  }
-
-  if (!raw.startsWith("[") && !raw.startsWith("{")) {
-    return createEmptyGuestSecretState(raw);
-  }
-
-  const parsed = tryParseJson(raw);
-  if (raw.startsWith("[")) {
-    return Array.isArray(parsed)
-      ? buildOrderedGuestSecretState(extractTupleGuestSecretEntries(parsed))
-      : createEmptyGuestSecretState();
-  }
-
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    return buildOrderedGuestSecretState(
-      extractObjectGuestSecretEntries(parsed as Record<string, unknown>),
-    );
-  }
-
-  return createEmptyGuestSecretState();
-}
-
-export function resolveGuestSecretCookie(
+export function getGuestSecretForUsername(
   cookieHeader: string | undefined,
   username: string,
-): { secret: string | undefined; isLegacyUnscoped: boolean } {
+): string | undefined {
   const perUserRaw = getCookieValue(
     cookieHeader,
     getGuestSecretCookieName(username),
   );
-  if (perUserRaw !== null && perUserRaw.length > 0) {
-    const { secret } = decodePerUserGuestSecretValue(perUserRaw);
-    if (secret.length > 0) {
-      return { secret, isLegacyUnscoped: false };
-    }
+  if (perUserRaw === null || perUserRaw.length === 0) {
+    return undefined;
   }
 
-  const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
-  const { map, legacySecret } = parseGuestSecretCookie(raw);
-  const key = normalizeGuestCookieKey(username);
-  if (Object.hasOwn(map, key)) {
-    return { secret: map[key], isLegacyUnscoped: false };
-  }
-  return {
-    secret: legacySecret,
-    isLegacyUnscoped: legacySecret !== undefined,
-  };
+  const { secret } = decodePerUserGuestSecretValue(perUserRaw);
+  return secret.length > 0 ? secret : undefined;
 }
 
 function listPerUserGuestSecretCookies(
@@ -183,7 +75,7 @@ function listPerUserGuestSecretCookies(
   const entries = cookieHeader.split(";");
   for (let i = 0; i < entries.length; i++) {
     const [rawName, ...valueParts] = entries[i].trim().split("=");
-    if (!rawName || !rawName.startsWith(GUEST_SECRET_COOKIE_PREFIX)) {
+    if (!rawName?.startsWith(GUEST_SECRET_COOKIE_PREFIX)) {
       continue;
     }
 
@@ -205,24 +97,12 @@ function listPerUserGuestSecretCookies(
 
 export function buildGuestSecretSetCookies(params: {
   existingCookieHeader?: string;
-  username?: string;
+  username: string;
   secret: string;
   secure: boolean;
   sameSite: "lax" | "strict" | "none";
   nowMs?: number;
 }): string[] {
-  if (!params.username) {
-    return [
-      serializeCookie(GUEST_SECRET_COOKIE, params.secret, {
-        httpOnly: true,
-        secure: params.secure,
-        sameSite: params.sameSite,
-        path: "/",
-        maxAge: GUEST_SECRET_COOKIE_MAX_AGE_SECONDS,
-      }),
-    ];
-  }
-
   const targetName = getGuestSecretCookieName(params.username);
   const encodedValue = encodePerUserGuestSecretValue(
     params.secret,
@@ -261,35 +141,6 @@ export function buildGuestSecretSetCookies(params: {
   }
 
   return cookies;
-}
-
-export function getGuestSecretForUsername(
-  cookieHeader: string | undefined,
-  username: string,
-): string | undefined {
-  return resolveGuestSecretCookie(cookieHeader, username).secret;
-}
-
-export function upsertGuestSecretCookieValue(
-  cookieHeader: string | undefined,
-  username: string,
-  secret: string,
-): string {
-  const raw = getCookieValue(cookieHeader, GUEST_SECRET_COOKIE);
-  const { entries: existingEntries } = parseGuestSecretCookie(raw);
-  const key = normalizeGuestCookieKey(username);
-
-  // Store explicit tuple order so numeric nicknames (e.g. "100") are not
-  // reordered to the front by JS object property enumeration rules.
-  const entries = existingEntries.filter(([k]) => k !== key);
-  entries.push([key, secret]);
-
-  const trimmed =
-    entries.length > MAX_STORED_GUEST_SECRETS
-      ? entries.slice(entries.length - MAX_STORED_GUEST_SECRETS)
-      : entries;
-
-  return JSON.stringify(trimmed);
 }
 
 interface SerializeCookieOptions {

@@ -52,7 +52,7 @@ function makeActiveRoom(
         roomId: string;
         userId: string;
         joinedAt: Date;
-        user: { isBot?: boolean | null } | null;
+        user: { guestId?: string | null; isBot?: boolean | null };
       }>
     >;
   }> = {},
@@ -65,7 +65,10 @@ function makeActiveRoom(
     roomId: p.roomId || roomId,
     userId: p.userId || `p-${idx}`,
     joinedAt: p.joinedAt || new Date(),
-    ...(p.user !== undefined ? { user: p.user } : {}),
+    user: {
+      guestId: p.user?.guestId ?? null,
+      isBot: p.user?.isBot ?? false,
+    },
   }));
   return {
     id: roomId,
@@ -112,6 +115,9 @@ describe("PresenceService", () => {
       clearPresence: vi.fn().mockResolvedValue(undefined),
       checkPresence: vi.fn().mockResolvedValue(true),
       getActiveRooms: vi.fn().mockResolvedValue([]),
+      getRoom: vi
+        .fn()
+        .mockImplementation(async (id: string) => ({ id, hostId: "host1" })),
       removePlayerBatch: vi.fn().mockResolvedValue(undefined),
       disbandRoom: vi.fn().mockResolvedValue({ safetyNetMatchIds: [] }),
     } as unknown as RoomService;
@@ -860,10 +866,10 @@ describe("PresenceService", () => {
         hostId: "host1",
         strikes: 1,
       });
-      (roomService as any).getRoom = vi.fn().mockResolvedValueOnce({
+      vi.mocked(roomService.getRoom).mockResolvedValueOnce({
         id: "rPrivMatch",
         hostId: "host2",
-      });
+      } as any);
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
         makeActiveRoom({
           id: "rPrivMatch",
@@ -880,11 +886,7 @@ describe("PresenceService", () => {
         async (_room, userId) => userId !== "host1",
       );
 
-      try {
-        await (service as any).sweep();
-      } finally {
-        delete (roomService as any).getRoom;
-      }
+      await (service as any).sweep();
 
       expect(gameLoopService.forceFinishMatchForDisband).not.toHaveBeenCalled();
       expect(roomService.disbandRoom).not.toHaveBeenCalled();

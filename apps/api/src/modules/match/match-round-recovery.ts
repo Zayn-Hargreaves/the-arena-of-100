@@ -66,31 +66,19 @@ function collectRoundEvaluatedEvents(
   roundNo: number,
 ): Array<{ payload?: unknown }> {
   const roundEvaluatedEvents: Array<{ payload?: unknown }> = [];
-  if (typeof stateMachine.forEachEvent === "function") {
-    stateMachine.forEachEvent((event) => {
-      if (
-        event.type === "ROUND_EVALUATED" &&
-        event.payload &&
-        (event.payload as { roundNo?: number }).roundNo === roundNo
-      ) {
-        roundEvaluatedEvents.push(event);
-        if (roundEvaluatedEvents.length > 1) {
-          return false;
-        }
-      }
-      return true;
-    }, "reverse");
-  } else {
-    for (const event of stateMachine.getEventLog()) {
-      if (
-        event.type === "ROUND_EVALUATED" &&
-        event.payload &&
-        (event.payload as { roundNo?: number }).roundNo === roundNo
-      ) {
-        roundEvaluatedEvents.push(event);
+  stateMachine.forEachEvent((event) => {
+    if (
+      event.type === "ROUND_EVALUATED" &&
+      event.payload &&
+      (event.payload as { roundNo?: number }).roundNo === roundNo
+    ) {
+      roundEvaluatedEvents.push(event);
+      if (roundEvaluatedEvents.length > 1) {
+        return false;
       }
     }
-  }
+    return true;
+  }, "reverse");
   return roundEvaluatedEvents;
 }
 

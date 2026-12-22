@@ -102,7 +102,7 @@ export async function releaseBotReservations(
   botIds: string[],
   reservationId: string,
 ): Promise<number> {
-  if (botIds.length === 0 || typeof redis.eval !== "function") {
+  if (botIds.length === 0) {
     return 0;
   }
 
@@ -123,13 +123,6 @@ export async function releaseRoomBotReservations(
   redis: RedisService,
   roomId: string,
 ): Promise<number> {
-  if (
-    typeof redis.smembers !== "function" ||
-    typeof redis.eval !== "function"
-  ) {
-    return 0;
-  }
-
   const botIds = await redis.smembers(roomBotReservationsKey(roomId));
   if (!Array.isArray(botIds) || botIds.length === 0) {
     return 0;

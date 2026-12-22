@@ -296,14 +296,12 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     // room.
     let finishResult: FinishResult | null = null;
     if (room.currentMatchId) {
-      if (typeof this.roomService.getRoom === "function") {
-        const currentRoom = await this.roomService.getRoom(room.id);
-        if (currentRoom.hostId !== room.hostId) {
-          this.logger.log(
-            `Skipping host-stale disband for room ${room.code}: host transferred from ${room.hostId} to ${currentRoom.hostId}`,
-          );
-          return;
-        }
+      const currentRoom = await this.roomService.getRoom(room.id);
+      if (currentRoom.hostId !== room.hostId) {
+        this.logger.log(
+          `Skipping host-stale disband for room ${room.code}: host transferred from ${room.hostId} to ${currentRoom.hostId}`,
+        );
+        return;
       }
       try {
         finishResult = await this.gameLoopService.forceFinishMatchForDisband(

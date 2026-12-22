@@ -30,6 +30,7 @@ describe("RoomHandler", () => {
   beforeEach(() => {
     roomService = {
       createRoom: vi.fn(),
+      createRoomWithMembership: vi.fn(),
       joinRoom: vi.fn(),
       leaveRoom: vi.fn(),
     } as unknown as RoomService;
@@ -66,12 +67,15 @@ describe("RoomHandler", () => {
 
   describe("handleCreateRoom", () => {
     it("creates room and emits ROOM_CREATED", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
 
       await handler.handleCreateRoom(client, {
@@ -79,7 +83,7 @@ describe("RoomHandler", () => {
         maxPlayers: 100,
       });
 
-      expect(roomService.createRoom).toHaveBeenCalledWith(
+      expect(roomService.createRoomWithMembership).toHaveBeenCalledWith(
         "u1",
         "PUBLIC",
         100,
@@ -108,12 +112,15 @@ describe("RoomHandler", () => {
     });
 
     it("still emits ROOM_CREATED when post-create presence update fails (Redis blip)", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
       vi.mocked(presenceService.updatePresence).mockRejectedValueOnce(
         new Error("Redis connection lost"),
@@ -141,12 +148,15 @@ describe("RoomHandler", () => {
     });
 
     it("warns with String(error) when post-create presence update rejects with a non-Error value", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
       vi.mocked(presenceService.updatePresence).mockRejectedValueOnce(
         "non-error-redis-failure" as unknown as Error,
@@ -185,7 +195,7 @@ describe("RoomHandler", () => {
     });
 
     it("emits error with RoomError code on service failure", async () => {
-      vi.mocked(roomService.createRoom).mockRejectedValue(
+      vi.mocked(roomService.createRoomWithMembership).mockRejectedValue(
         new RoomError(ErrorCode.ROOM_FULL),
       );
       await handler.handleCreateRoom(client, {
@@ -199,7 +209,9 @@ describe("RoomHandler", () => {
     });
 
     it("emits INTERNAL_ERROR for generic errors", async () => {
-      vi.mocked(roomService.createRoom).mockRejectedValue(new Error("db down"));
+      vi.mocked(roomService.createRoomWithMembership).mockRejectedValue(
+        new Error("db down"),
+      );
       await handler.handleCreateRoom(client, {
         roomType: "PUBLIC",
         maxPlayers: 10,
@@ -214,12 +226,15 @@ describe("RoomHandler", () => {
     });
 
     it("creates room with timeLimit and category", async () => {
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r1",
-        code: "ABC123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
 
       await handler.handleCreateRoom(client, {
@@ -229,7 +244,7 @@ describe("RoomHandler", () => {
         category: "SCIENCE",
       });
 
-      expect(roomService.createRoom).toHaveBeenCalledWith(
+      expect(roomService.createRoomWithMembership).toHaveBeenCalledWith(
         "u1",
         "PUBLIC",
         100,
@@ -867,12 +882,15 @@ describe("RoomHandler", () => {
         currentMatchId: null,
         players: [{ userId: "u2" }],
       });
-      vi.mocked(roomService.createRoom).mockResolvedValue({
-        id: "r-new",
-        code: "NEW123",
-        type: "PUBLIC",
-        hostId: "u1",
-        maxPlayers: 100,
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValue({
+        room: {
+          id: "r-new",
+          code: "NEW123",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-host",
       } as any);
 
       await handler.handleCreateRoom(client, {
@@ -978,6 +996,7 @@ describe("RoomHandler", () => {
               count: number;
               metadataChanged?: boolean;
               newHostId?: string;
+              membershipId?: string;
             }>,
             userId: string,
           ) => Promise<void>)
@@ -1030,6 +1049,7 @@ describe("RoomHandler", () => {
               count: number;
               metadataChanged?: boolean;
               newHostId?: string;
+              membershipId?: string;
             }>,
             userId: string,
           ) => Promise<void>)
@@ -1201,18 +1221,16 @@ describe("RoomHandler", () => {
       client.join = vi.fn().mockImplementation(async (ch: string) => {
         joinOrder.push(ch);
       });
-      (roomService as any).createRoomWithMembership = vi
-        .fn()
-        .mockResolvedValueOnce({
-          room: {
-            id: "r-created",
-            code: "CRT001",
-            type: "PUBLIC",
-            hostId: "u1",
-            maxPlayers: 100,
-          },
-          hostMembershipId: "rp-created",
-        });
+      vi.mocked(roomService.createRoomWithMembership).mockResolvedValueOnce({
+        room: {
+          id: "r-created",
+          code: "CRT001",
+          type: "PUBLIC",
+          hostId: "u1",
+          maxPlayers: 100,
+        },
+        hostMembershipId: "rp-created",
+      } as any);
 
       await handler.handleCreateRoom(client, {
         roomType: "PUBLIC",

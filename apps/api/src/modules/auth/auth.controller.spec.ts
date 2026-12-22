@@ -46,7 +46,9 @@ describe("AuthController", () => {
       username: "guest_player",
     };
     const requestWithCookie = {
-      headers: { cookie: "arena_guest_secret=guest-secret-abc" },
+      headers: {
+        cookie: `${getGuestSecretCookieName("guest_player")}=v1%3A1000%3Aguest-secret-abc`,
+      },
     } as unknown as { headers: { cookie?: string } };
     const reply = { header: vi.fn() } as unknown as {
       header: (name: string, value: string[]) => void;
@@ -131,11 +133,11 @@ describe("AuthController", () => {
     });
 
     it("preserves prior guest secret when logging into a second nickname on the same browser", async () => {
-      const existingCookieValue = encodeURIComponent(
-        JSON.stringify({ guest_a: "secret-a" }),
-      );
+      const existingCookieNameA = getGuestSecretCookieName("guest_a");
       const reqWithA = {
-        headers: { cookie: `arena_guest_secret=${existingCookieValue}` },
+        headers: {
+          cookie: `${existingCookieNameA}=v1%3A1000%3Asecret-a`,
+        },
       };
       vi.mocked(service.guestLogin).mockResolvedValueOnce({
         ...mockAuthResult,
@@ -166,6 +168,9 @@ describe("AuthController", () => {
         .split(";")[0]
         .slice(`${expectedCookieNameB}=`.length);
       expect(decodeURIComponent(rawEncoded)).toMatch(/^v1:\d+:secret-b$/);
+      expect(
+        setCookieCall?.some((c) => c.startsWith(`${existingCookieNameA}=`)),
+      ).toBe(false);
     });
 
     it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
@@ -184,36 +189,10 @@ describe("AuthController", () => {
       );
     });
 
-    it("falls back to legacy body secret when an unscoped legacy cookie fails with UnauthorizedException", async () => {
-      vi.mocked(service.guestLogin)
-        .mockRejectedValueOnce(new UnauthorizedException("USERNAME_TAKEN"))
-        .mockResolvedValueOnce(mockAuthResult);
-
-      await controller.guestLogin(
-        { username: "guest_b", guestSecret: "legacy-local-secret" },
-        requestWithCookie as never,
-        reply as never,
-      );
-
-      expect(service.guestLogin).toHaveBeenNthCalledWith(
-        1,
-        "guest_b",
-        "guest-secret-abc",
-        undefined,
-      );
-      expect(service.guestLogin).toHaveBeenNthCalledWith(
-        2,
-        "guest_b",
-        "legacy-local-secret",
-        undefined,
-      );
-    });
-
     it("falls back to body secret when an explicit per-username cookie fails with UnauthorizedException", async () => {
-      const tupleCookie = JSON.stringify([["guest_a", "cookie-secret-a"]]);
-      const requestWithTupleCookie = {
+      const requestWithPerUserCookie = {
         headers: {
-          cookie: `arena_guest_secret=${encodeURIComponent(tupleCookie)}`,
+          cookie: `${getGuestSecretCookieName("guest_a")}=v1%3A1000%3Acookie-secret-a`,
         },
       };
       vi.mocked(service.guestLogin)
@@ -222,7 +201,7 @@ describe("AuthController", () => {
 
       await controller.guestLogin(
         { username: "guest_a", guestSecret: "body-secret" },
-        requestWithTupleCookie as never,
+        requestWithPerUserCookie as never,
         reply as never,
       );
 
@@ -258,7 +237,7 @@ describe("AuthController", () => {
       );
     });
 
-    it("stores raw guestSecret cookie when guestUsername is omitted", () => {
+    it("skips guestSecret cookie when guestUsername is omitted", () => {
       (controller as any).writeAuthCookies(
         reply,
         "access-tok",
@@ -266,11 +245,9 @@ describe("AuthController", () => {
         "raw-guest-secret",
       );
 
-      expect(reply.header).toHaveBeenCalledWith(
-        "Set-Cookie",
-        expect.arrayContaining([
-          expect.stringContaining("arena_guest_secret=raw-guest-secret;"),
-        ]),
+      const setCookies = vi.mocked(reply.header).mock.calls[0]?.[1] as string[];
+      expect(setCookies.some((c) => c.startsWith("arena_guest_secret"))).toBe(
+        false,
       );
     });
   });

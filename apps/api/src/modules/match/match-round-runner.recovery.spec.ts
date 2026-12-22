@@ -331,26 +331,6 @@ describe("MatchRoundRunner recovery event validation", () => {
     );
   });
 
-  it("falls back to getEventLog when stateMachine.forEachEvent is unavailable", async () => {
-    const { stateMachine } = buildRecoveryContext([
-      {
-        type: "ROUND_EVALUATED",
-        payload: { roundNo: 1, eliminatedIds: ["p2"] },
-        timestamp: 1,
-      },
-    ]);
-    delete (stateMachine as any).forEachEvent;
-    const { runner } = buildRunner(stateMachine, questionService, roomService);
-
-    await (runner as any).endRound("match-1", "room-1", mockServer);
-
-    expect(stateMachine.getEventLog).toHaveBeenCalled();
-    expect(emitSpy).toHaveBeenCalledWith(
-      ServerEvent.ROUND_ENDED,
-      expect.objectContaining({ eliminatedPlayerIds: ["p2"] }),
-    );
-  });
-
   it("returns empty eliminatedIds when startingPlayers is UNAVAILABLE or missing", async () => {
     const unavailableCtx = buildRecoveryContext([]);
     (unavailableCtx.round as any).startingPlayers = UNAVAILABLE;

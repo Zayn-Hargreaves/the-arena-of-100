@@ -31,6 +31,14 @@ export interface AutoLeftRoomRecord {
   membershipId?: string;
 }
 
+type LockedRoomRow = {
+  id: string;
+  maxPlayers: number;
+  status: RoomStatus;
+  type: string;
+  hostId: string;
+};
+
 @Injectable()
 export class RoomService {
   private readonly logger = new Logger(RoomService.name);
@@ -279,13 +287,6 @@ export class RoomService {
         new Set([room.id, ...priorActiveRoomIds]),
       ).sort((a, b) => a.localeCompare(b));
 
-      type LockedRoomRow = {
-        id: string;
-        maxPlayers: number;
-        status: RoomStatus;
-        type: string;
-        hostId: string;
-      };
       // Lock sequentially (not Promise.all) to keep the ascending ID lock
       // order deterministic and avoid concurrent queries on one Prisma tx.
       const preLockedRooms = await roomIdsToLock.reduce<
@@ -531,13 +532,10 @@ export class RoomService {
       return null;
     }
 
-    const existingMembership =
-      typeof tx.roomPlayer?.findUnique === "function"
-        ? await tx.roomPlayer.findUnique({
-            where: { roomId_userId: { roomId, userId } },
-            select: { id: true },
-          })
-        : null;
+    const existingMembership = await tx.roomPlayer.findUnique({
+      where: { roomId_userId: { roomId, userId } },
+      select: { id: true },
+    });
 
     const deleted = (await tx.roomPlayer.deleteMany({
       where: existingMembership?.id
@@ -633,10 +631,7 @@ export class RoomService {
     options?: { skipIfRejoined?: boolean },
   ): Promise<void> {
     let skipMembershipCleanup = false;
-    if (
-      options?.skipIfRejoined &&
-      typeof this.prisma.roomPlayer?.findUnique === "function"
-    ) {
+    if (options?.skipIfRejoined) {
       const currentMembership = await this.prisma.roomPlayer.findUnique({
         where: { roomId_userId: { roomId, userId } },
         select: { id: true },

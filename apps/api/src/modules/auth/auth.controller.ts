@@ -27,7 +27,7 @@ import {
   buildGuestSecretSetCookies,
   clearCookie,
   getCookieValue,
-  resolveGuestSecretCookie,
+  getGuestSecretForUsername,
   resolveAccessTokenCookieMaxAge,
   serializeCookie,
   shouldUseSecureCookies,
@@ -62,10 +62,10 @@ export class AuthController {
     @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    // Prefer the HttpOnly cookie secret, but if it is rejected (whether from
-    // an unscoped legacy cookie or a stale per-username cookie) and the client
-    // provided a different body secret, let AuthService verify the body secret.
-    const { secret: cookieSecret } = resolveGuestSecretCookie(
+    // Prefer the HttpOnly per-username cookie secret, but if it is rejected
+    // (e.g. stale cookie) and the client provided a different body secret, let
+    // AuthService verify the body secret.
+    const cookieSecret = getGuestSecretForUsername(
       request.headers.cookie,
       guestLoginDto.username,
     );
@@ -262,7 +262,7 @@ export class AuthController {
       }),
     ];
 
-    if (guestSecret) {
+    if (guestSecret && guestUsername) {
       cookies.push(
         ...buildGuestSecretSetCookies({
           existingCookieHeader,

@@ -15,7 +15,10 @@ import {
   RoomError,
   ERROR_MESSAGE_KEYS,
 } from "@arena/shared";
-import { RoomService } from "../../modules/room/room.service";
+import {
+  type AutoLeftRoomRecord,
+  RoomService,
+} from "../../modules/room/room.service";
 import {
   ROOM_MEMBERSHIP_CHANNEL_PREFIX,
   getRoomMembershipChannel,
@@ -40,26 +43,9 @@ export class RoomHandler extends BaseHandler {
   }
 
   bindAutoLeftRoomsHook(server: Server): void {
-    this.roomService.setOnAutoLeftRooms((removedRooms, userId) => {
-      const hostTransferredRoomIds = new Set<string>();
-      const membershipIdsByRoomId = new Map<string, string>();
-      for (const removed of removedRooms) {
-        if (removed.newHostId) {
-          hostTransferredRoomIds.add(removed.roomId);
-        }
-        if (removed.membershipId) {
-          membershipIdsByRoomId.set(removed.roomId, removed.membershipId);
-        }
-      }
-      return this.notifyPriorRoomsLeft(
-        server,
-        userId,
-        "",
-        removedRooms.map((r) => r.roomId),
-        hostTransferredRoomIds,
-        membershipIdsByRoomId,
-      );
-    });
+    this.roomService.setOnAutoLeftRooms((removedRooms, userId) =>
+      this.notifyPriorRoomsLeft(server, userId, removedRooms),
+    );
   }
 
   async handleCreateRoom(client: Socket, payload: CreateRoomPayload) {
@@ -73,24 +59,13 @@ export class RoomHandler extends BaseHandler {
           ? []
           : await this.getPriorActiveRoomIds(userId);
         const { room, hostMembershipId } =
-          typeof this.roomService.createRoomWithMembership === "function"
-            ? await this.roomService.createRoomWithMembership(
-                userId,
-                payload.roomType,
-                payload.maxPlayers,
-                payload.timeLimit,
-                payload.category,
-              )
-            : {
-                room: await this.roomService.createRoom(
-                  userId,
-                  payload.roomType,
-                  payload.maxPlayers,
-                  payload.timeLimit,
-                  payload.category,
-                ),
-                hostMembershipId: undefined,
-              };
+          await this.roomService.createRoomWithMembership(
+            userId,
+            payload.roomType,
+            payload.maxPlayers,
+            payload.timeLimit,
+            payload.category,
+          );
 
         const membershipChannel = hostMembershipId
           ? getRoomMembershipChannel(room.id, userId, hostMembershipId)
@@ -103,8 +78,9 @@ export class RoomHandler extends BaseHandler {
           await this.notifyPriorRoomsLeft(
             client.nsp.server,
             userId,
-            room.id,
-            priorRoomIds,
+            priorRoomIds
+              .filter((id) => id !== room.id)
+              .map((roomId) => ({ roomId })),
           );
         }
 
@@ -211,8 +187,9 @@ export class RoomHandler extends BaseHandler {
       await this.notifyPriorRoomsLeft(
         client.nsp.server,
         userId,
-        room.id,
-        priorRoomIds,
+        priorRoomIds
+          .filter((id) => id !== room.id)
+          .map((roomId) => ({ roomId })),
       );
     }
 
@@ -249,11 +226,7 @@ export class RoomHandler extends BaseHandler {
         room.id,
       ),
       joinedAs: room.joinedAs,
-      players: await this.buildRoomJoinedPlayers(
-        room,
-        userId,
-        client.data.username,
-      ),
+      players: await this.buildRoomJoinedPlayers(room, userId),
     } satisfies RoomJoinedPayload);
 
     if (isActiveJoin) {
@@ -324,7 +297,6 @@ export class RoomHandler extends BaseHandler {
   private async buildRoomJoinedPlayers(
     room: Awaited<ReturnType<RoomService["joinRoom"]>>,
     joiningUserId: string,
-    joiningUsername: string,
   ): Promise<RoomJoinedPayload["players"]> {
     return Promise.all(
       room.players.map(async (player) => {
@@ -342,7 +314,7 @@ export class RoomHandler extends BaseHandler {
         const isJoiningUser = player.userId === joiningUserId;
         return {
           playerId: player.userId,
-          playerName: isJoiningUser ? joiningUsername : player.user.username,
+          playerName: player.user.username,
           // Resolve the authoritative online status from the presence
           // service. The joining user is online by definition (we just
           // accepted their socket) so we short-circuit that case. For
@@ -470,48 +442,46 @@ export class RoomHandler extends BaseHandler {
   private async notifyPriorRoomsLeft(
     server: Server,
     userId: string,
-    nextRoomId: string,
-    priorRoomIds: string[],
-    hostTransferredRoomIds?: ReadonlySet<string>,
-    membershipIdsByRoomId?: ReadonlyMap<string, string>,
+    removedRooms: ReadonlyArray<
+      Pick<AutoLeftRoomRecord, "roomId" | "newHostId" | "membershipId">
+    >,
   ): Promise<void> {
-    const roomsToNotify = priorRoomIds.filter((id) => id !== nextRoomId);
-    if (roomsToNotify.length === 0) return;
+    if (removedRooms.length === 0) return;
 
     await Promise.all(
-      roomsToNotify.map(async (prevRoomId) => {
-        try {
-          const prevRoom = await this.roomService.getRoom(prevRoomId);
-          // Skip if auto-leave in RoomService failed and the user is still a member.
-          if (prevRoom.players.some((p) => p.userId === userId)) {
-            return;
+      removedRooms.map(
+        async ({ roomId: prevRoomId, newHostId, membershipId }) => {
+          try {
+            const prevRoom = await this.roomService.getRoom(prevRoomId);
+            // Skip if auto-leave in RoomService failed and the user is still a member.
+            if (prevRoom.players.some((p) => p.userId === userId)) {
+              return;
+            }
+            // Revoke only the exact membership subscription removed by auto-leave
+            // so a concurrent rejoin (new RoomPlayer.id) on any node is untouched.
+            this.revokeUserRoomChannel(
+              server,
+              userId,
+              prevRoomId,
+              membershipId,
+            );
+            const nextHostId = newHostId ? prevRoom.hostId : undefined;
+            await this.dispatchPlayerLeft(
+              server,
+              prevRoomId,
+              userId,
+              prevRoom,
+              nextHostId,
+            );
+          } catch (error) {
+            this.logger.warn(
+              `Failed to dispatch PLAYER_LEFT for auto-left room ${prevRoomId} (user ${userId}): ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
           }
-          // Revoke only the exact membership subscription removed by auto-leave
-          // so a concurrent rejoin (new RoomPlayer.id) on any node is untouched.
-          this.revokeUserRoomChannel(
-            server,
-            userId,
-            prevRoomId,
-            membershipIdsByRoomId?.get(prevRoomId),
-          );
-          const nextHostId = hostTransferredRoomIds?.has(prevRoomId)
-            ? prevRoom.hostId
-            : undefined;
-          await this.dispatchPlayerLeft(
-            server,
-            prevRoomId,
-            userId,
-            prevRoom,
-            nextHostId,
-          );
-        } catch (error) {
-          this.logger.warn(
-            `Failed to dispatch PLAYER_LEFT for auto-left room ${prevRoomId} (user ${userId}): ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-        }
-      }),
+        },
+      ),
     );
   }
 

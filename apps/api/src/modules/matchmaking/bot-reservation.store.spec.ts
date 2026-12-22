@@ -57,14 +57,10 @@ describe("bot-reservation.store", () => {
   });
 
   describe("releaseBotReservations", () => {
-    it("returns 0 when botIds is empty or redis.eval is unavailable", async () => {
+    it("returns 0 when botIds is empty", async () => {
       const redisWithEval = { eval: vi.fn() } as unknown as RedisService;
-      const redisWithoutEval = {} as unknown as RedisService;
 
       expect(await releaseBotReservations(redisWithEval, [], "r1")).toBe(0);
-      expect(await releaseBotReservations(redisWithoutEval, ["b1"], "r1")).toBe(
-        0,
-      );
       expect(redisWithEval.eval).not.toHaveBeenCalled();
     });
 
@@ -86,18 +82,6 @@ describe("bot-reservation.store", () => {
   });
 
   describe("releaseRoomBotReservations", () => {
-    it("returns 0 when smembers or eval is unavailable", async () => {
-      expect(
-        await releaseRoomBotReservations({} as unknown as RedisService, "r1"),
-      ).toBe(0);
-      expect(
-        await releaseRoomBotReservations(
-          { smembers: vi.fn() } as unknown as RedisService,
-          "r1",
-        ),
-      ).toBe(0);
-    });
-
     it("returns 0 when smembers returns empty or non-array", async () => {
       const redisEmpty = {
         smembers: vi.fn().mockResolvedValueOnce([]),
