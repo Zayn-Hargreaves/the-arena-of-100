@@ -35,7 +35,7 @@ describe("auth.slice", () => {
     localStorage.clear();
   });
 
-  it("authenticates guest via HttpOnly cookie without sending or persisting guestSecret or callsign", async () => {
+  function setupAuthStore() {
     const socket = {
       connected: true,
       emit: vi.fn(),
@@ -59,13 +59,20 @@ describe("auth.slice", () => {
     const slice = createAuthSlice(set as never, get as never, {} as never);
     state = { ...state, ...slice };
 
+    return { socket, getState: get };
+  }
+
+  it("sends legacy guestSecret to migrate to HttpOnly cookie without persisting new secret or callsign", async () => {
+    const { socket, getState } = setupAuthStore();
+
     localStorage.setItem("avatarSeed", "jellyfrog");
-    localStorage.setItem("guestSecret:Hero", "stale-secret");
+    localStorage.setItem("guestSecret:Hero", "legacy-secret");
 
     apiFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({
         accessToken: "access-jwt-123",
+        guestSecret: "new-secret-must-not-be-persisted",
         user: {
           id: "user-1",
           username: "Hero",
@@ -75,7 +82,54 @@ describe("auth.slice", () => {
     });
     waitForAuthAckMock.mockResolvedValue(undefined);
 
-    await state.authenticate("Hero");
+    await getState().authenticate("Hero");
+
+    expect(apiFetchMock).toHaveBeenCalledWith(
+      "/api/v1/auth/guest",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          username: "Hero",
+          avatar: "jellyfrog",
+          guestSecret: "legacy-secret",
+        }),
+      }),
+    );
+
+    expect(localStorage.getItem("userId")).toBe("user-1");
+    expect(localStorage.getItem("callsign")).toBeNull();
+    expect(localStorage.getItem("guestSecret:Hero")).toBe("legacy-secret");
+
+    expect(getState().accessToken).toBe("access-jwt-123");
+    expect(getState().userId).toBe("user-1");
+    expect(getState().username).toBe("Hero");
+    expect(getState().userRole).toBe("GUEST");
+
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "access-jwt-123",
+    });
+  });
+
+  it("authenticates guest via HttpOnly cookie only when no legacy guestSecret exists", async () => {
+    const { socket, getState } = setupAuthStore();
+
+    localStorage.setItem("avatarSeed", "jellyfrog");
+
+    apiFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        accessToken: "access-jwt-456",
+        guestSecret: "ignored-secret",
+        user: {
+          id: "user-2",
+          username: "Hero",
+          role: "GUEST",
+        },
+      }),
+    });
+    waitForAuthAckMock.mockResolvedValue(undefined);
+
+    await getState().authenticate("Hero");
 
     expect(apiFetchMock).toHaveBeenCalledWith(
       "/api/v1/auth/guest",
@@ -93,17 +147,17 @@ describe("auth.slice", () => {
     ) as Record<string, unknown>;
     expect(requestBody).not.toHaveProperty("guestSecret");
 
-    expect(localStorage.getItem("userId")).toBe("user-1");
+    expect(localStorage.getItem("userId")).toBe("user-2");
     expect(localStorage.getItem("callsign")).toBeNull();
-    expect(localStorage.getItem("guestSecret:Hero")).toBe("stale-secret");
+    expect(localStorage.getItem("guestSecret:Hero")).toBeNull();
 
-    expect(state.accessToken).toBe("access-jwt-123");
-    expect(state.userId).toBe("user-1");
-    expect(state.username).toBe("Hero");
-    expect(state.userRole).toBe("GUEST");
+    expect(getState().accessToken).toBe("access-jwt-456");
+    expect(getState().userId).toBe("user-2");
+    expect(getState().username).toBe("Hero");
+    expect(getState().userRole).toBe("GUEST");
 
     expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
-      token: "access-jwt-123",
+      token: "access-jwt-456",
     });
   });
 });
