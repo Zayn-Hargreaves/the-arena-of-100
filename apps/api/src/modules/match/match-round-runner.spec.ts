@@ -2349,6 +2349,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2432,6 +2433,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2498,6 +2500,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2571,6 +2574,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2638,6 +2642,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
