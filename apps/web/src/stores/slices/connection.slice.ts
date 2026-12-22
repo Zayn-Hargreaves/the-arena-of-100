@@ -71,9 +71,10 @@ import {
   clearCardCommandState,
   clearTopicVoteState,
   consumedSecondChanceBySubmissionId,
-  getConfirmedTopicVoteRollback,
+  hasPendingTopicVoteCommands,
   pendingCardCommands,
   resolvePendingCardCommand,
+  setConfirmedTopicVoteBaseline,
 } from "../socket-store.state-maps";
 
 export interface ConnectionSlice {
@@ -293,29 +294,18 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on("disconnect", () => {
             if (get().socket !== newSocket) return;
-            const { heartbeatInterval: hb, topicVoting } = get();
+            const { heartbeatInterval: hb } = get();
             if (hb) {
               clearInterval(hb);
             }
-            const rollback = getConfirmedTopicVoteRollback(
-              topicVoting?.matchId,
-            );
+            // Do not assume pending topic votes were rejected on disconnect;
+            // server-confirmed myVotedTopic arrives in SNAPSHOT on reconnect.
             clearTopicVoteState();
             set((state) => ({
               isConnected: false,
               isAuthenticated: false,
               pendingAnswer: null,
               heartbeatInterval: null,
-              ...(rollback.shouldRevert &&
-              topicVoting?.matchId &&
-              state.topicVoting?.matchId === topicVoting.matchId
-                ? {
-                    topicVoting: {
-                      ...state.topicVoting,
-                      myVotedTopic: rollback.baseline,
-                    },
-                  }
-                : {}),
               matchmaking: {
                 ...state.matchmaking,
                 isQueued: false,
@@ -530,11 +520,36 @@ export const createConnectionSlice: StateCreator<
           newSocket.on(ServerEvent.SNAPSHOT, (data: SnapshotPayload) => {
             if (get().socket !== newSocket) return;
 
+            const hasPendingVote = hasPendingTopicVoteCommands(data.matchId);
+            if (data.myVotedTopic !== undefined) {
+              setConfirmedTopicVoteBaseline(data.matchId, data.myVotedTopic);
+            }
+
+            const reconcileSnapshot = (
+              state: SocketState,
+            ): Partial<SocketState> => {
+              const hydrated = applySnapshotState(state, data);
+              if (
+                hasPendingVote &&
+                state.topicVoting?.matchId === data.matchId &&
+                hydrated.topicVoting
+              ) {
+                return {
+                  ...hydrated,
+                  topicVoting: {
+                    ...hydrated.topicVoting,
+                    myVotedTopic: state.topicVoting.myVotedTopic,
+                  },
+                };
+              }
+              return hydrated;
+            };
+
             const pending = pendingSnapshotRequest;
             pendingSnapshotRequest = null;
             if (pending?.matchId === data.matchId) {
               set((state) => {
-                const hydrated = applySnapshotState(state, data);
+                const hydrated = reconcileSnapshot(state);
                 return { ...hydrated, lastSeenSeqNo: state.lastSeenSeqNo };
               });
               get().requestSnapshot(
@@ -543,7 +558,7 @@ export const createConnectionSlice: StateCreator<
                 data,
               );
             } else {
-              set((state) => applySnapshotState(state, data));
+              set(reconcileSnapshot);
             }
             debugLog("📸 Snapshot received");
           });

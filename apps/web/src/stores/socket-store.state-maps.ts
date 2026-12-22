@@ -82,22 +82,15 @@ export function resetSocketStateMaps(): void {
   consumedSecondChanceBySubmissionId.clear();
 }
 
-export function getConfirmedTopicVoteRollback(matchId: string | undefined): {
-  shouldRevert: boolean;
-  baseline: string | null;
-} {
-  if (!matchId) {
-    return { shouldRevert: false, baseline: null };
-  }
-  const hasPending =
-    (pendingTopicVoteCommandsByMatch.get(matchId)?.length ?? 0) > 0;
-  if (!hasPending || !confirmedTopicVoteBaselineByMatch.has(matchId)) {
-    return { shouldRevert: false, baseline: null };
-  }
-  return {
-    shouldRevert: true,
-    baseline: confirmedTopicVoteBaselineByMatch.get(matchId) ?? null,
-  };
+export function hasPendingTopicVoteCommands(matchId: string): boolean {
+  return (pendingTopicVoteCommandsByMatch.get(matchId)?.length ?? 0) > 0;
+}
+
+export function setConfirmedTopicVoteBaseline(
+  matchId: string,
+  baseline: string | null,
+): void {
+  confirmedTopicVoteBaselineByMatch.set(matchId, baseline);
 }
 
 export function clearTopicVoteState(matchId?: string) {

@@ -377,7 +377,10 @@ function buildSnapshotTopicVoting(
     candidateTopics: data.candidateTopics ?? [],
     endsAt: data.phaseEndsAt ?? data.roundEndTime ?? 0,
     durationMs: GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
-    myVotedTopic: priorVoting?.myVotedTopic ?? null,
+    myVotedTopic:
+      data.myVotedTopic !== undefined
+        ? data.myVotedTopic
+        : (priorVoting?.myVotedTopic ?? null),
     voteCounts: data.voteCounts ?? {},
     totalVotes,
     bannedTopics: data.bannedTopics ?? priorVoting?.bannedTopics ?? [],
@@ -415,6 +418,10 @@ export function resolveSnapshotTopicVoting(
   if (priorVoting) {
     return {
       ...priorVoting,
+      myVotedTopic:
+        data.myVotedTopic !== undefined
+          ? data.myVotedTopic
+          : priorVoting.myVotedTopic,
       bannedTopics: data.bannedTopics ?? priorVoting.bannedTopics ?? [],
       activeTopics: data.activeTopics ?? priorVoting.activeTopics ?? [],
       isFinished: isFinished || priorVoting.isFinished,

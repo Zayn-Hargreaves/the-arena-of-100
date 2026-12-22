@@ -163,6 +163,7 @@ export interface SnapshotPayload {
   lastEventSeqNo: number;
   candidateTopics?: string[];
   voteCounts?: Record<string, number>;
+  myVotedTopic?: string | null;
   phaseEndsAt?: number | null;
   bannedTopics?: string[];
   activeTopics?: string[];

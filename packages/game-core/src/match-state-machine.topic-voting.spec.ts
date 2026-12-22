@@ -169,4 +169,15 @@ describe("MatchStateMachine — Topic Ban Voting", () => {
     );
     expect(restored.getEventLog()).toEqual(sm.getEventLog());
   });
+
+  it("includes per-player myVotedTopic in getSnapshot when playerId is provided", () => {
+    const players = createTestPlayers(3);
+    const sm = new MatchStateMachine("m1", "r1", players);
+    sm.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"]);
+    sm.voteBanTopic("p1", "SCIENCE");
+
+    expect(sm.getSnapshot(1, "p1").myVotedTopic).toBe("SCIENCE");
+    expect(sm.getSnapshot(1, "p2").myVotedTopic).toBeNull();
+    expect(sm.getSnapshot(1)).not.toHaveProperty("myVotedTopic");
+  });
 });
