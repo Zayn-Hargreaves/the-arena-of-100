@@ -161,7 +161,11 @@ function getTimeDelta(
   if (!latestEffect) {
     for (let i = myRoundEffects.length - 1; i >= 0; i -= 1) {
       const eff = myRoundEffects[i];
-      if (eff && isTimerDeltaEffect(eff)) {
+      if (
+        eff &&
+        isTimerDeltaEffect(eff) &&
+        (eff.targetRoundNo ?? eff.roundNo) === currentRoundNo
+      ) {
         latestEffect = eff;
         break;
       }

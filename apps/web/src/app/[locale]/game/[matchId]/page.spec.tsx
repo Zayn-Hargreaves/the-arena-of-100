@@ -576,6 +576,38 @@ describe("GamePage — derived UI flags", () => {
     });
     expect(screen.getByTestId("ribbon").dataset.timeDelta).toBe("null");
   });
+
+  it("ignores previous-round timer effects still present in activeRoundEffects", async () => {
+    const previousRoundTimerEffect = {
+      matchId: "m1",
+      roundNo: 2,
+      targetRoundNo: 2,
+      cardId: "HT-1",
+      offerSeqNo: 1,
+      playedByPlayerId: "me",
+      targetPlayerIds: [],
+      effect: { kind: "TIMER_MODIFY", deltaMs: 5000 },
+      resolution: "MUTATION",
+      serverTimestamp: 12345,
+      expiresAtServer: null,
+      remainingMs: null,
+    };
+    h.state = baseState({
+      match: matchFixture({ currentRoundNo: 3 }),
+      cardState: {
+        classId: "SUPPORT",
+        hand: [],
+        playedCardIds: [],
+        offerSeqNoByCardId: {},
+        currentOffer: null,
+        lastResolvedEffect: null,
+        pendingNextRoundEffects: [],
+        activeRoundEffects: [previousRoundTimerEffect],
+      },
+    });
+    await renderPage("m1");
+    expect(screen.getByTestId("ribbon").dataset.timeDelta).toBe("null");
+  });
 });
 
 describe("GamePage — redirects", () => {
