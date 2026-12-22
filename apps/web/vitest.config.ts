@@ -31,7 +31,7 @@ export default defineConfig({
         "src/hooks/use-daily-challenge.ts",
         "src/hooks/use-daily-countdown.ts",
         "src/lib/api/daily.ts",
-        "src/app/[locale]/daily/page.tsx",
+        "src/app/\\[locale\\]/daily/page.tsx",
       ],
       exclude: ["node_modules", ".next", "dist", "**/*.d.ts", "**/*.spec.*"],
       thresholds: {
