@@ -3079,6 +3079,53 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(resolveSnapshotTopicVoting(state, roundActivePayload)).toBeNull();
     });
 
+    it("resolveSnapshotTopicVoting preserves prior myVotedTopic when preserveMyVotedTopic is true, while allowing fresh snapshots to confirm null or another choice", () => {
+      const existingVoting = {
+        matchId: "m1",
+        candidateTopics: ["TOPIC_A", "TOPIC_B"],
+        endsAt: 1000,
+        durationMs: 15000,
+        myVotedTopic: "TOPIC_B",
+        voteCounts: { TOPIC_A: 1, TOPIC_B: 1 },
+        totalVotes: 2,
+        bannedTopics: [],
+        activeTopics: [],
+        isFinished: false,
+      };
+      const state = makeState({ topicVoting: existingVoting });
+
+      const staleNullPayload: SnapshotPayload = {
+        matchId: "m1",
+        status: MatchStatus.TOPIC_VOTING,
+        currentRoundNo: 0,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 1,
+        candidateTopics: ["TOPIC_A", "TOPIC_B"],
+        voteCounts: { TOPIC_A: 0, TOPIC_B: 0 },
+        myVotedTopic: null,
+        phaseEndsAt: 2000,
+      };
+
+      expect(
+        resolveSnapshotTopicVoting(state, staleNullPayload, {
+          preserveMyVotedTopic: true,
+        })?.myVotedTopic,
+      ).toBe("TOPIC_B");
+
+      expect(
+        resolveSnapshotTopicVoting(state, staleNullPayload)?.myVotedTopic,
+      ).toBeNull();
+
+      expect(
+        resolveSnapshotTopicVoting(state, {
+          ...staleNullPayload,
+          myVotedTopic: "TOPIC_A",
+        })?.myVotedTopic,
+      ).toBe("TOPIC_A");
+    });
+
     it("applySnapshotState drops the snapshot when match status is undefined or invalid string", () => {
       const state = makeState();
       const invalidSnapshot = {

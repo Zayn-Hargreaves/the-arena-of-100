@@ -1336,6 +1336,68 @@ describe("socket-store connect heartbeat ownership", () => {
       }
     });
 
+    it("does not overwrite newer myVotedTopic when delta request falls back to stale snapshot", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+
+      try {
+        const setup = await setupConnectedSocket();
+        socket = setup.socket;
+
+        const staleSnapshot: SnapshotPayload = {
+          matchId: "m1",
+          status: MatchStatus.TOPIC_VOTING,
+          currentRoundNo: 0,
+          players: [],
+          currentQuestion: null,
+          roundEndTime: null,
+          lastEventSeqNo: 1,
+          candidateTopics: ["SCIENCE", "HISTORY"],
+          voteCounts: { SCIENCE: 0, HISTORY: 0 },
+          myVotedTopic: null,
+          phaseEndsAt: Date.now() + 10_000,
+        };
+
+        useSocketStore.setState({
+          match: {
+            id: "m1",
+            status: MatchStatus.TOPIC_VOTING,
+            currentRoundNo: 0,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          topicVoting: {
+            matchId: "m1",
+            candidateTopics: ["SCIENCE", "HISTORY"],
+            endsAt: Date.now() + 10_000,
+            durationMs: 10_000,
+            voteCounts: { SCIENCE: 0, HISTORY: 0 },
+            myVotedTopic: "HISTORY",
+            totalVotes: 0,
+            bannedTopics: [],
+            activeTopics: [],
+            isFinished: false,
+          },
+        });
+
+        useSocketStore.getState().requestSnapshot("m1", 1, staleSnapshot);
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.INTERNAL_ERROR,
+          message: "delta failed",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        });
+
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "HISTORY",
+        );
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+
     it.each([ErrorCode.UNAUTHORIZED, ErrorCode.INVALID_TOKEN])(
       "clears pending topic vote state on %s error",
       async (authErrorCode) => {

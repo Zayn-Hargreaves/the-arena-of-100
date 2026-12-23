@@ -366,21 +366,40 @@ function calculateTotalVotes(
   return Object.values(voteCounts).reduce((sum, n) => sum + n, 0);
 }
 
+export interface ApplySnapshotOptions {
+  preserveMyVotedTopic?: boolean;
+}
+
+function resolveSnapshotMyVotedTopic(
+  snapshotVote: string | null | undefined,
+  priorVoting: TopicVotingState | null,
+  preserveMyVotedTopic: boolean,
+): string | null {
+  if (preserveMyVotedTopic && priorVoting) {
+    return priorVoting.myVotedTopic;
+  }
+  return snapshotVote !== undefined
+    ? snapshotVote
+    : (priorVoting?.myVotedTopic ?? null);
+}
+
 function buildSnapshotTopicVoting(
   data: SnapshotPayload,
   matchStatus: MatchStatus,
   totalVotes: number,
   priorVoting: TopicVotingState | null,
+  preserveMyVotedTopic = false,
 ): TopicVotingState {
   return {
     matchId: data.matchId,
     candidateTopics: data.candidateTopics ?? [],
     endsAt: data.phaseEndsAt ?? data.roundEndTime ?? 0,
     durationMs: GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
-    myVotedTopic:
-      data.myVotedTopic !== undefined
-        ? data.myVotedTopic
-        : (priorVoting?.myVotedTopic ?? null),
+    myVotedTopic: resolveSnapshotMyVotedTopic(
+      data.myVotedTopic,
+      priorVoting,
+      preserveMyVotedTopic,
+    ),
     voteCounts: data.voteCounts ?? {},
     totalVotes,
     bannedTopics: data.bannedTopics ?? priorVoting?.bannedTopics ?? [],
@@ -392,6 +411,7 @@ function buildSnapshotTopicVoting(
 export function resolveSnapshotTopicVoting(
   state: SocketState,
   data: SnapshotPayload,
+  options?: ApplySnapshotOptions,
 ): TopicVotingState | null {
   const matchStatus = normalizeMatchStatus(data.status);
   if (!matchStatus) {
@@ -407,21 +427,29 @@ export function resolveSnapshotTopicVoting(
 
   const isFinished = matchStatus !== MatchStatus.TOPIC_VOTING;
   const totalVotes = calculateTotalVotes(data.voteCounts);
+  const preserveMyVotedTopic = options?.preserveMyVotedTopic ?? false;
 
   const priorVoting =
     state.topicVoting?.matchId === data.matchId ? state.topicVoting : null;
 
   if (data.candidateTopics && data.candidateTopics.length > 0) {
-    return buildSnapshotTopicVoting(data, matchStatus, totalVotes, priorVoting);
+    return buildSnapshotTopicVoting(
+      data,
+      matchStatus,
+      totalVotes,
+      priorVoting,
+      preserveMyVotedTopic,
+    );
   }
 
   if (priorVoting) {
     return {
       ...priorVoting,
-      myVotedTopic:
-        data.myVotedTopic !== undefined
-          ? data.myVotedTopic
-          : priorVoting.myVotedTopic,
+      myVotedTopic: resolveSnapshotMyVotedTopic(
+        data.myVotedTopic,
+        priorVoting,
+        preserveMyVotedTopic,
+      ),
       bannedTopics: data.bannedTopics ?? priorVoting.bannedTopics ?? [],
       activeTopics: data.activeTopics ?? priorVoting.activeTopics ?? [],
       isFinished: isFinished || priorVoting.isFinished,
@@ -432,7 +460,13 @@ export function resolveSnapshotTopicVoting(
     (data.bannedTopics?.length ?? 0) > 0 ||
     (data.activeTopics?.length ?? 0) > 0;
   if (hasTopicResults) {
-    return buildSnapshotTopicVoting(data, matchStatus, totalVotes, null);
+    return buildSnapshotTopicVoting(
+      data,
+      matchStatus,
+      totalVotes,
+      null,
+      preserveMyVotedTopic,
+    );
   }
 
   return null;
@@ -511,6 +545,7 @@ function resolveSelfEliminated(
 export function applySnapshotState(
   state: SocketState,
   data: SnapshotPayload,
+  options?: ApplySnapshotOptions,
 ): Partial<SocketState> {
   const matchStatus = normalizeMatchStatus(data.status);
   if (!matchStatus) {
@@ -561,7 +596,7 @@ export function applySnapshotState(
     lastAnswerResult: null,
     pendingAnswer: null,
     lastSeenSeqNo: data.lastEventSeqNo,
-    topicVoting: resolveSnapshotTopicVoting(state, data),
+    topicVoting: resolveSnapshotTopicVoting(state, data, options),
   };
 }
 

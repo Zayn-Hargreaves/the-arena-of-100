@@ -175,7 +175,11 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
       const currentMatch = get().match;
       if (currentMatch?.id === matchId) {
-        set((state) => applySnapshotState(state, fallbackSnapshot));
+        set((state) =>
+          applySnapshotState(state, fallbackSnapshot, {
+            preserveMyVotedTopic: true,
+          }),
+        );
         console.warn(
           `⚠️ Delta request failed or timed out. Hydrated fallback snapshot for match: ${matchId}`,
         );
