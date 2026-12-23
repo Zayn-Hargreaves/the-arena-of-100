@@ -62,7 +62,7 @@ describe("auth.slice", () => {
     return { socket, getState: get };
   }
 
-  it("sends legacy guestSecret to migrate to HttpOnly cookie without persisting new secret or callsign", async () => {
+  it("sends legacy guestSecret to migrate to HttpOnly cookie and persists callsign without persisting new secret", async () => {
     const { socket, getState } = setupAuthStore();
 
     localStorage.setItem("avatarSeed", "jellyfrog");
@@ -97,7 +97,7 @@ describe("auth.slice", () => {
     );
 
     expect(localStorage.getItem("userId")).toBe("user-1");
-    expect(localStorage.getItem("callsign")).toBeNull();
+    expect(localStorage.getItem("callsign")).toBe("Hero");
     expect(localStorage.getItem("guestSecret:Hero")).toBe("legacy-secret");
 
     expect(getState().accessToken).toBe("access-jwt-123");
@@ -148,7 +148,7 @@ describe("auth.slice", () => {
     expect(requestBody).not.toHaveProperty("guestSecret");
 
     expect(localStorage.getItem("userId")).toBe("user-2");
-    expect(localStorage.getItem("callsign")).toBeNull();
+    expect(localStorage.getItem("callsign")).toBe("Hero");
     expect(localStorage.getItem("guestSecret:Hero")).toBeNull();
 
     expect(getState().accessToken).toBe("access-jwt-456");

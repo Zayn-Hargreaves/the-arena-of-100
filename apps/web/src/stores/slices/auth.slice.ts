@@ -50,10 +50,13 @@ function getStoredAvatarSeed(): string | undefined {
   }
 }
 
-function persistGuestUserId(userId: string): void {
+function persistGuestIdentity(userId: string, username?: string): void {
   if (typeof window === "undefined") return;
   try {
     localStorage.setItem("userId", userId);
+    if (username) {
+      localStorage.setItem("callsign", username);
+    }
   } catch {
     // ignore storage error
   }
@@ -203,7 +206,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     let token: string;
     try {
       const data = await requestGuestLogin(nickname, avatar, legacyGuestSecret);
-      persistGuestUserId(data.user.id);
+      persistGuestIdentity(data.user.id, data.user.username);
 
       set({
         accessToken: data.accessToken,
