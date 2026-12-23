@@ -513,11 +513,9 @@ async function findLiveMatch(k6Ctrl, recordRound) {
     () => Boolean(found) || k6Ctrl.isDone(),
     async () => {
       const keys = await scanStateKeys();
-      const ids = keys.map((k) => k.replace(/^match:state:/, ""));
-      const snapshots = await Promise.all(
-        ids.map(async (id) => ({ id, ...(await readMatchSnapshot(id)) })),
-      );
-      for (const { id, state: st, owner } of snapshots) {
+      for (const key of keys) {
+        const id = key.replace(/^match:state:/, "");
+        const { state: st, owner } = await readMatchSnapshot(id);
         if (st && ROUND_STATES.has(st.status)) {
           const tMatchStarted = T();
           recordRound(id, st.currentRoundNo, owner);
