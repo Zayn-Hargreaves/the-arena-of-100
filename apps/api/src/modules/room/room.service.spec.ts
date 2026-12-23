@@ -1196,6 +1196,9 @@ describe("RoomService", () => {
 
   describe("leaveRoom", () => {
     it("removes player and updates cache", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
       vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
         count: 1,
       } as any);
@@ -1214,10 +1217,121 @@ describe("RoomService", () => {
         ["room:r1"],
         ["1", "3600"],
       );
+      expect(prisma.room.update).not.toHaveBeenCalled();
+      expect(redis.del).not.toHaveBeenCalledWith("room:r1");
       expect(result).toEqual({ id: "r1" });
     });
 
+    it("transfers hostId and invalidates snapshot when host leaves a PRIVATE WAITING room with remaining players", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-host",
+      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue({
+        userId: "u2",
+      } as any);
+      vi.mocked(redis.eval).mockResolvedValue(1);
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u2",
+      } as any);
+
+      const result = await service.leaveRoomWithResult("r1", "u1");
+
+      expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+        where: { id: "rp-host" },
+      });
+      expect(prisma.room.update).toHaveBeenCalledWith({
+        where: { id: "r1" },
+        data: { hostId: "u2" },
+      });
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+      expect(result).toEqual({
+        room: { id: "r1", hostId: "u2" },
+        newHostId: "u2",
+      });
+    });
+
+    it("returns room.hostId instead of stale removed.newHostId when host changed again before getRoom", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-host",
+      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue({
+        userId: "u2",
+      } as any);
+      vi.mocked(redis.eval).mockResolvedValue(1);
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u3",
+      } as any);
+
+      const result = await service.leaveRoomWithResult("r1", "u1");
+
+      expect(result).toEqual({
+        room: { id: "r1", hostId: "u3" },
+        newHostId: "u3",
+      });
+    });
+
+    it("marks PRIVATE WAITING room FINISHED and invalidates snapshot when last host leaves", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue(null);
+      vi.mocked(redis.eval).mockResolvedValue(0);
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        status: RoomStatus.FINISHED,
+      } as any);
+
+      const result = await service.leaveRoom("r1", "u1");
+
+      expect(prisma.room.update).toHaveBeenCalledWith({
+        where: { id: "r1" },
+        data: { status: RoomStatus.FINISHED },
+      });
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+      expect(result).toEqual({ id: "r1", status: RoomStatus.FINISHED });
+    });
+
+    it("does not update hostId or status when host leaves a PUBLIC WAITING room", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(redis.eval).mockResolvedValue(1);
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u1",
+      } as any);
+
+      const result = await service.leaveRoom("r1", "u1");
+
+      expect(prisma.room.update).not.toHaveBeenCalled();
+      expect(redis.del).not.toHaveBeenCalledWith("room:r1");
+      expect(result).toEqual({ id: "r1", hostId: "u1" });
+    });
+
     it("swallows Error instance thrown by clearPresence and logs it as a warning", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
       vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
         count: 1,
       } as any);
@@ -1245,6 +1359,9 @@ describe("RoomService", () => {
     });
 
     it("swallows non-Error rejection thrown by clearPresence and logs it as a warning", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
       vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
         count: 1,
       } as any);
@@ -1268,6 +1385,114 @@ describe("RoomService", () => {
         ),
       );
       expect(result).toEqual({ id: "r1" });
+      warnSpy.mockRestore();
+    });
+
+    it("logs warning and still returns newHostId when Redis cleanup fails after host transfer", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-host",
+      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue({
+        userId: "u2",
+      } as any);
+      vi.mocked(redis.srem).mockRejectedValueOnce(new Error("Redis down"));
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u2",
+        players: [{ userId: "u2" }],
+      } as any);
+
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+
+      const result = await service.leaveRoomWithResult("r1", "u1");
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to clean up Redis state for left room r1 (user u1): Redis down",
+        ),
+      );
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+      expect(result).toEqual({
+        room: {
+          id: "r1",
+          hostId: "u2",
+          players: [{ userId: "u2" }],
+        },
+        newHostId: "u2",
+      });
+      warnSpy.mockRestore();
+    });
+
+    it("preserves host transfer metadata when getRoom fails and replays current hostId on retry", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique)
+        .mockResolvedValueOnce({ id: "rp-host" } as any)
+        .mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.deleteMany)
+        .mockResolvedValueOnce({ count: 1 } as any)
+        .mockResolvedValueOnce({ count: 0 } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue({
+        userId: "u2",
+      } as any);
+      vi.mocked(redis.eval).mockResolvedValue(1);
+      vi.mocked(redis.del)
+        .mockRejectedValueOnce(new Error("Snapshot del failed"))
+        .mockResolvedValueOnce(1 as any);
+
+      const getRoomSpy = vi
+        .spyOn(service, "getRoom")
+        .mockRejectedValueOnce(new Error("DB read timeout"))
+        .mockResolvedValueOnce({
+          id: "r1",
+          hostId: "u3",
+          players: [{ userId: "u3" }],
+        } as any)
+        .mockResolvedValueOnce({
+          id: "r1",
+          hostId: "u3",
+          players: [{ userId: "u3" }],
+        } as any);
+
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+
+      await expect(service.leaveRoomWithResult("r1", "u1")).rejects.toThrow(
+        "DB read timeout",
+      );
+
+      const retryResult = await service.leaveRoomWithResult("r1", "u1");
+      expect(redis.del).toHaveBeenCalledTimes(2);
+      expect(retryResult).toEqual({
+        room: {
+          id: "r1",
+          hostId: "u3",
+          players: [{ userId: "u3" }],
+        },
+        newHostId: "u3",
+      });
+
+      // Subsequent call after successful replay should not re-emit newHostId
+      const thirdResult = await service.leaveRoomWithResult("r1", "u1");
+      expect(thirdResult).toEqual({
+        room: {
+          id: "r1",
+          hostId: "u3",
+          players: [{ userId: "u3" }],
+        },
+      });
+
+      expect(getRoomSpy).toHaveBeenCalledTimes(3);
       warnSpy.mockRestore();
     });
   });

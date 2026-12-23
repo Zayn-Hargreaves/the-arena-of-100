@@ -31,6 +31,14 @@ export interface AutoLeftRoomRecord {
   membershipId?: string;
 }
 
+type PendingLeaveTransfer = {
+  newHostId?: string;
+  metadataChanged: boolean;
+  redisCleanupPending: boolean;
+  snapshotInvalidationPending: boolean;
+  removedCount: number;
+};
+
 type LockedRoomRow = {
   id: string;
   maxPlayers: number;
@@ -43,6 +51,10 @@ type LockedRoomRow = {
 export class RoomService {
   private readonly logger = new Logger(RoomService.name);
   private readonly cache: RoomCacheStore;
+  private readonly pendingLeaveTransfers = new Map<
+    string,
+    PendingLeaveTransfer
+  >();
   private onAutoLeftRooms?: (
     removedRooms: AutoLeftRoomRecord[],
     userId: string,
@@ -422,17 +434,117 @@ export class RoomService {
     };
   }
 
-  // Leave room
+  // Leave room (delegates to leaveRoomWithResult for public API compatibility)
   async leaveRoom(roomId: string, userId: string) {
-    const result = await this.prisma.roomPlayer.deleteMany({
-      where: { roomId, userId },
+    const { room } = await this.leaveRoomWithResult(roomId, userId);
+    return room;
+  }
+
+  // Leave room and report whether a PRIVATE WAITING host transfer occurred
+  async leaveRoomWithResult(roomId: string, userId: string) {
+    const pendingKey = `${roomId}:${userId}`;
+    const removed = await this.prisma.$transaction(async (tx) => {
+      return this.removeUserFromSingleActiveRoomInTx(tx, userId, roomId);
     });
 
-    await this.cleanupLeftRoomRedis(roomId, userId, result?.count ?? 0);
+    const priorPending = this.pendingLeaveTransfers.get(pendingKey);
+    const effective = removed
+      ? {
+          count: removed.count,
+          metadataChanged: Boolean(removed.metadataChanged),
+          newHostId: removed.newHostId,
+        }
+      : priorPending
+        ? {
+            count: priorPending.removedCount,
+            metadataChanged: priorPending.metadataChanged,
+            newHostId: priorPending.newHostId,
+          }
+        : {
+            count: 0,
+            metadataChanged: false,
+            newHostId: undefined,
+          };
+
+    const shouldCleanupRedis = removed
+      ? true
+      : Boolean(priorPending?.redisCleanupPending);
+    const shouldInvalidateSnapshot = removed
+      ? Boolean(removed.metadataChanged)
+      : Boolean(priorPending?.snapshotInvalidationPending);
+
+    let redisCleanupPending = shouldCleanupRedis;
+    let snapshotInvalidationPending = shouldInvalidateSnapshot;
+
+    if (shouldCleanupRedis) {
+      try {
+        await this.cleanupLeftRoomRedis(roomId, userId, effective.count, {
+          skipIfRejoined: !removed,
+        });
+        redisCleanupPending = false;
+      } catch (error) {
+        this.logger.warn(
+          `Failed to clean up Redis state for left room ${roomId} (user ${userId}): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    if (shouldInvalidateSnapshot) {
+      try {
+        await this.redis.del(roomSnapshotKey(roomId));
+        snapshotInvalidationPending = false;
+      } catch (error) {
+        this.logger.warn(
+          `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    if (
+      effective.newHostId ||
+      effective.metadataChanged ||
+      redisCleanupPending ||
+      snapshotInvalidationPending
+    ) {
+      this.pendingLeaveTransfers.set(pendingKey, {
+        newHostId: effective.newHostId,
+        metadataChanged: effective.metadataChanged,
+        redisCleanupPending,
+        snapshotInvalidationPending,
+        removedCount: effective.count,
+      });
+    }
 
     this.logger.log(`Player ${userId} left room ${roomId}`);
 
-    return this.getRoom(roomId);
+    const room = await this.getRoom(roomId);
+    const isReplayed = !removed && Boolean(priorPending);
+    const userStillInRoom =
+      isReplayed && Array.isArray(room.players)
+        ? room.players.some((player) => player.userId === userId)
+        : false;
+    const newHostId =
+      effective.newHostId && !userStillInRoom ? room.hostId : undefined;
+
+    if (redisCleanupPending || snapshotInvalidationPending) {
+      this.pendingLeaveTransfers.set(pendingKey, {
+        metadataChanged: false,
+        redisCleanupPending,
+        snapshotInvalidationPending,
+        removedCount: redisCleanupPending ? effective.count : 0,
+      });
+    } else {
+      this.pendingLeaveTransfers.delete(pendingKey);
+    }
+
+    return {
+      room,
+      ...(newHostId ? { newHostId } : {}),
+    };
   }
 
   private async lockUserForMembershipChangeInTx(
