@@ -298,33 +298,6 @@ export function TopicVotingOverlay() {
               totalVotes > 0 ? Math.round((votes / totalVotes) * 100) : 0;
             const topicLabel = t.has(topic) ? t(topic) : topic;
 
-            let selectionStateClass =
-              "hover:border-slate-500/50 hover:scale-[1.01]";
-            if (isSelected) {
-              selectionStateClass =
-                "ring-2 ring-rose-500 border-rose-500 shadow-lg shadow-rose-950/40 transform scale-[1.02]";
-            } else if (isTopDanger) {
-              selectionStateClass =
-                "border-amber-500/50 hover:border-amber-400/80 hover:scale-[1.01]";
-            }
-
-            let statusBadge: React.ReactNode = null;
-            if (isSelected) {
-              statusBadge = (
-                <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-bold text-rose-300">
-                  <CheckCircle2 className="w-3 h-3" />
-                  {t("voted")}
-                </span>
-              );
-            } else if (isTopDanger) {
-              statusBadge = (
-                <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-bold text-amber-300">
-                  <Flame className="w-3 h-3 text-amber-400" />
-                  {t("topDanger")}
-                </span>
-              );
-            }
-
             return (
               <button
                 type="button"
