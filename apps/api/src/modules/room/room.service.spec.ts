@@ -1735,6 +1735,7 @@ describe("RoomService", () => {
           "2",
           "3600",
           "1",
+          expect.any(String),
         ],
       );
       expect(redis.hset).not.toHaveBeenCalled();

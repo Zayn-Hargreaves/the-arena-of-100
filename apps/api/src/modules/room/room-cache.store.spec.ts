@@ -249,6 +249,7 @@ describe("RoomCacheStore", () => {
           "2",
           String(ROOM_CACHE_TTL_SECONDS),
           "1",
+          expect.any(String),
         ],
       );
       const [script] = vi.mocked(redis.eval).mock.calls[0];
@@ -315,6 +316,7 @@ describe("RoomCacheStore", () => {
           "0",
           String(ROOM_CACHE_TTL_SECONDS),
           "0",
+          expect.any(String),
         ],
       );
     });

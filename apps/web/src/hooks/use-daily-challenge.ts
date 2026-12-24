@@ -8,8 +8,11 @@ import {
   getDailyToday,
   submitDaily,
 } from "@/lib/api/daily";
-import type { DailyTodayResponse } from "@arena/shared";
-import type { DailySubmitInput, DailySubmitResponse } from "@/types/daily";
+import type {
+  DailySubmitInput,
+  DailySubmitResponse,
+  DailyTodayResponse,
+} from "@arena/shared";
 import { useSocketStore } from "@/stores/socket-store";
 
 const DAILY_TODAY_KEY = ["daily", "today"] as const;

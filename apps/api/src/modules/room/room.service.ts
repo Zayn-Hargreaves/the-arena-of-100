@@ -58,6 +58,7 @@ export class RoomService {
     PendingLeaveTransfer[]
   >();
   private readonly snapshotBaselineVersions = new Map<string, number>();
+  private readonly inFlightLeavesByRoom = new Map<string, number>();
   private onAutoLeftRooms?: (
     removedRooms: AutoLeftRoomRecord[],
     userId: string,
@@ -445,155 +446,190 @@ export class RoomService {
 
   // Leave room and report whether a PRIVATE WAITING host transfer occurred
   async leaveRoomWithResult(roomId: string, userId: string) {
-    const pendingKey = `${roomId}:${userId}`;
-    const removed = await this.prisma.$transaction(async (tx) => {
-      return this.removeUserFromSingleActiveRoomInTx(tx, userId, roomId);
-    });
+    this.inFlightLeavesByRoom.set(
+      roomId,
+      (this.inFlightLeavesByRoom.get(roomId) ?? 0) + 1,
+    );
+    let room: Awaited<ReturnType<RoomService["getRoom"]>>;
+    let newHostId: string | undefined;
+    try {
+      const pendingKey = `${roomId}:${userId}`;
+      const removed = await this.prisma.$transaction(async (tx) => {
+        return this.removeUserFromSingleActiveRoomInTx(tx, userId, roomId);
+      });
 
-    const claimedPending = this.pendingLeaveTransfers.get(pendingKey) ?? [];
-    if (claimedPending.length > 0) {
-      this.pendingLeaveTransfers.delete(pendingKey);
-    }
+      const claimedPending = this.pendingLeaveTransfers.get(pendingKey) ?? [];
+      if (claimedPending.length > 0) {
+        this.pendingLeaveTransfers.delete(pendingKey);
+      }
 
-    const hasPending = claimedPending.length > 0;
-    const pendingRemovedCount = claimedPending.reduce(
-      (sum, item) => sum + (item.redisCleanupPending ? item.removedCount : 0),
-      0,
-    );
-    const pendingMetadataChanged = claimedPending.some(
-      (item) => item.metadataChanged,
-    );
-    const pendingNewHostId = claimedPending.find(
-      (item) => item.newHostId,
-    )?.newHostId;
-    const pendingRedisCleanup = claimedPending.some(
-      (item) => item.redisCleanupPending,
-    );
-    const pendingSnapshotInvalidation = claimedPending.some(
-      (item) => item.snapshotInvalidationPending,
-    );
+      const hasPending = claimedPending.length > 0;
+      const pendingRemovedCount = claimedPending.reduce(
+        (sum, item) => sum + (item.redisCleanupPending ? item.removedCount : 0),
+        0,
+      );
+      const pendingMetadataChanged = claimedPending.some(
+        (item) => item.metadataChanged,
+      );
+      const pendingNewHostId = claimedPending.find(
+        (item) => item.newHostId,
+      )?.newHostId;
+      const pendingRedisCleanup = claimedPending.some(
+        (item) => item.redisCleanupPending,
+      );
+      const pendingSnapshotInvalidation = claimedPending.some(
+        (item) => item.snapshotInvalidationPending,
+      );
 
-    const currentBaselineVersion = this.getSnapshotBaselineVersion(roomId);
-    const hasStalePendingBaseline = claimedPending.some(
-      (item) =>
-        item.redisCleanupPending &&
-        item.baselineVersion !== currentBaselineVersion,
-    );
+      const currentBaselineVersion = this.getSnapshotBaselineVersion(roomId);
+      const hasStalePendingBaseline = claimedPending.some(
+        (item) =>
+          item.redisCleanupPending &&
+          item.baselineVersion !== currentBaselineVersion,
+      );
 
-    const effective = removed
-      ? {
-          count: removed.count + pendingRemovedCount,
-          metadataChanged: Boolean(
-            removed.metadataChanged || pendingMetadataChanged,
-          ),
-          newHostId: removed.newHostId ?? pendingNewHostId,
-        }
-      : hasPending
+      const effective = removed
         ? {
-            count: pendingRemovedCount,
-            metadataChanged: pendingMetadataChanged,
-            newHostId: pendingNewHostId,
+            count: removed.count + pendingRemovedCount,
+            metadataChanged: Boolean(
+              removed.metadataChanged || pendingMetadataChanged,
+            ),
+            newHostId: removed.newHostId ?? pendingNewHostId,
           }
-        : {
-            count: 0,
-            metadataChanged: false,
-            newHostId: undefined,
-          };
-
-    const shouldCleanupRedis = removed ? true : pendingRedisCleanup;
-    const shouldInvalidateSnapshot = removed
-      ? Boolean(removed.metadataChanged || pendingSnapshotInvalidation)
-      : pendingSnapshotInvalidation;
-
-    let redisCleanupPending = shouldCleanupRedis;
-    let snapshotInvalidationPending = shouldInvalidateSnapshot;
-
-    if (shouldCleanupRedis) {
-      try {
-        await this.cleanupLeftRoomRedis(roomId, userId, effective.count, {
-          skipIfRejoined: !removed,
-          reconcilePlayerCount: hasStalePendingBaseline,
-        });
-        redisCleanupPending = false;
-      } catch (error) {
-        this.logger.warn(
-          `Failed to clean up Redis state for left room ${roomId} (user ${userId}): ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
-
-    if (shouldInvalidateSnapshot) {
-      try {
-        await this.redis.del(roomSnapshotKey(roomId));
-        snapshotInvalidationPending = false;
-      } catch (error) {
-        this.logger.warn(
-          `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
-
-    let ownItem: PendingLeaveTransfer | undefined;
-    if (
-      effective.newHostId ||
-      effective.metadataChanged ||
-      redisCleanupPending ||
-      snapshotInvalidationPending
-    ) {
-      ownItem = {
-        id: Symbol("pending-leave-transfer"),
-        newHostId: effective.newHostId,
-        metadataChanged: effective.metadataChanged,
-        redisCleanupPending,
-        snapshotInvalidationPending,
-        removedCount: redisCleanupPending ? effective.count : 0,
-        baselineVersion: currentBaselineVersion,
-      };
-      const existing = this.pendingLeaveTransfers.get(pendingKey);
-      if (existing) {
-        existing.push(ownItem);
-      } else {
-        this.pendingLeaveTransfers.set(pendingKey, [ownItem]);
-      }
-    }
-
-    this.logger.log(`Player ${userId} left room ${roomId}`);
-
-    const room = await this.getRoom(roomId);
-    const isReplayed = !removed && hasPending;
-    const userStillInRoom =
-      isReplayed && Array.isArray(room.players)
-        ? room.players.some((player) => player.userId === userId)
-        : false;
-    const newHostId =
-      effective.newHostId && !userStillInRoom ? room.hostId : undefined;
-
-    if (ownItem) {
-      const items = this.pendingLeaveTransfers.get(pendingKey);
-      if (items) {
-        const idx = items.findIndex((item) => item.id === ownItem.id);
-        if (idx !== -1) {
-          if (redisCleanupPending || snapshotInvalidationPending) {
-            items[idx] = {
-              id: ownItem.id,
+        : hasPending
+          ? {
+              count: pendingRemovedCount,
+              metadataChanged: pendingMetadataChanged,
+              newHostId: pendingNewHostId,
+            }
+          : {
+              count: 0,
               metadataChanged: false,
-              redisCleanupPending,
-              snapshotInvalidationPending,
-              removedCount: redisCleanupPending ? effective.count : 0,
-              baselineVersion: currentBaselineVersion,
+              newHostId: undefined,
             };
-          } else {
-            items.splice(idx, 1);
-          }
-        }
-        if (items.length === 0) {
-          this.pendingLeaveTransfers.delete(pendingKey);
+
+      const shouldCleanupRedis = removed ? true : pendingRedisCleanup;
+      const shouldInvalidateSnapshot = removed
+        ? Boolean(removed.metadataChanged || pendingSnapshotInvalidation)
+        : pendingSnapshotInvalidation;
+
+      let redisCleanupPending = shouldCleanupRedis;
+      let snapshotInvalidationPending = shouldInvalidateSnapshot;
+
+      if (shouldCleanupRedis) {
+        try {
+          await this.cleanupLeftRoomRedis(roomId, userId, effective.count, {
+            skipIfRejoined: !removed,
+            reconcilePlayerCount: hasStalePendingBaseline,
+            expectedBaselineVersion: currentBaselineVersion,
+          });
+          redisCleanupPending = false;
+        } catch (error) {
+          this.logger.warn(
+            `Failed to clean up Redis state for left room ${roomId} (user ${userId}): ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
         }
       }
+
+      if (shouldInvalidateSnapshot) {
+        try {
+          await this.redis.del(roomSnapshotKey(roomId));
+          snapshotInvalidationPending = false;
+        } catch (error) {
+          this.logger.warn(
+            `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+
+      const latestBaselineVersion = this.getSnapshotBaselineVersion(roomId);
+      const baselineBecameStale =
+        hasStalePendingBaseline ||
+        latestBaselineVersion !== currentBaselineVersion;
+      const persistedBaselineVersion =
+        baselineBecameStale && redisCleanupPending
+          ? hasStalePendingBaseline
+            ? Math.min(
+                ...claimedPending
+                  .filter((item) => item.redisCleanupPending)
+                  .map((item) => item.baselineVersion),
+              )
+            : currentBaselineVersion
+          : latestBaselineVersion;
+
+      let ownItem: PendingLeaveTransfer | undefined;
+      if (
+        effective.newHostId ||
+        effective.metadataChanged ||
+        redisCleanupPending ||
+        snapshotInvalidationPending
+      ) {
+        ownItem = {
+          id: Symbol("pending-leave-transfer"),
+          newHostId: effective.newHostId,
+          metadataChanged: effective.metadataChanged,
+          redisCleanupPending,
+          snapshotInvalidationPending,
+          removedCount: redisCleanupPending ? effective.count : 0,
+          baselineVersion: persistedBaselineVersion,
+        };
+        const existing = this.pendingLeaveTransfers.get(pendingKey);
+        if (existing) {
+          existing.push(ownItem);
+        } else {
+          this.pendingLeaveTransfers.set(pendingKey, [ownItem]);
+        }
+      }
+
+      this.logger.log(`Player ${userId} left room ${roomId}`);
+
+      room = await this.getRoom(roomId);
+      const isReplayed = !removed && hasPending;
+      const userStillInRoom =
+        isReplayed && Array.isArray(room.players)
+          ? room.players.some((player) => player.userId === userId)
+          : false;
+      newHostId =
+        effective.newHostId && !userStillInRoom ? room.hostId : undefined;
+
+      if (ownItem) {
+        const items = this.pendingLeaveTransfers.get(pendingKey);
+        if (items) {
+          const idx = items.findIndex((item) => item.id === ownItem.id);
+          if (idx !== -1) {
+            if (redisCleanupPending || snapshotInvalidationPending) {
+              items[idx] = {
+                id: ownItem.id,
+                metadataChanged: false,
+                redisCleanupPending,
+                snapshotInvalidationPending,
+                removedCount: redisCleanupPending ? effective.count : 0,
+                baselineVersion: persistedBaselineVersion,
+              };
+            } else {
+              items.splice(idx, 1);
+            }
+          }
+          if (items.length === 0) {
+            this.pendingLeaveTransfers.delete(pendingKey);
+          }
+        }
+      }
+    } finally {
+      const remaining = (this.inFlightLeavesByRoom.get(roomId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.inFlightLeavesByRoom.delete(roomId);
+      } else {
+        this.inFlightLeavesByRoom.set(roomId, remaining);
+      }
+    }
+
+    if (room.status === RoomStatus.FINISHED) {
+      this.cleanupSnapshotBaselineVersionIfIdle(roomId);
     }
 
     return {
@@ -802,11 +838,28 @@ export class RoomService {
     );
   }
 
+  private cleanupSnapshotBaselineVersionIfIdle(roomId: string): void {
+    if ((this.inFlightLeavesByRoom.get(roomId) ?? 0) > 0) {
+      return;
+    }
+    const prefix = `${roomId}:`;
+    for (const key of this.pendingLeaveTransfers.keys()) {
+      if (key.startsWith(prefix)) {
+        return;
+      }
+    }
+    this.snapshotBaselineVersions.delete(roomId);
+  }
+
   private async cleanupLeftRoomRedis(
     roomId: string,
     userId: string,
     removedCount: number,
-    options?: { skipIfRejoined?: boolean; reconcilePlayerCount?: boolean },
+    options?: {
+      skipIfRejoined?: boolean;
+      reconcilePlayerCount?: boolean;
+      expectedBaselineVersion?: number;
+    },
   ): Promise<void> {
     let skipMembershipCleanup = false;
     if (options?.skipIfRejoined) {
@@ -833,10 +886,18 @@ export class RoomService {
       }
     }
 
+    // Re-check baseline right before applying the delta so a concurrent
+    // updateRoomStatus snapshot rebuild triggers reconcile instead of decrement.
+    const shouldReconcile =
+      options?.reconcilePlayerCount ||
+      (options?.expectedBaselineVersion !== undefined &&
+        this.getSnapshotBaselineVersion(roomId) !==
+          options.expectedBaselineVersion);
+
     // Reconcile against authoritative DB membership when a snapshot rebuild
     // (updateRoomStatus) invalidated the pending delta's baseline; otherwise
     // atomically decrement the room Hash's `playerCount` field (clamped at 0).
-    if (options?.reconcilePlayerCount) {
+    if (shouldReconcile) {
       const expectedVersion = await this.cache.readCountVersion(roomId);
       if (expectedVersion === null) {
         throw new Error(
@@ -957,6 +1018,9 @@ export class RoomService {
       if (!room) return null;
       await this.cache.syncRoomState(room, consumedDelta);
       this.bumpSnapshotBaselineVersion(roomId);
+      if (status === RoomStatus.FINISHED) {
+        this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+      }
       return room;
     }
 
@@ -971,6 +1035,9 @@ export class RoomService {
 
     await this.cache.syncRoomState(room, consumedDelta);
     this.bumpSnapshotBaselineVersion(roomId);
+    if (status === RoomStatus.FINISHED) {
+      this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+    }
     return room;
   }
 
@@ -1190,6 +1257,8 @@ export class RoomService {
     if (skippedDueToHostChange) {
       return { safetyNetMatchIds: [], disbanded: false };
     }
+
+    this.cleanupSnapshotBaselineVersionIfIdle(roomId);
 
     // Best-effort Redis cleanup: use allSettled so that a Redis failure
     // cannot reject this function after the DB transaction has already

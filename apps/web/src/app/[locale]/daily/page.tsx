@@ -13,8 +13,12 @@ import {
 } from "@/hooks/use-daily-challenge";
 import { useSocketStore } from "@/stores/socket-store";
 import { ApiError } from "@/lib/api-client";
-import type { DailyTodayResponse, PublicDailyQuestion } from "@arena/shared";
-import type { DailyAnswerInput, DailySubmitResponse } from "@/types/daily";
+import type {
+  DailyAnswerInput,
+  DailySubmitResponse,
+  DailyTodayResponse,
+  PublicDailyQuestion,
+} from "@arena/shared";
 import { DailyResultPanel } from "@/components/daily/daily-result-panel";
 import { DailyLeaderboard } from "@/components/daily/daily-leaderboard";
 import { DailyNicknameGate } from "@/components/daily/daily-nickname-gate";

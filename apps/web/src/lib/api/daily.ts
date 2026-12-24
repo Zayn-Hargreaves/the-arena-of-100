@@ -1,7 +1,6 @@
 // ============================================================
 // Daily Challenge API client — consumes the three endpoints
-// added by 1a (PR #84). Wire contracts live in `@arena/shared`
-// (re-exported via `@/types/daily`).
+// added by 1a (PR #84). Wire contracts live in `@arena/shared`.
 //
 // Endpoints (base = NEXT_PUBLIC_API_URL, prefix = /api/v1):
 //   GET  /daily/today
@@ -14,13 +13,13 @@ import {
   DAILY_LEADERBOARD_LIMIT_MIN,
 } from "@arena/shared";
 import { apiGetJson, apiSendJson } from "@/lib/api-client";
-import type { DailyTodayResponse } from "@arena/shared";
 import type {
-  DailyLeaderboardQuery,
+  DailyLeaderboardQueryInput,
   DailyLeaderboardResponse,
   DailySubmitInput,
   DailySubmitResponse,
-} from "@/types/daily";
+  DailyTodayResponse,
+} from "@arena/shared";
 
 export async function getDailyToday(
   token?: string,
@@ -45,7 +44,7 @@ export async function submitDaily(
  * values so we never send `dateKey=` (which would fail the
  * YYYY-MM-DD DTO check).
  */
-function buildLeaderboardQuery(query: DailyLeaderboardQuery): string {
+function buildLeaderboardQuery(query: DailyLeaderboardQueryInput): string {
   const search = new URLSearchParams();
 
   const dateKey = query.dateKey?.trim();
@@ -69,7 +68,7 @@ function buildLeaderboardQuery(query: DailyLeaderboardQuery): string {
 }
 
 export async function getDailyLeaderboard(
-  query: DailyLeaderboardQuery = {},
+  query: DailyLeaderboardQueryInput = {},
 ): Promise<DailyLeaderboardResponse> {
   const qs = buildLeaderboardQuery(query);
   const path = qs
