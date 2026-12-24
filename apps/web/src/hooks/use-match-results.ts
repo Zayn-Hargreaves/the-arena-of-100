@@ -60,15 +60,15 @@ const HTTP_ERROR_STATES: Partial<Record<number, ErrorLoadState>> = {
 };
 
 function resolveErrorLoadState(
-  response: Response | null,
+  status: number | null,
   data: MatchResultApiResponse | null,
   wasTimeout: boolean,
 ): ErrorLoadState | null {
   if (wasTimeout) return "network_error";
-  if (!response) return null;
-  const mapped = HTTP_ERROR_STATES[response.status];
+  if (status === null) return null;
+  const mapped = HTTP_ERROR_STATES[status];
   if (mapped) return mapped;
-  return !response.ok || !data ? "network_error" : null;
+  return status < 200 || status >= 300 || !data ? "network_error" : null;
 }
 
 export function useMatchResults(matchId: string, userId: string | null) {
@@ -83,13 +83,13 @@ export function useMatchResults(matchId: string, userId: string | null) {
     async function fetchResults() {
       setLoadState("loading");
       try {
-        const { response, data, wasTimeout } = await fetchResult(
+        const { status, data, wasTimeout } = await fetchResult(
           matchId,
           abortController.signal,
         );
         if (abortController.signal.aborted) return;
 
-        const errorState = resolveErrorLoadState(response, data, wasTimeout);
+        const errorState = resolveErrorLoadState(status, data, wasTimeout);
         if (errorState) {
           setLoadState(errorState);
           return;

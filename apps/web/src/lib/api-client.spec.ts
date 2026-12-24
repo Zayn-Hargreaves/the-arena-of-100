@@ -6,7 +6,12 @@ vi.mock("@/lib/api", () => ({
   apiFetch: apiFetchMock,
 }));
 
-import { ApiError, apiGetJson, parseErrorPayload } from "./api-client";
+import {
+  ApiError,
+  TimeoutError,
+  apiGetJson,
+  parseErrorPayload,
+} from "./api-client";
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -253,5 +258,86 @@ describe("api-client error normalization", () => {
         code: "E_TOP",
       }),
     ).toBe("E_TOP");
+  });
+
+  it("preserves HTTP error status when reading the error body times out", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      apiFetchMock.mockImplementationOnce(
+        (_input: unknown, init?: RequestInit) => {
+          capturedSignal = init?.signal ?? undefined;
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            json: vi.fn().mockImplementation(
+              () =>
+                new Promise((_resolve, reject) => {
+                  capturedSignal?.addEventListener(
+                    "abort",
+                    () =>
+                      reject(
+                        Object.assign(new Error("aborted"), {
+                          name: "AbortError",
+                        }),
+                      ),
+                    { once: true },
+                  );
+                }),
+            ),
+          } as unknown as Response);
+        },
+      );
+
+      const promise = apiGetJson("/test", { timeoutMs: 100 });
+      const assertion = expectApiError(promise, {
+        message: "Request failed with status 503",
+        status: 503,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throws TimeoutError when reading a successful response body times out", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      apiFetchMock.mockImplementationOnce(
+        (_input: unknown, init?: RequestInit) => {
+          capturedSignal = init?.signal ?? undefined;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: vi.fn().mockImplementation(
+              () =>
+                new Promise((_resolve, reject) => {
+                  capturedSignal?.addEventListener(
+                    "abort",
+                    () =>
+                      reject(
+                        Object.assign(new Error("aborted"), {
+                          name: "AbortError",
+                        }),
+                      ),
+                    { once: true },
+                  );
+                }),
+            ),
+          } as unknown as Response);
+        },
+      );
+
+      const promise = apiGetJson("/test", { timeoutMs: 100 });
+      const assertion = expect(promise).rejects.toBeInstanceOf(TimeoutError);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

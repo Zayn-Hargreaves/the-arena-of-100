@@ -254,7 +254,7 @@ describe("fetchResult", () => {
     const result = await fetchResult("m1", controller.signal);
     expect(result.wasTimeout).toBe(false);
     expect(result.data).toEqual({ winnerId: "p1", players: [] });
-    expect(result.response).toBe(response);
+    expect(result.status).toBe(200);
   });
 
   it("aborts the body reader's signal when the 10s timer fires before json resolves", async () => {
@@ -335,7 +335,7 @@ describe("fetchResult", () => {
     const result = await promise;
     expect(result.wasTimeout).toBe(false);
     expect(result.data).toBeNull();
-    expect(result.response).toBeNull();
+    expect(result.status).toBeNull();
   });
 
   it("returns wasTimeout: false when the external signal aborts mid-fetch", async () => {
@@ -350,7 +350,7 @@ describe("fetchResult", () => {
     });
     const result = await promise;
     expect(result.wasTimeout).toBe(false);
-    expect(result.response).toBeNull();
+    expect(result.status).toBeNull();
   });
 
   it("returns wasTimeout: true when fetch never resolves (network-phase timeout)", async () => {
@@ -362,10 +362,10 @@ describe("fetchResult", () => {
     });
     const result = await promise;
     expect(result.wasTimeout).toBe(true);
-    expect(result.response).toBeNull();
+    expect(result.status).toBeNull();
   });
 
-  it("returns response with data: null without calling json() when response is not ok", async () => {
+  it("returns HTTP status with data: null when response is not ok", async () => {
     const jsonSpy = vi.fn().mockRejectedValueOnce(new SyntaxError("bad json"));
     const response = {
       ok: false,
@@ -377,8 +377,39 @@ describe("fetchResult", () => {
     const controller = new AbortController();
     const result = await fetchResult("m1", controller.signal);
 
-    expect(jsonSpy).not.toHaveBeenCalled();
-    expect(result).toEqual({ response, data: null, wasTimeout: false });
+    expect(result).toEqual({ status: 404, data: null, wasTimeout: false });
+  });
+
+  it("preserves HTTP status when reading an error response body times out", async () => {
+    const signalRef: { current: AbortSignal | undefined } = {
+      current: undefined,
+    };
+    const { body } = makeSignalAwareBody(signalRef);
+    const errorResponse = {
+      ok: false,
+      status: 503,
+      json: body.json,
+    } as unknown as Response;
+    makeAbortableFetch((_input, init) => {
+      signalRef.current = init?.signal;
+      return Promise.resolve(errorResponse);
+    });
+
+    const controller = new AbortController();
+    const promise = fetchResult("m1", controller.signal);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+
+    const result = await promise;
+    expect(result).toEqual({ status: 503, data: null, wasTimeout: false });
   });
 });
 
