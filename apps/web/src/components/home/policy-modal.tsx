@@ -202,6 +202,7 @@ export function PolicyModal({
 
         {/* Scrollable Policy Content */}
         <section
+          tabIndex={0}
           aria-label={isTerms ? t("termsTitle") : t("antiCheatTitle")}
           className="overflow-y-auto space-y-4 pr-1 flex-1 text-candy-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-candy-pink rounded-xl"
         >
