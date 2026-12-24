@@ -32,6 +32,7 @@ export interface AutoLeftRoomRecord {
 }
 
 type PendingLeaveTransfer = {
+  id: symbol;
   newHostId?: string;
   metadataChanged: boolean;
   redisCleanupPending: boolean;
@@ -53,7 +54,7 @@ export class RoomService {
   private readonly cache: RoomCacheStore;
   private readonly pendingLeaveTransfers = new Map<
     string,
-    PendingLeaveTransfer
+    PendingLeaveTransfer[]
   >();
   private onAutoLeftRooms?: (
     removedRooms: AutoLeftRoomRecord[],
@@ -447,18 +448,42 @@ export class RoomService {
       return this.removeUserFromSingleActiveRoomInTx(tx, userId, roomId);
     });
 
-    const priorPending = this.pendingLeaveTransfers.get(pendingKey);
+    const claimedPending = this.pendingLeaveTransfers.get(pendingKey) ?? [];
+    if (claimedPending.length > 0) {
+      this.pendingLeaveTransfers.delete(pendingKey);
+    }
+
+    const hasPending = claimedPending.length > 0;
+    const pendingRemovedCount = claimedPending.reduce(
+      (sum, item) => sum + (item.redisCleanupPending ? item.removedCount : 0),
+      0,
+    );
+    const pendingMetadataChanged = claimedPending.some(
+      (item) => item.metadataChanged,
+    );
+    const pendingNewHostId = claimedPending.find(
+      (item) => item.newHostId,
+    )?.newHostId;
+    const pendingRedisCleanup = claimedPending.some(
+      (item) => item.redisCleanupPending,
+    );
+    const pendingSnapshotInvalidation = claimedPending.some(
+      (item) => item.snapshotInvalidationPending,
+    );
+
     const effective = removed
       ? {
-          count: removed.count,
-          metadataChanged: Boolean(removed.metadataChanged),
-          newHostId: removed.newHostId,
+          count: removed.count + pendingRemovedCount,
+          metadataChanged: Boolean(
+            removed.metadataChanged || pendingMetadataChanged,
+          ),
+          newHostId: removed.newHostId ?? pendingNewHostId,
         }
-      : priorPending
+      : hasPending
         ? {
-            count: priorPending.removedCount,
-            metadataChanged: priorPending.metadataChanged,
-            newHostId: priorPending.newHostId,
+            count: pendingRemovedCount,
+            metadataChanged: pendingMetadataChanged,
+            newHostId: pendingNewHostId,
           }
         : {
             count: 0,
@@ -466,12 +491,10 @@ export class RoomService {
             newHostId: undefined,
           };
 
-    const shouldCleanupRedis = removed
-      ? true
-      : Boolean(priorPending?.redisCleanupPending);
+    const shouldCleanupRedis = removed ? true : pendingRedisCleanup;
     const shouldInvalidateSnapshot = removed
-      ? Boolean(removed.metadataChanged)
-      : Boolean(priorPending?.snapshotInvalidationPending);
+      ? Boolean(removed.metadataChanged || pendingSnapshotInvalidation)
+      : pendingSnapshotInvalidation;
 
     let redisCleanupPending = shouldCleanupRedis;
     let snapshotInvalidationPending = shouldInvalidateSnapshot;
@@ -504,25 +527,33 @@ export class RoomService {
       }
     }
 
+    let ownItem: PendingLeaveTransfer | undefined;
     if (
       effective.newHostId ||
       effective.metadataChanged ||
       redisCleanupPending ||
       snapshotInvalidationPending
     ) {
-      this.pendingLeaveTransfers.set(pendingKey, {
+      ownItem = {
+        id: Symbol("pending-leave-transfer"),
         newHostId: effective.newHostId,
         metadataChanged: effective.metadataChanged,
         redisCleanupPending,
         snapshotInvalidationPending,
-        removedCount: effective.count,
-      });
+        removedCount: redisCleanupPending ? effective.count : 0,
+      };
+      const existing = this.pendingLeaveTransfers.get(pendingKey);
+      if (existing) {
+        existing.push(ownItem);
+      } else {
+        this.pendingLeaveTransfers.set(pendingKey, [ownItem]);
+      }
     }
 
     this.logger.log(`Player ${userId} left room ${roomId}`);
 
     const room = await this.getRoom(roomId);
-    const isReplayed = !removed && Boolean(priorPending);
+    const isReplayed = !removed && hasPending;
     const userStillInRoom =
       isReplayed && Array.isArray(room.players)
         ? room.players.some((player) => player.userId === userId)
@@ -530,15 +561,27 @@ export class RoomService {
     const newHostId =
       effective.newHostId && !userStillInRoom ? room.hostId : undefined;
 
-    if (redisCleanupPending || snapshotInvalidationPending) {
-      this.pendingLeaveTransfers.set(pendingKey, {
-        metadataChanged: false,
-        redisCleanupPending,
-        snapshotInvalidationPending,
-        removedCount: redisCleanupPending ? effective.count : 0,
-      });
-    } else {
-      this.pendingLeaveTransfers.delete(pendingKey);
+    if (ownItem) {
+      const items = this.pendingLeaveTransfers.get(pendingKey);
+      if (items) {
+        const idx = items.findIndex((item) => item.id === ownItem.id);
+        if (idx !== -1) {
+          if (redisCleanupPending || snapshotInvalidationPending) {
+            items[idx] = {
+              id: ownItem.id,
+              metadataChanged: false,
+              redisCleanupPending,
+              snapshotInvalidationPending,
+              removedCount: redisCleanupPending ? effective.count : 0,
+            };
+          } else {
+            items.splice(idx, 1);
+          }
+        }
+        if (items.length === 0) {
+          this.pendingLeaveTransfers.delete(pendingKey);
+        }
+      }
     }
 
     return {

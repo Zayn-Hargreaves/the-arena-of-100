@@ -172,21 +172,21 @@ function uniq() {
   return `${Date.now() % 100000}${Math.floor(Math.random() * 1000)}`;
 }
 
-// Creates all ROOMS rooms sequentially over REST before any VU connects —
+// Creates all ROOMS rooms sequentially over Socket.io before any VU connects —
 // mirrors sharedSetup()'s single-room version. Sequential (not parallel)
 // on purpose: setup() runs once, outside the measured window, so there's
-// no need to add REST concurrency risk to the part of the run that isn't
+// no need to add setup concurrency risk to the part of the run that isn't
 // being measured.
 export function setup() {
   const rooms = [];
   for (let i = 0; i < ROOMS; i++) {
-    // Round-robin room creation across nodes so REST setup exercises
+    // Round-robin room creation across nodes so setup exercises
     // every instance (the rooms themselves live in shared Postgres/Redis).
     const node = NODES[i % NODES.length];
     const host = guestLogin(node.httpBase, `lt_mrh_${i}_${uniq()}`);
     if (!host) throw new Error(`setup: host guest-login failed for room ${i}`);
 
-    const room = createRoom(node.httpBase, host.token, {
+    const room = createRoom(node.wsBase, host.token, {
       maxPlayers: 100,
       timeLimit: config.roundTimeLimitS,
     });

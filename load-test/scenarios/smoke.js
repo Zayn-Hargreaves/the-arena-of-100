@@ -50,7 +50,7 @@ export function setup() {
   const host = guestLogin(config.httpBase, `lt_smh_${uniq()}`);
   if (!host) throw new Error("smoke setup: host guest-login failed");
 
-  const room = createRoom(config.httpBase, host.token, {
+  const room = createRoom(config.wsBase, host.token, {
     maxPlayers: 4,
     timeLimit: config.roundTimeLimitS,
   });

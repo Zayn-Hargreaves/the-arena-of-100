@@ -679,9 +679,12 @@ async function measureRecoveryAndFinish(
         return { done: true };
       }
       if (!st) {
-        stateGone = true;
-        matchFinished = didStateCleanupFinish(roundEvents, tKill, ownerAfter);
-        return { done: true };
+        if (didStateCleanupFinish(roundEvents, tKill, ownerAfter)) {
+          stateGone = true;
+          matchFinished = true;
+          return { done: true };
+        }
+        return { done: false };
       }
       return { done: false };
     },
