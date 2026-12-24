@@ -111,11 +111,17 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
       key: nextSteadyKey,
       dialogue: pickDialogueForState(nextSteadyKey),
     });
+    const isLeavingResultState =
+      nextSteadyKey === "default" &&
+      (steadyState.key === "game_correct_answer" ||
+        steadyState.key === "game_wrong_answer");
+
     if (
       pokeDialogue !== null &&
       (nextSteadyKey === "game_eliminated" ||
         nextSteadyKey === "game_correct_answer" ||
-        nextSteadyKey === "game_wrong_answer")
+        nextSteadyKey === "game_wrong_answer" ||
+        isLeavingResultState)
     ) {
       setPokeDialogue(null);
     }
