@@ -481,4 +481,24 @@ describe("ProfessorHudWidget", () => {
       screen.getByText(/dialogues\.game_last_seconds/),
     ).toBeInTheDocument();
   });
+
+  it("clears poke dialogue when a pending answer is rejected (hasAnswered reverts true -> false)", () => {
+    const { rerender } = render(
+      <ProfessorHudWidget timeLeft={10} hasAnswered={true} isCorrect={null} />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(
+      screen.getByText(/dialogues\.game_correct_answer/),
+    ).toBeInTheDocument();
+
+    // Server rejects pending answer: hasAnswered reverts to false while isCorrect stays null
+    rerender(
+      <ProfessorHudWidget timeLeft={9} hasAnswered={false} isCorrect={null} />,
+    );
+    expect(screen.getByText(/defaultRoundHint/)).toBeInTheDocument();
+  });
 });

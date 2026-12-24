@@ -98,6 +98,12 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
   // Clean up any pending poke reset timer on unmount
   useEffect(() => clearResetTimer, [clearResetTimer]);
 
+  const [prevHasAnswered, setPrevHasAnswered] = useState(hasAnswered);
+  const isAnswerReverted = prevHasAnswered && !hasAnswered;
+  if (prevHasAnswered !== hasAnswered) {
+    setPrevHasAnswered(hasAnswered);
+  }
+
   const nextSteadyKey = resolveSteadyStateKey(
     isEliminated,
     hasAnswered,
@@ -106,25 +112,30 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
     steadyState.key,
   );
 
+  const isLeavingResultState =
+    nextSteadyKey !== steadyState.key &&
+    (nextSteadyKey === "default" || nextSteadyKey === "game_last_seconds") &&
+    (steadyState.key === "game_correct_answer" ||
+      steadyState.key === "game_wrong_answer");
+
+  const shouldClearPoke =
+    pokeDialogue !== null &&
+    (isAnswerReverted ||
+      (nextSteadyKey !== steadyState.key &&
+        (nextSteadyKey === "game_eliminated" ||
+          nextSteadyKey === "game_correct_answer" ||
+          nextSteadyKey === "game_wrong_answer" ||
+          isLeavingResultState)));
+
   if (nextSteadyKey !== steadyState.key) {
     setSteadyState({
       key: nextSteadyKey,
       dialogue: pickDialogueForState(nextSteadyKey),
     });
-    const isLeavingResultState =
-      (nextSteadyKey === "default" || nextSteadyKey === "game_last_seconds") &&
-      (steadyState.key === "game_correct_answer" ||
-        steadyState.key === "game_wrong_answer");
+  }
 
-    if (
-      pokeDialogue !== null &&
-      (nextSteadyKey === "game_eliminated" ||
-        nextSteadyKey === "game_correct_answer" ||
-        nextSteadyKey === "game_wrong_answer" ||
-        isLeavingResultState)
-    ) {
-      setPokeDialogue(null);
-    }
+  if (shouldClearPoke) {
+    setPokeDialogue(null);
   }
 
   // Click on professor to hear a witty line
