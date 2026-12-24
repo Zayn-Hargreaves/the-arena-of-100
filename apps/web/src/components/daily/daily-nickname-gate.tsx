@@ -43,6 +43,7 @@ export function DailyNicknameGate({
   const [nickname, setNickname] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const inputRef = React.useRef<HTMLInputElement>(null);
 
   const [prevOpen, setPrevOpen] = React.useState(open);
 
@@ -105,6 +106,10 @@ export function DailyNicknameGate({
       title={title}
       description={description}
       closeLabel={cancelLabel}
+      onOpenAutoFocus={(e) => {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }}
     >
       <form
         className="space-y-3"
@@ -118,6 +123,7 @@ export function DailyNicknameGate({
             {t("gate.nicknameLabel")}
           </span>
           <input
+            ref={inputRef}
             type="text"
             value={nickname}
             disabled={submitting}
