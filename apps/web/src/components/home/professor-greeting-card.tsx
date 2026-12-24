@@ -24,18 +24,22 @@ export const ProfessorGreetingCard: React.FC<ProfessorGreetingCardProps> = ({
   const [pokeOverride, setPokeOverride] = useState<{
     mood: ProfessorMood;
     dialogueKey: ProfessorDialogueKey;
-    nickname: string;
-    avatarName: string;
   } | null>(null);
+  const [prevIdentity, setPrevIdentity] = useState({ nickname, avatarName });
 
-  const isActivePoke =
-    pokeOverride !== null &&
-    pokeOverride.nickname === nickname &&
-    pokeOverride.avatarName === avatarName;
+  if (
+    prevIdentity.nickname !== nickname ||
+    prevIdentity.avatarName !== avatarName
+  ) {
+    setPrevIdentity({ nickname, avatarName });
+    if (pokeOverride !== null) {
+      setPokeOverride(null);
+    }
+  }
 
   const defaultMood: ProfessorMood = nickname.trim() ? "proud_cheer" : "idle";
-  const mood: ProfessorMood = isActivePoke ? pokeOverride.mood : defaultMood;
-  const dialogueKey = isActivePoke ? pokeOverride.dialogueKey : null;
+  const mood: ProfessorMood = pokeOverride ? pokeOverride.mood : defaultMood;
+  const dialogueKey = pokeOverride ? pokeOverride.dialogueKey : null;
 
   const handlePoke = () => {
     const d = getRandomProfessorDialogue(
@@ -44,8 +48,6 @@ export const ProfessorGreetingCard: React.FC<ProfessorGreetingCardProps> = ({
     setPokeOverride({
       mood: d.mood,
       dialogueKey: d.key,
-      nickname,
-      avatarName,
     });
   };
 
