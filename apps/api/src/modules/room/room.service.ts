@@ -38,6 +38,7 @@ type PendingLeaveTransfer = {
   redisCleanupPending: boolean;
   snapshotInvalidationPending: boolean;
   removedCount: number;
+  baselineVersion: number;
 };
 
 type LockedRoomRow = {
@@ -56,6 +57,7 @@ export class RoomService {
     string,
     PendingLeaveTransfer[]
   >();
+  private readonly snapshotBaselineVersions = new Map<string, number>();
   private onAutoLeftRooms?: (
     removedRooms: AutoLeftRoomRecord[],
     userId: string,
@@ -471,6 +473,13 @@ export class RoomService {
       (item) => item.snapshotInvalidationPending,
     );
 
+    const currentBaselineVersion = this.getSnapshotBaselineVersion(roomId);
+    const hasStalePendingBaseline = claimedPending.some(
+      (item) =>
+        item.redisCleanupPending &&
+        item.baselineVersion !== currentBaselineVersion,
+    );
+
     const effective = removed
       ? {
           count: removed.count + pendingRemovedCount,
@@ -503,6 +512,7 @@ export class RoomService {
       try {
         await this.cleanupLeftRoomRedis(roomId, userId, effective.count, {
           skipIfRejoined: !removed,
+          reconcilePlayerCount: hasStalePendingBaseline,
         });
         redisCleanupPending = false;
       } catch (error) {
@@ -541,6 +551,7 @@ export class RoomService {
         redisCleanupPending,
         snapshotInvalidationPending,
         removedCount: redisCleanupPending ? effective.count : 0,
+        baselineVersion: currentBaselineVersion,
       };
       const existing = this.pendingLeaveTransfers.get(pendingKey);
       if (existing) {
@@ -573,6 +584,7 @@ export class RoomService {
               redisCleanupPending,
               snapshotInvalidationPending,
               removedCount: redisCleanupPending ? effective.count : 0,
+              baselineVersion: currentBaselineVersion,
             };
           } else {
             items.splice(idx, 1);
@@ -779,11 +791,22 @@ export class RoomService {
     }
   }
 
+  private getSnapshotBaselineVersion(roomId: string): number {
+    return this.snapshotBaselineVersions.get(roomId) ?? 0;
+  }
+
+  private bumpSnapshotBaselineVersion(roomId: string): void {
+    this.snapshotBaselineVersions.set(
+      roomId,
+      this.getSnapshotBaselineVersion(roomId) + 1,
+    );
+  }
+
   private async cleanupLeftRoomRedis(
     roomId: string,
     userId: string,
     removedCount: number,
-    options?: { skipIfRejoined?: boolean },
+    options?: { skipIfRejoined?: boolean; reconcilePlayerCount?: boolean },
   ): Promise<void> {
     let skipMembershipCleanup = false;
     if (options?.skipIfRejoined) {
@@ -810,8 +833,31 @@ export class RoomService {
       }
     }
 
-    // Atomically decrement the room Hash's `playerCount` field (clamped at 0).
-    if (removedCount > 0) {
+    // Reconcile against authoritative DB membership when a snapshot rebuild
+    // (updateRoomStatus) invalidated the pending delta's baseline; otherwise
+    // atomically decrement the room Hash's `playerCount` field (clamped at 0).
+    if (options?.reconcilePlayerCount) {
+      const expectedVersion = await this.cache.readCountVersion(roomId);
+      if (expectedVersion === null) {
+        throw new Error(
+          `Cannot reconcile playerCount for room ${roomId}: snapshot missing`,
+        );
+      }
+      const currentCount = await this.prisma.roomPlayer.count({
+        where: { roomId },
+      });
+      const reconcileResult = await this.cache.reconcilePlayerCount(
+        roomId,
+        currentCount,
+        expectedVersion,
+      );
+      if (reconcileResult.status !== "reconciled") {
+        throw new Error(
+          `Failed to reconcile playerCount for room ${roomId}: ${reconcileResult.status}`,
+        );
+      }
+      this.bumpSnapshotBaselineVersion(roomId);
+    } else if (removedCount > 0) {
       await this.cache.decrementPlayerCountClamped(roomId, removedCount);
     }
   }
@@ -910,6 +956,7 @@ export class RoomService {
 
       if (!room) return null;
       await this.cache.syncRoomState(room, consumedDelta);
+      this.bumpSnapshotBaselineVersion(roomId);
       return room;
     }
 
@@ -923,6 +970,7 @@ export class RoomService {
     });
 
     await this.cache.syncRoomState(room, consumedDelta);
+    this.bumpSnapshotBaselineVersion(roomId);
     return room;
   }
 
