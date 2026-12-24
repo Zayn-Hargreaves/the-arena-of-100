@@ -1,11 +1,7 @@
 "use client";
 
 import React from "react";
-import {
-  type CardId,
-  type DailySubmitResponse,
-  getCardDefinition,
-} from "@arena/shared";
+import type { CardId, DailySubmitResponse } from "@arena/shared";
 import { useTranslations } from "next-intl";
 
 interface CardVariantUnlockModalProps {
