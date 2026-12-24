@@ -1,8 +1,7 @@
 import type { StateCreator } from "zustand";
 import { ClientEvent } from "@arena/shared";
-import { apiFetch } from "@/lib/api";
-import { parseErrorPayload } from "@/lib/api-client";
-import type { AuthResponse, SocketState } from "../socket-store.types";
+import { loginAsGuest, refreshAuthToken } from "@/lib/api/auth";
+import type { SocketState } from "../socket-store.types";
 import {
   emitIfConnected,
   requireSocket,
@@ -62,51 +61,6 @@ function persistGuestIdentity(userId: string, username?: string): void {
   }
 }
 
-async function extractAuthErrorMessage(response: Response): Promise<string> {
-  try {
-    const errorData = await response.json();
-    const parsed = parseErrorPayload(errorData);
-    if (parsed) {
-      return parsed;
-    }
-  } catch {
-    // Ignore JSON parse failure
-  }
-  return "Authentication failed";
-}
-
-async function requestGuestLogin(
-  nickname: string,
-  avatar?: string,
-  guestSecret?: string,
-): Promise<AuthResponse> {
-  const response = await apiFetch("/api/v1/auth/guest", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      username: nickname,
-      avatar,
-      guestSecret,
-    }),
-  });
-
-  if (!response.ok) {
-    const errorMessage = await extractAuthErrorMessage(response);
-    throw new Error(errorMessage);
-  }
-
-  const raw = (await response.json()) as {
-    data?: AuthResponse;
-  } & AuthResponse;
-  const data = raw.data || raw;
-
-  if (!data.user) {
-    throw new Error("Invalid authentication response");
-  }
-
-  return data;
-}
-
 export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
   set,
   get,
@@ -119,29 +73,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
 
   refreshAccessToken: async () => {
     try {
-      const response = await apiFetch("/api/v1/auth/refresh", {
-        method: "POST",
-      });
-
-      if (!response.ok) {
-        set({
-          accessToken: null,
-          isAuthenticated: false,
-          userId: null,
-          username: null,
-          userRole: null,
-        });
-        return null;
-      }
-
-      const raw = (await response.json()) as {
-        data?: AuthResponse;
-      } & AuthResponse;
-      const data = raw.data || raw;
-
-      if (!data.user) {
-        throw new Error("Invalid authentication response");
-      }
+      const data = await refreshAuthToken();
 
       set({
         accessToken: data.accessToken,
@@ -205,7 +137,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     const legacyGuestSecret = getStoredLegacyGuestSecret(nickname);
     let token: string;
     try {
-      const data = await requestGuestLogin(nickname, avatar, legacyGuestSecret);
+      const data = await loginAsGuest(nickname, avatar, legacyGuestSecret);
       persistGuestIdentity(data.user.id, data.user.username);
 
       set({
