@@ -487,6 +487,11 @@ export class RoomService {
           item.redisCleanupPending &&
           item.baselineVersion !== currentBaselineVersion,
       );
+      const pendingSnapshotBaselineStale = claimedPending.some(
+        (item) =>
+          item.snapshotInvalidationPending &&
+          item.baselineVersion !== currentBaselineVersion,
+      );
 
       const effective = removed
         ? {
@@ -534,15 +539,23 @@ export class RoomService {
       }
 
       if (shouldInvalidateSnapshot) {
-        try {
-          await this.redis.del(roomSnapshotKey(roomId));
+        const snapshotRefreshedSincePending =
+          !removed &&
+          (pendingSnapshotBaselineStale ||
+            this.getSnapshotBaselineVersion(roomId) !== currentBaselineVersion);
+        if (snapshotRefreshedSincePending) {
           snapshotInvalidationPending = false;
-        } catch (error) {
-          this.logger.warn(
-            `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
+        } else {
+          try {
+            await this.redis.del(roomSnapshotKey(roomId));
+            snapshotInvalidationPending = false;
+          } catch (error) {
+            this.logger.warn(
+              `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
         }
       }
 
