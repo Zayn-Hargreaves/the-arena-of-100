@@ -16,7 +16,7 @@ import {
 interface SettingsProfileTabProps {
   callsign: string;
   onCallsignChange: (value: string) => void;
-  onSaveCallsign: (e?: React.FormEvent) => void;
+  onSaveCallsign: (e?: React.SubmitEvent<HTMLFormElement>) => void;
   selectedAvatarSeed: AvatarSeed;
   currentAvatar?: AvatarOption;
   profileLoading: boolean;

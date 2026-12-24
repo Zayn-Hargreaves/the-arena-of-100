@@ -1177,6 +1177,274 @@ describe("socket-store connect heartbeat ownership", () => {
         socket?.disconnect();
       }
     });
+
+    it("keeps myVotedTopic on disconnect and reconciles with server-confirmed SNAPSHOT baseline (unaccepted vote)", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      const {
+        pendingTopicVoteCommandsByMatch,
+        confirmedTopicVoteBaselineByMatch,
+      } = await import("./socket-store.state-maps");
+
+      try {
+        const setup = await setupConnectedSocket();
+        socket = setup.socket;
+        const { emitSpy } = setup;
+
+        useSocketStore.setState({
+          topicVoting: {
+            matchId: "m1",
+            candidateTopics: ["SCIENCE", "HISTORY"],
+            endsAt: Date.now() + 10_000,
+            durationMs: 10_000,
+            voteCounts: { SCIENCE: 0, HISTORY: 0 },
+            myVotedTopic: null,
+            totalVotes: 0,
+            bannedTopics: [],
+            activeTopics: [],
+            isFinished: false,
+          },
+        });
+
+        // 1. Cast optimistic vote A before socket drops
+        useSocketStore.getState().voteBanTopic("m1", "SCIENCE");
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "SCIENCE",
+        );
+        expect(pendingTopicVoteCommandsByMatch.get("m1")).toHaveLength(1);
+        expect(confirmedTopicVoteBaselineByMatch.get("m1")).toBeNull();
+
+        // 2. Socket disconnects: clear pending commands without assuming rejection
+        triggerSocketEvent(socket, "disconnect");
+        expect(pendingTopicVoteCommandsByMatch.size).toBe(0);
+        expect(confirmedTopicVoteBaselineByMatch.size).toBe(0);
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "SCIENCE",
+        );
+
+        // 3. Reconnect and receive server-confirmed SNAPSHOT (vote A was not accepted)
+        socket.connected = true;
+        triggerSocketEvent(socket, ServerEvent.SNAPSHOT, {
+          matchId: "m1",
+          status: MatchStatus.TOPIC_VOTING,
+          currentRoundNo: 0,
+          players: [],
+          currentQuestion: null,
+          roundEndTime: null,
+          lastEventSeqNo: 1,
+          candidateTopics: ["SCIENCE", "HISTORY"],
+          voteCounts: { SCIENCE: 0, HISTORY: 0 },
+          myVotedTopic: null,
+          phaseEndsAt: Date.now() + 10_000,
+        });
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBeNull();
+
+        // 4. Cast new vote B after reconnect
+        emitSpy.mockClear();
+        useSocketStore.getState().voteBanTopic("m1", "HISTORY");
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "HISTORY",
+        );
+        const commandId2 = extractVoteCommandId(emitSpy, "HISTORY");
+
+        // 5. Server rejects vote B -> must roll back to server-confirmed null
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.INTERNAL_ERROR,
+          message: "vote rejected",
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+          commandId: commandId2,
+        });
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBeNull();
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+
+    it("restores server-confirmed accepted vote baseline on reconnect SNAPSHOT even when a newer pending vote fails", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      const { confirmedTopicVoteBaselineByMatch } =
+        await import("./socket-store.state-maps");
+
+      try {
+        const setup = await setupConnectedSocket();
+        socket = setup.socket;
+        const { emitSpy } = setup;
+
+        useSocketStore.setState({
+          topicVoting: {
+            matchId: "m1",
+            candidateTopics: ["SCIENCE", "HISTORY"],
+            endsAt: Date.now() + 10_000,
+            durationMs: 10_000,
+            voteCounts: { SCIENCE: 0, HISTORY: 0 },
+            myVotedTopic: null,
+            totalVotes: 0,
+            bannedTopics: [],
+            activeTopics: [],
+            isFinished: false,
+          },
+        });
+
+        // 1. Cast vote A and disconnect before server summary/ack arrives
+        useSocketStore.getState().voteBanTopic("m1", "SCIENCE");
+        triggerSocketEvent(socket, "disconnect");
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "SCIENCE",
+        );
+
+        // 2. Reconnect and cast vote B before SNAPSHOT arrives
+        socket.connected = true;
+        emitSpy.mockClear();
+        useSocketStore.getState().voteBanTopic("m1", "HISTORY");
+        const commandIdB = extractVoteCommandId(emitSpy, "HISTORY");
+
+        // 3. Server SNAPSHOT confirms vote A ("SCIENCE") was already accepted
+        triggerSocketEvent(socket, ServerEvent.SNAPSHOT, {
+          matchId: "m1",
+          status: MatchStatus.TOPIC_VOTING,
+          currentRoundNo: 0,
+          players: [],
+          currentQuestion: null,
+          roundEndTime: null,
+          lastEventSeqNo: 2,
+          candidateTopics: ["SCIENCE", "HISTORY"],
+          voteCounts: { SCIENCE: 1, HISTORY: 0 },
+          myVotedTopic: "SCIENCE",
+          phaseEndsAt: Date.now() + 10_000,
+        });
+        expect(confirmedTopicVoteBaselineByMatch.get("m1")).toBe("SCIENCE");
+        // In-flight vote B stays selected optimistically until rejected
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "HISTORY",
+        );
+
+        // 4. Vote B fails -> reverts to server-confirmed baseline ("SCIENCE")
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.INTERNAL_ERROR,
+          message: "vote rejected",
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+          commandId: commandIdB,
+        });
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "SCIENCE",
+        );
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+
+    it("does not overwrite newer myVotedTopic when delta request falls back to stale snapshot", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+
+      try {
+        const setup = await setupConnectedSocket();
+        socket = setup.socket;
+
+        const staleSnapshot: SnapshotPayload = {
+          matchId: "m1",
+          status: MatchStatus.TOPIC_VOTING,
+          currentRoundNo: 0,
+          players: [],
+          currentQuestion: null,
+          roundEndTime: null,
+          lastEventSeqNo: 1,
+          candidateTopics: ["SCIENCE", "HISTORY"],
+          voteCounts: { SCIENCE: 0, HISTORY: 0 },
+          myVotedTopic: null,
+          phaseEndsAt: Date.now() + 10_000,
+        };
+
+        useSocketStore.setState({
+          match: {
+            id: "m1",
+            status: MatchStatus.TOPIC_VOTING,
+            currentRoundNo: 0,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          topicVoting: {
+            matchId: "m1",
+            candidateTopics: ["SCIENCE", "HISTORY"],
+            endsAt: Date.now() + 10_000,
+            durationMs: 10_000,
+            voteCounts: { SCIENCE: 0, HISTORY: 0 },
+            myVotedTopic: "HISTORY",
+            totalVotes: 0,
+            bannedTopics: [],
+            activeTopics: [],
+            isFinished: false,
+          },
+        });
+
+        useSocketStore.getState().requestSnapshot("m1", 1, staleSnapshot);
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.INTERNAL_ERROR,
+          message: "delta failed",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        });
+
+        expect(useSocketStore.getState().topicVoting?.myVotedTopic).toBe(
+          "HISTORY",
+        );
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+
+    it.each([ErrorCode.UNAUTHORIZED, ErrorCode.INVALID_TOKEN])(
+      "clears pending topic vote state on %s error",
+      async (authErrorCode) => {
+        waitForSocketAckMock.mockResolvedValueOnce(undefined);
+        let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+        const {
+          pendingTopicVoteCommandsByMatch,
+          confirmedTopicVoteBaselineByMatch,
+        } = await import("./socket-store.state-maps");
+
+        try {
+          const setup = await setupConnectedSocket();
+          socket = setup.socket;
+
+          useSocketStore.setState({
+            topicVoting: {
+              matchId: "m1",
+              candidateTopics: ["SCIENCE", "HISTORY"],
+              endsAt: Date.now() + 10_000,
+              durationMs: 10_000,
+              voteCounts: { SCIENCE: 0, HISTORY: 0 },
+              myVotedTopic: null,
+              totalVotes: 0,
+              bannedTopics: [],
+              activeTopics: [],
+              isFinished: false,
+            },
+          });
+
+          useSocketStore.getState().voteBanTopic("m1", "SCIENCE");
+          expect(pendingTopicVoteCommandsByMatch.get("m1")).toHaveLength(1);
+          expect(confirmedTopicVoteBaselineByMatch.get("m1")).toBeNull();
+
+          triggerSocketEvent(socket, ServerEvent.ERROR, {
+            code: authErrorCode,
+            message: "session expired",
+          });
+
+          expect(pendingTopicVoteCommandsByMatch.size).toBe(0);
+          expect(confirmedTopicVoteBaselineByMatch.size).toBe(0);
+          expect(useSocketStore.getState().topicVoting).toBeNull();
+        } finally {
+          socket?.removeAllListeners();
+          socket?.disconnect();
+        }
+      },
+    );
   });
 
   describe("matchmaking actions", () => {

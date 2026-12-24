@@ -200,6 +200,31 @@ function resolveRoundEndedIsEliminated(
     : fallback;
 }
 
+function buildRoundEndedAnswerResult(
+  matchId: string,
+  roundNo: number,
+  correctAnswer: string,
+  prior: LastAnswerResult | null,
+): LastAnswerResult {
+  return {
+    matchId,
+    roundNo,
+    ...(prior?.submissionId !== undefined && {
+      submissionId: prior.submissionId,
+    }),
+    ...(prior?.submittedAnswer !== undefined && {
+      submittedAnswer: prior.submittedAnswer,
+    }),
+    ...(prior?.isCorrect !== undefined && {
+      isCorrect: prior.isCorrect,
+    }),
+    ...(prior?.responseTimeMs !== undefined && {
+      responseTimeMs: prior.responseTimeMs,
+    }),
+    correctAnswer,
+  };
+}
+
 export function applyRoundEndedState(
   state: SocketState,
   data:
@@ -263,23 +288,12 @@ export function applyRoundEndedState(
           currentQuestion: null,
           roundEndTime: null,
         },
-    lastAnswerResult: {
-      matchId: data.matchId,
-      roundNo: data.roundNo,
-      ...(priorForThisRound?.submissionId !== undefined && {
-        submissionId: priorForThisRound.submissionId,
-      }),
-      ...(priorForThisRound?.submittedAnswer !== undefined && {
-        submittedAnswer: priorForThisRound.submittedAnswer,
-      }),
-      ...(priorForThisRound?.isCorrect !== undefined && {
-        isCorrect: priorForThisRound.isCorrect,
-      }),
-      ...(priorForThisRound?.responseTimeMs !== undefined && {
-        responseTimeMs: priorForThisRound.responseTimeMs,
-      }),
-      correctAnswer: data.correctAnswer,
-    },
+    lastAnswerResult: buildRoundEndedAnswerResult(
+      data.matchId,
+      data.roundNo,
+      data.correctAnswer,
+      priorForThisRound,
+    ),
     remainingCount: survivingCount,
     isEliminated,
     eliminationReason,
@@ -345,18 +359,47 @@ export function applyMatchFinishedState(
   };
 }
 
+function calculateTotalVotes(
+  voteCounts: Record<string, number> | undefined,
+): number {
+  if (!voteCounts) return 0;
+  return Object.values(voteCounts).reduce((sum, n) => sum + n, 0);
+}
+
+export interface ApplySnapshotOptions {
+  preserveMyVotedTopic?: boolean;
+}
+
+function resolveSnapshotMyVotedTopic(
+  snapshotVote: string | null | undefined,
+  priorVoting: TopicVotingState | null,
+  preserveMyVotedTopic: boolean,
+): string | null {
+  if (preserveMyVotedTopic && priorVoting) {
+    return priorVoting.myVotedTopic;
+  }
+  return snapshotVote !== undefined
+    ? snapshotVote
+    : (priorVoting?.myVotedTopic ?? null);
+}
+
 function buildSnapshotTopicVoting(
   data: SnapshotPayload,
   matchStatus: MatchStatus,
   totalVotes: number,
   priorVoting: TopicVotingState | null,
+  preserveMyVotedTopic = false,
 ): TopicVotingState {
   return {
     matchId: data.matchId,
     candidateTopics: data.candidateTopics ?? [],
     endsAt: data.phaseEndsAt ?? data.roundEndTime ?? 0,
     durationMs: GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
-    myVotedTopic: priorVoting?.myVotedTopic ?? null,
+    myVotedTopic: resolveSnapshotMyVotedTopic(
+      data.myVotedTopic,
+      priorVoting,
+      preserveMyVotedTopic,
+    ),
     voteCounts: data.voteCounts ?? {},
     totalVotes,
     bannedTopics: data.bannedTopics ?? priorVoting?.bannedTopics ?? [],
@@ -368,6 +411,7 @@ function buildSnapshotTopicVoting(
 export function resolveSnapshotTopicVoting(
   state: SocketState,
   data: SnapshotPayload,
+  options?: ApplySnapshotOptions,
 ): TopicVotingState | null {
   const matchStatus = normalizeMatchStatus(data.status);
   if (!matchStatus) {
@@ -381,29 +425,34 @@ export function resolveSnapshotTopicVoting(
     return null;
   }
 
-  const totalVotes = data.voteCounts
-    ? Object.values(data.voteCounts).reduce(
-        (sum: number, n: number) => sum + n,
-        0,
-      )
-    : 0;
+  const isFinished = matchStatus !== MatchStatus.TOPIC_VOTING;
+  const totalVotes = calculateTotalVotes(data.voteCounts);
+  const preserveMyVotedTopic = options?.preserveMyVotedTopic ?? false;
 
   const priorVoting =
     state.topicVoting?.matchId === data.matchId ? state.topicVoting : null;
 
   if (data.candidateTopics && data.candidateTopics.length > 0) {
-    return buildSnapshotTopicVoting(data, matchStatus, totalVotes, priorVoting);
+    return buildSnapshotTopicVoting(
+      data,
+      matchStatus,
+      totalVotes,
+      priorVoting,
+      preserveMyVotedTopic,
+    );
   }
 
   if (priorVoting) {
     return {
       ...priorVoting,
+      myVotedTopic: resolveSnapshotMyVotedTopic(
+        data.myVotedTopic,
+        priorVoting,
+        preserveMyVotedTopic,
+      ),
       bannedTopics: data.bannedTopics ?? priorVoting.bannedTopics ?? [],
       activeTopics: data.activeTopics ?? priorVoting.activeTopics ?? [],
-      isFinished:
-        matchStatus !== MatchStatus.TOPIC_VOTING
-          ? true
-          : priorVoting.isFinished,
+      isFinished: isFinished || priorVoting.isFinished,
     };
   }
 
@@ -411,7 +460,13 @@ export function resolveSnapshotTopicVoting(
     (data.bannedTopics?.length ?? 0) > 0 ||
     (data.activeTopics?.length ?? 0) > 0;
   if (hasTopicResults) {
-    return buildSnapshotTopicVoting(data, matchStatus, totalVotes, null);
+    return buildSnapshotTopicVoting(
+      data,
+      matchStatus,
+      totalVotes,
+      null,
+      preserveMyVotedTopic,
+    );
   }
 
   return null;
@@ -437,9 +492,60 @@ export function normalizeMatchStatus(status: unknown): MatchStatus | null {
   return null;
 }
 
+function normalizeSnapshotPlayers(
+  state: SocketState,
+  data: SnapshotPayload,
+): Player[] {
+  const previousPlayersById =
+    state.match?.id === data.matchId
+      ? new Map(state.match.players.map((p) => [p.id, p]))
+      : null;
+
+  const players: Player[] = [];
+  for (const player of data.players) {
+    const playerStatus = normalizePlayerStatus(player.status);
+    if (!playerStatus) {
+      const previousPlayer = previousPlayersById?.get(player.id);
+      if (previousPlayer) {
+        players.push(previousPlayer);
+      }
+      if (process.env.NODE_ENV !== "production") {
+        console.warn(
+          `⚠️ Snapshot hydration: invalid player status "${String(player.status)}" for player "${player.id}". Skipping player.`,
+        );
+      }
+      continue;
+    }
+    players.push({
+      id: player.id,
+      name: player.name,
+      status: playerStatus,
+      score: player.score,
+      isOnline: player.isOnline ?? true,
+    });
+  }
+  return players;
+}
+
+function resolveSelfEliminated(
+  state: SocketState,
+  matchId: string,
+  players: Player[],
+): boolean {
+  if (!state.userId) {
+    return false;
+  }
+  const selfPlayer = players.find((p) => p.id === state.userId);
+  if (selfPlayer) {
+    return selfPlayer.status === PlayerStatus.ELIMINATED;
+  }
+  return state.match?.id === matchId ? state.isEliminated : false;
+}
+
 export function applySnapshotState(
   state: SocketState,
   data: SnapshotPayload,
+  options?: ApplySnapshotOptions,
 ): Partial<SocketState> {
   const matchStatus = normalizeMatchStatus(data.status);
   if (!matchStatus) {
@@ -460,30 +566,8 @@ export function applySnapshotState(
     return {};
   }
 
-  const players: Player[] = [];
-  for (const player of data.players) {
-    const playerStatus = normalizePlayerStatus(player.status);
-    if (!playerStatus) {
-      if (process.env.NODE_ENV !== "production") {
-        console.warn(
-          `⚠️ Snapshot hydration failed: invalid player status "${String(player.status)}" for player "${player.id}". Dropping snapshot.`,
-        );
-      }
-      return {};
-    }
-    players.push({
-      id: player.id,
-      name: player.name,
-      status: playerStatus,
-      score: player.score,
-      isOnline: player.isOnline ?? true,
-    });
-  }
-
-  const selfEliminated = state.userId
-    ? players.find((p) => p.id === state.userId)?.status ===
-      PlayerStatus.ELIMINATED
-    : false;
+  const players = normalizeSnapshotPlayers(state, data);
+  const selfEliminated = resolveSelfEliminated(state, data.matchId, players);
 
   return {
     room: state.room
@@ -500,7 +584,11 @@ export function applySnapshotState(
       currentRoundNo: data.currentRoundNo,
       players,
       currentQuestion: data.currentQuestion,
-      roundEndTime: data.roundEndTime,
+      roundEndTime:
+        matchStatus === MatchStatus.ROUND_RESULT ||
+        matchStatus === MatchStatus.FINISHED
+          ? null
+          : data.roundEndTime,
     },
     isEliminated: selfEliminated,
     eliminationReason: null,
@@ -508,7 +596,7 @@ export function applySnapshotState(
     lastAnswerResult: null,
     pendingAnswer: null,
     lastSeenSeqNo: data.lastEventSeqNo,
-    topicVoting: resolveSnapshotTopicVoting(state, data),
+    topicVoting: resolveSnapshotTopicVoting(state, data, options),
   };
 }
 
@@ -533,7 +621,7 @@ function mergeAccumulator(
 ): ReplayAccumulator {
   return {
     match: (res.match ?? acc.match) as NonNullable<SocketState["match"]>,
-    room: res.room !== undefined ? res.room : acc.room,
+    room: res.room ?? acc.room,
     remainingCount:
       res.remainingCount !== undefined
         ? res.remainingCount
@@ -567,7 +655,17 @@ function foldReplayEvent(
 
   switch (event.type) {
     case "STATE_TRANSITION":
-      return { ...acc, match: { ...acc.match, status: event.payload.to } };
+      return {
+        ...acc,
+        match: {
+          ...acc.match,
+          status: event.payload.to,
+          ...(event.payload.to === MatchStatus.ROUND_RESULT ||
+          event.payload.to === MatchStatus.FINISHED
+            ? { roundEndTime: null }
+            : {}),
+        },
+      };
     case "ROUND_STARTED": {
       const res = applyRoundStartedState(synthState, {
         matchId,

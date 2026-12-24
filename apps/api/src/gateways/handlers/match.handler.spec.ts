@@ -410,7 +410,7 @@ describe("MatchHandler", () => {
         lastSeenSeqNo: 0,
       });
 
-      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(0);
+      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(0, "u1");
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
     });
 
@@ -661,7 +661,7 @@ describe("MatchHandler", () => {
       });
 
       // Full snapshot, seeded with head so lastEventSeqNo = 20.
-      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(20);
+      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(20, "u1");
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
       expect(mockMachine.getDelta).not.toHaveBeenCalled();
       expect(client.emit).not.toHaveBeenCalledWith(
@@ -691,7 +691,7 @@ describe("MatchHandler", () => {
         lastSeenSeqNo: 9, // floor - 1: gate rejects (cursor < floor)
       });
 
-      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(20);
+      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(20, "u1");
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
       expect(mockMachine.getDelta).not.toHaveBeenCalled();
       expect(client.emit).not.toHaveBeenCalledWith(
@@ -718,7 +718,7 @@ describe("MatchHandler", () => {
         lastSeenSeqNo: 99, // > head (5): corrupt client cursor
       });
 
-      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(5);
+      expect(mockMachine.getSnapshot).toHaveBeenCalledWith(5, "u1");
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
       expect(mockMachine.getDelta).not.toHaveBeenCalled();
     });

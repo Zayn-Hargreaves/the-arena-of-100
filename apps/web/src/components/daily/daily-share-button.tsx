@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import type { DailySubmitResponse } from "@/types/daily";
+import type { DailySubmitResponse } from "@arena/shared";
 
 interface DailyShareButtonProps {
   result: DailySubmitResponse;

@@ -2,7 +2,7 @@
 
 import React from "react";
 import { useFormatter, useTranslations } from "next-intl";
-import type { DailySubmitResponse } from "@/types/daily";
+import type { DailySubmitResponse } from "@arena/shared";
 import { playSfx } from "@/lib/sound-engine";
 import { StreakGlyph, CheckGlyph, CrossGlyph } from "./daily-glyph";
 

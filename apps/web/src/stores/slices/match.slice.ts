@@ -21,11 +21,8 @@ import {
   hasSecondChance,
 } from "../updaters/card.updaters";
 import {
-  confirmedTopicVoteBaselineByMatch,
-  consumedSecondChanceBySubmissionId,
-  getEffectiveTopicVote,
-  pendingTopicVoteCommandsByMatch,
-  type PendingTopicVoteCommand,
+  enqueuePendingTopicVoteCommand,
+  recordPendingSecondChanceConsumption,
 } from "../socket-store.state-maps";
 
 export interface MatchSlice {
@@ -74,28 +71,11 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
     const commandId = generateId();
 
-    if (topicVoting && topicVoting.matchId === matchId) {
-      const matchCmds = pendingTopicVoteCommandsByMatch.get(matchId) ?? [];
-
-      if (
-        !confirmedTopicVoteBaselineByMatch.has(matchId) ||
-        matchCmds.length === 0
-      ) {
-        confirmedTopicVoteBaselineByMatch.set(
-          matchId,
-          topicVoting.myVotedTopic,
-        );
-      }
-
-      const newCmd: PendingTopicVoteCommand = {
-        commandId,
-        matchId,
-        topic,
-      };
-      matchCmds.push(newCmd);
-      pendingTopicVoteCommandsByMatch.set(matchId, matchCmds);
-
-      const effectiveTopic = getEffectiveTopicVote(matchId);
+    if (topicVoting?.matchId === matchId) {
+      const effectiveTopic = enqueuePendingTopicVoteCommand(
+        { commandId, matchId, topic },
+        topicVoting.myVotedTopic,
+      );
 
       set({
         topicVoting: {
@@ -136,7 +116,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
     const submissionId = generateId();
     if (hasExistingSubmission) {
-      consumedSecondChanceBySubmissionId.set(submissionId, {
+      recordPendingSecondChanceConsumption(submissionId, {
         matchId,
         cardState: get().cardState,
       });
@@ -195,7 +175,11 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
       const currentMatch = get().match;
       if (currentMatch?.id === matchId) {
-        set((state) => applySnapshotState(state, fallbackSnapshot));
+        set((state) =>
+          applySnapshotState(state, fallbackSnapshot, {
+            preserveMyVotedTopic: true,
+          }),
+        );
         console.warn(
           `⚠️ Delta request failed or timed out. Hydrated fallback snapshot for match: ${matchId}`,
         );

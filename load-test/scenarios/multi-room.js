@@ -39,7 +39,7 @@ function intEnv(name, fallback) {
   const raw = __ENV[name];
   if (raw === undefined || raw === "") return fallback;
   const trimmed = String(raw).trim();
-  if (!/^[0-9]+$/.test(trimmed)) {
+  if (!/^\d+$/.test(trimmed)) {
     throw new Error(
       `multi-room: ${name}=${JSON.stringify(raw)} must be a positive integer`,
     );
@@ -62,9 +62,10 @@ const SPECTATORS_PER_ROOM = intEnv("SPECTATORS_PER_ROOM", 30);
 
 // Host is always one seat; player roster cannot exceed the server cap.
 const MAX_PLAYERS = 100;
-if (PLAYERS_PER_ROOM > MAX_PLAYERS) {
+const MAX_JOINING_PLAYERS = MAX_PLAYERS - 1;
+if (PLAYERS_PER_ROOM > MAX_JOINING_PLAYERS) {
   throw new Error(
-    `multi-room: PLAYERS_PER_ROOM=${PLAYERS_PER_ROOM} exceeds maxPlayers ${MAX_PLAYERS}`,
+    `multi-room: PLAYERS_PER_ROOM=${PLAYERS_PER_ROOM} exceeds available player seats ${MAX_JOINING_PLAYERS}`,
   );
 }
 
@@ -107,7 +108,7 @@ function nodeForSlot(slot) {
 // Prefer k6's per-scenario VU id (1-based). Fall back to iterationInTest
 // for older k6 builds that lack idInScenario.
 function roleSlot() {
-  const idInScenario = exec.vu && exec.vu.idInScenario;
+  const idInScenario = exec.vu?.idInScenario;
   if (typeof idInScenario === "number" && idInScenario >= 1) {
     return idInScenario - 1;
   }
@@ -171,21 +172,21 @@ function uniq() {
   return `${Date.now() % 100000}${Math.floor(Math.random() * 1000)}`;
 }
 
-// Creates all ROOMS rooms sequentially over REST before any VU connects —
+// Creates all ROOMS rooms sequentially over Socket.io before any VU connects —
 // mirrors sharedSetup()'s single-room version. Sequential (not parallel)
 // on purpose: setup() runs once, outside the measured window, so there's
-// no need to add REST concurrency risk to the part of the run that isn't
+// no need to add setup concurrency risk to the part of the run that isn't
 // being measured.
 export function setup() {
   const rooms = [];
   for (let i = 0; i < ROOMS; i++) {
-    // Round-robin room creation across nodes so REST setup exercises
+    // Round-robin room creation across nodes so setup exercises
     // every instance (the rooms themselves live in shared Postgres/Redis).
     const node = NODES[i % NODES.length];
     const host = guestLogin(node.httpBase, `lt_mrh_${i}_${uniq()}`);
     if (!host) throw new Error(`setup: host guest-login failed for room ${i}`);
 
-    const room = createRoom(node.httpBase, host.token, {
+    const room = createRoom(node.wsBase, host.token, {
       maxPlayers: 100,
       timeLimit: config.roundTimeLimitS,
     });

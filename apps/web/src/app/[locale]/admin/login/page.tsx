@@ -10,9 +10,9 @@ import { Link, useRouter } from "@/i18n/routing";
 
 function AdminLockBadgeSvg({
   className = "w-12 h-12",
-}: {
+}: Readonly<{
   className?: string;
-}) {
+}>) {
   return (
     <svg
       viewBox="0 0 48 48"
@@ -55,7 +55,7 @@ function AdminLockBadgeSvg({
   );
 }
 
-function KeySvg({ className = "w-4 h-4" }: { className?: string }) {
+function KeySvg({ className = "w-4 h-4" }: Readonly<{ className?: string }>) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -82,7 +82,11 @@ function KeySvg({ className = "w-4 h-4" }: { className?: string }) {
   );
 }
 
-function TerminalSvg({ className = "w-5 h-5" }: { className?: string }) {
+function TerminalSvg({
+  className = "w-5 h-5",
+}: Readonly<{
+  className?: string;
+}>) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -111,7 +115,7 @@ export default function AdminLoginPage() {
   const [password, setPassword] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!password.trim()) return;
 

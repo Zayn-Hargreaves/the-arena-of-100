@@ -6,7 +6,7 @@ vi.mock("@/lib/api", () => ({
   apiFetch: apiFetchMock,
 }));
 
-import { ApiError, apiGetJson } from "./api-client";
+import { ApiError, apiGetJson, parseErrorPayload } from "./api-client";
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -185,5 +185,73 @@ describe("api-client error normalization", () => {
       message: "Request failed with status 400",
       status: 400,
     });
+  });
+
+  it("forwards signal, credentials, and token when options object is passed to apiGetJson", async () => {
+    const controller = new AbortController();
+    apiFetchMock.mockResolvedValue(
+      jsonResponse(200, { success: true, data: { ok: true } }),
+    );
+
+    const data = await apiGetJson<{ ok: boolean }>("/test", {
+      token: "tok-1",
+      signal: controller.signal,
+      credentials: "include",
+    });
+
+    expect(data).toEqual({ ok: true });
+    expect(apiFetchMock).toHaveBeenCalledWith(
+      "/test",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: "Bearer tok-1",
+        }),
+        signal: controller.signal,
+        credentials: "include",
+      }),
+    );
+  });
+
+  it("rethrows AbortError instead of wrapping it as JsonParseError", async () => {
+    const abortError = Object.assign(new Error("aborted"), {
+      name: "AbortError",
+    });
+    apiFetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockRejectedValueOnce(abortError),
+    } as unknown as Response);
+
+    await expect(apiGetJson("/test")).rejects.toBe(abortError);
+  });
+
+  it("extracts nested error and code fallbacks in priority order", () => {
+    expect(parseErrorPayload({ error: "  Bad Request  ", code: "E1" })).toBe(
+      "Bad Request",
+    );
+    expect(
+      parseErrorPayload({
+        error: { message: "Nested message", code: "E_NESTED" },
+        code: "E_TOP",
+      }),
+    ).toBe("Nested message");
+    expect(
+      parseErrorPayload({
+        error: { message: "   ", code: "  E_NESTED  " },
+        code: "E_TOP",
+      }),
+    ).toBe("E_NESTED");
+    expect(
+      parseErrorPayload({
+        error: "   ",
+        code: "  E_TOP  ",
+      }),
+    ).toBe("E_TOP");
+    expect(
+      parseErrorPayload({
+        error: { message: "", code: "   " },
+        code: "E_TOP",
+      }),
+    ).toBe("E_TOP");
   });
 });

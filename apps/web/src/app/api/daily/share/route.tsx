@@ -48,7 +48,7 @@ function isValidDateKey(value: string | null): value is string {
   );
 }
 
-export async function GET(req: NextRequest): Promise<Response> {
+export function GET(req: NextRequest): Response {
   const url = new URL(req.url);
   const sp = url.searchParams;
 
@@ -151,6 +151,7 @@ export async function GET(req: NextRequest): Promise<Response> {
             width={84}
             height={84}
             fill="none"
+            aria-hidden="true"
             style={{ display: "flex" }}
           >
             <path

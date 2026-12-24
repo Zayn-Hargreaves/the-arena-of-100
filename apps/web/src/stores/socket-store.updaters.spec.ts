@@ -3079,6 +3079,53 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(resolveSnapshotTopicVoting(state, roundActivePayload)).toBeNull();
     });
 
+    it("resolveSnapshotTopicVoting preserves prior myVotedTopic when preserveMyVotedTopic is true, while allowing fresh snapshots to confirm null or another choice", () => {
+      const existingVoting = {
+        matchId: "m1",
+        candidateTopics: ["TOPIC_A", "TOPIC_B"],
+        endsAt: 1000,
+        durationMs: 15000,
+        myVotedTopic: "TOPIC_B",
+        voteCounts: { TOPIC_A: 1, TOPIC_B: 1 },
+        totalVotes: 2,
+        bannedTopics: [],
+        activeTopics: [],
+        isFinished: false,
+      };
+      const state = makeState({ topicVoting: existingVoting });
+
+      const staleNullPayload: SnapshotPayload = {
+        matchId: "m1",
+        status: MatchStatus.TOPIC_VOTING,
+        currentRoundNo: 0,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 1,
+        candidateTopics: ["TOPIC_A", "TOPIC_B"],
+        voteCounts: { TOPIC_A: 0, TOPIC_B: 0 },
+        myVotedTopic: null,
+        phaseEndsAt: 2000,
+      };
+
+      expect(
+        resolveSnapshotTopicVoting(state, staleNullPayload, {
+          preserveMyVotedTopic: true,
+        })?.myVotedTopic,
+      ).toBe("TOPIC_B");
+
+      expect(
+        resolveSnapshotTopicVoting(state, staleNullPayload)?.myVotedTopic,
+      ).toBeNull();
+
+      expect(
+        resolveSnapshotTopicVoting(state, {
+          ...staleNullPayload,
+          myVotedTopic: "TOPIC_A",
+        })?.myVotedTopic,
+      ).toBe("TOPIC_A");
+    });
+
     it("applySnapshotState drops the snapshot when match status is undefined or invalid string", () => {
       const state = makeState();
       const invalidSnapshot = {
@@ -3110,9 +3157,9 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(resUndefined).toEqual({});
     });
 
-    it("applySnapshotState drops the snapshot when any player status is undefined or invalid string", () => {
+    it("applySnapshotState skips players with undefined or invalid status instead of dropping the snapshot", () => {
       const state = makeState();
-      const invalidPlayerSnapshot = {
+      const mixedPlayerSnapshot = {
         matchId: "m1",
         status: MatchStatus.ROUND_ACTIVE,
         currentRoundNo: 1,
@@ -3124,25 +3171,18 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
             score: 0,
             isOnline: true,
           },
-        ],
-        currentQuestion: null,
-        roundEndTime: null,
-        lastEventSeqNo: 1,
-      };
-
-      const res = applySnapshotState(state, invalidPlayerSnapshot);
-      expect(res).toEqual({});
-
-      const undefinedPlayerSnapshot = {
-        matchId: "m1",
-        status: MatchStatus.ROUND_ACTIVE,
-        currentRoundNo: 1,
-        players: [
           {
-            id: "p1",
-            name: "Alice",
+            id: "p2",
+            name: "Bob",
+            status: PlayerStatus.ACTIVE,
+            score: 10,
+            isOnline: true,
+          },
+          {
+            id: "p3",
+            name: "Carol",
             status: undefined as unknown as PlayerStatus,
-            score: 0,
+            score: 5,
             isOnline: true,
           },
         ],
@@ -3151,8 +3191,139 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         lastEventSeqNo: 1,
       };
 
-      const resUndefined = applySnapshotState(state, undefinedPlayerSnapshot);
-      expect(resUndefined).toEqual({});
+      const res = applySnapshotState(state, mixedPlayerSnapshot);
+      expect(res.match?.players).toEqual([
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 10,
+          isOnline: true,
+        },
+      ]);
+      expect(res.lastSeenSeqNo).toBe(1);
+    });
+
+    it("applySnapshotState preserves known player and isEliminated for same match when player status is invalid or omitted", () => {
+      const state = makeState({
+        userId: "p1",
+        isEliminated: true,
+        match: {
+          id: "m1",
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 1,
+          players: [
+            {
+              id: "p1",
+              name: "Alice",
+              status: PlayerStatus.ELIMINATED,
+              score: 10,
+              isOnline: true,
+            },
+            {
+              id: "p2",
+              name: "Bob",
+              status: PlayerStatus.ACTIVE,
+              score: 20,
+              isOnline: true,
+            },
+          ],
+          currentQuestion: null,
+          roundEndTime: null,
+        },
+      });
+
+      const res = applySnapshotState(state, {
+        matchId: "m1",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 2,
+        players: [
+          {
+            id: "p1",
+            name: "Alice",
+            status: "INVALID_STATUS" as unknown as PlayerStatus,
+            score: 10,
+            isOnline: true,
+          },
+          {
+            id: "p2",
+            name: "Bob",
+            status: "INVALID_STATUS" as unknown as PlayerStatus,
+            score: 20,
+            isOnline: true,
+          },
+        ],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 2,
+      });
+
+      expect(res.isEliminated).toBe(true);
+      expect(res.match?.players).toEqual([
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ELIMINATED,
+          score: 10,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 20,
+          isOnline: true,
+        },
+      ]);
+
+      // When omitted entirely from the same-match snapshot, isEliminated is still preserved.
+      const resOmitted = applySnapshotState(state, {
+        matchId: "m1",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 2,
+        players: [
+          {
+            id: "p2",
+            name: "Bob",
+            status: PlayerStatus.ACTIVE,
+            score: 25,
+            isOnline: true,
+          },
+        ],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 3,
+      });
+      expect(resOmitted.isEliminated).toBe(true);
+    });
+
+    it("applySnapshotState clears stale roundEndTime when snapshot status is ROUND_RESULT or FINISHED", () => {
+      const state = makeState();
+      const roundResultSnapshot: SnapshotPayload = {
+        matchId: "m1",
+        status: MatchStatus.ROUND_RESULT,
+        currentRoundNo: 1,
+        players: [],
+        currentQuestion: {
+          id: "q1",
+          content: "Q?",
+          options: ["A", "B"],
+        },
+        roundEndTime: 99999,
+        lastEventSeqNo: 3,
+      };
+
+      const resResult = applySnapshotState(state, roundResultSnapshot);
+      expect(resResult.match?.status).toBe(MatchStatus.ROUND_RESULT);
+      expect(resResult.match?.roundEndTime).toBeNull();
+
+      const finishedSnapshot: SnapshotPayload = {
+        ...roundResultSnapshot,
+        status: MatchStatus.FINISHED,
+      };
+      const resFinished = applySnapshotState(state, finishedSnapshot);
+      expect(resFinished.match?.status).toBe(MatchStatus.FINISHED);
+      expect(resFinished.match?.roundEndTime).toBeNull();
     });
   });
 });

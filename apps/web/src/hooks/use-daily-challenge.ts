@@ -2,13 +2,17 @@
 
 import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { DAILY_LEADERBOARD_DEFAULT_LIMIT } from "@arena/shared";
 import {
   getDailyLeaderboard,
   getDailyToday,
   submitDaily,
 } from "@/lib/api/daily";
-import type { DailyTodayResponse } from "@arena/shared";
-import type { DailySubmitInput, DailySubmitResponse } from "@/types/daily";
+import type {
+  DailySubmitInput,
+  DailySubmitResponse,
+  DailyTodayResponse,
+} from "@arena/shared";
 import { useSocketStore } from "@/stores/socket-store";
 
 const DAILY_TODAY_KEY = ["daily", "today"] as const;
@@ -58,7 +62,7 @@ function useInvalidateAtReset(
 
     const delay = Math.max(0, targetMs - (Date.now() + clockOffsetMs));
     const id = window.setTimeout(() => {
-      queryClient.resetQueries({ queryKey: DAILY_TODAY_KEY });
+      void queryClient.resetQueries({ queryKey: DAILY_TODAY_KEY });
     }, delay);
     return () => window.clearTimeout(id);
   }, [nextResetAtIso, serverNowIso, queryClient]);
@@ -114,8 +118,8 @@ export function useSubmitDaily() {
   return useMutation<DailySubmitResponse, Error, SubmitDailyArgs>({
     mutationFn: ({ body, token }) => submitDaily(body, token),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: DAILY_TODAY_KEY });
-      queryClient.invalidateQueries({ queryKey: DAILY_LEADERBOARD_KEY });
+      void queryClient.invalidateQueries({ queryKey: DAILY_TODAY_KEY });
+      void queryClient.invalidateQueries({ queryKey: DAILY_LEADERBOARD_KEY });
     },
   });
 }
@@ -130,7 +134,7 @@ export function useDailyLeaderboard(options: UseDailyLeaderboardOptions = {}) {
     queryKey: [
       ...DAILY_LEADERBOARD_KEY,
       options.dateKey ?? "today",
-      options.limit ?? 50,
+      options.limit ?? DAILY_LEADERBOARD_DEFAULT_LIMIT,
     ],
     queryFn: () => getDailyLeaderboard(options),
     staleTime: 60_000,
