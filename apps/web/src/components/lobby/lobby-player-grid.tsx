@@ -64,8 +64,8 @@ export const LobbyPlayerGrid: FC<LobbyPlayerGridProps> = ({
     }
 
     let hash = 0;
-    for (let i = 0; i < player.name.length; i++) {
-      hash += player.name.codePointAt(i) ?? 0;
+    for (const char of player.name) {
+      hash += char.codePointAt(0) ?? 0;
     }
     const index = Math.abs(hash) % avatars.length;
     const avatar = avatars[index] ?? avatars[0]!;
