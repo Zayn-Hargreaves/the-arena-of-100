@@ -112,7 +112,7 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
       dialogue: pickDialogueForState(nextSteadyKey),
     });
     const isLeavingResultState =
-      nextSteadyKey === "default" &&
+      (nextSteadyKey === "default" || nextSteadyKey === "game_last_seconds") &&
       (steadyState.key === "game_correct_answer" ||
         steadyState.key === "game_wrong_answer");
 
