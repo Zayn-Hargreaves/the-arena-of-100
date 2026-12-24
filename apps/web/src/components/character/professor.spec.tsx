@@ -501,4 +501,37 @@ describe("ProfessorHudWidget", () => {
     );
     expect(screen.getByText(/defaultRoundHint/)).toBeInTheDocument();
   });
+
+  it("uses game_eliminated dialogue when poked while eliminated regardless of hasAnswered", () => {
+    const spy = vi.spyOn(roastEngine, "getRandomProfessorDialogue");
+    const { rerender } = render(
+      <ProfessorHudWidget
+        timeLeft={10}
+        isEliminated={true}
+        hasAnswered={false}
+      />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(spy).toHaveBeenLastCalledWith("game_eliminated");
+    expect(screen.getByText(/dialogues\.game_eliminated/)).toBeInTheDocument();
+
+    rerender(
+      <ProfessorHudWidget
+        timeLeft={10}
+        isEliminated={true}
+        hasAnswered={true}
+      />,
+    );
+    act(() => {
+      pokeButton.click();
+    });
+    expect(spy).toHaveBeenLastCalledWith("game_eliminated");
+    expect(screen.getByText(/dialogues\.game_eliminated/)).toBeInTheDocument();
+
+    spy.mockRestore();
+  });
 });
