@@ -35,7 +35,10 @@ export function MatchmakingModal() {
     leaveRoom,
   } = useSocketStore();
 
-  const [displaySeconds, setDisplaySeconds] = useState(0);
+  const [displaySeconds, setDisplaySeconds] = useState<{
+    queuedAt: number | null;
+    seconds: number;
+  }>({ queuedAt: null, seconds: 0 });
   const [joinError, setJoinError] = useState<string | null>(null);
   const [professorLine, setProfessorLine] = useState(() =>
     tProf("dialogues.matchmaking_waiting.0"),
@@ -165,13 +168,17 @@ export function MatchmakingModal() {
       return;
     }
 
+    const activeQueuedAt = matchmaking.queuedAt;
     const startClientTime = Date.now();
     const baseElapsed = matchmaking.elapsedSeconds ?? 0;
-    setDisplaySeconds(baseElapsed);
+    setDisplaySeconds({ queuedAt: activeQueuedAt, seconds: baseElapsed });
 
     const interval = setInterval(() => {
       const delta = Math.floor((Date.now() - startClientTime) / 1000);
-      setDisplaySeconds(baseElapsed + delta);
+      setDisplaySeconds({
+        queuedAt: activeQueuedAt,
+        seconds: baseElapsed + delta,
+      });
     }, 1000);
 
     return () => clearInterval(interval);
@@ -280,7 +287,11 @@ export function MatchmakingModal() {
   }
 
   const shownSeconds =
-    matchmaking.isQueued && matchmaking.queuedAt ? displaySeconds : 0;
+    matchmaking.isQueued && matchmaking.queuedAt
+      ? displaySeconds.queuedAt === matchmaking.queuedAt
+        ? displaySeconds.seconds
+        : (matchmaking.elapsedSeconds ?? 0)
+      : 0;
   const minutes = Math.floor(shownSeconds / 60)
     .toString()
     .padStart(2, "0");

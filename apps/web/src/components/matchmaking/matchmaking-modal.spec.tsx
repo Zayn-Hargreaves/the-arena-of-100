@@ -264,6 +264,32 @@ describe("MatchmakingModal", () => {
     expect(screen.getByText("00:12")).toBeInTheDocument();
   });
 
+  it("resets shownSeconds to the new session elapsedSeconds when queuedAt changes", () => {
+    vi.useFakeTimers();
+    const firstQueuedAt = 1_000;
+    mockSocketStore.matchmaking.isQueued = true;
+    mockSocketStore.matchmaking.queuedAt = firstQueuedAt;
+    mockSocketStore.matchmaking.elapsedSeconds = 10;
+
+    const { rerender } = render(<MatchmakingModal />);
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.getByText("00:13")).toBeInTheDocument();
+
+    mockSocketStore.matchmaking.queuedAt = firstQueuedAt + 10_000;
+    mockSocketStore.matchmaking.elapsedSeconds = 0;
+    rerender(<MatchmakingModal />);
+
+    expect(screen.getByText("00:00")).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.getByText("00:02")).toBeInTheDocument();
+  });
+
   it("auto redirects on match found after timer", async () => {
     vi.useFakeTimers();
     mockSocketStore.matchmaking.matchedRoomCode = "ROOM999";
