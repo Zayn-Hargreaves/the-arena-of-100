@@ -42,7 +42,7 @@ const CLASS_THEME: Record<ClassId, ClassStyleTokens> = {
 
 interface ClassStatCardProps {
   classId: ClassId;
-  stats: ClassStats["classWinrate"][ClassId];
+  stats?: ClassStats["classWinrate"][ClassId];
   isLoading: boolean;
   icon: React.ReactNode;
   colorClass?: ClassStyleTokens;
