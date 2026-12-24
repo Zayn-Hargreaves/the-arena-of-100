@@ -453,4 +453,32 @@ describe("ProfessorHudWidget", () => {
       screen.getByText(/dialogues\.game_last_seconds/),
     ).toBeInTheDocument();
   });
+
+  it("clears poke dialogue when leaving a result state into a new round", () => {
+    const { rerender } = render(
+      <ProfessorHudWidget timeLeft={8} hasAnswered={true} isCorrect={true} />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    act(() => {
+      pokeButton.click();
+    });
+    expect(
+      screen.getByText(/dialogues\.game_correct_answer/),
+    ).toBeInTheDocument();
+
+    // New round starts (hasAnswered=false, isCorrect=null, timeLeft=15)
+    rerender(
+      <ProfessorHudWidget timeLeft={15} hasAnswered={false} isCorrect={null} />,
+    );
+    expect(screen.getByText(/defaultRoundHint/)).toBeInTheDocument();
+
+    // Countdown in the new round should also show panic dialogue
+    rerender(
+      <ProfessorHudWidget timeLeft={3} hasAnswered={false} isCorrect={null} />,
+    );
+    expect(
+      screen.getByText(/dialogues\.game_last_seconds/),
+    ).toBeInTheDocument();
+  });
 });
