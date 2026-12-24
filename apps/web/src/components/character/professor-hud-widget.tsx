@@ -142,7 +142,11 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
   const handlePokeProfessor = () => {
     clearResetTimer();
     const d = getRandomProfessorDialogue(
-      hasAnswered ? "game_correct_answer" : "game_round_start",
+      isEliminated
+        ? "game_eliminated"
+        : hasAnswered
+          ? "game_correct_answer"
+          : "game_round_start",
     );
     setPokeDialogue({ mood: d.mood, key: d.key });
 
