@@ -100,6 +100,7 @@ model Room {
   type           RoomType   @default(PUBLIC)
   status         RoomStatus @default(WAITING)
   hostId         String
+  hostVersion    Int        @default(0)
   maxPlayers     Int        @default(100)
   timeLimit      Int        @default(15)
   category       String     @default("ALL")

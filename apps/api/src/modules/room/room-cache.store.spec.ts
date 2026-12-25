@@ -375,6 +375,25 @@ describe("RoomCacheStore", () => {
 
       expect(Number.isNaN(result)).toBe(true);
     });
+
+    it("rethrows on Redis error when throwOnError is true", async () => {
+      const err = new Error("redis eval failed");
+      vi.mocked(redis.eval).mockRejectedValueOnce(err);
+
+      await expect(
+        store.decrementPlayerCountClamped("r1", 1, { throwOnError: true }),
+      ).rejects.toThrow(err);
+    });
+
+    it("still returns NaN without throwing on nil Lua result when throwOnError is true", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+
+      const result = await store.decrementPlayerCountClamped("r1", 1, {
+        throwOnError: true,
+      });
+
+      expect(Number.isNaN(result)).toBe(true);
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -431,6 +450,15 @@ describe("RoomCacheStore", () => {
       const result = await store.incrementPlayerCount("r1");
 
       expect(Number.isNaN(result)).toBe(true);
+    });
+
+    it("rethrows on Redis error when throwOnError is true", async () => {
+      const err = new Error("redis incr failed");
+      vi.mocked(redis.eval).mockRejectedValueOnce(err);
+
+      await expect(
+        store.incrementPlayerCount("r1", { throwOnError: true }),
+      ).rejects.toThrow(err);
     });
   });
 });

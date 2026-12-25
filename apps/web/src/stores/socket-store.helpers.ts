@@ -2,6 +2,7 @@ import {
   ClientEvent,
   ErrorCode,
   ServerEvent,
+  type AuthenticatedPayload,
   type ErrorPayload,
   type CardEffectEvent,
 } from "@arena/shared";
@@ -135,13 +136,19 @@ export function debugLog(...args: unknown[]) {
 
 export const AUTH_TIMEOUT_MS = 5000;
 
-export function waitForAuthAck(socket: Socket): Promise<void> {
-  return waitForSocketAck<void>({
+export function waitForAuthAck(
+  socket: Socket,
+  expectedUserId?: string,
+): Promise<void> {
+  return waitForSocketAck<void, AuthenticatedPayload>({
     socket,
     successEvent: ServerEvent.AUTHENTICATED,
     timeoutMs: AUTH_TIMEOUT_MS,
     timeoutMessage: "Authentication timed out",
     mapSuccess: () => undefined,
+    matchesSuccess: expectedUserId
+      ? (data) => data?.userId === expectedUserId
+      : undefined,
     shouldRejectOnError: (data) =>
       data.code === ErrorCode.INVALID_TOKEN ||
       data.code === ErrorCode.UNAUTHORIZED,

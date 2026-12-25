@@ -240,7 +240,7 @@ describe("RoomService", () => {
 
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r-priv" },
-        data: { hostId: "u-next" },
+        data: { hostId: "u-next", hostVersion: { increment: 1 } },
       });
       expect(redis.del).toHaveBeenCalledWith("room:r-priv");
       expect(hook).toHaveBeenCalledWith(
@@ -560,7 +560,7 @@ describe("RoomService", () => {
       ]);
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r-priv" },
-        data: { hostId: "u-next" },
+        data: { hostId: "u-next", hostVersion: { increment: 1 } },
       });
     });
 
@@ -1248,7 +1248,7 @@ describe("RoomService", () => {
       });
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r1" },
-        data: { hostId: "u2" },
+        data: { hostId: "u2", hostVersion: { increment: 1 } },
       });
       expect(redis.del).toHaveBeenCalledWith("room:r1");
       expect(result).toEqual({
@@ -1494,6 +1494,219 @@ describe("RoomService", () => {
 
       expect(getRoomSpy).toHaveBeenCalledTimes(3);
       warnSpy.mockRestore();
+    });
+
+    it("keeps redisCleanupPending when decrementPlayerCountClamped fails after srem and retries decrement on next leave", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u-host" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique)
+        .mockResolvedValueOnce({ id: "rp-u1" } as any)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.deleteMany)
+        .mockResolvedValueOnce({ count: 1 } as any)
+        .mockResolvedValueOnce({ count: 0 } as any);
+      vi.mocked(redis.srem).mockResolvedValue(1 as any);
+      vi.mocked(redis.eval)
+        .mockRejectedValueOnce(new Error("redis eval timeout"))
+        .mockResolvedValueOnce(2);
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u-host",
+        players: [{ userId: "u-host" }],
+      } as any);
+
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+      const errorSpy = vi
+        .spyOn((service as any).cache.logger, "error")
+        .mockImplementation(() => {});
+
+      await service.leaveRoomWithResult("r1", "u1");
+      expect(redis.srem).toHaveBeenCalledTimes(1);
+      expect(redis.eval).toHaveBeenCalledTimes(1);
+      expect((service as any).pendingLeaveTransfers.get("r1:u1")).toEqual([
+        expect.objectContaining({
+          redisCleanupPending: true,
+          removedCount: 1,
+        }),
+      ]);
+
+      await service.leaveRoomWithResult("r1", "u1");
+      expect(redis.eval).toHaveBeenCalledTimes(2);
+      expect((service as any).pendingLeaveTransfers.has("r1:u1")).toBe(false);
+
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    });
+
+    it("reconciles playerCount under a room row lock (FOR UPDATE) so joins cannot interleave between count and CAS", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([{ id: "r1" }] as any);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(2);
+      const readVersionSpy = vi
+        .spyOn((service as any).cache, "readCountVersion")
+        .mockResolvedValueOnce({ version: 5, generation: "gen-1" });
+      const reconcileSpy = vi
+        .spyOn((service as any).cache, "reconcilePlayerCount")
+        .mockResolvedValueOnce({ status: "reconciled", count: 2 });
+
+      await (service as any).cleanupLeftRoomRedis("r1", "u1", 1, {
+        reconcilePlayerCount: true,
+      });
+
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(readVersionSpy).toHaveBeenCalledWith("r1");
+      expect(prisma.roomPlayer.count).toHaveBeenCalledWith({
+        where: { roomId: "r1" },
+      });
+      expect(reconcileSpy).toHaveBeenCalledWith("r1", 2, {
+        version: 5,
+        generation: "gen-1",
+      });
+    });
+
+    it("reconciles cached playerCount under room lock instead of decrementing when joinRoom fails after cache increment, and retains retry state on reconcile failure", async () => {
+      vi.mocked(prisma.$queryRaw)
+        .mockResolvedValueOnce([] as any)
+        .mockResolvedValueOnce([
+          {
+            id: "r1",
+            maxPlayers: 10,
+            status: RoomStatus.WAITING,
+            type: "PUBLIC",
+            hostId: "u-host",
+          },
+        ] as any)
+        .mockResolvedValueOnce([{ id: "r1" }] as any)
+        .mockResolvedValueOnce([{ id: "r1" }] as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.count)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValueOnce({
+        id: "rp-2",
+      } as any);
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValueOnce([]);
+
+      const incrSpy = vi
+        .spyOn((service as any).cache, "incrementPlayerCount")
+        .mockResolvedValueOnce(2);
+      const decrSpy = vi.spyOn(
+        (service as any).cache,
+        "decrementPlayerCountClamped",
+      );
+      vi.spyOn((service as any).cache, "readCountVersion")
+        .mockResolvedValueOnce({ version: 3, generation: "gen-a" })
+        .mockResolvedValueOnce({ version: 4, generation: "gen-b" });
+      vi.spyOn((service as any).cache, "reconcilePlayerCount")
+        .mockResolvedValueOnce({ status: "conflict" })
+        .mockResolvedValueOnce({ status: "reconciled", count: 1 });
+
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+
+      const originalTx = vi.mocked(prisma.$transaction).getMockImplementation();
+      vi.mocked(prisma.$transaction).mockImplementationOnce(async (cb: any) => {
+        await cb(prisma);
+        throw new Error("commit failed");
+      });
+
+      try {
+        await expect(
+          (service as any).joinWaitingRoom({ id: "r1", code: "ABC" }, "u2"),
+        ).rejects.toThrow("commit failed");
+      } finally {
+        if (originalTx) {
+          vi.mocked(prisma.$transaction).mockImplementation(originalTx);
+        }
+      }
+
+      expect(incrSpy).toHaveBeenCalledWith("r1", { throwOnError: true });
+      expect(decrSpy).not.toHaveBeenCalled();
+      expect((service as any).pendingJoinReconciles.has("r1")).toBe(true);
+
+      await (service as any).reconcileRoomPlayerCount("r1");
+      expect((service as any).pendingJoinReconciles.has("r1")).toBe(false);
+      expect((service as any).getSnapshotBaselineVersion("r1")).toBe(1);
+      warnSpy.mockRestore();
+    });
+
+    it("commits joinWaitingRoom even when Redis incrementPlayerCount hangs beyond the short timeout", async () => {
+      vi.useFakeTimers();
+      vi.mocked(prisma.$queryRaw)
+        .mockResolvedValueOnce([] as any)
+        .mockResolvedValueOnce([
+          {
+            id: "r1",
+            maxPlayers: 10,
+            status: RoomStatus.WAITING,
+            type: "PUBLIC",
+            hostId: "u-host",
+          },
+        ] as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(1);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValueOnce({
+        id: "rp-2",
+      } as any);
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValueOnce([]);
+      vi.spyOn(service, "getRoom").mockResolvedValueOnce({
+        id: "r1",
+        code: "ABC",
+        players: [{ userId: "u-host" }, { userId: "u2" }],
+      } as any);
+      vi.spyOn(
+        (service as any).cache,
+        "incrementPlayerCount",
+      ).mockReturnValueOnce(new Promise(() => undefined));
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+
+      try {
+        const joinPromise = (service as any).joinWaitingRoom(
+          { id: "r1", code: "ABC" },
+          "u2",
+        );
+        await vi.advanceTimersByTimeAsync(600);
+        const result = await joinPromise;
+
+        expect(result.joined).toBe(true);
+        expect(prisma.roomPlayer.create).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("Timed out incrementing cached playerCount"),
+        );
+      } finally {
+        warnSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("still deletes room snapshot in cleanupAutoLeftRooms when decrementPlayerCountClamped fails", async () => {
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce(null);
+      vi.mocked(redis.srem).mockResolvedValueOnce(1 as any);
+      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("eval failed"));
+      vi.mocked(redis.del).mockResolvedValue(1 as any);
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+      const errorSpy = vi
+        .spyOn((service as any).cache.logger, "error")
+        .mockImplementation(() => {});
+
+      await (service as any).cleanupAutoLeftRooms(
+        [{ roomId: "r-prior", count: 1, metadataChanged: true }],
+        "u1",
+      );
+
+      expect(redis.del).toHaveBeenCalledWith("room:r-prior");
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
     });
   });
 

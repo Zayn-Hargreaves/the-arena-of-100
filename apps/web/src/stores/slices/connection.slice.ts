@@ -335,7 +335,17 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.AUTHENTICATED, (data) => {
             if (get().socket !== newSocket) return;
+            const currentUserId = get().userId;
+            if (currentUserId && data?.userId !== currentUserId) {
+              debugLog(
+                `⚠️ Ignoring stale AUTHENTICATED event for user ${data?.userId} (current user: ${currentUserId})`,
+              );
+              return;
+            }
             set(applyAuthenticatedState(data));
+            if (!get().heartbeatInterval) {
+              startHeartbeatInterval(newSocket, get, set);
+            }
             debugLog("✅ Authenticated");
 
             const { match, room, lastSeenSeqNo } = get();
@@ -542,23 +552,10 @@ export const createConnectionSlice: StateCreator<
 
             const reconcileSnapshot = (
               state: SocketState,
-            ): Partial<SocketState> => {
-              const hydrated = applySnapshotState(state, data);
-              if (
-                hasPendingVote &&
-                state.topicVoting?.matchId === data.matchId &&
-                hydrated.topicVoting
-              ) {
-                return {
-                  ...hydrated,
-                  topicVoting: {
-                    ...hydrated.topicVoting,
-                    myVotedTopic: state.topicVoting.myVotedTopic,
-                  },
-                };
-              }
-              return hydrated;
-            };
+            ): Partial<SocketState> =>
+              applySnapshotState(state, data, {
+                preserveMyVotedTopic: hasPendingVote,
+              });
 
             const pending = pendingSnapshotRequest;
             pendingSnapshotRequest = null;
@@ -666,14 +663,29 @@ export const createConnectionSlice: StateCreator<
           });
 
           const tokenResult = await resolveConnectToken(get);
-          if (
-            tokenResult.status === "stale" ||
-            get().socket !== newSocket ||
-            connectGeneration !== generation
-          ) {
+          if (get().socket !== newSocket || connectGeneration !== generation) {
             return;
           }
-          if (tokenResult.status !== "token") {
+
+          let effectiveToken: string | null = null;
+          if (tokenResult.status === "token") {
+            effectiveToken = tokenResult.token;
+          } else if (tokenResult.status === "stale") {
+            if (get().isAuthenticated) {
+              // The newer session already completed AUTHENTICATE on this
+              // socket, so just ensure heartbeat is running and exit cleanly.
+              startHeartbeatInterval(newSocket, get, set);
+              return;
+            }
+            effectiveToken = get().accessToken;
+            if (!effectiveToken) {
+              // A newer auth flow (e.g. authenticate() awaiting login) has not
+              // produced a token yet; leave this socket untouched for it.
+              return;
+            }
+          }
+
+          if (!effectiveToken) {
             clearSocketAuthFailure(
               newSocket,
               get,
@@ -682,19 +694,31 @@ export const createConnectionSlice: StateCreator<
             );
             throw new Error("Authentication required");
           }
-          const effectiveToken = tokenResult.token;
 
-          const authPromise = waitForAuthAck(newSocket);
+          const authGenAtEmit = get().getAuthGeneration();
+          const authPromise = waitForAuthAck(
+            newSocket,
+            get().userId ?? undefined,
+          );
           newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });
           try {
             await authPromise;
           } catch (error) {
+            if (
+              connectGeneration !== generation ||
+              get().getAuthGeneration() !== authGenAtEmit
+            ) {
+              return;
+            }
             const message =
               error instanceof Error ? error.message : "Authentication failed";
             clearSocketAuthFailure(newSocket, get, set, message);
             throw error;
           }
 
+          if (get().socket !== newSocket || connectGeneration !== generation) {
+            return;
+          }
           startHeartbeatInterval(newSocket, get, set);
         } finally {
           if (connectGeneration === generation) {

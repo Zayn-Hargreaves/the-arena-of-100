@@ -205,6 +205,7 @@ export interface RoomCreatedPayload {
   roomId: string;
   code: string;
   hostId: string;
+  hostVersion?: number;
   roomType: RoomType;
   roomStatus: RoomStatus | RoomStatusValue;
   maxPlayers: number;
@@ -219,6 +220,7 @@ export interface RoomJoinedPayload {
   roomId: string;
   code: string;
   hostId: string;
+  hostVersion?: number;
   roomType: RoomType;
   roomStatus: RoomStatus | RoomStatusValue;
   maxPlayers: number;
@@ -245,6 +247,8 @@ export interface RoomPlayerLeftPayload {
   reason: "DISCONNECTED" | "KICKED" | "LEFT" | "STALE" | "HOST_STALE";
   /** Present when the leaving player was host and ownership transferred. */
   hostId?: string;
+  /** Monotonic room host version accompanying `hostId` for out-of-order protection. */
+  hostVersion?: number;
 }
 
 export interface RoomStatusUpdatedPayload {

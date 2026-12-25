@@ -36,6 +36,7 @@ export interface Room {
   code: string;
   status: RoomStatus;
   hostId: string;
+  hostVersion?: number;
   roomType: RoomType;
   maxPlayers: number;
   currentMatchId: string | null;

@@ -71,6 +71,21 @@ export const DAILY_SESSION_TTL_SECONDS = 30 * 60;
  */
 export const REFRESH_ROTATION_GRACE_SECONDS = 30;
 
+// Atomically write the grace entry and delete the old refresh token only if
+// the old token is still active for the expected user. Prevents both:
+// 1. Concurrent rotations from minting two live replacement tokens where grace
+//    points to a different token than the one the browser received/logged out.
+// 2. A rotation recreating a grace entry after logout(oldRefreshToken) ran.
+const ROTATE_REFRESH_TOKEN_SCRIPT = `
+local current = redis.call('GET', KEYS[1])
+if current ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+redis.call('DEL', KEYS[1])
+return 1
+`;
+
 function normalizeReservedUsername(value: string): string {
   return baseNormalize(value);
 }
@@ -479,6 +494,13 @@ export class AuthService {
       return null;
     }
 
+    // Never return or re-issue long-lived guestSecret on a grace replay.
+    const safeCached: AuthResult = {
+      accessToken: cached.accessToken,
+      refreshToken: cached.refreshToken,
+      user: cached.user,
+    };
+
     try {
       const decoded = this.verifyToken(cached.accessToken);
       if (
@@ -486,7 +508,7 @@ export class AuthService {
         decoded.username === cached.user.username &&
         decoded.role === cached.user.role
       ) {
-        return cached;
+        return safeCached;
       }
     } catch {
       // Cached access token expired or invalid; reissue below while keeping
@@ -494,7 +516,7 @@ export class AuthService {
     }
 
     return {
-      ...cached,
+      ...safeCached,
       accessToken: this.signAccessToken(
         cached.user.id,
         cached.user.username,
@@ -529,12 +551,28 @@ export class AuthService {
       guestSecret:
         user.role === Role.GUEST ? (user.guestId ?? undefined) : undefined,
     };
+    // Omit long-lived guestSecret from the grace entry stored in Redis so a
+    // grace replay cannot re-issue the 30-day guest cookie (and Redis exposure
+    // does not leak guest login secrets).
+    const graceEntry: AuthResult = {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      user: tokens.user,
+    };
 
+    let rotated: unknown;
     try {
-      await this.redis.set(
-        this.refreshGraceKey(refreshToken),
-        JSON.stringify(result),
-        REFRESH_ROTATION_GRACE_SECONDS,
+      rotated = await this.redis.eval(
+        ROTATE_REFRESH_TOKEN_SCRIPT,
+        [
+          this.refreshTokenKey(refreshToken),
+          this.refreshGraceKey(refreshToken),
+        ],
+        [
+          userId,
+          JSON.stringify(graceEntry),
+          String(REFRESH_ROTATION_GRACE_SECONDS),
+        ],
       );
     } catch (error) {
       await this.redis
@@ -543,9 +581,18 @@ export class AuthService {
       throw error;
     }
 
-    // Delete old refresh token only after both the replacement and grace entry
-    // are written, so a failed grace write never strands the user with 401.
-    await this.redis.del(this.refreshTokenKey(refreshToken));
+    if (Number(rotated) !== 1) {
+      // Either another concurrent rotation or logout(refreshToken) consumed
+      // the old token before our CAS ran; discard our orphaned replacement.
+      await this.redis
+        .del(this.refreshTokenKey(tokens.refreshToken))
+        .catch(() => undefined);
+      const graceResult = await this.resolveGraceRefresh(refreshToken);
+      if (graceResult) {
+        return graceResult;
+      }
+      throw new UnauthorizedException("Invalid refresh token");
+    }
 
     return result;
   }

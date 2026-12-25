@@ -270,11 +270,13 @@ export class RoomCacheStore {
 
   // Atomically decrements the room Hash's `playerCount` field and clamps
   // the result at 0. Returns the new (clamped) value, or NaN if the Hash
-  // has no initialized snapshot (delta recorded in `pendingDelta`) or on
-  // Redis error.
+  // has no initialized snapshot (delta recorded in `pendingDelta`).
+  // On Redis error, returns NaN by default for best-effort callers, or
+  // rethrows when `throwOnError` is true so retryable cleanups keep pending state.
   async decrementPlayerCountClamped(
     roomId: string,
     by: number,
+    options?: { throwOnError?: boolean },
   ): Promise<number> {
     try {
       const result = await this.redis.eval(
@@ -291,6 +293,9 @@ export class RoomCacheStore {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      if (options?.throwOnError) {
+        throw error;
+      }
       return Number.NaN;
     }
   }
@@ -360,8 +365,13 @@ export class RoomCacheStore {
 
   // Atomically increments the room Hash's `playerCount` field. If the Hash
   // has no initialized snapshot, records the delta in `pendingDelta` and
-  // returns NaN. Returns the new count (or NaN on Redis error).
-  async incrementPlayerCount(roomId: string): Promise<number> {
+  // returns NaN. On Redis error, returns NaN by default, or rethrows when
+  // `throwOnError` is true so callers can distinguish Redis failures from
+  // the uninitialized `pendingDelta` path.
+  async incrementPlayerCount(
+    roomId: string,
+    options?: { throwOnError?: boolean },
+  ): Promise<number> {
     try {
       const result = await this.redis.eval(
         INCR_PLAYER_COUNT_SCRIPT,
@@ -377,6 +387,9 @@ export class RoomCacheStore {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      if (options?.throwOnError) {
+        throw error;
+      }
       return Number.NaN;
     }
   }
