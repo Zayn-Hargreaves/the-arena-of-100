@@ -1724,4 +1724,84 @@ describe("socket-store connect heartbeat ownership", () => {
       }
     });
   });
+
+  describe("stale refresh handling during connect()", () => {
+    it.each(["resolve", "reject"] as const)(
+      "does not clean up a newer session started via updateAuth when a stale refresh %ss",
+      async (settlement) => {
+        const hadCsrfCookie = document.cookie.includes("csrf_token=");
+        document.cookie = "csrf_token=test-csrf";
+        const refreshDeferred = deferred<Response>();
+        const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+        vi.stubGlobal("fetch", fetchMock);
+        waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+        useSocketStore.setState({
+          accessToken: null,
+          isAuthenticated: false,
+          userId: null,
+          username: null,
+          userRole: null,
+          error: null,
+        });
+
+        let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+        try {
+          const connectPromise = useSocketStore.getState().connect();
+          await vi.waitFor(() =>
+            expect(useSocketStore.getState().socket).not.toBeNull(),
+          );
+          socket = useSocketStore.getState().socket;
+          await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+          // Simulate the newly created socket already being connected when updateAuth runs.
+          Object.defineProperty(socket, "connected", {
+            configurable: true,
+            get: () => true,
+          });
+          const disconnectSpy = vi.spyOn(
+            socket as unknown as { disconnect: () => void },
+            "disconnect",
+          );
+
+          await useSocketStore.getState().updateAuth({
+            accessToken: "admin-jwt",
+            userId: "admin-1",
+            username: "admin",
+            userRole: "ADMIN",
+          });
+
+          if (settlement === "resolve") {
+            refreshDeferred.resolve({
+              ok: true,
+              json: async () => ({
+                accessToken: "stale-jwt",
+                user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+              }),
+            } as Response);
+          } else {
+            refreshDeferred.reject(new Error("Request timed out"));
+          }
+
+          await expect(connectPromise).resolves.toBeUndefined();
+
+          const state = useSocketStore.getState();
+          expect(state.socket).toBe(socket);
+          expect(state.isAuthenticated).toBe(true);
+          expect(state.accessToken).toBe("admin-jwt");
+          expect(state.userId).toBe("admin-1");
+          expect(state.username).toBe("admin");
+          expect(state.userRole).toBe("ADMIN");
+          expect(state.error).toBeNull();
+          expect(disconnectSpy).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllGlobals();
+          if (!hadCsrfCookie) {
+            document.cookie = "csrf_token=; Max-Age=0";
+          }
+          socket?.removeAllListeners();
+        }
+      },
+    );
+  });
 });

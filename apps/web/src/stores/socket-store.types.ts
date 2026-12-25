@@ -191,6 +191,7 @@ export interface SocketState extends ConnectionState {
     userRole: string;
   }) => Promise<void>;
   refreshAccessToken: () => Promise<string | null>;
+  getAuthGeneration: () => number;
   createRoom: (config: {
     roomType: RoomType;
     timeLimit: number;
