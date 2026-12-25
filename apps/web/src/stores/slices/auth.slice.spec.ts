@@ -112,4 +112,76 @@ describe("auth.slice", () => {
       token: "access-jwt-456",
     });
   });
+
+  it("ignores a stale refresh failure after updateAuth starts a newer session", async () => {
+    const { getState } = setupAuthStore();
+
+    let rejectRefresh!: (reason?: unknown) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        rejectRefresh = reject;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const refreshPromise = getState().refreshAccessToken();
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    rejectRefresh(new Error("Request timed out"));
+    const refreshedToken = await refreshPromise;
+
+    expect(refreshedToken).toBeNull();
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().userId).toBe("admin-1");
+    expect(getState().username).toBe("admin");
+    expect(getState().userRole).toBe("ADMIN");
+    expect(getState().isAuthenticated).toBe(true);
+  });
+
+  it("ignores a stale refresh success after updateAuth starts a newer session", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveRefresh!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const refreshPromise = getState().refreshAccessToken();
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    resolveRefresh({
+      ok: true,
+      json: async () => ({
+        accessToken: "stale-jwt",
+        user: {
+          id: "guest-1",
+          username: "OldGuest",
+          role: "GUEST",
+        },
+      }),
+    } as Response);
+    const refreshedToken = await refreshPromise;
+
+    expect(refreshedToken).toBeNull();
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().userId).toBe("admin-1");
+    expect(getState().username).toBe("admin");
+    expect(getState().userRole).toBe("ADMIN");
+    expect(getState().isAuthenticated).toBe(true);
+  });
 });

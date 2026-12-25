@@ -72,6 +72,58 @@ describe("api URL resolution", () => {
   });
 });
 
+describe("apiFetch CSRF signal handling", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    document.cookie = "csrf_token=; Max-Age=0; path=/";
+    vi.resetModules();
+  });
+
+  it("rejects promptly when caller signal aborts while waiting for CSRF token without aborting shared fetch", async () => {
+    let csrfSignal: AbortSignal | undefined;
+    let resolveCsrf!: (value: Response) => void;
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/csrf-token")) {
+        csrfSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          resolveCsrf = resolve;
+        });
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const { apiFetch } = await import("./api");
+    const controller1 = new AbortController();
+    const firstRequest = apiFetch("/api/v1/test", {
+      method: "POST",
+      signal: controller1.signal,
+    });
+    const secondRequest = apiFetch("/api/v1/test-2", {
+      method: "POST",
+    });
+
+    controller1.abort();
+
+    await expect(firstRequest).rejects.toMatchObject({ name: "AbortError" });
+    expect(csrfSignal?.aborted).toBe(false);
+
+    resolveCsrf(
+      new Response(JSON.stringify({ csrfToken: "tok-123" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const secondResponse = await secondRequest;
+    expect(secondResponse.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
 // Restoration of NEXT_PUBLIC_API_URL must run AFTER the entire suite,
 // not inside an `it` block (where beforeEach would already have deleted
 // the env var). Putting it in afterAll guarantees the post-suite state
