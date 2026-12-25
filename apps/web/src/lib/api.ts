@@ -52,16 +52,12 @@ function awaitWithSignal<T>(
 ): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
-    const err = new Error("Aborted");
-    err.name = "AbortError";
-    return Promise.reject(err);
+    return Promise.reject(signal.reason);
   }
 
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
-      const err = new Error("Aborted");
-      err.name = "AbortError";
-      reject(err);
+      reject(signal.reason);
     };
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(

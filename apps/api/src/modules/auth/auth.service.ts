@@ -293,21 +293,25 @@ export class AuthService {
     );
   }
 
+  private signAccessToken(
+    userId: string,
+    username: string,
+    role: Role,
+  ): string {
+    const payload: TokenPayload = { userId, username, role };
+
+    return jwt.sign({ ...payload, typ: ACCESS_TOKEN_TYP }, this.jwtSecret, {
+      expiresIn: this.accessTokenTtlSeconds,
+    } as jwt.SignOptions);
+  }
+
   // Generate JWT tokens
   private async generateTokens(
     userId: string,
     username: string,
     role: Role,
   ): Promise<AuthResult> {
-    const payload: TokenPayload = { userId, username, role };
-
-    const accessToken = jwt.sign(
-      { ...payload, typ: ACCESS_TOKEN_TYP },
-      this.jwtSecret,
-      {
-        expiresIn: this.accessTokenTtlSeconds,
-      } as jwt.SignOptions,
-    );
+    const accessToken = this.signAccessToken(userId, username, role);
 
     const refreshToken = nanoid(64);
 
@@ -457,7 +461,13 @@ export class AuthService {
       return null;
     }
 
-    if (!cached?.refreshToken || !cached?.accessToken || !cached?.user?.id) {
+    if (
+      !cached?.refreshToken ||
+      !cached?.accessToken ||
+      !cached?.user?.id ||
+      typeof cached.user.username !== "string" ||
+      !cached.user.role
+    ) {
       return null;
     }
 
@@ -469,7 +479,28 @@ export class AuthService {
       return null;
     }
 
-    return cached;
+    try {
+      const decoded = this.verifyToken(cached.accessToken);
+      if (
+        decoded.userId === cached.user.id &&
+        decoded.username === cached.user.username &&
+        decoded.role === cached.user.role
+      ) {
+        return cached;
+      }
+    } catch {
+      // Cached access token expired or invalid; reissue below while keeping
+      // the active replacement refresh token unchanged.
+    }
+
+    return {
+      ...cached,
+      accessToken: this.signAccessToken(
+        cached.user.id,
+        cached.user.username,
+        cached.user.role,
+      ),
+    };
   }
 
   // Refresh token

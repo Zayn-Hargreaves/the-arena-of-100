@@ -23,6 +23,7 @@ export interface AuthSlice {
     userRole: string;
   }) => Promise<void>;
   refreshAccessToken: () => Promise<string | null>;
+  getAuthGeneration: () => number;
 }
 
 function getStoredAvatarSeed(): string | undefined {
@@ -51,6 +52,12 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
   get,
 ) => {
   let authGeneration = 0;
+  let refreshRequestId = 0;
+  let inFlightRefresh: {
+    generation: number;
+    requestId: number;
+    promise: Promise<string | null>;
+  } | null = null;
 
   return {
     isAuthenticated: false,
@@ -59,34 +66,50 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     accessToken: null,
     userRole: null,
 
-    refreshAccessToken: async () => {
-      const generation = ++authGeneration;
-      try {
-        const data = await refreshAuthToken();
-        if (generation !== authGeneration) {
-          return null;
-        }
+    getAuthGeneration: () => authGeneration,
 
-        set({
-          accessToken: data.accessToken,
-          userId: data.user.id,
-          username: data.user.username,
-          userRole: data.user.role,
-        });
-
-        return data.accessToken;
-      } catch {
-        if (generation === authGeneration) {
-          set({
-            accessToken: null,
-            isAuthenticated: false,
-            userId: null,
-            username: null,
-            userRole: null,
-          });
-        }
-        return null;
+    refreshAccessToken: () => {
+      if (inFlightRefresh && inFlightRefresh.generation === authGeneration) {
+        return inFlightRefresh.promise;
       }
+
+      const generation = authGeneration;
+      const requestId = ++refreshRequestId;
+      const promise = (async (): Promise<string | null> => {
+        try {
+          const data = await refreshAuthToken();
+          if (generation !== authGeneration) {
+            return null;
+          }
+
+          set({
+            accessToken: data.accessToken,
+            userId: data.user.id,
+            username: data.user.username,
+            userRole: data.user.role,
+          });
+
+          return data.accessToken;
+        } catch {
+          if (generation === authGeneration) {
+            set({
+              accessToken: null,
+              isAuthenticated: false,
+              userId: null,
+              username: null,
+              userRole: null,
+            });
+          }
+          return null;
+        } finally {
+          if (inFlightRefresh?.requestId === requestId) {
+            inFlightRefresh = null;
+          }
+        }
+      })();
+
+      inFlightRefresh = { generation, requestId, promise };
+      return promise;
     },
 
     updateAuth: async (auth: {
@@ -96,6 +119,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       userRole: string;
     }): Promise<void> => {
       authGeneration++;
+      inFlightRefresh = null;
       set({
         accessToken: auth.accessToken,
         userId: auth.userId,
@@ -129,6 +153,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       requireSocket(get().socket);
 
       authGeneration++;
+      inFlightRefresh = null;
       const avatar = getStoredAvatarSeed();
       let token: string;
       try {

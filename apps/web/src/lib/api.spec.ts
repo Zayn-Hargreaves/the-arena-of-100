@@ -122,6 +122,50 @@ describe("apiFetch CSRF signal handling", () => {
     expect(secondResponse.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("preserves signal.reason when aborted while waiting for CSRF token or when already aborted", async () => {
+    let resolveCsrf!: (value: Response) => void;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/csrf-token")) {
+        return new Promise<Response>((resolve) => {
+          resolveCsrf = resolve;
+        });
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const { apiFetch } = await import("./api");
+
+    const timeoutReason = new DOMException("Timed out", "TimeoutError");
+    const waitingController = new AbortController();
+    const waitingRequest = apiFetch("/api/v1/test-waiting", {
+      method: "POST",
+      signal: waitingController.signal,
+    });
+    waitingController.abort(timeoutReason);
+    await expect(waitingRequest).rejects.toBe(timeoutReason);
+
+    const preAbortedReason = new DOMException(
+      "Already timed out",
+      "TimeoutError",
+    );
+    const preAbortedController = new AbortController();
+    preAbortedController.abort(preAbortedReason);
+    const preAbortedRequest = apiFetch("/api/v1/test-pre-aborted", {
+      method: "POST",
+      signal: preAbortedController.signal,
+    });
+    await expect(preAbortedRequest).rejects.toBe(preAbortedReason);
+
+    resolveCsrf(
+      new Response(JSON.stringify({ csrfToken: "tok-456" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+  });
 });
 
 // Restoration of NEXT_PUBLIC_API_URL must run AFTER the entire suite,

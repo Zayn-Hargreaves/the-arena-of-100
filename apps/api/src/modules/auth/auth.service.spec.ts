@@ -698,11 +698,11 @@ describe("AuthService.verifyToken", () => {
 });
 
 describe("AuthService.refreshAccessToken", () => {
-  function buildServiceForRefresh() {
+  function buildServiceForRefresh(jwtExpiresIn = "1h") {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
         if (key === "JWT_SECRET") return "test-secret";
-        if (key === "JWT_EXPIRES_IN") return "1h";
+        if (key === "JWT_EXPIRES_IN") return jwtExpiresIn;
         if (key === "REFRESH_EXPIRES_IN") return 604800;
         return fallback;
       }),
@@ -765,8 +765,18 @@ describe("AuthService.refreshAccessToken", () => {
 
   it("returns the cached rotated token pair during the grace window while active", async () => {
     const { service, redis, prisma } = buildServiceForRefresh();
+    const validAccessToken = jwt.sign(
+      {
+        userId: "u-1",
+        username: "p1",
+        role: Role.GUEST,
+        typ: ACCESS_TOKEN_TYP,
+      },
+      "test-secret",
+      { expiresIn: 60 },
+    );
     const cachedResult = {
-      accessToken: "new-access",
+      accessToken: validAccessToken,
       refreshToken: "new-refresh",
       guestSecret: "gid",
       user: { id: "u-1", username: "p1", role: Role.GUEST },
@@ -779,6 +789,53 @@ describe("AuthService.refreshAccessToken", () => {
     const result = await service.refreshAccessToken("old-refresh");
 
     expect(result).toEqual(cachedResult);
+    expect(redis.del).not.toHaveBeenCalled();
+    expect(redis.set).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("reissues a fresh access token when the cached grace access token has expired while keeping the active refresh token", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T00:00:00.000Z"));
+
+    const { service, redis, prisma } = buildServiceForRefresh("1s");
+    vi.mocked(redis.get).mockResolvedValueOnce("u-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+
+    const initial = await service.refreshAccessToken("old-refresh");
+    const gracePayload = vi
+      .mocked(redis.set)
+      .mock.calls.find(([key]) => key === "refresh:grace:old-refresh")?.[1];
+    expect(gracePayload).toBeTruthy();
+
+    vi.clearAllMocks();
+    vi.advanceTimersByTime(2000);
+
+    expect(() => service.verifyToken(initial.accessToken)).toThrow(
+      UnauthorizedException,
+    );
+
+    vi.mocked(redis.get)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(gracePayload as string)
+      .mockResolvedValueOnce("u-1");
+
+    const retried = await service.refreshAccessToken("old-refresh");
+
+    expect(retried.refreshToken).toBe(initial.refreshToken);
+    expect(retried.guestSecret).toBe(initial.guestSecret);
+    expect(retried.user).toEqual(initial.user);
+    expect(retried.accessToken).not.toBe(initial.accessToken);
+    expect(service.verifyToken(retried.accessToken)).toMatchObject({
+      userId: "u-1",
+      username: "p1",
+      role: Role.GUEST,
+    });
     expect(redis.del).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
     expect(prisma.user.findUnique).not.toHaveBeenCalled();

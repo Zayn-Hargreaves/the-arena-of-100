@@ -184,4 +184,93 @@ describe("auth.slice", () => {
     expect(getState().userRole).toBe("ADMIN");
     expect(getState().isAuthenticated).toBe(true);
   });
+
+  it("coalesces concurrent refreshAccessToken calls in the same session so all callers get the token", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveRefresh!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+
+    const firstRefresh = getState().refreshAccessToken();
+    const secondRefresh = getState().refreshAccessToken();
+
+    expect(secondRefresh).toBe(firstRefresh);
+    expect(apiFetchMock).toHaveBeenCalledTimes(1);
+
+    resolveRefresh({
+      ok: true,
+      json: async () => ({
+        accessToken: "shared-jwt",
+        user: {
+          id: "guest-1",
+          username: "PlayerOne",
+          role: "GUEST",
+        },
+      }),
+    } as Response);
+
+    const [firstToken, secondToken] = await Promise.all([
+      firstRefresh,
+      secondRefresh,
+    ]);
+
+    expect(firstToken).toBe("shared-jwt");
+    expect(secondToken).toBe("shared-jwt");
+    expect(getState().accessToken).toBe("shared-jwt");
+  });
+
+  it("does not reuse an in-flight refresh promise after updateAuth starts a new session", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveFirst!: (value: Response) => void;
+    let resolveSecond!: (value: Response) => void;
+    apiFetchMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveSecond = resolve;
+        }),
+      );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const firstRefresh = getState().refreshAccessToken();
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    const secondRefresh = getState().refreshAccessToken();
+    expect(secondRefresh).not.toBe(firstRefresh);
+    expect(apiFetchMock).toHaveBeenCalledTimes(2);
+
+    resolveFirst({
+      ok: true,
+      json: async () => ({
+        accessToken: "stale-jwt",
+        user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+      }),
+    } as Response);
+    resolveSecond({
+      ok: true,
+      json: async () => ({
+        accessToken: "fresh-admin-jwt",
+        user: { id: "admin-1", username: "admin", role: "ADMIN" },
+      }),
+    } as Response);
+
+    expect(await firstRefresh).toBeNull();
+    expect(await secondRefresh).toBe("fresh-admin-jwt");
+    expect(getState().accessToken).toBe("fresh-admin-jwt");
+  });
 });

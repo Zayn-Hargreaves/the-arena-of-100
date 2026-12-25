@@ -171,15 +171,30 @@ function handleSocketError(
   console.error("❌ Error:", data.message);
 }
 
-async function resolveConnectToken(get: SliceGet): Promise<string | null> {
-  const stateToken = get().accessToken;
-  if (stateToken) return stateToken;
+type ConnectTokenResult =
+  | { status: "token"; token: string }
+  | { status: "stale" }
+  | { status: "missing" };
 
+async function resolveConnectToken(get: SliceGet): Promise<ConnectTokenResult> {
+  const stateToken = get().accessToken;
+  if (stateToken) return { status: "token", token: stateToken };
+
+  const refreshPromise = get().refreshAccessToken();
+  const startedGeneration = get().getAuthGeneration();
+  let refreshedToken: string | null;
   try {
-    return await get().refreshAccessToken();
+    refreshedToken = await refreshPromise;
   } catch {
-    return null;
+    refreshedToken = null;
   }
+  if (refreshedToken) {
+    return { status: "token", token: refreshedToken };
+  }
+  if (get().getAuthGeneration() !== startedGeneration) {
+    return { status: "stale" };
+  }
+  return { status: "missing" };
 }
 
 function clearSocketAuthFailure(
@@ -650,8 +665,15 @@ export const createConnectionSlice: StateCreator<
             handleSocketError(data, newSocket, get, set);
           });
 
-          const effectiveToken = await resolveConnectToken(get);
-          if (!effectiveToken) {
+          const tokenResult = await resolveConnectToken(get);
+          if (
+            tokenResult.status === "stale" ||
+            get().socket !== newSocket ||
+            connectGeneration !== generation
+          ) {
+            return;
+          }
+          if (tokenResult.status !== "token") {
             clearSocketAuthFailure(
               newSocket,
               get,
@@ -660,6 +682,7 @@ export const createConnectionSlice: StateCreator<
             );
             throw new Error("Authentication required");
           }
+          const effectiveToken = tokenResult.token;
 
           const authPromise = waitForAuthAck(newSocket);
           newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });

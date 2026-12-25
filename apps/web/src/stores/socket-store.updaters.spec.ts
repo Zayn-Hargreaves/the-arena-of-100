@@ -151,6 +151,7 @@ function makeState(overrides: Partial<SocketState> = {}): SocketState {
     authenticate: () => Promise.resolve(),
     updateAuth: vi.fn(() => Promise.resolve()),
     refreshAccessToken: () => Promise.resolve(null),
+    getAuthGeneration: () => 0,
     createRoom: () => Promise.resolve("ROOM"),
     joinRoom: () => Promise.resolve(),
     leaveRoom: () => {},
