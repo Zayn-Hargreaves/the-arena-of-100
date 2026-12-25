@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Logger } from "@nestjs/common";
 import { AdminService } from "./admin.service";
+import {
+  QUESTION_SYNC_MAX_WAIT_MS,
+  QUESTION_SYNC_TRANSACTION_TIMEOUT_MS,
+} from "./ops/question-sync.ops";
+import { ROOM_STOP_RUNTIME_CHANNEL } from "./ops/room-termination.ops";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { RoomService } from "../room/room.service";
@@ -75,7 +80,10 @@ describe("AdminService", () => {
     room: { deleteMany: ReturnType<typeof vi.fn> };
     $transaction: ReturnType<typeof vi.fn>;
   };
-  let redis: { getClient: ReturnType<typeof vi.fn> };
+  let redis: {
+    getClient: ReturnType<typeof vi.fn>;
+    publish: ReturnType<typeof vi.fn>;
+  };
   let redisClient: {
     scan: ReturnType<typeof vi.fn>;
     del: ReturnType<typeof vi.fn>;
@@ -165,6 +173,7 @@ describe("AdminService", () => {
     };
     redis = {
       getClient: vi.fn().mockReturnValue(redisClient),
+      publish: vi.fn().mockResolvedValue(1),
     };
 
     roomService = {
@@ -356,15 +365,22 @@ describe("AdminService", () => {
       expect(result.relationshipsCount).toBe(0);
     });
 
-    it("upserts the admin user after seeding", async () => {
+    it("does NOT upsert or elevate the admin user during question sync", async () => {
       prisma.tag.findMany.mockResolvedValueOnce([]);
 
       await service.syncQuestions(false, "u-admin");
 
-      expect(prisma.user.upsert).toHaveBeenCalledWith({
-        where: { username: "admin" },
-        update: { role: Role.ADMIN },
-        create: { username: "admin", role: Role.ADMIN },
+      expect(prisma.user.upsert).not.toHaveBeenCalled();
+    });
+
+    it("passes explicit maxWait and timeout options to prisma.$transaction", async () => {
+      prisma.tag.findMany.mockResolvedValueOnce([]);
+
+      await service.syncQuestions(false, "u-admin");
+
+      expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        maxWait: QUESTION_SYNC_MAX_WAIT_MS,
+        timeout: QUESTION_SYNC_TRANSACTION_TIMEOUT_MS,
       });
     });
 
@@ -443,16 +459,23 @@ describe("AdminService", () => {
       }
     });
 
-    it("scans and deletes matching room:*, match:*, and bot:* keys and audits all counters", async () => {
+    it("scans and deletes room:*, match:*, bot:*, cache:match:*, matchmaking:*, and health keys and audits all counters", async () => {
       redisClient.scan
         .mockResolvedValueOnce(["5", ["room:abc", "room:def"]])
         .mockResolvedValueOnce(["0", []])
         .mockResolvedValueOnce(["0", ["match:xyz"]])
-        .mockResolvedValueOnce(["0", ["bot:res:1", "bot:res:2"]]);
+        .mockResolvedValueOnce(["0", ["bot:res:1", "bot:res:2"]])
+        .mockResolvedValueOnce(["0", ["cache:match:v2:m1"]])
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
+        .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
       redisClient.del
         .mockResolvedValueOnce(2)
         .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(2);
+        .mockResolvedValueOnce(2)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1);
 
       const result = await service.resetSystem("u-admin");
 
@@ -477,15 +500,48 @@ describe("AdminService", () => {
         "COUNT",
         1000,
       );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "cache:match:*",
+        "COUNT",
+        1000,
+      );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "matchmaking:queue:*",
+        "COUNT",
+        1000,
+      );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "matchmaking:ticket:*",
+        "COUNT",
+        1000,
+      );
       expect(redisClient.del).toHaveBeenCalledWith("room:abc", "room:def");
       expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
       expect(redisClient.del).toHaveBeenCalledWith("bot:res:1", "bot:res:2");
+      expect(redisClient.del).toHaveBeenCalledWith("cache:match:v2:m1");
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:queue:zset");
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+      expect(redisClient.del).toHaveBeenCalledWith("health:active-room-count");
       expect(prisma.eventLog.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             payload: expect.objectContaining({
               success: true,
-              redisKeysDeleted: { room: 2, match: 1, bot: 2, total: 5 },
+              redisKeysDeleted: {
+                room: 2,
+                match: 1,
+                bot: 2,
+                cacheMatch: 1,
+                matchmaking: 2,
+                health: 1,
+                total: 9,
+              },
             }),
           }),
         }),
@@ -500,11 +556,18 @@ describe("AdminService", () => {
       redisClient.scan
         .mockResolvedValueOnce(["0", ["arena:room:abc"]])
         .mockResolvedValueOnce(["0", ["arena:match:xyz"]])
-        .mockResolvedValueOnce(["0", ["arena:bot:reservation:1"]]);
+        .mockResolvedValueOnce(["0", ["arena:bot:reservation:1"]])
+        .mockResolvedValueOnce(["0", ["arena:cache:match:v2:m1"]])
+        .mockResolvedValueOnce(["0", ["arena:matchmaking:queue:zset"]])
+        .mockResolvedValueOnce(["0", ["arena:matchmaking:ticket:u1"]]);
       redisClient.del
         .mockResolvedValueOnce(1)
         .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1);
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(0);
 
       try {
         await service.resetSystem("u-admin");
@@ -530,9 +593,36 @@ describe("AdminService", () => {
           "COUNT",
           1000,
         );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:cache:match:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:matchmaking:queue:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:matchmaking:ticket:*",
+          "COUNT",
+          1000,
+        );
         expect(redisClient.del).toHaveBeenCalledWith("room:abc");
         expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
         expect(redisClient.del).toHaveBeenCalledWith("bot:reservation:1");
+        expect(redisClient.del).toHaveBeenCalledWith("cache:match:v2:m1");
+        expect(redisClient.del).toHaveBeenCalledWith("matchmaking:queue:zset");
+        expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+        expect(redisClient.del).toHaveBeenCalledWith(
+          "health:active-room-count",
+        );
       } finally {
         delete (redisClient as { options?: { keyPrefix?: string } }).options;
       }
@@ -554,7 +644,15 @@ describe("AdminService", () => {
           data: expect.objectContaining({
             payload: expect.objectContaining({
               success: false,
-              redisKeysDeleted: { room: 1, match: 1, bot: 0, total: 2 },
+              redisKeysDeleted: {
+                room: 1,
+                match: 1,
+                bot: 0,
+                cacheMatch: 0,
+                matchmaking: 0,
+                health: 0,
+                total: 2,
+              },
               error: "Redis SCAN bot failed",
             }),
           }),
@@ -567,7 +665,8 @@ describe("AdminService", () => {
 
       const result = await service.resetSystem("u-admin");
 
-      expect(redisClient.del).not.toHaveBeenCalled();
+      expect(redisClient.del).toHaveBeenCalledWith("health:active-room-count");
+      expect(redisClient.del).toHaveBeenCalledTimes(1);
       expect(result.success).toBe(true);
       expect(result.message).toContain("System reset complete");
     });
@@ -614,7 +713,15 @@ describe("AdminService", () => {
                 roomPlayers: 0,
                 rooms: 0,
               },
-              redisKeysDeleted: { room: 0, match: 0, bot: 0, total: 0 },
+              redisKeysDeleted: {
+                room: 0,
+                match: 0,
+                bot: 0,
+                cacheMatch: 0,
+                matchmaking: 0,
+                health: 0,
+                total: 0,
+              },
               error: "FK violation: matches.questions",
             }),
           }),
@@ -856,6 +963,59 @@ describe("AdminService", () => {
       );
       // Lobby countdowns index SREM runs unconditionally
       expect(redisClient.srem).toHaveBeenCalledWith("room:countdowns", "r4");
+    });
+
+    it("prepends keyPrefix when SCANning presence keys and strips it before DEL", async () => {
+      (redisClient as { options?: { keyPrefix?: string } }).options = {
+        keyPrefix: "arena:",
+      };
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r4-prefixed",
+        currentMatchId: null,
+      });
+      redisClient.scan.mockResolvedValueOnce([
+        "0",
+        ["arena:room:presence:r4-prefixed:u1"],
+      ]);
+
+      try {
+        await service.terminateRoom("r4-prefixed", "u-admin", undefined);
+
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:room:presence:r4-prefixed:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.del).toHaveBeenCalledWith(
+          "room:r4-prefixed",
+          "room:r4-prefixed:players",
+          "room:countdown:r4-prefixed",
+          "room:presence:r4-prefixed:u1",
+        );
+      } finally {
+        delete (redisClient as { options?: { keyPrefix?: string } }).options;
+      }
+    });
+
+    it("publishes a best-effort multi-node stop runtime signal", async () => {
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r-pub",
+        currentMatchId: "m-pub",
+      });
+
+      const result = await service.terminateRoom("r-pub", "u-admin", undefined);
+
+      expect(result.success).toBe(true);
+      expect(redis.publish).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.stringContaining('"roomId":"r-pub"'),
+      );
+      expect(redis.publish).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.stringContaining('"matchId":"m-pub"'),
+      );
     });
 
     it("recursively paginates Redis SCAN when collecting presence keys across multiple cursors", async () => {

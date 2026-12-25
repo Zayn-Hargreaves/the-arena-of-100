@@ -14,6 +14,8 @@ import { MatchService } from "../../match/match.service";
 import { GameLoopService } from "../../match/game-loop.service";
 import { appendAudit } from "./admin-audit.ops";
 
+export const ROOM_STOP_RUNTIME_CHANNEL = "room:runtime:stop";
+
 export interface TerminateRoomResult {
   success: boolean;
   partial: boolean;
@@ -181,6 +183,20 @@ export async function terminateRoom(
     () => gameLoopService.stopRoomRuntime(roomId, matchId),
   );
 
+  // 3b. Broadcast a best-effort stop signal so non-owner nodes also clear
+  // any local countdown/match timers for this room.
+  try {
+    await deps.redis.publish(
+      ROOM_STOP_RUNTIME_CHANNEL,
+      JSON.stringify({ roomId, matchId, terminatedAt: Date.now() }),
+    );
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    logger.warn(
+      `Failed to publish ${ROOM_STOP_RUNTIME_CHANNEL} for room ${roomId}${matchSuffix}: ${errMsg}`,
+    );
+  }
+
   // 4. Emit ROOM_TERMINATED to the room channel.
   await executeTerminationStep(
     logger,
@@ -264,25 +280,34 @@ function recordPartialTerminationFailure(
 /**
  * Recursively scans and collects all room presence keys from Redis, avoiding
  * await-inside-loop patterns while handling cursor pagination.
+ *
+ * ioredis does not auto-prefix SCAN MATCH patterns and auto-prefixes DEL args,
+ * so prepend `keyPrefix` to MATCH and strip it from returned keys before DEL.
  */
 async function collectPresenceKeys(
   client: ReturnType<RedisService["getClient"]>,
   roomId: string,
+  keyPrefix: string,
   cursor = "0",
   accumulated: string[] = [],
 ): Promise<string[]> {
   const [next, keys] = await client.scan(
     cursor,
     "MATCH",
-    `room:presence:${roomId}:*`,
+    `${keyPrefix}room:presence:${roomId}:*`,
     "COUNT",
     1000,
   );
   if (keys.length > 0) {
-    accumulated.push(...keys);
+    const normalizedKeys = keyPrefix
+      ? keys.map((key) =>
+          key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key,
+        )
+      : keys;
+    accumulated.push(...normalizedKeys);
   }
   if (next !== "0") {
-    return collectPresenceKeys(client, roomId, next, accumulated);
+    return collectPresenceKeys(client, roomId, keyPrefix, next, accumulated);
   }
   return accumulated;
 }
@@ -299,6 +324,7 @@ async function cleanupRoomRedisKeys(
 ): Promise<void> {
   const { redis, logger } = deps;
   const client = redis.getClient();
+  const keyPrefix = client.options?.keyPrefix ?? "";
   const keysToDelete: string[] = [
     roomSnapshotKey(roomId),
     roomPlayersKey(roomId),
@@ -307,7 +333,7 @@ async function cleanupRoomRedisKeys(
 
   // SCAN+collect presence keys for this room (presence keys are per-user,
   // so we cannot enumerate them statically)
-  const presenceKeys = await collectPresenceKeys(client, roomId);
+  const presenceKeys = await collectPresenceKeys(client, roomId, keyPrefix);
   if (presenceKeys.length > 0) {
     keysToDelete.push(...presenceKeys);
   }

@@ -41,7 +41,15 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     roomPlayers: 0,
     rooms: 0,
   };
-  const redisKeysDeleted = { room: 0, match: 0, bot: 0, total: 0 };
+  const redisKeysDeleted = {
+    room: 0,
+    match: 0,
+    bot: 0,
+    cacheMatch: 0,
+    matchmaking: 0,
+    health: 0,
+    total: 0,
+  };
   let success = false;
   let errorMessage: string | undefined;
 
@@ -121,9 +129,12 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       return nextDeletedCount;
     };
 
-    // Scan and delete room, match, and bot reservation keys, updating
-    // redisKeysDeleted immediately after each completed scan so partial
-    // failure audits in `finally` include keys already deleted before an error.
+    // Scan and delete room, match, bot reservation, match cache, matchmaking
+    // queue/ticket, and active-room-count cache keys. Update redisKeysDeleted
+    // immediately after each completed scan so partial failure audits in
+    // `finally` include keys already deleted before an error.
+    // Intentionally preserves `refresh:*` (sessions), `daily:*`, `throttle:*`,
+    // `leaderboard:*` (derived from User rows), and cluster leader leases.
     const roomDeleted = await scanAndDelete("room:*");
     redisKeysDeleted.room = roomDeleted;
     redisKeysDeleted.total += roomDeleted;
@@ -136,10 +147,28 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     redisKeysDeleted.bot = botDeleted;
     redisKeysDeleted.total += botDeleted;
 
+    const cacheMatchDeleted = await scanAndDelete("cache:match:*");
+    redisKeysDeleted.cacheMatch = cacheMatchDeleted;
+    redisKeysDeleted.total += cacheMatchDeleted;
+
+    const matchmakingQueueDeleted = await scanAndDelete("matchmaking:queue:*");
+    redisKeysDeleted.matchmaking += matchmakingQueueDeleted;
+    redisKeysDeleted.total += matchmakingQueueDeleted;
+
+    const matchmakingTicketDeleted = await scanAndDelete(
+      "matchmaking:ticket:*",
+    );
+    redisKeysDeleted.matchmaking += matchmakingTicketDeleted;
+    redisKeysDeleted.total += matchmakingTicketDeleted;
+
+    const healthDeleted = await client.del("health:active-room-count");
+    redisKeysDeleted.health = healthDeleted;
+    redisKeysDeleted.total += healthDeleted;
+
     const totalDeleted = redisKeysDeleted.total;
     if (totalDeleted > 0) {
       logger.log(
-        `Purged ${totalDeleted} Redis keys from cache (${roomDeleted} room keys, ${matchDeleted} match keys, ${botDeleted} bot keys).`,
+        `Purged ${totalDeleted} Redis keys from cache (${roomDeleted} room, ${matchDeleted} match, ${botDeleted} bot, ${cacheMatchDeleted} match-cache, ${redisKeysDeleted.matchmaking} matchmaking, ${healthDeleted} health).`,
       );
     }
 

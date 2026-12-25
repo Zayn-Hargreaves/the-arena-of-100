@@ -14,6 +14,9 @@ import {
 } from "../../../prisma-seeds/questions";
 import { appendAudit } from "./admin-audit.ops";
 
+export const QUESTION_SYNC_MAX_WAIT_MS = 10_000;
+export const QUESTION_SYNC_TRANSACTION_TIMEOUT_MS = 60_000;
+
 export interface QuestionSyncDeps {
   prisma: PrismaService;
   logger: Logger;
@@ -230,56 +233,52 @@ export async function syncQuestions(
 
   try {
     // The full clear-and-reseed workflow (purge, tag/question
-    // creation & updates, questionTag sync, admin user upsert) runs
-    // as one atomic transaction: a failure partway through (e.g.
-    // after the purge but before the seed completes) rolls back the
-    // purge instead of leaving the question bank empty.
-    const result = await prisma.$transaction(async (tx) => {
-      if (clearExisting) {
-        await clearQuestionBank(tx, logger);
-      }
+    // creation & updates, questionTag sync) runs as one atomic
+    // transaction: a failure partway through (e.g. after the purge
+    // but before the seed completes) rolls back the purge instead
+    // of leaving the question bank empty.
+    const result = await prisma.$transaction(
+      async (tx) => {
+        if (clearExisting) {
+          await clearQuestionBank(tx, logger);
+        }
 
-      const txAllTagNamesArray = collectUniqueSeedTags(questionSeeds);
-      const tagMap = await syncTags(tx, txAllTagNamesArray);
+        const txAllTagNamesArray = collectUniqueSeedTags(questionSeeds);
+        const tagMap = await syncTags(tx, txAllTagNamesArray);
 
-      const seedContents = questionSeeds.map((q) => q.content.trim());
-      const { existingQuestionByContent, existingTagIdsByQuestionId } =
-        await preloadExistingQuestionsAndTags(tx, seedContents);
+        const seedContents = questionSeeds.map((q) => q.content.trim());
+        const { existingQuestionByContent, existingTagIdsByQuestionId } =
+          await preloadExistingQuestionsAndTags(tx, seedContents);
 
-      const questionResults = await Promise.all(
-        questionSeeds.map((question) =>
-          syncSingleQuestion(
-            tx,
-            question,
-            existingQuestionByContent,
-            tagMap,
-            existingTagIdsByQuestionId,
+        const questionResults = await Promise.all(
+          questionSeeds.map((question) =>
+            syncSingleQuestion(
+              tx,
+              question,
+              existingQuestionByContent,
+              tagMap,
+              existingTagIdsByQuestionId,
+            ),
           ),
-        ),
-      );
+        );
 
-      // Upsert admin user for safety
-      await tx.user.upsert({
-        where: { username: "admin" },
-        update: { role: "ADMIN" },
-        create: {
-          username: "admin",
-          role: "ADMIN",
-        },
-      });
+        const txSeededQuestions = questionResults.length;
+        const txSeededQuestionTags = questionResults.reduce(
+          (sum, r) => sum + r.seededQuestionTags,
+          0,
+        );
 
-      const txSeededQuestions = questionResults.length;
-      const txSeededQuestionTags = questionResults.reduce(
-        (sum, r) => sum + r.seededQuestionTags,
-        0,
-      );
-
-      return {
-        seededQuestions: txSeededQuestions,
-        seededQuestionTags: txSeededQuestionTags,
-        allTagNamesArray: txAllTagNamesArray,
-      };
-    });
+        return {
+          seededQuestions: txSeededQuestions,
+          seededQuestionTags: txSeededQuestionTags,
+          allTagNamesArray: txAllTagNamesArray,
+        };
+      },
+      {
+        maxWait: QUESTION_SYNC_MAX_WAIT_MS,
+        timeout: QUESTION_SYNC_TRANSACTION_TIMEOUT_MS,
+      },
+    );
 
     // Only assign the outer accumulators once the transaction has
     // committed, so a rollback (caught below) leaves them at their zero

@@ -14,7 +14,11 @@ import {
   // Types
   ClientEvent,
   ServerEvent,
+  ErrorCode,
+  ERROR_MESSAGE_KEYS,
   type AuthenticatePayload,
+  type CardPickPayload,
+  type CardPlayPayload,
   type CreateRoomPayload,
   type HeartbeatPayload,
   type JoinRoomPayload,
@@ -25,6 +29,8 @@ import {
   type JoinMatchmakingPayload,
   // Zod schemas (used by per-event validation pipes below)
   AuthenticatePayloadSchema,
+  CardPickPayloadSchema,
+  CardPlayPayloadSchema,
   CreateRoomPayloadSchema,
   HeartbeatPayloadSchema,
   JoinRoomPayloadSchema,
@@ -78,6 +84,12 @@ const StartMatchPayloadPipe = new WsValidationPipe<{ roomId: string }>(
 const SubmitAnswerPayloadPipe = new WsValidationPipe<SubmitAnswerPayload>(
   SubmitAnswerPayloadSchema,
 );
+const CardPickPayloadPipe = new WsValidationPipe<CardPickPayload>(
+  CardPickPayloadSchema,
+);
+const CardPlayPayloadPipe = new WsValidationPipe<CardPlayPayload>(
+  CardPlayPayloadSchema,
+);
 const RequestSnapshotPayloadPipe = new WsValidationPipe<RequestSnapshotPayload>(
   RequestSnapshotPayloadSchema,
 );
@@ -91,12 +103,18 @@ const HeartbeatPayloadPipe = new WsValidationPipe<HeartbeatPayload>(
   HeartbeatPayloadSchema,
 );
 
+const EVENT_RATE_LIMIT_WINDOW_MS = 1_000;
+const MATCH_EVENT_RATE_LIMIT_MAX = 10;
+
 @WebSocketGateway({
   cors: {
     origin: resolveCorsOrigins(process.env.CORS_ORIGIN),
     credentials: true,
   },
   namespace: "/game",
+  maxHttpBufferSize: 1e5,
+  pingInterval: 25_000,
+  pingTimeout: 20_000,
 })
 // WsExceptionFilter must be scoped to this gateway (not registered
 // globally via APP_FILTER) — two global catch-alls would have the
@@ -113,6 +131,10 @@ export class GameGateway
   private readonly _server!: Server;
 
   private readonly logger = new Logger(GameGateway.name);
+  private readonly rateLimitBuckets = new WeakMap<
+    Socket,
+    Map<string, { count: number; resetAt: number }>
+  >();
 
   constructor(
     private readonly authHandler: AuthHandler,
@@ -150,7 +172,7 @@ export class GameGateway
           const decoded = this.authService.verifyToken(token);
           socket.data.userId = decoded.userId;
           socket.data.username = decoded.username;
-          this.logger.log(
+          this.logger.debug(
             `Handshake authentication successful for user: ${decoded.username}`,
           );
         } catch (error) {
@@ -167,7 +189,7 @@ export class GameGateway
   }
 
   handleConnection(@ConnectedSocket() client: Socket) {
-    this.logger.log(`Client connected: ${client.id}`);
+    this.logger.debug(`Client connected: ${client.id}`);
   }
 
   async handleDisconnect(@ConnectedSocket() client: Socket) {
@@ -239,7 +261,56 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(SubmitAnswerPayloadPipe) payload: SubmitAnswerPayload,
   ) {
+    if (
+      !this.allowEvent(
+        client,
+        ClientEvent.SUBMIT_ANSWER,
+        MATCH_EVENT_RATE_LIMIT_MAX,
+        EVENT_RATE_LIMIT_WINDOW_MS,
+        { submissionId: payload.submissionId },
+      )
+    ) {
+      return;
+    }
     return this.matchHandler.handleSubmitAnswer(client, payload);
+  }
+
+  @SubscribeMessage(ClientEvent.CARD_PICK)
+  handleCardPick(
+    @ConnectedSocket() client: Socket,
+    @MessageBody(CardPickPayloadPipe) payload: CardPickPayload,
+  ) {
+    if (
+      !this.allowEvent(
+        client,
+        ClientEvent.CARD_PICK,
+        MATCH_EVENT_RATE_LIMIT_MAX,
+        EVENT_RATE_LIMIT_WINDOW_MS,
+        { commandId: payload.commandId },
+      )
+    ) {
+      return;
+    }
+    return this.matchHandler.handleCardPick(client, this._server, payload);
+  }
+
+  @SubscribeMessage(ClientEvent.CARD_PLAY)
+  handleCardPlay(
+    @ConnectedSocket() client: Socket,
+    @MessageBody(CardPlayPayloadPipe) payload: CardPlayPayload,
+  ) {
+    if (
+      !this.allowEvent(
+        client,
+        ClientEvent.CARD_PLAY,
+        MATCH_EVENT_RATE_LIMIT_MAX,
+        EVENT_RATE_LIMIT_WINDOW_MS,
+        { commandId: payload.commandId },
+      )
+    ) {
+      return;
+    }
+    return this.matchHandler.handleCardPlay(client, this._server, payload);
   }
 
   @SubscribeMessage(ClientEvent.VOTE_BAN_TOPIC)
@@ -247,6 +318,17 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(VoteBanTopicPayloadPipe) payload: VoteBanTopicPayload,
   ) {
+    if (
+      !this.allowEvent(
+        client,
+        ClientEvent.VOTE_BAN_TOPIC,
+        MATCH_EVENT_RATE_LIMIT_MAX,
+        EVENT_RATE_LIMIT_WINDOW_MS,
+        payload.commandId ? { commandId: payload.commandId } : {},
+      )
+    ) {
+      return;
+    }
     return this.matchHandler.handleVoteBanTopic(client, this._server, payload);
   }
 
@@ -255,6 +337,16 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(RequestSnapshotPayloadPipe) payload: RequestSnapshotPayload,
   ) {
+    if (
+      !this.allowEvent(
+        client,
+        ClientEvent.REQUEST_SNAPSHOT,
+        MATCH_EVENT_RATE_LIMIT_MAX,
+        EVENT_RATE_LIMIT_WINDOW_MS,
+      )
+    ) {
+      return;
+    }
     return this.matchHandler.handleRequestSnapshot(client, payload);
   }
 
@@ -289,5 +381,36 @@ export class GameGateway
         }`,
       );
     }
+  }
+
+  private allowEvent(
+    client: Socket,
+    event: ClientEvent,
+    maxPerWindow: number,
+    windowMs: number,
+    extra: Record<string, unknown> = {},
+  ): boolean {
+    const now = Date.now();
+    let buckets = this.rateLimitBuckets.get(client);
+    if (!buckets) {
+      buckets = new Map();
+      this.rateLimitBuckets.set(client, buckets);
+    }
+    const existing = buckets.get(event);
+    if (!existing || now >= existing.resetAt) {
+      buckets.set(event, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (existing.count >= maxPerWindow) {
+      client.emit(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: event,
+        ...extra,
+      });
+      return false;
+    }
+    existing.count += 1;
+    return true;
   }
 }

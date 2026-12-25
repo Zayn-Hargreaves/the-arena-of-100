@@ -6,10 +6,16 @@
 import { Module } from "@nestjs/common";
 import { APP_FILTER, APP_INTERCEPTOR, APP_GUARD } from "@nestjs/core";
 import { ConfigModule } from "@nestjs/config";
-import { ThrottlerModule } from "@nestjs/throttler";
+import {
+  ThrottlerGuard,
+  ThrottlerModule,
+  type ThrottlerStorage,
+} from "@nestjs/throttler";
+import type { ThrottlerStorageRecord } from "@nestjs/throttler/dist/throttler-storage-record.interface";
 import { HealthModule } from "./modules/health/health.module";
 import { PrismaModule } from "./modules/prisma/prisma.module";
 import { RedisModule } from "./modules/redis/redis.module";
+import { RedisService } from "./modules/redis/redis.service";
 import { ClusterModule } from "./modules/cluster/cluster.module";
 import { AuthModule } from "./modules/auth/auth.module";
 import { RoomModule } from "./modules/room/room.module";
@@ -27,8 +33,151 @@ import { HttpExceptionFilter } from "./common/filters/http-exception.filter";
 import { JwtAuthGuard } from "./modules/auth/guards/jwt-auth.guard";
 import { RolesGuard } from "./modules/auth/guards/roles.guard";
 import { CsrfGuard } from "./modules/auth/guards/csrf.guard";
-import { ThrottlerGuard } from "@nestjs/throttler";
 import { positiveIntEnv } from "./common/config/env";
+
+const THROTTLE_INCREMENT_COMMAND = "throttleIncrement";
+const THROTTLE_INCREMENT_LUA = `
+local ttlMs = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local blockMs = tonumber(ARGV[3])
+local blockPttl = redis.call('PTTL', KEYS[2])
+if blockPttl > 0 then
+  local hits = tonumber(redis.call('GET', KEYS[1]) or '0')
+  local pttl = redis.call('PTTL', KEYS[1])
+  if pttl < 0 then pttl = ttlMs end
+  return { hits, pttl, 1, blockPttl }
+end
+local totalHits = redis.call('INCR', KEYS[1])
+local pttl = redis.call('PTTL', KEYS[1])
+if totalHits == 1 or pttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ttlMs)
+  pttl = ttlMs
+end
+local isBlocked = 0
+local timeToBlockExpire = 0
+if totalHits > limit then
+  isBlocked = 1
+  local effectiveBlock = blockMs > 0 and blockMs or ttlMs
+  redis.call('SET', KEYS[2], '1', 'PX', effectiveBlock)
+  timeToBlockExpire = effectiveBlock
+end
+return { totalHits, pttl, isBlocked, timeToBlockExpire }
+`;
+
+interface ThrottleCommandClient {
+  defineCommand?: (
+    name: string,
+    def: { lua: string; numberOfKeys: number },
+  ) => void;
+  [commandName: string]: unknown;
+}
+
+const registeredThrottleClients = new WeakSet<object>();
+
+/**
+ * Keys rate limits by authenticated userId when JwtAuthGuard has populated
+ * `req.user`, falling back to client IP for unauthenticated/public routes.
+ */
+export function resolveThrottleTracker(req: Record<string, unknown>): string {
+  const user = req?.user as { userId?: unknown } | undefined;
+  if (typeof user?.userId === "string" && user.userId.length > 0) {
+    return `user:${user.userId}`;
+  }
+
+  const ips = req?.ips as string[] | undefined;
+  const ip =
+    Array.isArray(ips) && ips.length > 0
+      ? ips[0]
+      : typeof req?.ip === "string"
+        ? req.ip
+        : undefined;
+  return `ip:${ip && ip.length > 0 ? ip : "unknown"}`;
+}
+
+/**
+ * Redis-backed ThrottlerStorage reusing the app's shared RedisService so
+ * rate-limit counters are shared across all API instances.
+ */
+export class RedisThrottlerStorage implements ThrottlerStorage {
+  constructor(private readonly redis: RedisService) {}
+
+  async increment(
+    key: string,
+    ttl: number,
+    limit: number,
+    blockDuration: number,
+    throttlerName: string,
+  ): Promise<ThrottlerStorageRecord> {
+    const safeTtlMs = Math.max(1, Math.floor(ttl));
+    const safeBlockMs =
+      blockDuration > 0 ? Math.floor(blockDuration) : safeTtlMs;
+    const hitKey = `throttle:${throttlerName}:${key}`;
+    const blockKey = `${hitKey}:block`;
+    const args = [String(safeTtlMs), String(limit), String(safeBlockMs)];
+
+    const result = await this.executeIncrement([hitKey, blockKey], args);
+    const [totalHitsRaw, pttlRaw, isBlockedRaw, blockPttlRaw] = Array.isArray(
+      result,
+    )
+      ? result
+      : [0, safeTtlMs, 0, 0];
+
+    const totalHits = Number(totalHitsRaw) || 0;
+    const pttlMs = Number(pttlRaw);
+    const isBlocked = Number(isBlockedRaw) === 1;
+    const blockPttlMs = Number(blockPttlRaw);
+
+    return {
+      totalHits,
+      timeToExpire: Math.max(
+        1,
+        Math.ceil((pttlMs > 0 ? pttlMs : safeTtlMs) / 1000),
+      ),
+      isBlocked,
+      timeToBlockExpire:
+        isBlocked && blockPttlMs > 0 ? Math.ceil(blockPttlMs / 1000) : 0,
+    };
+  }
+
+  private async executeIncrement(
+    keys: [string, string],
+    args: string[],
+  ): Promise<unknown> {
+    const client =
+      typeof this.redis.getClient === "function"
+        ? (this.redis.getClient() as unknown as
+            | ThrottleCommandClient
+            | undefined)
+        : undefined;
+
+    if (client && typeof client === "object") {
+      if (
+        !registeredThrottleClients.has(client) &&
+        typeof client.defineCommand === "function"
+      ) {
+        client.defineCommand(THROTTLE_INCREMENT_COMMAND, {
+          lua: THROTTLE_INCREMENT_LUA,
+          numberOfKeys: 2,
+        });
+        if (typeof client[THROTTLE_INCREMENT_COMMAND] === "function") {
+          registeredThrottleClients.add(client);
+        }
+      }
+      if (
+        registeredThrottleClients.has(client) &&
+        typeof client[THROTTLE_INCREMENT_COMMAND] === "function"
+      ) {
+        return (
+          client[THROTTLE_INCREMENT_COMMAND] as (
+            ...params: string[]
+          ) => Promise<unknown>
+        )(...keys, ...args);
+      }
+    }
+
+    return this.redis.eval(THROTTLE_INCREMENT_LUA, keys, args);
+  }
+}
 
 @Module({
   imports: [
@@ -38,18 +187,24 @@ import { positiveIntEnv } from "./common/config/env";
       envFilePath: [".env.local", ".env"],
     }),
 
-    // Rate Limiting. Env-tunable because the throttler keys on client IP:
-    // behind a load balancer every request arrives from the same upstream
-    // address, so a load-test cluster (hundreds of VUs on one host IP)
-    // needs a far higher ceiling than a public deployment. Defaults are
-    // the production values — override only in trusted environments.
-    ThrottlerModule.forRoot({
-      throttlers: [
-        {
-          ttl: positiveIntEnv(process.env.THROTTLE_TTL_MS, 60000),
-          limit: positiveIntEnv(process.env.THROTTLE_LIMIT, 100),
-        },
-      ],
+    // Rate Limiting backed by shared Redis counters across API instances.
+    // Authenticated requests are keyed by userId (JwtAuthGuard runs before
+    // ThrottlerGuard); unauthenticated/public routes fall back to client IP.
+    // Env-tunable so load-test clusters in trusted environments can raise
+    // the ceiling above the production defaults.
+    ThrottlerModule.forRootAsync({
+      imports: [RedisModule],
+      inject: [RedisService],
+      useFactory: (redis: RedisService) => ({
+        throttlers: [
+          {
+            ttl: positiveIntEnv(process.env.THROTTLE_TTL_MS, 60000),
+            limit: positiveIntEnv(process.env.THROTTLE_LIMIT, 100),
+          },
+        ],
+        storage: new RedisThrottlerStorage(redis),
+        getTracker: resolveThrottleTracker,
+      }),
     }),
 
     // Infrastructure
