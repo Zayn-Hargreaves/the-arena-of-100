@@ -82,6 +82,17 @@ export const REFRESH_ROTATION_GRACE_SECONDS = 30;
 // ARGV[1] = expectedUserId
 // ARGV[2] = graceJson (without guestSecret)
 // ARGV[3] = graceTtlSeconds
+const ROTATE_REFRESH_TOKEN_COMMAND = "rotateRefreshToken";
+const registeredRotateRefreshClients = new WeakSet<object>();
+
+interface RotateRefreshCommandClient {
+  defineCommand?: (
+    name: string,
+    def: { lua: string; numberOfKeys: number },
+  ) => void;
+  [commandName: string]: unknown;
+}
+
 const ROTATE_REFRESH_TOKEN_SCRIPT = `
 local current = redis.call('GET', KEYS[1])
 if current ~= ARGV[1] then
@@ -151,17 +162,11 @@ export class AuthService {
       throw new UnauthorizedException("Cannot use reserved username");
     }
 
-    let user = await this.prisma.user.findUnique({
-      where: { username: safeUsername },
-    });
-
-    let isNewUser = false;
-    if (!user) {
-      ({ user, isNewUser } = await this.createNewGuestUser(
-        safeUsername,
-        avatar,
-      ));
-    }
+    const { user: initialUser, isNewUser } = await this.createNewGuestUser(
+      safeUsername,
+      avatar,
+    );
+    let user = initialUser;
 
     if (user?.role !== Role.GUEST || user.isBot) {
       throw new UnauthorizedException("Cannot use reserved username");
@@ -196,7 +201,7 @@ export class AuthService {
           role: Role.GUEST, // Always create new users as GUEST
         },
       });
-      this.logger.log(
+      this.logger.debug(
         `New guest user created: ${safeUsername} with role ${user.role}`,
       );
       return { user, isNewUser: true };
@@ -575,8 +580,7 @@ export class AuthService {
 
     let rotated: unknown;
     try {
-      rotated = await this.redis.eval(
-        ROTATE_REFRESH_TOKEN_SCRIPT,
+      rotated = await this.executeRotateRefreshToken(
         [
           this.refreshTokenKey(refreshToken),
           this.refreshGraceKey(refreshToken),
@@ -627,6 +631,45 @@ export class AuthService {
     }
 
     return this.ensureFreshAccessToken(result);
+  }
+
+  private async executeRotateRefreshToken(
+    keys: [string, string, string],
+    args: [string, string, string],
+  ): Promise<unknown> {
+    const client =
+      typeof this.redis.getClient === "function"
+        ? (this.redis.getClient() as unknown as
+            | RotateRefreshCommandClient
+            | undefined)
+        : undefined;
+
+    if (client && typeof client === "object") {
+      if (
+        !registeredRotateRefreshClients.has(client) &&
+        typeof client.defineCommand === "function"
+      ) {
+        client.defineCommand(ROTATE_REFRESH_TOKEN_COMMAND, {
+          lua: ROTATE_REFRESH_TOKEN_SCRIPT,
+          numberOfKeys: 3,
+        });
+        if (typeof client[ROTATE_REFRESH_TOKEN_COMMAND] === "function") {
+          registeredRotateRefreshClients.add(client);
+        }
+      }
+      if (
+        registeredRotateRefreshClients.has(client) &&
+        typeof client[ROTATE_REFRESH_TOKEN_COMMAND] === "function"
+      ) {
+        return (
+          client[ROTATE_REFRESH_TOKEN_COMMAND] as (
+            ...params: string[]
+          ) => Promise<unknown>
+        )(...keys, ...args);
+      }
+    }
+
+    return this.redis.eval(ROTATE_REFRESH_TOKEN_SCRIPT, keys, args);
   }
 
   // Logout

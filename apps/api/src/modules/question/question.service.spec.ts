@@ -13,6 +13,7 @@ describe("QuestionService", () => {
   let service: QuestionService;
 
   const mockPrismaService = {
+    $queryRaw: vi.fn(),
     question: {
       create: vi.fn(),
       findMany: vi.fn(),
@@ -25,6 +26,7 @@ describe("QuestionService", () => {
     },
     answer: {
       findMany: vi.fn(),
+      groupBy: vi.fn(),
     },
   };
 
@@ -692,91 +694,97 @@ describe("QuestionService", () => {
       updatedAt: new Date(),
     };
 
-    it("should return a random active question successfully", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(5);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+    const flattenSqlArg = (arg: unknown, outValues: unknown[]): string => {
+      if (
+        arg &&
+        typeof arg === "object" &&
+        "strings" in arg &&
+        Array.isArray((arg as { strings: unknown }).strings) &&
+        "values" in arg &&
+        Array.isArray((arg as { values: unknown }).values)
+      ) {
+        const sqlFragment = arg as { strings: string[]; values: unknown[] };
+        let combined = sqlFragment.strings[0] ?? "";
+        for (let i = 0; i < sqlFragment.values.length; i++) {
+          combined += flattenSqlArg(sqlFragment.values[i], outValues);
+          combined += sqlFragment.strings[i + 1] ?? "";
+        }
+        return combined;
+      }
+      outValues.push(arg);
+      return "$?";
+    };
+
+    const getLastRawSql = () => {
+      const call = mockPrismaService.$queryRaw.mock.calls.at(-1) as unknown[];
+      const strings = call[0] as readonly string[];
+      const args = call.slice(1);
+      const values: unknown[] = [];
+      let sql = strings[0] ?? "";
+      for (let i = 0; i < args.length; i++) {
+        sql += flattenSqlArg(args[i], values);
+        sql += strings[i + 1] ?? "";
+      }
+      return { sql, values };
+    };
+
+    it("should return a random active question in a single query", async () => {
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       const result = await service.getRandom();
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: { active: true },
-      });
-      expect(mockPrismaService.question.findFirst).toHaveBeenCalledWith({
-        where: { active: true },
-        skip: expect.any(Number),
-      });
+      expect(mockPrismaService.question.count).not.toHaveBeenCalled();
+      expect(mockPrismaService.question.findFirst).not.toHaveBeenCalled();
+      expect(mockPrismaService.$queryRaw).toHaveBeenCalledTimes(1);
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('FROM "questions"');
+      expect(sql).toContain('"active" = true');
+      expect(sql).toContain("ORDER BY RANDOM()");
+      expect(sql).toContain("LIMIT 1");
+      expect(values).toEqual([]);
       expect(result).toEqual(mockQuestion);
     });
 
     it("should apply difficulty and excludeIds filters", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(1);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       const result = await service.getRandom(QuestionDifficulty.MEDIUM, [
         "q-old-1",
       ]);
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: {
-          active: true,
-          difficulty: QuestionDifficulty.MEDIUM,
-          id: { notIn: ["q-old-1"] },
-        },
-      });
-      expect(mockPrismaService.question.findFirst).toHaveBeenCalledWith({
-        where: {
-          active: true,
-          difficulty: QuestionDifficulty.MEDIUM,
-          id: { notIn: ["q-old-1"] },
-        },
-        skip: 0,
-      });
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('"difficulty" =');
+      expect(sql).toContain('"id" NOT IN');
+      expect(values).toEqual([QuestionDifficulty.MEDIUM, "q-old-1"]);
       expect(result).toEqual(mockQuestion);
     });
 
-    it("should throw NotFoundException if count is 0", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(0);
-
-      await expect(service.getRandom()).rejects.toThrow(NotFoundException);
-    });
-
-    it("should throw NotFoundException if findFirst returns null", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(2);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(null);
+    it("should throw NotFoundException if no question matches", async () => {
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([]);
 
       await expect(service.getRandom()).rejects.toThrow(NotFoundException);
     });
 
     it("should apply category filter when category is provided and not 'ALL'", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(1);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       await service.getRandom(undefined, undefined, QuestionCategory.SCIENCE);
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: {
-          active: true,
-          category: QuestionCategory.SCIENCE,
-        },
-      });
-      expect(mockPrismaService.question.findFirst).toHaveBeenCalledWith({
-        where: {
-          active: true,
-          category: QuestionCategory.SCIENCE,
-        },
-        skip: expect.any(Number),
-      });
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('"category" =');
+      expect(values).toEqual([QuestionCategory.SCIENCE]);
     });
 
     it("should ignore category filter when category is 'ALL'", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(5);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       await service.getRandom(undefined, undefined, "ALL");
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: { active: true },
-      });
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('WHERE "active" = true');
+      expect(sql).not.toContain('"category" =');
+      expect(sql).not.toContain('"category" IN');
+      expect(values).toEqual([]);
     });
 
     it("should throw BadRequestException when category is invalid", async () => {
@@ -786,14 +794,15 @@ describe("QuestionService", () => {
     });
 
     it("should ignore category filter when allowedCategories is ['ALL']", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(5);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       await service.getRandom(undefined, undefined, undefined, ["ALL"]);
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: { active: true },
-      });
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('WHERE "active" = true');
+      expect(sql).not.toContain('"category" =');
+      expect(sql).not.toContain('"category" IN');
+      expect(values).toEqual([]);
     });
 
     it("should throw BadRequestException when allowedCategories contains only invalid categories", async () => {
@@ -803,27 +812,20 @@ describe("QuestionService", () => {
     });
 
     it("should filter by valid categories when allowedCategories contains both valid and invalid categories", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(5);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       await service.getRandom(undefined, undefined, undefined, [
         "INVALID",
         QuestionCategory.SCIENCE,
       ]);
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: {
-          active: true,
-          category: {
-            in: [QuestionCategory.SCIENCE],
-          },
-        },
-      });
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('"category" IN');
+      expect(values).toEqual([QuestionCategory.SCIENCE]);
     });
 
     it("should combine category, difficulty, and excludeIds filters", async () => {
-      mockPrismaService.question.count.mockResolvedValueOnce(3);
-      mockPrismaService.question.findFirst.mockResolvedValueOnce(mockQuestion);
+      mockPrismaService.$queryRaw.mockResolvedValueOnce([mockQuestion]);
 
       await service.getRandom(
         QuestionDifficulty.HARD,
@@ -831,14 +833,16 @@ describe("QuestionService", () => {
         QuestionCategory.TECHNOLOGY,
       );
 
-      expect(mockPrismaService.question.count).toHaveBeenCalledWith({
-        where: {
-          active: true,
-          difficulty: QuestionDifficulty.HARD,
-          category: QuestionCategory.TECHNOLOGY,
-          id: { notIn: ["q-1", "q-2"] },
-        },
-      });
+      const { sql, values } = getLastRawSql();
+      expect(sql).toContain('"difficulty" =');
+      expect(sql).toContain('"category" =');
+      expect(sql).toContain('"id" NOT IN');
+      expect(values).toEqual([
+        QuestionDifficulty.HARD,
+        QuestionCategory.TECHNOLOGY,
+        "q-1",
+        "q-2",
+      ]);
     });
   });
 
@@ -856,13 +860,16 @@ describe("QuestionService", () => {
 
     it("should return zeroed statistics if question has never been played", async () => {
       mockPrismaService.question.findUnique.mockResolvedValueOnce(mockQuestion);
-      mockPrismaService.answer.findMany.mockResolvedValueOnce([]);
+      mockPrismaService.answer.groupBy.mockResolvedValueOnce([]);
 
       const result = await service.getStats(questionId);
 
-      expect(mockPrismaService.answer.findMany).toHaveBeenCalledWith({
+      expect(mockPrismaService.answer.findMany).not.toHaveBeenCalled();
+      expect(mockPrismaService.answer.groupBy).toHaveBeenCalledWith({
+        by: ["isCorrect"],
         where: { round: { questionId } },
-        select: { isCorrect: true, responseTimeMs: true },
+        _count: { _all: true },
+        _sum: { responseTimeMs: true },
       });
       expect(result).toEqual({
         questionId,
@@ -874,23 +881,30 @@ describe("QuestionService", () => {
       });
     });
 
-    it("should calculate correctRatio and averageResponseTimeMs from answers successfully", async () => {
+    it("should calculate correctRatio and averageResponseTimeMs from SQL groupBy successfully", async () => {
       mockPrismaService.question.findUnique.mockResolvedValueOnce(mockQuestion);
-      mockPrismaService.answer.findMany.mockResolvedValueOnce([
-        { isCorrect: true, responseTimeMs: 1000 },
-        { isCorrect: false, responseTimeMs: 2000 },
-        { isCorrect: true, responseTimeMs: 1500 },
-        { isCorrect: true, responseTimeMs: 1200 },
+      mockPrismaService.answer.groupBy.mockResolvedValueOnce([
+        {
+          isCorrect: true,
+          _count: { _all: 3 },
+          _sum: { responseTimeMs: 3700 },
+        },
+        {
+          isCorrect: false,
+          _count: { _all: 1 },
+          _sum: { responseTimeMs: 2000 },
+        },
       ]);
 
       const result = await service.getStats(questionId);
 
+      expect(mockPrismaService.answer.findMany).not.toHaveBeenCalled();
       expect(result).toEqual({
         questionId,
         totalAppearances: 4,
         correctAnswers: 3,
         incorrectAnswers: 1,
-        averageResponseTimeMs: 1425, // (1000+2000+1500+1200)/4 = 1425
+        averageResponseTimeMs: 1425, // (3700+2000)/4 = 1425
         actualDifficultyScore: 0.75, // 3 / 4
       });
     });

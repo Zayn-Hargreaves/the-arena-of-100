@@ -147,7 +147,7 @@ describe("BotService", () => {
     const bots = await service.ensureBotUsers(2, 1200, "room_1");
     expect(mockPrisma.user.findMany).toHaveBeenCalledWith({
       where: {
-        OR: [{ isBot: true }, { guestId: { startsWith: BOT_GUEST_ID_PREFIX } }],
+        isBot: true,
         roomPlayers: {
           none: {
             room: { status: { not: RoomStatus.FINISHED } },

@@ -255,4 +255,36 @@ describe("PrismaService SSL configuration", () => {
     buildService();
     expect(getPoolSslConfig()).toBeUndefined();
   });
+
+  it("should configure default pool timeouts", () => {
+    setEnv({
+      DB_CONNECTION_TIMEOUT_MS: undefined,
+      DB_IDLE_TIMEOUT_MS: undefined,
+      DB_STATEMENT_TIMEOUT_MS: undefined,
+    });
+    buildService();
+    const calls = vi.mocked(Pool).mock.calls;
+    const config = calls[calls.length - 1]?.[0];
+    expect(config).toMatchObject({
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
+      statement_timeout: 5_000,
+    });
+  });
+
+  it("should respect positive integer timeout env overrides", () => {
+    setEnv({
+      DB_CONNECTION_TIMEOUT_MS: "3000",
+      DB_IDLE_TIMEOUT_MS: "45000",
+      DB_STATEMENT_TIMEOUT_MS: "8000",
+    });
+    buildService();
+    const calls = vi.mocked(Pool).mock.calls;
+    const config = calls[calls.length - 1]?.[0];
+    expect(config).toMatchObject({
+      connectionTimeoutMillis: 3_000,
+      idleTimeoutMillis: 45_000,
+      statement_timeout: 8_000,
+    });
+  });
 });

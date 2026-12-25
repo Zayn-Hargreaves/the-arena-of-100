@@ -11,6 +11,45 @@ import type { ConfigService } from "@nestjs/config";
 
 export const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 5_000;
 
+const SET_IF_GEN_MATCHES_COMMAND = "setIfGenMatches";
+const SET_IF_GEN_MATCHES_LUA = `
+local currentGen = redis.call('GET', KEYS[1]) or '0'
+if currentGen == ARGV[1] then
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+  return 1
+else
+  return 0
+end
+`;
+const registeredSetIfGenMatchesClients = new WeakSet<object>();
+
+function ensureSetIfGenMatchesCommand(client: Redis): boolean {
+  if (registeredSetIfGenMatchesClients.has(client as object)) return true;
+  const candidate = client as unknown as {
+    defineCommand?: (
+      name: string,
+      def: { lua: string; numberOfKeys: number },
+    ) => void;
+    [SET_IF_GEN_MATCHES_COMMAND]?: unknown;
+  };
+  if (typeof candidate.defineCommand !== "function") {
+    return false;
+  }
+  candidate.defineCommand(SET_IF_GEN_MATCHES_COMMAND, {
+    lua: SET_IF_GEN_MATCHES_LUA,
+    numberOfKeys: 2,
+  });
+  if (typeof candidate[SET_IF_GEN_MATCHES_COMMAND] !== "function") {
+    return false;
+  }
+  registeredSetIfGenMatchesClients.add(client as object);
+  return true;
+}
+
+export function registerCoreLuaCommands(client: Redis): void {
+  ensureSetIfGenMatchesCommand(client);
+}
+
 export interface ParsedRedisConfig {
   mode: "sentinel" | "standalone";
   url?: string;
@@ -151,10 +190,12 @@ export function createRedisClient(
   configSource: ConfigService | Record<string, string | undefined>,
 ): Redis {
   const parsed = parseRedisConnectionOptions(configSource);
-  if (parsed.mode === "sentinel") {
-    return new Redis(parsed.options);
-  }
-  return new Redis(parsed.url!, parsed.options);
+  const client =
+    parsed.mode === "sentinel"
+      ? new Redis(parsed.options)
+      : new Redis(parsed.url!, parsed.options);
+  registerCoreLuaCommands(client);
+  return client;
 }
 
 export async function quitRedisClient(
@@ -216,24 +257,21 @@ export async function setIfGenMatches(
   value: string,
   ttlSec: number,
 ): Promise<boolean> {
-  const script = `
-    local currentGen = redis.call('GET', KEYS[1]) or '0'
-    if currentGen == ARGV[1] then
-      redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
-      return 1
-    else
-      return 0
-    end
-  `;
-  const result = await client.eval(
-    script,
-    2,
-    genKey,
-    cacheKey,
-    expectedGen,
-    value,
-    String(ttlSec),
-  );
+  const result = ensureSetIfGenMatchesCommand(client)
+    ? await (
+        client as unknown as {
+          setIfGenMatches: (...args: string[]) => Promise<unknown>;
+        }
+      ).setIfGenMatches(genKey, cacheKey, expectedGen, value, String(ttlSec))
+    : await client.eval(
+        SET_IF_GEN_MATCHES_LUA,
+        2,
+        genKey,
+        cacheKey,
+        expectedGen,
+        value,
+        String(ttlSec),
+      );
   return result === 1;
 }
 
