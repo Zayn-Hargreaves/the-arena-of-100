@@ -48,6 +48,15 @@ export class PrismaService
       connectionString,
       ssl: sslConfig,
       max: positiveIntEnv(process.env.DB_POOL_MAX, 10),
+      connectionTimeoutMillis: positiveIntEnv(
+        process.env.DB_CONNECTION_TIMEOUT_MS,
+        5_000,
+      ),
+      idleTimeoutMillis: positiveIntEnv(process.env.DB_IDLE_TIMEOUT_MS, 30_000),
+      statement_timeout: positiveIntEnv(
+        process.env.DB_STATEMENT_TIMEOUT_MS,
+        5_000,
+      ),
     });
     const adapter = new PrismaPg(pool);
     super({ adapter });

@@ -113,6 +113,9 @@ model Room {
   players RoomPlayer[]
   matches Match[]
 
+  @@index([hostId])
+  @@index([type, status, createdAt])
+  @@index([status])
   @@map("rooms")
 }
 
@@ -151,6 +154,8 @@ model Match {
 
   // Speeds up the weekly-window filter in /rankings/leaderboard.
   @@index([status, endedAt], map: "matches_status_ended_at_idx")
+  @@index([roomId])
+  @@index([winnerId])
   @@map("matches")
 }
 
@@ -206,6 +211,7 @@ model MatchRound {
   @@unique([matchId, roundNo])
   // Required for composite FK reference from Answer(matchId, roundId) -> (matchId, id)
   @@unique([matchId, id])
+  @@index([questionId])
   @@map("match_rounds")
 }
 
@@ -226,6 +232,7 @@ model Question {
   rounds MatchRound[]
   tags   QuestionTag[]
 
+  @@index([active, category, difficulty])
   @@map("questions")
 }
 
@@ -248,6 +255,7 @@ model Answer {
   @@unique([roundId, userId])
   // Speeds up answer_agg in /rankings/leaderboard.
   @@index([matchId, userId], map: "answers_match_id_user_id_idx")
+  @@index([userId])
   @@map("answers")
 }
 
@@ -285,6 +293,7 @@ model EventLog {
   @@index([roomId, createdAt], map: "event_logs_room_id_created_at_idx")
   @@index([eventType, createdAt], map: "event_logs_event_type_created_at_idx")
   @@index([matchId, createdAt], map: "event_logs_match_id_created_at_idx")
+  @@index([createdAt])
   @@map("event_logs")
 }
 
@@ -368,8 +377,9 @@ model DailyAttempt {
   dailyQuestion DailyQuestion @relation(fields: [dailyQuestionId], references: [id], onDelete: Restrict)
 
   @@unique([dateKey, userId]) // 1 attempt/user/day
-  @@index([dateKey, score]) // leaderboard query
+  @@index([dateKey, score(sort: Desc), correctCount(sort: Desc), completedAt, id]) // leaderboard query
   @@index([dailyQuestionId])
+  @@index([userId])
   @@map("daily_attempts")
 }
 
