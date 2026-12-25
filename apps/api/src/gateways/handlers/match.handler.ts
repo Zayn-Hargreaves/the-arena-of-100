@@ -97,29 +97,40 @@ export class MatchHandler extends BaseHandler {
       async () => {
         const userId = this.requireAuth(client);
 
-        const stateMachine = await this.matchService.getStateMachine(
+        // Batch 4: avoid calling getStateMachine() on non-owner nodes so they
+        // do not hydrate and retain state machines they do not own. If the
+        // machine is already cached locally (owner / warm cache), run fast
+        // roster and DISCONNECTED pre-checks. Otherwise verify match existence
+        // via lightweight room lookup and let the owner authoritatively check
+        // roster/status when consuming the forwarded command.
+        const stateMachine = this.matchService.getCachedStateMachine(
           payload.matchId,
         );
-        if (!stateMachine) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
+        if (stateMachine) {
+          // Drop-in spectating baseline: gate answer submission on the
+          // server so a late-joiner who is not a registered player in the
+          // match cannot submit answers even if they emit SUBMIT_ANSWER.
+          // The state machine is the source of truth for the player roster.
+          const isPlayerInMatch = stateMachine.getState().players.has(userId);
+          if (!isPlayerInMatch) {
+            throw new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER);
+          }
 
-        // Drop-in spectating baseline: gate answer submission on the
-        // server so a late-joiner who is not a registered player in the
-        // match cannot submit answers even if they emit SUBMIT_ANSWER.
-        // The state machine is the source of truth for the player roster.
-        const isPlayerInMatch = stateMachine.getState().players.has(userId);
-        if (!isPlayerInMatch) {
-          throw new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER);
-        }
-
-        // M6 fix: emit a distinct error code for DISCONNECTED players.
-        // Without this, a player who just lost their socket (e.g.
-        // brief network blip) would see "Bạn không ở trong phòng này"
-        // — confusing because they ARE in the room, just temporarily
-        // offline. The frontend can use PLAYER_DISCONNECTED to drive
-        // a reconnect flow instead of an error toast.
-        const player = stateMachine.getState().players.get(userId);
-        if (player?.status === PlayerStatus.DISCONNECTED) {
-          throw new RoomError(ErrorCode.PLAYER_DISCONNECTED);
+          // M6 fix: emit a distinct error code for DISCONNECTED players.
+          // Without this, a player who just lost their socket (e.g.
+          // brief network blip) would see "Bạn không ở trong phòng này"
+          // — confusing because they ARE in the room, just temporarily
+          // offline. The frontend can use PLAYER_DISCONNECTED to drive
+          // a reconnect flow instead of an error toast.
+          const player = stateMachine.getState().players.get(userId);
+          if (player?.status === PlayerStatus.DISCONNECTED) {
+            throw new RoomError(ErrorCode.PLAYER_DISCONNECTED);
+          }
+        } else {
+          const roomId = await this.matchService.getRoomIdByMatchId(
+            payload.matchId,
+          );
+          if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
         }
 
         // B4b single-writer: the SUBMIT_ANSWER can arrive on ANY node, but the
@@ -145,7 +156,7 @@ export class MatchHandler extends BaseHandler {
           }),
         );
 
-        this.logger.log(
+        this.logger.debug(
           `Answer forwarded to owner channel: ${userId} (match ${payload.matchId})`,
         );
       },
@@ -206,7 +217,7 @@ export class MatchHandler extends BaseHandler {
             matchId: payload.matchId,
             events,
           });
-          this.logger.log(
+          this.logger.debug(
             `Delta sent to ${userId} for match ${payload.matchId} ` +
               `(${events.length} events, cursor ${cursor}→${head})`,
           );
@@ -216,7 +227,7 @@ export class MatchHandler extends BaseHandler {
           // client learns which cursor to send on its next reconnect.
           const snapshot = stateMachine.getSnapshot(head, userId);
           client.emit(ServerEvent.SNAPSHOT, snapshot);
-          this.logger.log(
+          this.logger.debug(
             `Snapshot sent to ${userId} for match ${payload.matchId}`,
           );
         }
@@ -297,7 +308,7 @@ export class MatchHandler extends BaseHandler {
           }),
         );
 
-        this.logger.log(
+        this.logger.debug(
           `Card pick forwarded to owner channel: ${userId} (match ${payload.matchId}, card ${payload.cardId})`,
         );
       },
@@ -358,7 +369,7 @@ export class MatchHandler extends BaseHandler {
           }),
         );
 
-        this.logger.log(
+        this.logger.debug(
           `Card play forwarded to owner channel: ${userId} (match ${payload.matchId}, card ${payload.cardId})`,
         );
       },
@@ -464,7 +475,7 @@ export class MatchHandler extends BaseHandler {
           }),
         );
 
-        this.logger.log(
+        this.logger.debug(
           `Vote ban topic forwarded to owner channel: ${userId} (match ${payload.matchId}, topic ${payload.topic})`,
         );
       },

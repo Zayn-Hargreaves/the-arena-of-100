@@ -1,4 +1,5 @@
 import { GameLoopService } from "./game-loop.service";
+import { ROOM_STOP_RUNTIME_CHANNEL } from "../admin/ops/room-termination.ops";
 import { LobbyCountdownService } from "./lobby-countdown.service";
 import { MatchService } from "./match.service";
 import { QuestionService } from "../question/question.service";
@@ -1717,6 +1718,178 @@ describe("GameLoopService", () => {
         "registerMatch",
         "roundRunner.resumeMatchLoop",
       ]);
+    });
+  });
+
+  describe("ROOM_STOP_RUNTIME_CHANNEL subscriber", () => {
+    function buildWithRedis(redisMock?: unknown) {
+      const countdown = new LobbyCountdownService(
+        roomService,
+        createMockRedisService() as any,
+      );
+      const svc = new GameLoopService(
+        matchService,
+        questionService,
+        roomService,
+        createMockPrismaService() as any,
+        countdown,
+        createMockMatchOwnership() as any,
+        createMockMatchCommand() as any,
+        redisMock as any,
+      );
+      return svc;
+    }
+
+    it("subscribes on onModuleInit, calls stopRoomRuntime on valid messages, and unsubscribes on onModuleDestroy", async () => {
+      let registeredHandler: ((msg: string) => void) | undefined;
+      const redisMock = {
+        subscribe: vi.fn(
+          async (_channel: string, handler: (msg: string) => void) => {
+            registeredHandler = handler;
+          },
+        ),
+        unsubscribe: vi.fn().mockResolvedValue(undefined),
+      };
+      const svc = buildWithRedis(redisMock);
+      const stopSpy = vi
+        .spyOn(svc, "stopRoomRuntime")
+        .mockResolvedValue(undefined);
+
+      await svc.onModuleInit();
+      // Calling onModuleInit again should be a no-op (no double registration).
+      await svc.onModuleInit();
+
+      expect(redisMock.subscribe).toHaveBeenCalledTimes(1);
+      expect(redisMock.subscribe).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.any(Function),
+      );
+
+      registeredHandler?.(
+        JSON.stringify({
+          roomId: "r-stop",
+          matchId: "m-stop",
+          terminatedAt: Date.now(),
+        }),
+      );
+      registeredHandler?.(
+        JSON.stringify({
+          roomId: "r-lobby",
+          matchId: null,
+          terminatedAt: Date.now(),
+        }),
+      );
+      registeredHandler?.(JSON.stringify({ roomId: "r-empty", matchId: "" }));
+
+      expect(stopSpy).toHaveBeenNthCalledWith(1, "r-stop", "m-stop");
+      expect(stopSpy).toHaveBeenNthCalledWith(2, "r-lobby", null);
+      expect(stopSpy).toHaveBeenNthCalledWith(3, "r-empty", null);
+
+      await svc.onModuleDestroy();
+      await svc.onModuleDestroy();
+
+      expect(redisMock.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(redisMock.unsubscribe).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        registeredHandler,
+      );
+    });
+
+    it("ignores malformed JSON and invalid payloads without calling stopRoomRuntime", async () => {
+      let registeredHandler: ((msg: string) => void) | undefined;
+      const redisMock = {
+        subscribe: vi.fn(
+          async (_channel: string, handler: (msg: string) => void) => {
+            registeredHandler = handler;
+          },
+        ),
+        unsubscribe: vi.fn().mockResolvedValue(undefined),
+      };
+      const svc = buildWithRedis(redisMock);
+      const stopSpy = vi
+        .spyOn(svc, "stopRoomRuntime")
+        .mockResolvedValue(undefined);
+
+      await svc.onModuleInit();
+
+      registeredHandler?.("{bad json");
+      registeredHandler?.("null");
+      registeredHandler?.(JSON.stringify({ matchId: "m1" }));
+      registeredHandler?.(JSON.stringify({ roomId: "", matchId: "m1" }));
+      registeredHandler?.(JSON.stringify({ roomId: "r1", matchId: 123 }));
+
+      expect(stopSpy).not.toHaveBeenCalled();
+
+      await svc.onModuleDestroy();
+    });
+
+    it("catches and logs stopRoomRuntime rejections triggered by pub/sub messages", async () => {
+      let registeredHandler: ((msg: string) => void) | undefined;
+      const redisMock = {
+        subscribe: vi.fn(
+          async (_channel: string, handler: (msg: string) => void) => {
+            registeredHandler = handler;
+          },
+        ),
+        unsubscribe: vi.fn().mockResolvedValue(undefined),
+      };
+      const svc = buildWithRedis(redisMock);
+      vi.spyOn(svc, "stopRoomRuntime").mockRejectedValueOnce(
+        new Error("stop-boom"),
+      );
+      const warnSpy = vi.spyOn((svc as any).logger, "warn");
+
+      await svc.onModuleInit();
+      registeredHandler?.(
+        JSON.stringify({ roomId: "r-fail", matchId: "m-fail" }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("stopRoomRuntime failed"),
+      );
+
+      await svc.onModuleDestroy();
+    });
+
+    it("no-ops gracefully when redis is missing or lacks subscribe/unsubscribe", async () => {
+      const svcNoRedis = buildWithRedis(undefined);
+      await expect(svcNoRedis.onModuleInit()).resolves.toBeUndefined();
+      await expect(svcNoRedis.onModuleDestroy()).resolves.toBeUndefined();
+
+      const svcMinimalMock = buildWithRedis(createMockRedisService());
+      await expect(svcMinimalMock.onModuleInit()).resolves.toBeUndefined();
+      await expect(svcMinimalMock.onModuleDestroy()).resolves.toBeUndefined();
+    });
+
+    it("logs a warning when subscribe or unsubscribe fails", async () => {
+      const redisMock = {
+        subscribe: vi.fn().mockRejectedValueOnce(new Error("sub-fail")),
+        unsubscribe: vi.fn().mockRejectedValueOnce(new Error("unsub-fail")),
+      };
+      const svc = buildWithRedis(redisMock);
+      const warnSpy = vi.spyOn((svc as any).logger, "warn");
+
+      await svc.onModuleInit();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `Failed to subscribe to ${ROOM_STOP_RUNTIME_CHANNEL}`,
+        ),
+      );
+      // Since subscribe failed, onModuleDestroy should not call unsubscribe.
+      await svc.onModuleDestroy();
+      expect(redisMock.unsubscribe).not.toHaveBeenCalled();
+
+      // Subscribe succeeds, then unsubscribe fails.
+      redisMock.subscribe.mockResolvedValueOnce(undefined);
+      await svc.onModuleInit();
+      await svc.onModuleDestroy();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `Failed to unsubscribe from ${ROOM_STOP_RUNTIME_CHANNEL}`,
+        ),
+      );
     });
   });
 });

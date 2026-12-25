@@ -1,4 +1,10 @@
-import { Injectable, Logger } from "@nestjs/common";
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+} from "@nestjs/common";
 import { Server } from "socket.io";
 import {
   GAME_CONFIG,
@@ -15,6 +21,8 @@ import { MatchRoundRunner } from "./match-round-runner";
 import { LobbyCountdownService } from "./lobby-countdown.service";
 import { MatchOwnershipService } from "./match-ownership.service";
 import { MatchCommandService } from "./match-command.service";
+import { RedisService } from "../redis/redis.service";
+import { ROOM_STOP_RUNTIME_CHANNEL } from "../admin/ops/room-termination.ops";
 import {
   emitMatchStarting,
   emitRoomStatusUpdated,
@@ -46,7 +54,7 @@ export type FinishResult = {
 };
 
 @Injectable()
-export class GameLoopService {
+export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(GameLoopService.name);
   // The timer-driven match loop (countdown → round → finish + in-match
   // player events). GameLoopService owns it and drives it from
@@ -54,6 +62,7 @@ export class GameLoopService {
   // in-match events through this class's thin facade below.
   private readonly roundRunner: MatchRoundRunner;
   private server?: Server;
+  private subscribedToStopRuntime = false;
 
   constructor(
     private readonly matchService: MatchService,
@@ -74,6 +83,9 @@ export class GameLoopService {
     private readonly matchOwnership: MatchOwnershipService,
     // B4a/B4b: owner command channel — forwarded-answer consumer + fenced apply.
     private readonly matchCommand: MatchCommandService,
+    // Optional so direct unit-test constructors (7 args) and minimal DI harnesses
+    // without RedisService remain valid; MatchModule imports RedisModule.
+    @Optional() private readonly redis?: RedisService,
   ) {
     this.roundRunner = new MatchRoundRunner(
       matchService,
@@ -162,6 +174,116 @@ export class GameLoopService {
       this.launchRoomMatch(roomId, server, { isAutoStart: true }),
     );
   }
+
+  /**
+   * Subscribe to cross-node admin kill-switch notifications via RedisService's
+   * shared reference-counted subscriber connection (lazily duplicated once and
+   * quit in RedisService.onModuleDestroy).
+   */
+  async onModuleInit(): Promise<void> {
+    if (
+      this.subscribedToStopRuntime ||
+      typeof this.redis?.subscribe !== "function"
+    ) {
+      return;
+    }
+    try {
+      await this.redis.subscribe(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        this.handleStopRuntimeMessage,
+      );
+      this.subscribedToStopRuntime = true;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to subscribe to ${ROOM_STOP_RUNTIME_CHANNEL}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  /**
+   * Cleanly unsubscribe this instance's handler from ROOM_STOP_RUNTIME_CHANNEL.
+   * RedisService owns the underlying duplicated subscriber client and quits it
+   * in its own onModuleDestroy hook.
+   */
+  async onModuleDestroy(): Promise<void> {
+    if (
+      !this.subscribedToStopRuntime ||
+      typeof this.redis?.unsubscribe !== "function"
+    ) {
+      return;
+    }
+    this.subscribedToStopRuntime = false;
+    try {
+      await this.redis.unsubscribe(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        this.handleStopRuntimeMessage,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Failed to unsubscribe from ${ROOM_STOP_RUNTIME_CHANNEL}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private readonly handleStopRuntimeMessage = (rawMessage: string): void => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawMessage);
+    } catch (error) {
+      this.logger.warn(
+        `Ignoring malformed JSON on ${ROOM_STOP_RUNTIME_CHANNEL}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object") {
+      this.logger.warn(
+        `Ignoring invalid payload on ${ROOM_STOP_RUNTIME_CHANNEL}: expected object`,
+      );
+      return;
+    }
+
+    const { roomId, matchId } = parsed as {
+      roomId?: unknown;
+      matchId?: unknown;
+    };
+    if (typeof roomId !== "string" || roomId.length === 0) {
+      this.logger.warn(
+        `Ignoring invalid payload on ${ROOM_STOP_RUNTIME_CHANNEL}: missing roomId`,
+      );
+      return;
+    }
+    if (
+      matchId !== null &&
+      matchId !== undefined &&
+      typeof matchId !== "string"
+    ) {
+      this.logger.warn(
+        `Ignoring invalid payload on ${ROOM_STOP_RUNTIME_CHANNEL}: invalid matchId`,
+      );
+      return;
+    }
+
+    const normalizedMatchId =
+      typeof matchId === "string" && matchId.length > 0 ? matchId : null;
+
+    // stopRoomRuntime does not re-broadcast and matchOwnership.release() is a
+    // no-op on non-owners (CAS-guarded on owners), so this never recurses or
+    // revokes a lease owned by another node.
+    void this.stopRoomRuntime(roomId, normalizedMatchId).catch((error) => {
+      this.logger.warn(
+        `stopRoomRuntime failed for ${ROOM_STOP_RUNTIME_CHANNEL} room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  };
 
   /**
    * Inject the Socket.io server so lobby countdowns can be recovered on
@@ -535,11 +657,6 @@ export class GameLoopService {
     matchId: string,
     roomId: string,
   ): Promise<FinishResult | null> {
-    this.roundRunner.cancelMatchLoop(matchId);
-    // B2b: release the owner lease + match:active entry once for this teardown,
-    // covering every branch below (already-finishing, idempotent no-op, finish).
-    await this.matchOwnership.release(matchId);
-
     if (this.roundRunner.isMatchFinishing(matchId)) {
       this.logger.warn(
         `forceFinishMatchForDisband: match ${matchId} already finishing; skipping SM/DB finish`,
@@ -547,19 +664,26 @@ export class GameLoopService {
       // B1.1: wait for the in-flight natural finish to complete before
       // returning, so the caller (e.g. PresenceService.sweep) does not
       // race ahead and disband the room while the finish transaction is
-      // still persisting. Return null: the in-flight natural finish
-      // already broadcast its own MATCH_FINISHED, so the caller MUST NOT
-      // re-emit. Natural finish also disposes the command stream.
+      // still persisting. Keep the loop and lease intact until it settles
+      // so we do not revoke ownership out from under the natural finish.
+      // Return null: the in-flight natural finish already broadcast its
+      // own MATCH_FINISHED, so the caller MUST NOT re-emit.
       await this.roundRunner.awaitFinish(matchId);
       this.logger.log(
         `forceFinishMatchForDisband: match ${matchId} awaited in-flight finish`,
       );
-      // Defence-in-depth: natural finish should have cleaned the stream; if it
-      // aborted early (lease lost) we still drop any residual keys here.
+      // Defence-in-depth: natural finish should have cleaned the lease and
+      // stream; if it aborted early (lease lost) release/drop residuals here.
+      await this.matchOwnership.release(matchId);
       this.matchCommand.deregisterMatch(matchId);
       await this.matchCommand.disposeStream(matchId);
       return null;
     }
+
+    this.roundRunner.cancelMatchLoop(matchId);
+    // B2b: release the owner lease + match:active entry once for this teardown,
+    // covering every remaining branch below (idempotent no-op, finish).
+    await this.matchOwnership.release(matchId);
 
     // Capture the state machine's totalRounds BEFORE finishMatch() so we
     // can return the canonical value to the caller. Mirror the natural

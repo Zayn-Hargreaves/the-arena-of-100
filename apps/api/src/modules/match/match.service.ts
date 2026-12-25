@@ -48,6 +48,40 @@ local v = redis.call('incr', KEYS[1])
 redis.call('expire', KEYS[1], tonumber(ARGV[1]))
 return v
 `;
+const INCR_MATCH_GENERATION_COMMAND = "incrMatchGeneration";
+const registeredIncrGenClients = new WeakSet<object>();
+
+function ensureIncrMatchGenerationCommand(client: unknown): client is {
+  incrMatchGeneration: (key: string, ttlSec: string) => Promise<unknown>;
+} {
+  if (!client || typeof client !== "object") return false;
+  if (registeredIncrGenClients.has(client)) return true;
+  const candidate = client as {
+    defineCommand?: (
+      name: string,
+      def: { lua: string; numberOfKeys: number },
+    ) => void;
+    [INCR_MATCH_GENERATION_COMMAND]?: unknown;
+  };
+  if (typeof candidate.defineCommand !== "function") {
+    return false;
+  }
+  candidate.defineCommand(INCR_MATCH_GENERATION_COMMAND, {
+    lua: INCR_MATCH_GENERATION_SCRIPT,
+    numberOfKeys: 1,
+  });
+  if (typeof candidate[INCR_MATCH_GENERATION_COMMAND] !== "function") {
+    return false;
+  }
+  registeredIncrGenClients.add(client);
+  return true;
+}
+
+export const STATE_MACHINE_CACHE_MAX_SIZE = 500;
+export const STATE_MACHINE_CACHE_TTL_MS = 30 * 60 * 1000;
+export const BOT_PLAYER_IDS_CACHE_MAX_SIZE = 500;
+export const BOT_PLAYER_IDS_CACHE_TTL_MS = 30 * 60 * 1000;
+const CACHE_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
 const MAX_GENERATION_INVALIDATION_ATTEMPTS = 5;
 export const GENERATION_INVALIDATION_TIMEOUT_MS = 2_000;
@@ -140,6 +174,7 @@ export type PersistOutcome = "APPLIED" | "RETRY" | "BLIND";
 export class MatchService implements OnModuleDestroy {
   private readonly logger = new Logger(MatchService.name);
   private readonly stateMachines = new Map<string, MatchStateMachine>();
+  private readonly stateMachineLastAccess = new Map<string, number>();
   // Per-match state revision this node has applied (B2c fenced CAS), BOUND to
   // the ownership fence it was written under. A cached revision is only valid
   // for its own ownership epoch: after a takeover / handoff the fence advances
@@ -156,6 +191,8 @@ export class MatchService implements OnModuleDestroy {
   // spuriously RETRY, dropping a legitimate owner's canonical write.
   private readonly persistChains = new Map<string, Promise<void>>();
   private readonly botPlayerIdsCache = new Map<string, Set<string>>();
+  private readonly botPlayerIdsLastAccess = new Map<string, number>();
+  private cacheSweepTimer: NodeJS.Timeout | null = null;
   private readonly pendingGenerationInvalidations = new Set<string>();
   private readonly invalidationTimers = new Map<string, NodeJS.Timeout>();
   private readonly invalidationEpochs = new Map<string, number>();
@@ -188,14 +225,6 @@ export class MatchService implements OnModuleDestroy {
       throw new RoomError(ErrorCode.NOT_ENOUGH_PLAYERS);
     }
 
-    // Create match in DB
-    const match = await this.prisma.match.create({
-      data: {
-        roomId: room.id,
-        status: MatchStatus.CREATED,
-      },
-    });
-
     // Create player records
     const playerInfos: PlayerInfo[] = room.players.map((p) => ({
       id: p.user.id,
@@ -207,26 +236,37 @@ export class MatchService implements OnModuleDestroy {
       isOnline: true,
     }));
 
-    // Create match players
-    await this.prisma.matchPlayer.createMany({
-      data: room.players.map((p) => ({
-        matchId: match.id,
-        userId: p.user.id,
-      })),
+    // Atomically create match, match players, and update room status so a
+    // partial DB failure cannot leave an orphaned Match row.
+    const match = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.match.create({
+        data: {
+          roomId: room.id,
+          status: MatchStatus.CREATED,
+        },
+      });
+
+      await tx.matchPlayer.createMany({
+        data: room.players.map((p) => ({
+          matchId: created.id,
+          userId: p.user.id,
+        })),
+      });
+
+      await tx.room.update({
+        where: { id: roomId },
+        data: {
+          status: RoomStatus.STARTING,
+          currentMatchId: created.id,
+        },
+      });
+
+      return created;
     });
 
-    // Initialize state machine
+    // Initialize state machine only after the DB transaction commits
     const stateMachine = new MatchStateMachine(match.id, roomId, playerInfos);
-    this.stateMachines.set(match.id, stateMachine);
-
-    // Update room status
-    await this.prisma.room.update({
-      where: { id: roomId },
-      data: {
-        status: RoomStatus.STARTING,
-        currentMatchId: match.id,
-      },
-    });
+    this.setCachedStateMachine(match.id, stateMachine);
 
     // Persist state machine to Redis for crash recovery. This is the explicit
     // bootstrap write: it runs BEFORE ownership is acquired (no owner/fence/
@@ -278,12 +318,138 @@ export class MatchService implements OnModuleDestroy {
     return match?.roomId;
   }
 
+  private isOwnedMatch(matchId: string): boolean {
+    return this.matchOwnership.getOwnershipSnapshot(matchId) !== undefined;
+  }
+
+  private ensureCacheSweepTimer(): void {
+    if (this.cacheSweepTimer || this.isDestroyed) return;
+    this.cacheSweepTimer = setInterval(() => {
+      this.sweepCacheMaps();
+    }, CACHE_SWEEP_INTERVAL_MS);
+    this.cacheSweepTimer.unref?.();
+  }
+
+  private setCachedStateMachine(matchId: string, sm: MatchStateMachine): void {
+    this.stateMachines.delete(matchId);
+    this.stateMachines.set(matchId, sm);
+    this.stateMachineLastAccess.set(matchId, Date.now());
+    this.ensureCacheSweepTimer();
+    this.pruneMapCache(
+      this.stateMachines,
+      this.stateMachineLastAccess,
+      STATE_MACHINE_CACHE_MAX_SIZE,
+      STATE_MACHINE_CACHE_TTL_MS,
+      (id) => this.isOwnedMatch(id),
+    );
+  }
+
+  private setCachedBotPlayerIds(matchId: string, botSet: Set<string>): void {
+    this.botPlayerIdsCache.delete(matchId);
+    this.botPlayerIdsCache.set(matchId, botSet);
+    this.botPlayerIdsLastAccess.set(matchId, Date.now());
+    this.ensureCacheSweepTimer();
+    this.pruneMapCache(
+      this.botPlayerIdsCache,
+      this.botPlayerIdsLastAccess,
+      BOT_PLAYER_IDS_CACHE_MAX_SIZE,
+      BOT_PLAYER_IDS_CACHE_TTL_MS,
+      (id) => this.isOwnedMatch(id),
+    );
+  }
+
+  private pruneMapCache<V>(
+    map: Map<string, V>,
+    lastAccessMap: Map<string, number>,
+    maxSize: number,
+    ttlMs: number,
+    isPinned: (key: string) => boolean,
+    now = Date.now(),
+  ): void {
+    for (const [key, lastAccess] of Array.from(lastAccessMap.entries())) {
+      if (!map.has(key)) {
+        lastAccessMap.delete(key);
+        continue;
+      }
+      if (!isPinned(key) && now - lastAccess > ttlMs) {
+        map.delete(key);
+        lastAccessMap.delete(key);
+      }
+    }
+
+    if (map.size <= maxSize) return;
+    for (const key of Array.from(map.keys())) {
+      if (map.size <= maxSize) break;
+      if (isPinned(key)) continue;
+      map.delete(key);
+      lastAccessMap.delete(key);
+    }
+  }
+
+  sweepCacheMaps(now = Date.now()): void {
+    this.pruneMapCache(
+      this.stateMachines,
+      this.stateMachineLastAccess,
+      STATE_MACHINE_CACHE_MAX_SIZE,
+      STATE_MACHINE_CACHE_TTL_MS,
+      (id) => this.isOwnedMatch(id),
+      now,
+    );
+    this.pruneMapCache(
+      this.botPlayerIdsCache,
+      this.botPlayerIdsLastAccess,
+      BOT_PLAYER_IDS_CACHE_MAX_SIZE,
+      BOT_PLAYER_IDS_CACHE_TTL_MS,
+      (id) => this.isOwnedMatch(id),
+      now,
+    );
+  }
+
+  /**
+   * Read an already-hydrated state machine from local memory WITHOUT hitting
+   * Redis or DB. Used by non-owner hot paths (e.g. MatchHandler.handleSubmitAnswer)
+   * so non-owner nodes never hydrate and retain state machines they do not own.
+   */
+  getCachedStateMachine(matchId: string): MatchStateMachine | undefined {
+    const cached = this.stateMachines.get(matchId);
+    if (!cached) return undefined;
+    const lastAccess = this.stateMachineLastAccess.get(matchId);
+    if (
+      lastAccess !== undefined &&
+      !this.isOwnedMatch(matchId) &&
+      Date.now() - lastAccess > STATE_MACHINE_CACHE_TTL_MS
+    ) {
+      this.stateMachines.delete(matchId);
+      this.stateMachineLastAccess.delete(matchId);
+      return undefined;
+    }
+    this.stateMachines.delete(matchId);
+    this.stateMachines.set(matchId, cached);
+    this.stateMachineLastAccess.set(matchId, Date.now());
+    return cached;
+  }
+
   /**
    * Get bot user IDs participating in the match.
    */
   async getBotPlayerIds(matchId: string): Promise<Set<string>> {
     const cached = this.botPlayerIdsCache.get(matchId);
-    if (cached) return cached;
+    if (cached) {
+      const lastAccess = this.botPlayerIdsLastAccess.get(matchId);
+      if (
+        lastAccess !== undefined &&
+        !this.isOwnedMatch(matchId) &&
+        Date.now() - lastAccess > BOT_PLAYER_IDS_CACHE_TTL_MS
+      ) {
+        this.botPlayerIdsCache.delete(matchId);
+        this.botPlayerIdsLastAccess.delete(matchId);
+      } else {
+        this.botPlayerIdsCache.delete(matchId);
+        this.botPlayerIdsCache.set(matchId, cached);
+        this.botPlayerIdsLastAccess.set(matchId, Date.now());
+        return cached;
+      }
+    }
 
     const botPlayers = await this.prisma.matchPlayer.findMany({
       where: {
@@ -295,7 +461,7 @@ export class MatchService implements OnModuleDestroy {
       select: { userId: true },
     });
     const botSet = new Set(botPlayers.map((p) => p.userId));
-    this.botPlayerIdsCache.set(matchId, botSet);
+    this.setCachedBotPlayerIds(matchId, botSet);
     return botSet;
   }
 
@@ -308,14 +474,16 @@ export class MatchService implements OnModuleDestroy {
    */
   evictStateMachine(matchId: string): void {
     this.stateMachines.delete(matchId);
+    this.stateMachineLastAccess.delete(matchId);
     this.botPlayerIdsCache.delete(matchId);
+    this.botPlayerIdsLastAccess.delete(matchId);
   }
 
   // Get state machine for match (restores from Redis if not in memory)
   async getStateMachine(
     matchId: string,
   ): Promise<MatchStateMachine | undefined> {
-    const cached = this.stateMachines.get(matchId);
+    const cached = this.getCachedStateMachine(matchId);
     if (cached) return cached;
 
     // Try restore from Redis
@@ -345,7 +513,7 @@ export class MatchService implements OnModuleDestroy {
     // cache and is the natural single source of truth.
     await this.rehydrateCorrectAnswer(restored);
 
-    this.stateMachines.set(matchId, restored);
+    this.setCachedStateMachine(matchId, restored);
     return restored;
   }
 
@@ -604,14 +772,19 @@ export class MatchService implements OnModuleDestroy {
     this.invalidationTimers.set(matchId, timer);
   }
 
-  /** Bound a Redis EVAL call with a local deadline so finishMatch cannot hang indefinitely. */
-  private async evalWithTimeout(
-    script: string,
-    keys: string[],
-    args: string[],
+  /** Bound a Redis EVALSHA (defineCommand) call with a local deadline so finishMatch cannot hang indefinitely. */
+  private async incrMatchGenerationWithTimeout(
+    key: string,
+    ttlSec: string,
     timeoutMs: number,
   ): Promise<unknown> {
-    const evalPromise = this.redis.eval(script, keys, args);
+    const client =
+      typeof this.redis.getClient === "function"
+        ? this.redis.getClient()
+        : null;
+    const evalPromise = ensureIncrMatchGenerationCommand(client)
+      ? client.incrMatchGeneration(key, ttlSec)
+      : this.redis.eval(INCR_MATCH_GENERATION_SCRIPT, [key], [ttlSec]);
     // Suppress late unhandled rejections if the timeout rejects first.
     void evalPromise.catch(() => {});
 
@@ -645,10 +818,9 @@ export class MatchService implements OnModuleDestroy {
     }
 
     try {
-      await this.evalWithTimeout(
-        INCR_MATCH_GENERATION_SCRIPT,
-        [matchGenerationKey(matchId)],
-        [String(MATCH_CACHE_TTL_SEC)],
+      await this.incrMatchGenerationWithTimeout(
+        matchGenerationKey(matchId),
+        String(MATCH_CACHE_TTL_SEC),
         GENERATION_INVALIDATION_TIMEOUT_MS,
       );
       if (this.isInvalidationStale(matchId, epoch)) {
@@ -681,11 +853,22 @@ export class MatchService implements OnModuleDestroy {
 
   onModuleDestroy() {
     this.isDestroyed = true;
+    if (this.cacheSweepTimer) {
+      clearInterval(this.cacheSweepTimer);
+      this.cacheSweepTimer = null;
+    }
     for (const timer of this.invalidationTimers.values()) {
       clearTimeout(timer);
     }
     this.invalidationTimers.clear();
     this.invalidationEpochs.clear();
+    this.pendingGenerationInvalidations.clear();
+    this.stateMachines.clear();
+    this.stateMachineLastAccess.clear();
+    this.botPlayerIdsCache.clear();
+    this.botPlayerIdsLastAccess.clear();
+    this.revisions.clear();
+    this.persistChains.clear();
   }
 
   private parseCachedMatchPayload(
@@ -1086,7 +1269,9 @@ export class MatchService implements OnModuleDestroy {
 
     // Only after Redis is clean do we drop the in-memory entry.
     this.stateMachines.delete(matchId);
+    this.stateMachineLastAccess.delete(matchId);
     this.botPlayerIdsCache.delete(matchId);
+    this.botPlayerIdsLastAccess.delete(matchId);
     this.revisions.delete(matchId);
     this.persistChains.delete(matchId);
 
@@ -1183,21 +1368,25 @@ export class MatchService implements OnModuleDestroy {
     eloResults: Array<{ userId: string; delta: number }>,
     tx: Prisma.TransactionClient,
   ): Promise<void> {
-    const deltaToUserIds = new Map<number, string[]>();
-    for (const r of eloResults) {
-      const group = deltaToUserIds.get(r.delta) ?? [];
-      group.push(r.userId);
-      deltaToUserIds.set(r.delta, group);
-    }
+    if (eloResults.length === 0) return;
 
-    await Promise.all(
-      Array.from(deltaToUserIds.entries()).map(([delta, ids]) =>
-        tx.user.updateMany({
-          where: { id: { in: ids } },
-          data: { elo: { increment: delta } },
-        }),
-      ),
+    const deltaByUser = new Map<string, number>();
+    for (const r of eloResults) {
+      if (r.delta === 0) continue;
+      deltaByUser.set(r.userId, (deltaByUser.get(r.userId) ?? 0) + r.delta);
+    }
+    if (deltaByUser.size === 0) return;
+
+    const valueRows = Array.from(deltaByUser.entries()).map(
+      ([userId, delta]) => Prisma.sql`(${userId}::text, ${delta}::int)`,
     );
+
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "users" AS u
+      SET "elo" = u."elo" + v."delta"
+      FROM (VALUES ${Prisma.join(valueRows)}) AS v("id", "delta")
+      WHERE u."id" = v."id"
+    `);
   }
 
   // Build and execute the score-update Prisma operations inside the transaction.
@@ -1270,22 +1459,23 @@ export class MatchService implements OnModuleDestroy {
     const eloResults = calculateMultiplayerElo(eloInputs);
     const eloResultByUser = new Map(eloResults.map((r) => [r.userId, r]));
 
-    await Promise.all(
-      playerScores.map((p) => {
-        const eloRes = eloResultByUser.get(p.userId);
-        return tx.matchPlayer.updateMany({
-          where: { matchId, userId: p.userId },
-          data: {
-            score: p.score,
-            cardsPlayed: cardsPlayedByUser.get(p.userId) ?? 0,
-            classId: classByUser.get(p.userId) ?? null,
-            eloBefore: eloRes?.currentElo ?? null,
-            eloAfter: eloRes?.newElo ?? null,
-            eloDelta: eloRes?.delta ?? null,
-          },
-        });
-      }),
-    );
+    const matchPlayerValueRows = playerScores.map((p) => {
+      const eloRes = eloResultByUser.get(p.userId);
+      return Prisma.sql`(${matchId}::text, ${p.userId}::text, ${p.score}::int, ${cardsPlayedByUser.get(p.userId) ?? 0}::int, ${classByUser.get(p.userId) ?? null}::text, ${eloRes?.currentElo ?? null}::int, ${eloRes?.newElo ?? null}::int, ${eloRes?.delta ?? null}::int)`;
+    });
+
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "match_players" AS mp
+      SET
+        "score" = v."score",
+        "cardsPlayed" = v."cardsPlayed",
+        "classId" = v."classId",
+        "eloBefore" = v."eloBefore",
+        "eloAfter" = v."eloAfter",
+        "eloDelta" = v."eloDelta"
+      FROM (VALUES ${Prisma.join(matchPlayerValueRows)}) AS v("matchId", "userId", "score", "cardsPlayed", "classId", "eloBefore", "eloAfter", "eloDelta")
+      WHERE mp."matchId" = v."matchId" AND mp."userId" = v."userId"
+    `);
 
     await this.applyUserEloIncrements(eloResults, tx);
   }

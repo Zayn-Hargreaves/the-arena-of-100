@@ -782,24 +782,38 @@ describe("MatchCommandService (B4a)", () => {
       service.deregisterMatch("m1");
     });
 
-    it("registerMatch logs but keeps the registration when xgroupCreate throws", async () => {
+    it("registerMatch logs, removes registration, and rethrows when xgroupCreate throws non-BUSYGROUP", async () => {
       const err = new Error("redis down");
       redis.xgroupCreate.mockRejectedValue(err);
 
-      await service.registerMatch("m1", server);
+      await expect(service.registerMatch("m1", server)).rejects.toThrow(
+        "redis down",
+      );
 
-      // The service must not propagate — the consumer will retry on the next
-      // register, and the in-memory `registered` entry is set first.
       const registered = (
         service as unknown as { registered: Map<string, unknown> }
       ).registered;
-      expect(registered.has("m1")).toBe(true);
+      expect(registered.has("m1")).toBe(false);
 
-      // And the error must be surfaced via logger.error (mocked in `make`).
       expect(
         vi.mocked((service as unknown as { logger: Logger }).logger.error),
       ).toHaveBeenCalledWith(expect.stringContaining("xgroupCreate failed"));
-      service.deregisterMatch("m1");
+    });
+
+    it("registerMatch ignores BUSYGROUP errors from xgroupCreate and keeps registration", async () => {
+      redis.xgroupCreate.mockRejectedValue(
+        new Error("BUSYGROUP Consumer Group name already exists"),
+      );
+
+      await expect(
+        service.registerMatch("m-busy", server),
+      ).resolves.toBeUndefined();
+
+      const registered = (
+        service as unknown as { registered: Map<string, unknown> }
+      ).registered;
+      expect(registered.has("m-busy")).toBe(true);
+      service.deregisterMatch("m-busy");
     });
 
     it("deregisterMatch aborts the in-flight blocking read and is safe to call for an unknown match", () => {
@@ -1941,6 +1955,87 @@ describe("MatchCommandService (B4a)", () => {
       // Entry left in the PEL: no ack, no xdel.
       expect(redis.xack).not.toHaveBeenCalled();
       expect(redis.xdel).not.toHaveBeenCalled();
+    });
+
+    it("applies TTL and trims dead-letter set when above cardinality cap", async () => {
+      const expire = vi.fn().mockResolvedValue(1);
+      const scard = vi.fn().mockResolvedValue(1005);
+      const spop = vi.fn().mockResolvedValue(["old-1"]);
+      redis.getClient = vi.fn().mockReturnValue({ expire, scard, spop });
+
+      await service.processEntry("m1", { id: "1-0", data: "garbage" }, server);
+
+      expect(expire).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 604_800);
+      expect(scard).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET);
+      expect(spop).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 5);
+    });
+  });
+
+  describe("player_reconnect (B4b single-writer)", () => {
+    const reconnectEnv = (eventId = "evt-rc-1") => ({
+      eventId,
+      schemaVersion: 1 as const,
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      emittedAt: 1000,
+      body: { type: "player_reconnect" as const, userId: "u1" },
+    });
+
+    it("reconnects player, fenced-persists, records eventId, and XACKs", async () => {
+      const sm = { reconnectPlayer: vi.fn() };
+      matchService.getStateMachine.mockResolvedValue(sm);
+      matchService.persistStateMachine.mockResolvedValue("APPLIED");
+
+      await service.processEntry(
+        "m1",
+        { id: "10-0", data: JSON.stringify(reconnectEnv()) },
+        server,
+      );
+
+      expect(sm.reconnectPlayer).toHaveBeenCalledWith("u1");
+      expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
+      expect(redis.sadd).toHaveBeenCalledWith("match:applied:m1", "evt-rc-1");
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "10-0",
+      );
+    });
+
+    it("acks duplicate player_reconnect eventId without re-applying", async () => {
+      redis.sismember.mockResolvedValue(true);
+
+      await service.processEntry(
+        "m1",
+        { id: "10-1", data: JSON.stringify(reconnectEnv("evt-rc-dup")) },
+        server,
+      );
+
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "10-1",
+      );
+    });
+
+    it("evicts state machine and leaves entry pending when persist returns RETRY", async () => {
+      const sm = { reconnectPlayer: vi.fn() };
+      matchService.getStateMachine.mockResolvedValue(sm);
+      matchService.persistStateMachine.mockResolvedValue("RETRY");
+
+      await service.processEntry(
+        "m1",
+        { id: "10-2", data: JSON.stringify(reconnectEnv("evt-rc-retry")) },
+        server,
+      );
+
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("m1");
+      expect(redis.sadd).not.toHaveBeenCalledWith(
+        "match:applied:m1",
+        "evt-rc-retry",
+      );
+      expect(redis.xack).not.toHaveBeenCalled();
     });
   });
 
