@@ -736,7 +736,12 @@ describe("AuthService.refreshAccessToken", () => {
     const result = await service.refreshAccessToken("old-refresh");
 
     expect(redis.del).toHaveBeenCalledWith("refresh:old-refresh");
-    expect(redis.set).toHaveBeenCalledTimes(1);
+    expect(redis.set).toHaveBeenCalledTimes(2);
+    expect(redis.set).toHaveBeenCalledWith(
+      "refresh:grace:old-refresh",
+      JSON.stringify(result),
+      30,
+    );
     expect(result.user.id).toBe("u-1");
     expect(result.accessToken).toBeTruthy();
     expect(result.refreshToken).toBeTruthy();
@@ -758,9 +763,71 @@ describe("AuthService.refreshAccessToken", () => {
     expect(result.guestSecret).toBeUndefined();
   });
 
+  it("returns the cached rotated token pair during the grace window while active", async () => {
+    const { service, redis, prisma } = buildServiceForRefresh();
+    const cachedResult = {
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      guestSecret: "gid",
+      user: { id: "u-1", username: "p1", role: Role.GUEST },
+    };
+    vi.mocked(redis.get)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(JSON.stringify(cachedResult))
+      .mockResolvedValueOnce("u-1");
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(result).toEqual(cachedResult);
+    expect(redis.del).not.toHaveBeenCalled();
+    expect(redis.set).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("rejects grace replay when the rotated refresh token is no longer active", async () => {
+    const { service, redis } = buildServiceForRefresh();
+    const cachedResult = {
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      user: { id: "u-1", username: "p1", role: Role.GUEST },
+    };
+    vi.mocked(redis.get)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(JSON.stringify(cachedResult))
+      .mockResolvedValueOnce(null);
+
+    await expect(service.refreshAccessToken("old-refresh")).rejects.toThrow(
+      UnauthorizedException,
+    );
+  });
+
+  it("keeps the old refresh token valid when writing the grace entry fails", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    vi.mocked(redis.get).mockResolvedValueOnce("u-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+    vi.mocked(redis.set)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("redis unavailable"));
+
+    await expect(service.refreshAccessToken("old-refresh")).rejects.toThrow(
+      "redis unavailable",
+    );
+
+    expect(redis.del).not.toHaveBeenCalledWith("refresh:old-refresh");
+    const newTokenKey = vi.mocked(redis.set).mock.calls[0]?.[0];
+    expect(redis.del).toHaveBeenCalledWith(newTokenKey);
+  });
+
   it("throws UnauthorizedException when the refresh token is unknown", async () => {
     const { service, redis, prisma } = buildServiceForRefresh();
-    vi.mocked(redis.get).mockResolvedValueOnce(null);
+    vi.mocked(redis.get)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
 
     await expect(service.refreshAccessToken("bad")).rejects.toThrow(
       UnauthorizedException,
@@ -797,6 +864,7 @@ describe("AuthService.logout", () => {
     await service.logout("rt-xyz");
 
     expect(redis.del).toHaveBeenCalledWith("refresh:rt-xyz");
+    expect(redis.del).toHaveBeenCalledWith("refresh:grace:rt-xyz");
   });
 });
 

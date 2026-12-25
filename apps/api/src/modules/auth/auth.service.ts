@@ -65,6 +65,12 @@ export const DAILY_SESSION_TYP = "daily-session";
 /** Session-token lifetime. Generous: the Daily Challenge is not a race. */
 export const DAILY_SESSION_TTL_SECONDS = 30 * 60;
 
+/**
+ * Brief grace window allowing an idempotent retry with a just-rotated refresh
+ * token if the client timed out before receiving the new Set-Cookie headers.
+ */
+export const REFRESH_ROTATION_GRACE_SECONDS = 30;
+
 function normalizeReservedUsername(value: string): string {
   return baseNormalize(value);
 }
@@ -428,11 +434,53 @@ export class AuthService {
     };
   }
 
+  private refreshTokenKey(token: string): string {
+    return `refresh:${token}`;
+  }
+
+  private refreshGraceKey(token: string): string {
+    return `refresh:grace:${token}`;
+  }
+
+  private async resolveGraceRefresh(
+    oldRefreshToken: string,
+  ): Promise<AuthResult | null> {
+    const raw = await this.redis.get(this.refreshGraceKey(oldRefreshToken));
+    if (!raw) {
+      return null;
+    }
+
+    let cached: AuthResult;
+    try {
+      cached = JSON.parse(raw) as AuthResult;
+    } catch {
+      return null;
+    }
+
+    if (!cached?.refreshToken || !cached?.accessToken || !cached?.user?.id) {
+      return null;
+    }
+
+    // Only reuse the cached rotation result while the new token is still active.
+    const activeUserId = await this.redis.get(
+      this.refreshTokenKey(cached.refreshToken),
+    );
+    if (activeUserId !== cached.user.id) {
+      return null;
+    }
+
+    return cached;
+  }
+
   // Refresh token
   async refreshAccessToken(refreshToken: string): Promise<AuthResult> {
-    const userId = await this.redis.get(`refresh:${refreshToken}`);
+    const userId = await this.redis.get(this.refreshTokenKey(refreshToken));
 
     if (!userId) {
+      const graceResult = await this.resolveGraceRefresh(refreshToken);
+      if (graceResult) {
+        return graceResult;
+      }
       throw new UnauthorizedException("Invalid refresh token");
     }
 
@@ -444,20 +492,37 @@ export class AuthService {
       throw new UnauthorizedException("User not found");
     }
 
-    // Delete old refresh token
-    await this.redis.del(`refresh:${refreshToken}`);
-
     const tokens = await this.generateTokens(user.id, user.username, user.role);
-    return {
+    const result: AuthResult = {
       ...tokens,
       guestSecret:
         user.role === Role.GUEST ? (user.guestId ?? undefined) : undefined,
     };
+
+    try {
+      await this.redis.set(
+        this.refreshGraceKey(refreshToken),
+        JSON.stringify(result),
+        REFRESH_ROTATION_GRACE_SECONDS,
+      );
+    } catch (error) {
+      await this.redis
+        .del(this.refreshTokenKey(tokens.refreshToken))
+        .catch(() => undefined);
+      throw error;
+    }
+
+    // Delete old refresh token only after both the replacement and grace entry
+    // are written, so a failed grace write never strands the user with 401.
+    await this.redis.del(this.refreshTokenKey(refreshToken));
+
+    return result;
   }
 
   // Logout
   async logout(refreshToken: string): Promise<void> {
-    await this.redis.del(`refresh:${refreshToken}`);
+    await this.redis.del(this.refreshTokenKey(refreshToken));
+    await this.redis.del(this.refreshGraceKey(refreshToken));
   }
 
   getRefreshTokenTtlSeconds(): number {
