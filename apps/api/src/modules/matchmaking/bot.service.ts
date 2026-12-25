@@ -198,9 +198,9 @@ export class BotService implements OnModuleInit {
   ): Promise<BotUserRecord[]> {
     return this.prisma.user.findMany({
       where: {
-        // Include legacy guestId-prefixed rows so bots created with isBot=false
-        // by draining older pods during a rolling deploy remain reusable.
-        OR: [{ isBot: true }, { guestId: { startsWith: BOT_GUEST_ID_PREFIX } }],
+        // Filter solely on indexed `isBot` (users_is_bot_idx) so Postgres avoids
+        // full-table scans caused by `guestId LIKE 'bot_%'` OR branches.
+        isBot: true,
         roomPlayers: {
           none: {
             room: { status: { not: RoomStatus.FINISHED } },

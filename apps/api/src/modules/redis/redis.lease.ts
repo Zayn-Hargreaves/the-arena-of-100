@@ -17,6 +17,226 @@ export interface RequeueDeadLetterKeys {
   deadLetterSet: string;
 }
 
+// ============================================================
+// Lua script registry — registers scripts via ioredis `defineCommand`
+// so normal executions use EVALSHA with automatic EVAL fallback on
+// NOSCRIPT. Clients without `defineCommand` (or mocks where calling
+// `defineCommand` does not attach the generated method) fall back to
+// `redis.eval` transparently.
+// ============================================================
+
+interface LeaseCommandClient {
+  defineCommand?: (
+    name: string,
+    def: { lua: string; numberOfKeys: number },
+  ) => void;
+  [commandName: string]: unknown;
+}
+
+const registeredLeaseCommands = new WeakMap<object, Set<string>>();
+
+async function evalLeaseCommand(
+  redis: RedisService,
+  name: string,
+  lua: string,
+  keys: string[],
+  args: string[],
+): Promise<unknown> {
+  const client =
+    typeof redis.getClient === "function"
+      ? (redis.getClient() as unknown as LeaseCommandClient | undefined)
+      : undefined;
+
+  if (client && typeof client === "object") {
+    let registered = registeredLeaseCommands.get(client);
+    if (!registered?.has(name) && typeof client.defineCommand === "function") {
+      client.defineCommand(name, { lua, numberOfKeys: keys.length });
+      if (typeof client[name] === "function") {
+        if (!registered) {
+          registered = new Set<string>();
+          registeredLeaseCommands.set(client, registered);
+        }
+        registered.add(name);
+      }
+    }
+    if (registered?.has(name) && typeof client[name] === "function") {
+      return (client[name] as (...params: string[]) => Promise<unknown>)(
+        ...keys,
+        ...args,
+      );
+    }
+  }
+
+  return redis.eval(lua, keys, args);
+}
+
+const RENEW_LEASE_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+else
+  return 0
+end`;
+
+const RELEASE_LEASE_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+else
+  return 0
+end`;
+
+const ACQUIRE_LEASE_WITH_FENCE_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner == nil or currentOwner == "" then
+  local newFence = redis.call('INCR', KEYS[2])
+  local leaseValue = ARGV[1] .. ":" .. tostring(newFence)
+  redis.call('SET', KEYS[1], leaseValue, 'EX', ARGV[2])
+  return {tostring(newFence), leaseValue}
+else
+  return nil
+end`;
+
+const RELEASE_LEASE_AND_INDEX_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('SREM', KEYS[2], ARGV[2])
+  return 1
+else
+  return 0
+end`;
+
+const FENCED_STATE_SET_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner ~= ARGV[1] then
+  return 'RETRY'
+end
+local currentFence = redis.call('GET', KEYS[2])
+if currentFence == false or currentFence ~= ARGV[2] then
+  return 'RETRY'
+end
+local currentRevision = redis.call('GET', KEYS[4])
+if currentRevision == false then
+  if ARGV[5] ~= '0' then return 'RETRY' end
+elseif currentRevision ~= ARGV[5] then
+  return 'RETRY'
+end
+-- The revision must advance by exactly one. A nextRevision that is not
+-- expectedRevision + 1 is a malformed / stale request; reject it before
+-- writing so a gap or rewind can never be persisted.
+if tonumber(ARGV[6]) ~= tonumber(ARGV[5]) + 1 then
+  return 'RETRY'
+end
+redis.call('SET', KEYS[3], ARGV[3], 'EX', ARGV[4])
+redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[4])
+return 'APPLIED'`;
+
+const FENCED_STATE_DELETE_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner ~= ARGV[1] then
+  return 0
+end
+local currentFence = redis.call('GET', KEYS[2])
+if currentFence == false or currentFence ~= ARGV[2] then
+  return 0
+end
+redis.call('DEL', KEYS[3])
+redis.call('DEL', KEYS[4])
+return 1`;
+
+const ACQUIRE_MATCH_LEASE_LUA = `
+if redis.call('EXISTS', KEYS[3]) == 1 then
+  return 'TOMBSTONED'
+end
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner == nil or currentOwner == "" then
+  local newFence = redis.call('INCR', KEYS[2])
+  local leaseValue = ARGV[1] .. ":" .. tostring(newFence)
+  redis.call('SET', KEYS[1], leaseValue, 'EX', ARGV[2])
+  return {tostring(newFence), leaseValue}
+else
+  return nil
+end`;
+
+const REMOVE_ACTIVE_IF_STATE_ABSENT_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return 'PRESENT'
+end
+redis.call('SREM', KEYS[2], ARGV[1])
+return 'REMOVED'`;
+
+const REMOVE_INDEX_MEMBER_IF_VALUE_UNCHANGED_LUA = `
+local current = redis.call('GET', KEYS[1])
+local unchanged = (ARGV[2] == '1' and current == false)
+  or (ARGV[2] == '0' and current == ARGV[3])
+if not unchanged then
+  return 'CHANGED'
+end
+redis.call('SREM', KEYS[2], ARGV[1])
+return 'REMOVED'`;
+
+const REMOVE_ACTIVE_IF_TOMBSTONED_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 'ABSENT'
+end
+redis.call('SREM', KEYS[2], ARGV[1])
+return 'REMOVED'`;
+
+const FINALIZE_MATCH_TOMBSTONE_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner ~= ARGV[1] then
+  return 'STALE'
+end
+local currentFence = redis.call('GET', KEYS[2])
+if currentFence == false or currentFence ~= ARGV[2] then
+  return 'STALE'
+end
+redis.call('SET', KEYS[3], ARGV[3] .. ':' .. ARGV[2], 'EX', ARGV[4])
+redis.call('EXPIRE', KEYS[2], ARGV[4])
+redis.call('SREM', KEYS[4], ARGV[5])
+if ARGV[3] == 'dead-letter' then
+  redis.call('SADD', KEYS[5], ARGV[5])
+end
+return 'FINALIZED'`;
+
+const REQUEUE_DEAD_LETTER_LUA = `
+-- Gate 1: reason
+local tomb = redis.call('GET', KEYS[1])
+if tomb == false then return 'NOT_TERMINAL' end
+local sep = string.find(tomb, ':', 1, true)
+if sep == nil or sep == 1 or sep == string.len(tomb) then
+  return 'INVALID_TOMBSTONE'
+end
+local reason = string.sub(tomb, 1, sep - 1)
+local fenceStr = string.sub(tomb, sep + 1)
+if string.match(fenceStr, '^[1-9][0-9]*$') == nil then
+  return 'INVALID_TOMBSTONE'
+end
+-- Range guard [1, 9007199254740991]. No leading zeros (grammar above), so
+-- same-length digit strings compare lexicographically == numerically.
+local flen = string.len(fenceStr)
+if flen > 16 or (flen == 16 and fenceStr > '9007199254740991') then
+  return 'INVALID_TOMBSTONE'
+end
+if reason ~= 'finished' and reason ~= 'dead-letter' and reason ~= 'cleaned' then
+  return 'INVALID_TOMBSTONE'
+end
+if reason ~= 'dead-letter' then return 'FINALIZED' end
+-- Gate 2: state
+if redis.call('EXISTS', KEYS[2]) == 0 then return 'NO_STATE' end
+-- Gate 3: owner precondition
+local owner = redis.call('GET', KEYS[3])
+local ownerLive = owner ~= false and owner ~= nil and owner ~= ''
+if ownerLive and ARGV[1] ~= '1' then return 'CONFLICT' end
+-- Mutation phase (all gates passed)
+if ownerLive then
+  redis.call('DEL', KEYS[3])
+  redis.call('INCR', KEYS[4])
+end
+redis.call('PERSIST', KEYS[4])
+redis.call('DEL', KEYS[1])
+redis.call('SADD', KEYS[5], ARGV[2])
+redis.call('SREM', KEYS[6], ARGV[2])
+return 'REQUEUED'`;
+
 // Intention-revealing alias over SET NX EX so lease call sites read clearly.
 // Returns true iff the lease key was created (i.e. not already held).
 export async function acquireLease(
@@ -37,14 +257,10 @@ export async function renewLease(
   expected: string,
   ttlSec: number,
 ): Promise<boolean> {
-  const script = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
-else
-  return 0
-end`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "renewLease",
+    RENEW_LEASE_LUA,
     [key],
     [expected, String(ttlSec * 1000)],
   );
@@ -58,13 +274,13 @@ export async function releaseLease(
   key: string,
   expected: string,
 ): Promise<boolean> {
-  const script = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-else
-  return 0
-end`;
-  const result = await redis.eval(script, [key], [expected]);
+  const result = await evalLeaseCommand(
+    redis,
+    "releaseLease",
+    RELEASE_LEASE_LUA,
+    [key],
+    [expected],
+  );
   return result === 1;
 }
 
@@ -83,18 +299,10 @@ export async function acquireLeaseWithFence(
   nodeId: string,
   ttlSec: number,
 ): Promise<{ fence: number; leaseValue: string } | null> {
-  const script = `
-local currentOwner = redis.call('GET', KEYS[1])
-if currentOwner == false or currentOwner == nil or currentOwner == "" then
-  local newFence = redis.call('INCR', KEYS[2])
-  local leaseValue = ARGV[1] .. ":" .. tostring(newFence)
-  redis.call('SET', KEYS[1], leaseValue, 'EX', ARGV[2])
-  return {tostring(newFence), leaseValue}
-else
-  return nil
-end`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "acquireLeaseWithFence",
+    ACQUIRE_LEASE_WITH_FENCE_LUA,
     [ownerKey, fenceKey],
     [nodeId, String(ttlSec)],
   );
@@ -143,16 +351,10 @@ export async function releaseLeaseAndIndex(
   indexKey: string,
   member: string,
 ): Promise<boolean> {
-  const script = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  redis.call('DEL', KEYS[1])
-  redis.call('SREM', KEYS[2], ARGV[2])
-  return 1
-else
-  return 0
-end`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "releaseLeaseAndIndex",
+    RELEASE_LEASE_AND_INDEX_LUA,
     [ownerKey, indexKey],
     [expected, member],
   );
@@ -192,68 +394,20 @@ export async function fencedStateSet(
     nextRevision: number;
   },
 ): Promise<"APPLIED" | "RETRY"> {
-  const script = `
-local currentOwner = redis.call('GET', KEYS[1])
-if currentOwner == false or currentOwner ~= ARGV[1] then
-  return 'RETRY'
-end
-local currentFence = redis.call('GET', KEYS[2])
-if currentFence == false or currentFence ~= ARGV[2] then
-  return 'RETRY'
-end
-local currentRevision = redis.call('GET', KEYS[4])
-if currentRevision == false then
-  if ARGV[5] ~= '0' then return 'RETRY' end
-elseif currentRevision ~= ARGV[5] then
-  return 'RETRY'
-end
--- The revision must advance by exactly one. A nextRevision that is not
--- expectedRevision + 1 is a malformed / stale request; reject it before
--- writing so a gap or rewind can never be persisted.
-if tonumber(ARGV[6]) ~= tonumber(ARGV[5]) + 1 then
-  return 'RETRY'
-end
-redis.call('SET', KEYS[3], ARGV[3], 'EX', ARGV[4])
-redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[4])
-return 'APPLIED'`;
-  const client = redis.getClient();
-  const useRegisteredCommand = ensureFencedStateSetCommand(client, script);
-  let result: unknown;
-  if (useRegisteredCommand) {
-    result = await (
-      client as unknown as {
-        fencedStateSet: (...args: string[]) => Promise<unknown>;
-      }
-    ).fencedStateSet(
-      ownerKey,
-      fenceKey,
-      stateKey,
-      revisionKey,
+  const result = await evalLeaseCommand(
+    redis,
+    "fencedStateSet",
+    FENCED_STATE_SET_LUA,
+    [ownerKey, fenceKey, stateKey, revisionKey],
+    [
       opts.leaseValue,
       String(opts.expectedFence),
       opts.blob,
       String(opts.ttlSec),
       String(opts.expectedRevision),
       String(opts.nextRevision),
-    );
-  } else {
-    // Fallback path: the underlying client has no `defineCommand`
-    // (test mocks, partial Redis stubs). Run the script through the
-    // standard `redis.eval` facade so fenced writes still take the
-    // same atomic Lua transaction — just without the EVALSHA cache.
-    result = await redis.eval(
-      script,
-      [ownerKey, fenceKey, stateKey, revisionKey],
-      [
-        opts.leaseValue,
-        String(opts.expectedFence),
-        opts.blob,
-        String(opts.ttlSec),
-        String(opts.expectedRevision),
-        String(opts.nextRevision),
-      ],
-    );
-  }
+    ],
+  );
   // The script returns exactly "APPLIED" or "RETRY". Any other reply is a
   // contract violation (wrong script cached, Redis returned an error object,
   // a partial write) — do NOT silently collapse it to "RETRY" (a CAS miss),
@@ -264,35 +418,6 @@ return 'APPLIED'`;
     ["APPLIED", "RETRY"] as const,
     `fencedStateSet: unexpected Lua reply for ${stateKey} (state may be inconsistent)`,
   );
-}
-
-const FENCED_STATE_SET_COMMAND = "fencedStateSet";
-const registeredFencedStateSetClients = new WeakSet<object>();
-
-function ensureFencedStateSetCommand(
-  client: {
-    defineCommand?: (
-      name: string,
-      def: { lua: string; numberOfKeys: number },
-    ) => void;
-  },
-  script: string,
-): boolean {
-  if (registeredFencedStateSetClients.has(client as object)) return true;
-  if (typeof client.defineCommand !== "function") {
-    // No custom-command support on this client (test mock, partial
-    // Redis stub). Caller MUST fall back to `redis.eval` — do NOT
-    // mark this client as registered, otherwise the fallback branch
-    // would be permanently skipped and we'd hit
-    // `TypeError: client.fencedStateSet is not a function`.
-    return false;
-  }
-  client.defineCommand(FENCED_STATE_SET_COMMAND, {
-    lua: script,
-    numberOfKeys: 4,
-  });
-  registeredFencedStateSetClients.add(client as object);
-  return true;
 }
 
 // Fenced cleanup of the canonical match:state + revision (B2c). In ONE Lua
@@ -312,20 +437,10 @@ export async function fencedStateDelete(
   revisionKey: string,
   opts: { leaseValue: string; expectedFence: number },
 ): Promise<boolean> {
-  const script = `
-local currentOwner = redis.call('GET', KEYS[1])
-if currentOwner == false or currentOwner ~= ARGV[1] then
-  return 0
-end
-local currentFence = redis.call('GET', KEYS[2])
-if currentFence == false or currentFence ~= ARGV[2] then
-  return 0
-end
-redis.call('DEL', KEYS[3])
-redis.call('DEL', KEYS[4])
-return 1`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "fencedStateDelete",
+    FENCED_STATE_DELETE_LUA,
     [ownerKey, fenceKey, stateKey, revisionKey],
     [opts.leaseValue, String(opts.expectedFence)],
   );
@@ -357,21 +472,10 @@ export async function acquireMatchLease(
   nodeId: string,
   ttlSec: number,
 ): Promise<{ fence: number; leaseValue: string } | null | "TERMINAL"> {
-  const script = `
-if redis.call('EXISTS', KEYS[3]) == 1 then
-  return 'TOMBSTONED'
-end
-local currentOwner = redis.call('GET', KEYS[1])
-if currentOwner == false or currentOwner == nil or currentOwner == "" then
-  local newFence = redis.call('INCR', KEYS[2])
-  local leaseValue = ARGV[1] .. ":" .. tostring(newFence)
-  redis.call('SET', KEYS[1], leaseValue, 'EX', ARGV[2])
-  return {tostring(newFence), leaseValue}
-else
-  return nil
-end`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "acquireMatchLease",
+    ACQUIRE_MATCH_LEASE_LUA,
     [ownerKey, fenceKey, tombstoneKey],
     [nodeId, String(ttlSec)],
   );
@@ -416,13 +520,13 @@ export async function removeActiveIfStateAbsent(
   indexKey: string,
   member: string,
 ): Promise<"REMOVED" | "PRESENT"> {
-  const script = `
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  return 'PRESENT'
-end
-redis.call('SREM', KEYS[2], ARGV[1])
-return 'REMOVED'`;
-  const result = await redis.eval(script, [stateKey, indexKey], [member]);
+  const result = await evalLeaseCommand(
+    redis,
+    "removeActiveIfStateAbsent",
+    REMOVE_ACTIVE_IF_STATE_ABSENT_LUA,
+    [stateKey, indexKey],
+    [member],
+  );
   return expectLuaOutcomes(
     result,
     ["REMOVED", "PRESENT"] as const,
@@ -448,17 +552,10 @@ export async function removeIndexMemberIfValueUnchanged(
   member: string,
   observedValue: string | null,
 ): Promise<"REMOVED" | "CHANGED"> {
-  const script = `
-local current = redis.call('GET', KEYS[1])
-local unchanged = (ARGV[2] == '1' and current == false)
-  or (ARGV[2] == '0' and current == ARGV[3])
-if not unchanged then
-  return 'CHANGED'
-end
-redis.call('SREM', KEYS[2], ARGV[1])
-return 'REMOVED'`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "removeIndexMemberIfValueUnchanged",
+    REMOVE_INDEX_MEMBER_IF_VALUE_UNCHANGED_LUA,
     [valueKey, indexKey],
     [member, observedValue === null ? "1" : "0", observedValue ?? ""],
   );
@@ -481,13 +578,13 @@ export async function removeActiveIfTombstoned(
   indexKey: string,
   member: string,
 ): Promise<"REMOVED" | "ABSENT"> {
-  const script = `
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  return 'ABSENT'
-end
-redis.call('SREM', KEYS[2], ARGV[1])
-return 'REMOVED'`;
-  const result = await redis.eval(script, [tombstoneKey, indexKey], [member]);
+  const result = await evalLeaseCommand(
+    redis,
+    "removeActiveIfTombstoned",
+    REMOVE_ACTIVE_IF_TOMBSTONED_LUA,
+    [tombstoneKey, indexKey],
+    [member],
+  );
   return expectLuaOutcomes(
     result,
     ["REMOVED", "ABSENT"] as const,
@@ -524,23 +621,10 @@ export async function finalizeMatchTombstone(
     ttlSec: number;
   },
 ): Promise<"FINALIZED" | "STALE"> {
-  const script = `
-local currentOwner = redis.call('GET', KEYS[1])
-if currentOwner == false or currentOwner ~= ARGV[1] then
-  return 'STALE'
-end
-local currentFence = redis.call('GET', KEYS[2])
-if currentFence == false or currentFence ~= ARGV[2] then
-  return 'STALE'
-end
-redis.call('SET', KEYS[3], ARGV[3] .. ':' .. ARGV[2], 'EX', ARGV[4])
-redis.call('SREM', KEYS[4], ARGV[5])
-if ARGV[3] == 'dead-letter' then
-  redis.call('SADD', KEYS[5], ARGV[5])
-end
-return 'FINALIZED'`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "finalizeMatchTombstone",
+    FINALIZE_MATCH_TOMBSTONE_LUA,
     [
       keys.ownerKey,
       keys.fenceKey,
@@ -599,46 +683,10 @@ export async function requeueDeadLetter(
     indexKey,
     deadLetterSet,
   } = keys;
-  const script = `
--- Gate 1: reason
-local tomb = redis.call('GET', KEYS[1])
-if tomb == false then return 'NOT_TERMINAL' end
-local sep = string.find(tomb, ':', 1, true)
-if sep == nil or sep == 1 or sep == string.len(tomb) then
-  return 'INVALID_TOMBSTONE'
-end
-local reason = string.sub(tomb, 1, sep - 1)
-local fenceStr = string.sub(tomb, sep + 1)
-if string.match(fenceStr, '^[1-9][0-9]*$') == nil then
-  return 'INVALID_TOMBSTONE'
-end
--- Range guard [1, 9007199254740991]. No leading zeros (grammar above), so
--- same-length digit strings compare lexicographically == numerically.
-local flen = string.len(fenceStr)
-if flen > 16 or (flen == 16 and fenceStr > '9007199254740991') then
-  return 'INVALID_TOMBSTONE'
-end
-if reason ~= 'finished' and reason ~= 'dead-letter' and reason ~= 'cleaned' then
-  return 'INVALID_TOMBSTONE'
-end
-if reason ~= 'dead-letter' then return 'FINALIZED' end
--- Gate 2: state
-if redis.call('EXISTS', KEYS[2]) == 0 then return 'NO_STATE' end
--- Gate 3: owner precondition
-local owner = redis.call('GET', KEYS[3])
-local ownerLive = owner ~= false and owner ~= nil and owner ~= ''
-if ownerLive and ARGV[1] ~= '1' then return 'CONFLICT' end
--- Mutation phase (all gates passed)
-if ownerLive then
-  redis.call('DEL', KEYS[3])
-  redis.call('INCR', KEYS[4])
-end
-redis.call('DEL', KEYS[1])
-redis.call('SADD', KEYS[5], ARGV[2])
-redis.call('SREM', KEYS[6], ARGV[2])
-return 'REQUEUED'`;
-  const result = await redis.eval(
-    script,
+  const result = await evalLeaseCommand(
+    redis,
+    "requeueDeadLetter",
+    REQUEUE_DEAD_LETTER_LUA,
     [tombstoneKey, stateKey, ownerKey, fenceKey, indexKey, deadLetterSet],
     [opts.force ? "1" : "0", member],
   );
