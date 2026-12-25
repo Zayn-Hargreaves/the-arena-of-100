@@ -3,17 +3,13 @@
 // NestJS + Fastify + Socket.io
 // ============================================================
 
-import { NestFactory, Reflector } from "@nestjs/core";
+import { NestFactory } from "@nestjs/core";
 import {
   FastifyAdapter,
   NestFastifyApplication,
 } from "@nestjs/platform-fastify";
 import { AppModule } from "./app.module";
-import {
-  Logger,
-  VersioningType,
-  ClassSerializerInterceptor,
-} from "@nestjs/common";
+import { Logger, VersioningType } from "@nestjs/common";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import helmet from "@fastify/helmet";
 import { RedisIoAdapter } from "./adapters/redis-io.adapter";
@@ -21,13 +17,37 @@ import { resolveCorsOrigins } from "./common/cors";
 
 const APP_CLOSE_TIMEOUT_MS = 10000;
 
+function resolveTrustProxy(
+  raw: string | undefined,
+  isProd: boolean,
+): boolean | number | string {
+  if (raw === undefined || raw.trim() === "") return isProd;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  const asNumber = Number(normalized);
+  if (Number.isInteger(asNumber) && asNumber >= 0) return asNumber;
+  return raw.trim();
+}
+
+function resolveFastifyLogger(isProd: boolean): boolean | { level: string } {
+  const flag = process.env.FASTIFY_LOGGER?.trim().toLowerCase();
+  if (flag === "false") return false;
+  if (flag === "true") {
+    return { level: process.env.LOG_LEVEL ?? (isProd ? "warn" : "info") };
+  }
+  return isProd ? { level: process.env.LOG_LEVEL ?? "warn" } : true;
+}
+
 async function bootstrap() {
   const logger = new Logger("Bootstrap");
+  const isProd = process.env.NODE_ENV === "production";
 
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
     new FastifyAdapter({
-      logger: true,
+      logger: resolveFastifyLogger(isProd),
+      trustProxy: resolveTrustProxy(process.env.TRUST_PROXY, isProd),
     }),
   );
 
@@ -77,31 +97,35 @@ async function bootstrap() {
   // A global class-validator ValidationPipe would reject every field
   // (forbidNonWhitelisted) because DTOs intentionally have no
   // class-validator decorators.
-  app.useGlobalInterceptors(new ClassSerializerInterceptor(app.get(Reflector)));
-  // Swagger Documentation
-  const config = new DocumentBuilder()
-    .setTitle("Arena of 100 API")
-    .setDescription(
-      "The core API for the real-time multiplayer quiz battle royale game.",
-    )
-    .setVersion("1.0")
-    .addTag("Arena")
-    .addBearerAuth()
-    .build();
+  // ClassSerializerInterceptor is omitted because no DTOs use
+  // class-transformer decorators, avoiding per-response traversal overhead.
 
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup("docs", app, document);
+  if (!isProd) {
+    // Swagger Documentation (disabled in production)
+    const config = new DocumentBuilder()
+      .setTitle("Arena of 100 API")
+      .setDescription(
+        "The core API for the real-time multiplayer quiz battle royale game.",
+      )
+      .setVersion("1.0")
+      .addTag("Arena")
+      .addBearerAuth()
+      .build();
 
-  // Relax CSP for Swagger UI
-  const fastifyInstance = app.getHttpAdapter().getInstance();
-  fastifyInstance.addHook("onRequest", async (request, reply) => {
-    if (request.url.startsWith("/docs")) {
-      reply.header(
-        "Content-Security-Policy",
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self';",
-      );
-    }
-  });
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup("docs", app, document);
+
+    // Relax CSP for Swagger UI
+    const fastifyInstance = app.getHttpAdapter().getInstance();
+    fastifyInstance.addHook("onRequest", async (request, reply) => {
+      if (request.url.startsWith("/docs")) {
+        reply.header(
+          "Content-Security-Policy",
+          "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self';",
+        );
+      }
+    });
+  }
 
   // Cross-node Socket.IO fan-out. Must be installed BEFORE app.listen()
   // so the gateway's Server is built through the Redis adapter. With the
@@ -150,7 +174,9 @@ async function bootstrap() {
     }
 
     logger.log(`🚀 API Server running on http://localhost:${port}`);
-    logger.log(`📚 Swagger documentation: http://localhost:${port}/docs`);
+    if (!isProd) {
+      logger.log(`📚 Swagger documentation: http://localhost:${port}/docs`);
+    }
   })();
 
   const gracefulShutdown = async (signal: string) => {
