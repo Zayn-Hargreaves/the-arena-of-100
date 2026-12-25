@@ -228,12 +228,12 @@ export async function apiGetJson<T>(
   }
 }
 
-export async function apiSendJson<T>(
+export async function apiSend(
   path: string,
   method: "POST" | "PATCH" | "PUT" | "DELETE",
   body: unknown,
   token?: string,
-): Promise<T> {
+): Promise<void> {
   const response = await apiFetch(path, {
     method,
     headers: createHeaders(token),
@@ -243,6 +243,69 @@ export async function apiSendJson<T>(
   if (!response.ok) {
     throw new ApiError(await parseError(response), response.status);
   }
+}
 
-  return parseJsonOrThrow<T>(response);
+export interface ApiSendOptions {
+  token?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export async function apiSendJson<T>(
+  path: string,
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+  body: unknown,
+  tokenOrOptions?: string | ApiSendOptions,
+): Promise<T> {
+  const options =
+    typeof tokenOrOptions === "string" || tokenOrOptions === undefined
+      ? { token: tokenOrOptions }
+      : tokenOrOptions;
+
+  const request =
+    options.timeoutMs !== undefined
+      ? buildRequestSignal(options.signal, options.timeoutMs)
+      : null;
+  const effectiveSignal = request ? request.signal : options.signal;
+
+  try {
+    const response = await apiFetch(path, {
+      method,
+      headers: createHeaders(options.token),
+      body: JSON.stringify(body),
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+    });
+
+    if (!response.ok) {
+      let message = `Request failed with status ${response.status}`;
+      try {
+        message = await parseError(response);
+      } catch {
+        // Preserve the HTTP status already received from headers even if
+        // reading the error body is aborted or times out.
+      }
+      throw new ApiError(message, response.status);
+    }
+
+    if (request?.wasTimeout()) {
+      throw new TimeoutError();
+    }
+    if (request?.signal.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    return await parseJsonOrThrow<T>(response);
+  } catch (error) {
+    if (error instanceof ApiError && error.status > 0) {
+      throw error;
+    }
+    if (request?.wasTimeout()) {
+      throw new TimeoutError();
+    }
+    throw error;
+  } finally {
+    request?.cancel();
+  }
 }

@@ -513,9 +513,11 @@ describe("ProfessorHudWidget", () => {
     );
 
     const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    spy.mockClear();
     act(() => {
       pokeButton.click();
     });
+    expect(spy).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenLastCalledWith("game_eliminated");
     expect(screen.getByText(/dialogues\.game_eliminated/)).toBeInTheDocument();
 
@@ -526,9 +528,11 @@ describe("ProfessorHudWidget", () => {
         hasAnswered={true}
       />,
     );
+    spy.mockClear();
     act(() => {
       pokeButton.click();
     });
+    expect(spy).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenLastCalledWith("game_eliminated");
     expect(screen.getByText(/dialogues\.game_eliminated/)).toBeInTheDocument();
 
