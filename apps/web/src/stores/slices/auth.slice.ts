@@ -118,7 +118,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       username: string;
       userRole: string;
     }): Promise<void> => {
-      authGeneration++;
+      const generation = ++authGeneration;
       inFlightRefresh = null;
       set({
         accessToken: auth.accessToken,
@@ -130,16 +130,16 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
 
       const socket = get().socket;
       if (socket?.connected) {
-        const ack = waitForAuthAck(socket);
+        const ack = waitForAuthAck(socket, auth.userId);
 
         socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
         try {
           await ack;
-          if (get().socket === socket) {
+          if (generation === authGeneration && get().socket === socket) {
             set({ isAuthenticated: true });
           }
         } catch (err) {
-          if (get().socket === socket) {
+          if (generation === authGeneration && get().socket === socket) {
             socket.disconnect();
           }
           throw err;
@@ -152,12 +152,16 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     authenticate: async (nickname: string): Promise<void> => {
       requireSocket(get().socket);
 
-      authGeneration++;
+      const generation = ++authGeneration;
       inFlightRefresh = null;
       const avatar = getStoredAvatarSeed();
       let token: string;
+      let userId: string;
       try {
         const data = await loginAsGuest(nickname, avatar);
+        if (generation !== authGeneration) {
+          return;
+        }
         persistGuestIdentity(data.user.id, data.user.username);
 
         set({
@@ -167,17 +171,20 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
           userRole: data.user.role,
         });
         token = data.accessToken;
+        userId = data.user.id;
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to authenticate";
-        set({ error: message });
+        if (generation === authGeneration) {
+          set({ error: message });
+        }
         console.error("❌ Authentication error:", err);
         throw err instanceof Error ? err : new Error(message);
       }
 
       const socket = requireSocket(get().socket);
 
-      const ack = waitForAuthAck(socket);
+      const ack = waitForAuthAck(socket, userId);
 
       emitIfConnected(socket, ClientEvent.AUTHENTICATE, {
         token,
@@ -186,7 +193,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       try {
         await ack;
       } catch (err) {
-        if (get().socket === socket) {
+        if (generation === authGeneration && get().socket === socket) {
           socket.disconnect();
         }
         throw err;

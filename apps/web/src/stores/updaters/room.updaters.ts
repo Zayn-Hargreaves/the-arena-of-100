@@ -64,6 +64,9 @@ function createRoomEnteredState(
       code: data.code,
       status: toRoomStatus(data.roomStatus),
       hostId: data.hostId,
+      ...(typeof data.hostVersion === "number"
+        ? { hostVersion: data.hostVersion }
+        : {}),
       roomType: data.roomType,
       maxPlayers: data.maxPlayers,
       currentMatchId: data.currentMatchId,
@@ -133,13 +136,35 @@ export function applyPlayerLeftState(
     return state;
   }
 
+  const remainingPlayers = state.room.players.filter(
+    (player) => player.id !== data.playerId,
+  );
+
+  let shouldUpdateHost = false;
+  if (data.hostId) {
+    if (typeof data.hostVersion === "number") {
+      shouldUpdateHost =
+        state.room.hostVersion === undefined ||
+        data.hostVersion > state.room.hostVersion;
+    } else {
+      shouldUpdateHost = remainingPlayers.some(
+        (player) => player.id === data.hostId,
+      );
+    }
+  }
+
   return {
     room: {
       ...state.room,
-      ...(data.hostId ? { hostId: data.hostId } : {}),
-      players: state.room.players.filter(
-        (player) => player.id !== data.playerId,
-      ),
+      ...(shouldUpdateHost
+        ? {
+            hostId: data.hostId,
+            ...(typeof data.hostVersion === "number"
+              ? { hostVersion: data.hostVersion }
+              : {}),
+          }
+        : {}),
+      players: remainingPlayers,
     },
   };
 }
