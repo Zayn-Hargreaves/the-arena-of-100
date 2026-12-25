@@ -1,4 +1,8 @@
-import { RoomService } from "./room.service";
+import {
+  RoomService,
+  DEFAULT_ACTIVE_ROOMS_LIMIT,
+  MAX_ACTIVE_ROOMS_LIMIT,
+} from "./room.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { RoomStatus, ErrorCode } from "@arena/shared";
@@ -68,6 +72,7 @@ describe("RoomService", () => {
       smembers: vi.fn().mockResolvedValue([]),
       set: vi.fn(),
       get: vi.fn().mockResolvedValue(null),
+      mget: vi.fn().mockResolvedValue([]),
       setIfAbsent: vi.fn().mockResolvedValue(true),
       del: vi.fn(),
       exists: vi.fn(),
@@ -931,13 +936,19 @@ describe("RoomService", () => {
         id: "r1",
         code: "ABC",
         status: RoomStatus.IN_GAME,
-        players: [{ userId: "u1" }],
-        maxPlayers: 100,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-1",
       } as any);
       vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r1" } as any);
 
       const result = await service.joinRoom("ABC", "u1");
 
+      // Pre-transaction lookup must not load the entire players relation.
+      expect(prisma.room.findUnique).toHaveBeenCalledWith({
+        where: { code: "ABC" },
+        select: { id: true, code: true, status: true },
+      });
       // Reconnect is a no-op for the player table.
       expect(prisma.roomPlayer.create).not.toHaveBeenCalled();
       expect(result).toEqual({
@@ -952,8 +963,9 @@ describe("RoomService", () => {
         id: "r1",
         code: "ABC",
         status: RoomStatus.FINISHED,
-        players: [{ userId: "u1" }],
-        maxPlayers: 100,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-1",
       } as any);
       vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r1" } as any);
 
@@ -1134,10 +1146,11 @@ describe("RoomService", () => {
         id: "r1",
         code: "ABC",
         status: RoomStatus.WAITING,
-        maxPlayers: 100,
-        players: [{ userId: "u1" }],
       };
       vi.mocked(prisma.room.findUnique).mockResolvedValue(mockRoom as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-1",
+      } as any);
       vi.spyOn(service, "getRoom").mockResolvedValue({ id: "r1" } as any);
 
       const result = await service.joinRoom("ABC", "u1");
@@ -2443,10 +2456,28 @@ describe("RoomService", () => {
   });
 
   describe("getRoom", () => {
-    it("returns room when found", async () => {
-      vi.mocked(prisma.room.findUnique).mockResolvedValue({ id: "r1" } as any);
+    it("returns room when found and caches it in Redis", async () => {
+      vi.mocked(prisma.room.findUnique).mockResolvedValue({
+        id: "r1",
+        code: "ABC",
+      } as any);
       const result = await service.getRoom("r1");
-      expect(result).toEqual({ id: "r1" });
+      expect(result).toEqual({ id: "r1", code: "ABC" });
+      expect(redis.set).toHaveBeenCalledWith(
+        "room:details:r1",
+        JSON.stringify({ id: "r1", code: "ABC" }),
+        30,
+      );
+      expect(redis.set).toHaveBeenCalledWith("room:code:ABC", "r1", 60);
+    });
+
+    it("returns cached room without querying Prisma on cache hit", async () => {
+      vi.mocked(redis.get).mockResolvedValueOnce(
+        JSON.stringify({ id: "r1", code: "ABC" }),
+      );
+      const result = await service.getRoom("r1");
+      expect(result).toEqual({ id: "r1", code: "ABC" });
+      expect(prisma.room.findUnique).not.toHaveBeenCalled();
     });
 
     it("throws ROOM_NOT_FOUND when not found", async () => {
@@ -2458,13 +2489,23 @@ describe("RoomService", () => {
   });
 
   describe("getRoomByCode", () => {
-    it("returns room when found", async () => {
+    it("returns room when found and caches code index", async () => {
       vi.mocked(prisma.room.findUnique).mockResolvedValue({
         id: "r1",
         code: "ABC",
       } as any);
       const result = await service.getRoomByCode("ABC");
       expect(result).toEqual({ id: "r1", code: "ABC" });
+      expect(redis.set).toHaveBeenCalledWith("room:code:ABC", "r1", 60);
+    });
+
+    it("serves room from code index + details cache without querying Prisma", async () => {
+      vi.mocked(redis.get)
+        .mockResolvedValueOnce("r1")
+        .mockResolvedValueOnce(JSON.stringify({ id: "r1", code: "ABC" }));
+      const result = await service.getRoomByCode("ABC");
+      expect(result).toEqual({ id: "r1", code: "ABC" });
+      expect(prisma.room.findUnique).not.toHaveBeenCalled();
     });
 
     it("throws ROOM_NOT_FOUND when not found", async () => {
@@ -2526,10 +2567,20 @@ describe("RoomService", () => {
   });
 
   describe("listPublicRooms", () => {
-    it("returns public waiting rooms", async () => {
+    it("returns public waiting rooms and caches the result", async () => {
       vi.mocked(prisma.room.findMany).mockResolvedValue([]);
       const result = await service.listPublicRooms();
       expect(result).toEqual([]);
+      expect(redis.set).toHaveBeenCalledWith("rooms:public:list", "[]", 5);
+    });
+
+    it("returns cached public rooms without querying Prisma on cache hit", async () => {
+      vi.mocked(redis.get).mockResolvedValueOnce(
+        JSON.stringify([{ id: "r1", type: "PUBLIC" }]),
+      );
+      const result = await service.listPublicRooms();
+      expect(result).toEqual([{ id: "r1", type: "PUBLIC" }]);
+      expect(prisma.room.findMany).not.toHaveBeenCalled();
     });
   });
 
@@ -2751,8 +2802,25 @@ describe("RoomService", () => {
             },
           },
         },
+        orderBy: { id: "asc" },
+        take: DEFAULT_ACTIVE_ROOMS_LIMIT,
       });
       expect(result).toEqual(mockRooms);
+    });
+
+    it("caps limit at MAX_ACTIVE_ROOMS_LIMIT and forwards cursor pagination", async () => {
+      vi.mocked(prisma.room.findMany).mockResolvedValue([]);
+
+      await service.getActiveRooms({ limit: 9999, cursor: "r200" });
+
+      expect(prisma.room.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: { id: "asc" },
+          take: MAX_ACTIVE_ROOMS_LIMIT,
+          cursor: { id: "r200" },
+          skip: 1,
+        }),
+      );
     });
 
     it("returns an empty array when no rooms are active", async () => {
@@ -3004,6 +3072,27 @@ describe("RoomService", () => {
       const isPresent = await service.checkPresence("r1", "u1");
       expect(redis.exists).toHaveBeenCalledWith("room:presence:r1:u1");
       expect(isPresent).toBe(true);
+    });
+
+    it("batch-checks presence with a single deduplicated Redis MGET", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce(["1", null]);
+      const result = await service.checkPresenceBatch("r1", ["u1", "u2", "u1"]);
+      expect(redis.mget).toHaveBeenCalledWith(
+        "room:presence:r1:u1",
+        "room:presence:r1:u2",
+      );
+      expect(result).toEqual(
+        new Map([
+          ["u1", true],
+          ["u2", false],
+        ]),
+      );
+    });
+
+    it("returns an empty map without calling Redis for checkPresenceBatch([])", async () => {
+      const result = await service.checkPresenceBatch("r1", []);
+      expect(result.size).toBe(0);
+      expect(redis.mget).not.toHaveBeenCalled();
     });
   });
 

@@ -57,6 +57,8 @@ const ROOM_SWEEP_GRACE_PERIOD_MS = 30_000;
 // original protection against an actually-abandoned room while giving a
 // reconnecting host one more cycle to prove it's still there.
 const HOST_STALE_CONSECUTIVE_SWEEPS = 2;
+const SWEEP_PAGE_SIZE = 200;
+const SWEEP_CHECK_CONCURRENCY = 10;
 
 @Injectable()
 export class PresenceService implements OnModuleInit, OnModuleDestroy {
@@ -167,6 +169,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     return await this.roomService.checkPresence(roomId, userId);
   }
 
+  async arePresent(
+    roomId: string,
+    userIds: string[],
+  ): Promise<Map<string, boolean>> {
+    return this.roomService.checkPresenceBatch(roomId, userIds);
+  }
+
   /**
    * B5: an IN_GAME stale player mutates a match state machine, so it must run on
    * the match OWNER (single writer), not necessarily the sweeping leader.
@@ -244,21 +253,18 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
         !rp.user?.isBot && !rp.user?.guestId?.startsWith(BOT_GUEST_ID_PREFIX),
     );
 
-    // Check all human players' presence in parallel (single round-trip per player
-    // to Redis, but no longer N+1 sequential awaits per room). The N+1
-    // pattern was making the 5s sweep scale linearly with room size.
-    const presenceFlags = await Promise.all(
-      humanPlayers.map((rp) =>
-        this.roomService
-          .checkPresence(room.id, rp.userId)
-          .then((isPresent) => ({ rp, isPresent })),
-      ),
-    );
+    // Batch-check all human players' presence in a single Redis MGET instead
+    // of N+1 EXISTS calls per room.
+    const humanPlayerIds = humanPlayers.map((rp) => rp.userId);
+    const presenceMap =
+      humanPlayerIds.length > 0
+        ? await this.roomService.checkPresenceBatch(room.id, humanPlayerIds)
+        : new Map<string, boolean>();
 
     const stalePlayerIds: string[] = [];
     let isHostStale = false;
-    for (const { rp, isPresent } of presenceFlags) {
-      if (!isPresent) {
+    for (const rp of humanPlayers) {
+      if (!(presenceMap.get(rp.userId) ?? false)) {
         stalePlayerIds.push(rp.userId);
         if (rp.userId === room.hostId) {
           isHostStale = true;
@@ -506,11 +512,11 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async sweepRoom(
+  private async applyStaleRoomResult(
     room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number],
+    staleResult: { stalePlayerIds: string[]; isHostStale: boolean },
   ): Promise<void> {
-    const { stalePlayerIds, isHostStale } =
-      await this.getRoomStalePlayers(room);
+    const { stalePlayerIds, isHostStale } = staleResult;
 
     // The host is confirmed present this tick — any strikes from a prior
     // transient blip no longer apply.
@@ -541,30 +547,113 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async checkEligibleRoomsBounded(
+    eligibleRooms: Awaited<ReturnType<RoomService["getActiveRooms"]>>,
+  ): Promise<
+    Array<{
+      room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number];
+      staleResult: { stalePlayerIds: string[]; isHostStale: boolean };
+    }>
+  > {
+    const results: Array<{
+      room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number];
+      staleResult: { stalePlayerIds: string[]; isHostStale: boolean };
+    }> = [];
+    const chunks: Array<Awaited<ReturnType<RoomService["getActiveRooms"]>>> =
+      [];
+    for (let i = 0; i < eligibleRooms.length; i += SWEEP_CHECK_CONCURRENCY) {
+      chunks.push(eligibleRooms.slice(i, i + SWEEP_CHECK_CONCURRENCY));
+    }
+    await chunks.reduce<Promise<void>>(async (chain, chunk) => {
+      await chain;
+      const chunkResults = await Promise.all(
+        chunk.map(async (room) => ({
+          room,
+          staleResult: await this.getRoomStalePlayers(room),
+        })),
+      );
+      results.push(...chunkResults);
+    }, Promise.resolve());
+    return results;
+  }
+
   private async sweep(token: string) {
     if (!this.server) return;
 
-    const activeRooms = await this.roomService.getActiveRooms();
     const now = Date.now();
+    const seenActiveRooms: Array<{ id: string; hostId?: string }> = [];
+    const completed = await this.sweepActiveRoomPages(
+      token,
+      now,
+      seenActiveRooms,
+    );
 
-    this.cleanupObsoleteHostStrikes(activeRooms);
+    if (completed) {
+      this.cleanupObsoleteHostStrikes(seenActiveRooms);
+    }
+  }
 
-    await this.sweepActiveRoomsSequentially(activeRooms, token, now);
+  private async sweepActiveRoomPages(
+    token: string,
+    now: number,
+    seenActiveRooms: Array<{ id: string; hostId?: string }>,
+    cursor?: string,
+  ): Promise<boolean> {
+    const page = await this.roomService.getActiveRooms({
+      limit: SWEEP_PAGE_SIZE,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (page.length === 0) {
+      return true;
+    }
+
+    for (const room of page) {
+      seenActiveRooms.push({ id: room.id, hostId: room.hostId });
+    }
+
+    const shouldContinue = await this.sweepActiveRoomsSequentially(
+      page,
+      token,
+      now,
+    );
+    if (!shouldContinue) {
+      return false;
+    }
+
+    const nextCursor = page[page.length - 1]?.id;
+    if (page.length < SWEEP_PAGE_SIZE || !nextCursor || nextCursor === cursor) {
+      return true;
+    }
+
+    return this.sweepActiveRoomPages(token, now, seenActiveRooms, nextCursor);
   }
 
   private async sweepActiveRoomsSequentially(
     activeRooms: Awaited<ReturnType<RoomService["getActiveRooms"]>>,
     token: string,
     now: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const eligibleRooms = activeRooms.filter(
       (room) => now - room.createdAt.getTime() >= ROOM_SWEEP_GRACE_PERIOD_MS,
     );
+    if (eligibleRooms.length === 0) {
+      return true;
+    }
 
-    await eligibleRooms.reduce<Promise<boolean>>(
-      async (shouldContinuePromise, room) => {
+    // Read-only phase: batch presence checks across rooms with bounded concurrency.
+    const checkedRooms = await this.checkEligibleRoomsBounded(eligibleRooms);
+
+    // Mutation phase: re-assert leadership before mutating each room so a demoted
+    // ex-leader aborts immediately before touching the next room.
+    return checkedRooms.reduce<Promise<boolean>>(
+      async (shouldContinuePromise, { room, staleResult }) => {
         if (!(await shouldContinuePromise)) {
           return false;
+        }
+
+        if (staleResult.stalePlayerIds.length === 0) {
+          this.hostStaleStrikes.delete(room.id);
+          return true;
         }
 
         // B5: re-assert leadership as part of each room's mutation window. A sweep
@@ -578,7 +667,7 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
           return false;
         }
 
-        await this.sweepRoom(room);
+        await this.applyStaleRoomResult(room, staleResult);
         return true;
       },
       Promise.resolve(true),

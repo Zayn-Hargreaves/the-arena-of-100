@@ -68,10 +68,9 @@ describe("MatchmakingWorkerService", () => {
       | "srem"
       | "smembers"
       | "eval"
-      | "acquireLease"
+      | "acquireLeaseWithFence"
       | "renewLease"
       | "releaseLease"
-      | "incr"
     >
   >;
   let mockClusterService: Pick<ClusterService, "nodeId">;
@@ -137,10 +136,11 @@ describe("MatchmakingWorkerService", () => {
       srem: vi.fn().mockResolvedValue(1),
       smembers: vi.fn().mockResolvedValue([]),
       eval: vi.fn().mockResolvedValue(0),
-      acquireLease: vi.fn().mockResolvedValue(true),
+      acquireLeaseWithFence: vi
+        .fn()
+        .mockResolvedValue({ fence: 1, leaseValue: "node-1:1" }),
       renewLease: vi.fn().mockResolvedValue(true),
       releaseLease: vi.fn().mockResolvedValue(true),
-      incr: vi.fn().mockResolvedValue(1),
     };
 
     mockClusterService = {
@@ -212,7 +212,7 @@ describe("MatchmakingWorkerService", () => {
   });
 
   it("skips tick if leadership lease cannot be acquired", async () => {
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     mockRedis.renewLease.mockResolvedValueOnce(false);
 
     await worker.tick();
@@ -660,10 +660,13 @@ describe("MatchmakingWorkerService", () => {
 
     mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
     // First call (initial tick acquire): succeeds
-    mockRedis.acquireLease.mockResolvedValueOnce(true);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce({
+      fence: 1,
+      leaseValue: "node-1:1",
+    });
     // Second call (inside processQueue before match formation): fails to renew and fails to acquire
     mockRedis.renewLease.mockResolvedValueOnce(false);
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
 
     await worker.tick();
 
@@ -1134,7 +1137,7 @@ describe("MatchmakingWorkerService", () => {
       worker.onModuleInit();
 
       await vi.advanceTimersByTimeAsync(MATCHMAKING_CONFIG.TICK_INTERVAL_MS);
-      expect(mockRedis.acquireLease).toHaveBeenCalled();
+      expect(mockRedis.acquireLeaseWithFence).toHaveBeenCalled();
 
       // Lease release error is swallowed best-effort
       mockRedis.releaseLease.mockRejectedValueOnce(new Error("release failed"));
@@ -1285,9 +1288,9 @@ describe("MatchmakingWorkerService", () => {
       mockClusterService as unknown as ClusterService,
     );
     await bareWorker.tick();
-    expect(mockRedis.acquireLease).not.toHaveBeenCalled();
+    expect(mockRedis.acquireLeaseWithFence).not.toHaveBeenCalled();
 
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     await worker.tick();
     expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
   });
@@ -1344,7 +1347,16 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(releaseSpy).toHaveBeenCalledWith("room_throw");
+    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
+      "room_throw",
+      RoomStatus.FINISHED,
+    );
+    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "u1" }),
+    );
+    expect(releaseSpy).toHaveBeenCalledWith("room_throw", {
+      roomClosed: true,
+    });
   });
 
   it("returns KEEP_RESERVATION when bot roomPlayer.create fails with unique violation", async () => {
@@ -2022,7 +2034,7 @@ describe("MatchmakingWorkerService", () => {
     });
 
     // Without leadership while reset is in progress -> defer retry.
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     mockRedis.renewLease.mockResolvedValueOnce(false);
     mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
 
@@ -2032,7 +2044,7 @@ describe("MatchmakingWorkerService", () => {
     expect((worker as any).pendingMatchReconciliations.size).toBe(1);
 
     // Without leadership once reset ends -> still reconciles and notifies player channel for reconnected sockets.
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     mockRedis.renewLease.mockResolvedValueOnce(false);
     mockQueueStore.isResetInProgress.mockResolvedValueOnce(false);
     mockPrisma.match.findUnique.mockResolvedValueOnce(null);
@@ -2134,5 +2146,67 @@ describe("MatchmakingWorkerService", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renews leadership lease periodically while launchMatchedGame is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveLaunch!: (value: { id: string }) => void;
+      mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(
+        () =>
+          new Promise<{ id: string }>((resolve) => {
+            resolveLaunch = resolve;
+          }),
+      );
+      mockQueueStore.getAllTickets.mockResolvedValueOnce([
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+        },
+      ]);
+
+      const tickPromise = worker.tick();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockRedis.renewLease).toHaveBeenCalledWith(
+        "matchmaking:leader",
+        "node-1:1",
+        5,
+      );
+
+      resolveLaunch({ id: "match_slow" });
+      await tickPromise;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes orphan room and re-queues players when post-creation launch throws unexpectedly", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    // Simulate unexpected throw inside addRemainingHumanPlayers
+    vi.spyOn(worker as any, "addRemainingHumanPlayers").mockRejectedValueOnce(
+      new Error("Unexpected launch crash"),
+    );
+
+    await worker.tick();
+
+    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
+      "room_123",
+      RoomStatus.FINISHED,
+    );
+    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "u1" }),
+    );
   });
 });

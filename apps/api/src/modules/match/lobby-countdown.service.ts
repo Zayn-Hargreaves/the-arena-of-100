@@ -17,7 +17,12 @@
 // is no bidirectional DI (no forwardRef needed).
 // ============================================================
 
-import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from "@nestjs/common";
 import { Server } from "socket.io";
 import {
   GAME_CONFIG,
@@ -51,8 +56,18 @@ export type LobbyLauncher = (
   server: Server,
 ) => Promise<unknown>;
 
+const COUNTDOWN_LAUNCH_LOCK_PREFIX = "room:countdown:launch-lock:";
+const COUNTDOWN_LAUNCH_LOCK_TTL_SEC = 30;
+const RELEASE_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+else
+  return 0
+end
+`;
+
 @Injectable()
-export class LobbyCountdownService implements OnModuleInit {
+export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LobbyCountdownService.name);
   private readonly lobbyCountdowns = new Map<string, LobbyCountdownEntry>();
   private server?: Server;
@@ -64,6 +79,7 @@ export class LobbyCountdownService implements OnModuleInit {
   // the buffer and re-arm the timers.
   private pendingRecovery: PendingRecoveryEntry[] = [];
   private readonly activeRecoveryRetries = new Set<string>();
+  private readonly recoveryRetryTimers = new Map<string, NodeJS.Timeout>();
   private launch: LobbyLauncher = async () => undefined;
 
   constructor(
@@ -115,7 +131,7 @@ export class LobbyCountdownService implements OnModuleInit {
               this.scheduleRecoveryRetry(entry);
               return;
             }
-            return this.launch(entry.roomId, this.server!);
+            return this.launchWithLock(entry.roomId, this.server!);
           })
           .catch((error) => {
             this.logger.error(
@@ -210,7 +226,7 @@ export class LobbyCountdownService implements OnModuleInit {
           );
           return;
         }
-        void this.launch(roomId, this.server).catch((error) => {
+        void this.launchWithLock(roomId, this.server).catch((error) => {
           this.logger.error(
             `Recovery launch failed for room ${roomId}:`,
             error,
@@ -351,9 +367,18 @@ export class LobbyCountdownService implements OnModuleInit {
       return;
     }
 
+    const existing = this.lobbyCountdowns.get(roomId);
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+    }
+
     const remaining = Math.max(countdownEndsAt - Date.now(), 0);
     const timer = setTimeout(() => {
-      void this.launch(roomId, targetServer).catch((error) => {
+      const current = this.lobbyCountdowns.get(roomId);
+      if (current?.timer === timer) {
+        current.timer = undefined;
+      }
+      void this.launchWithLock(roomId, targetServer).catch((error) => {
         this.logger.error(
           `Failed to auto-start lobby countdown for room ${roomId}`,
           error,
@@ -365,6 +390,66 @@ export class LobbyCountdownService implements OnModuleInit {
       roomId,
       makeLobbyCountdownEntry(countdownEndsAt, timer),
     );
+  }
+
+  private async acquireLaunchLock(roomId: string): Promise<string | null> {
+    const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      const client = this.redis.getClient();
+      const acquired = await client.set(
+        `${COUNTDOWN_LAUNCH_LOCK_PREFIX}${roomId}`,
+        token,
+        "EX",
+        COUNTDOWN_LAUNCH_LOCK_TTL_SEC,
+        "NX",
+      );
+      return acquired === "OK" ? token : null;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to acquire countdown launch lock for room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  private async releaseLaunchLock(
+    roomId: string,
+    token: string,
+  ): Promise<void> {
+    const lockKey = `${COUNTDOWN_LAUNCH_LOCK_PREFIX}${roomId}`;
+    try {
+      if (typeof this.redis.releaseLease === "function") {
+        await this.redis.releaseLease(lockKey, token);
+        return;
+      }
+      const client = this.redis.getClient();
+      if (typeof client.eval === "function") {
+        await client.eval(RELEASE_LOCK_LUA, 1, lockKey, token);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Failed to release countdown launch lock for room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private async launchWithLock(roomId: string, server: Server): Promise<void> {
+    const lockToken = await this.acquireLaunchLock(roomId);
+    if (!lockToken) {
+      this.logger.log(
+        `Skipping countdown launch for room ${roomId}: launch lock not acquired`,
+      );
+      return;
+    }
+    try {
+      await this.launch(roomId, server);
+    } finally {
+      await this.releaseLaunchLock(roomId, lockToken);
+    }
   }
 
   private async persistLobbyCountdown(
@@ -500,14 +585,36 @@ export class LobbyCountdownService implements OnModuleInit {
     );
 
     this.activeRecoveryRetries.add(entry.roomId);
+    const existingRetryTimer = this.recoveryRetryTimers.get(entry.roomId);
+    if (existingRetryTimer) {
+      clearTimeout(existingRetryTimer);
+    }
 
     const timer = setTimeout(() => {
+      this.recoveryRetryTimers.delete(entry.roomId);
       this.activeRecoveryRetries.delete(entry.roomId);
       entry.retryCount = nextRetry;
       this.pendingRecovery.push(entry);
       this.drainPendingRecovery();
     }, RETRY_DELAY_MS);
     timer.unref?.();
+    this.recoveryRetryTimers.set(entry.roomId, timer);
+  }
+
+  onModuleDestroy(): void {
+    for (const entry of this.lobbyCountdowns.values()) {
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+      }
+    }
+    this.lobbyCountdowns.clear();
+
+    for (const timer of this.recoveryRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.recoveryRetryTimers.clear();
+    this.activeRecoveryRetries.clear();
+    this.pendingRecovery = [];
   }
 
   private async clearLobbyCountdown(roomId: string, timer?: NodeJS.Timeout) {
@@ -535,9 +642,7 @@ export class LobbyCountdownService implements OnModuleInit {
    */
   async clearCountdown(roomId: string): Promise<void> {
     const countdown = this.lobbyCountdowns.get(roomId);
-    if (countdown) {
-      await this.clearLobbyCountdown(roomId, countdown.timer);
-    }
+    await this.clearLobbyCountdown(roomId, countdown?.timer);
   }
 
   // H4 fix: getCountdownEnd falls back to Redis when the in-memory map

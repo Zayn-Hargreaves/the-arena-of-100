@@ -132,4 +132,30 @@ describe("bot-reservation.store", () => {
       );
     });
   });
+
+  describe("defineCommand / EVALSHA path", () => {
+    it("registers and invokes custom commands once per client without calling redis.eval", async () => {
+      const client: Record<string, any> = {};
+      client.defineCommand = vi.fn((name: string) => {
+        client[name] =
+          name === "reserveAvailableBots"
+            ? vi.fn().mockResolvedValue(["b1"])
+            : vi.fn().mockResolvedValue(1);
+      });
+      const redis = {
+        getClient: vi.fn(() => client),
+        eval: vi.fn(),
+      } as unknown as RedisService;
+
+      expect(await reserveAvailableBots(redis, ["b1"], "r1", 1)).toEqual([
+        "b1",
+      ]);
+      expect(await reserveAvailableBots(redis, ["b1"], "r1", 1)).toEqual([
+        "b1",
+      ]);
+      expect(await releaseBotReservations(redis, ["b1"], "r1")).toBe(1);
+      expect(client.defineCommand).toHaveBeenCalledTimes(2);
+      expect(redis.eval).not.toHaveBeenCalled();
+    });
+  });
 });

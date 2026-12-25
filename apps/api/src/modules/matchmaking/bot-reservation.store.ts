@@ -43,6 +43,44 @@ end
 return reserved
 `;
 
+const RESERVE_AVAILABLE_BOTS_COMMAND = "reserveAvailableBots";
+const RELEASE_BOT_RESERVATIONS_COMMAND = "releaseBotReservations";
+
+type LuaCapableClient = {
+  defineCommand?: (name: string, def: { lua: string }) => void;
+  [key: string]: unknown;
+};
+
+const registeredReserveClients = new WeakSet<object>();
+const registeredReleaseClients = new WeakSet<object>();
+
+function ensureBotLuaCommand(
+  redis: RedisService,
+  registry: WeakSet<object>,
+  name: string,
+  lua: string,
+): LuaCapableClient | null {
+  if (typeof redis.getClient !== "function") {
+    return null;
+  }
+  const client = redis.getClient() as unknown as LuaCapableClient | null;
+  if (!client || typeof client !== "object") {
+    return null;
+  }
+  if (registry.has(client)) {
+    return client;
+  }
+  if (typeof client.defineCommand !== "function") {
+    return null;
+  }
+  client.defineCommand(name, { lua });
+  if (typeof client[name] !== "function") {
+    return null;
+  }
+  registry.add(client);
+  return client;
+}
+
 const RELEASE_BOT_RESERVATIONS_LUA = `
 local roomKey = KEYS[1]
 local reservationId = ARGV[1]
@@ -86,7 +124,19 @@ export async function reserveAvailableBots(
     ...candidateBotIds,
   ];
 
-  const result = await redis.eval(RESERVE_AVAILABLE_BOTS_LUA, keys, args);
+  const registeredClient = ensureBotLuaCommand(
+    redis,
+    registeredReserveClients,
+    RESERVE_AVAILABLE_BOTS_COMMAND,
+    RESERVE_AVAILABLE_BOTS_LUA,
+  );
+  const result = registeredClient
+    ? await (
+        registeredClient[RESERVE_AVAILABLE_BOTS_COMMAND] as (
+          ...cmdArgs: Array<string | number>
+        ) => Promise<unknown>
+      )(keys.length, ...keys, ...args)
+    : await redis.eval(RESERVE_AVAILABLE_BOTS_LUA, keys, args);
   if (!Array.isArray(result)) {
     return [];
   }
@@ -111,7 +161,19 @@ export async function releaseBotReservations(
     ...botIds.map(botReservationKey),
   ];
   const args = [reservationId, ...botIds];
-  const released = await redis.eval(RELEASE_BOT_RESERVATIONS_LUA, keys, args);
+  const registeredClient = ensureBotLuaCommand(
+    redis,
+    registeredReleaseClients,
+    RELEASE_BOT_RESERVATIONS_COMMAND,
+    RELEASE_BOT_RESERVATIONS_LUA,
+  );
+  const released = registeredClient
+    ? await (
+        registeredClient[RELEASE_BOT_RESERVATIONS_COMMAND] as (
+          ...cmdArgs: Array<string | number>
+        ) => Promise<unknown>
+      )(keys.length, ...keys, ...args)
+    : await redis.eval(RELEASE_BOT_RESERVATIONS_LUA, keys, args);
   return typeof released === "number" ? released : 0;
 }
 
