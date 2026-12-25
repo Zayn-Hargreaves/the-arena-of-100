@@ -42,6 +42,18 @@ const DECR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
 local existed = redis.call('exists', KEYS[1]) == 1
 local hasSnapshot = existed and redis.call('hexists', KEYS[1], 'id') == 1
 if hasSnapshot then
+  if ARGV[3] ~= nil and ARGV[3] ~= '' then
+    if ARGV[3] ~= '1' then
+      return -1
+    end
+    local curGen = redis.call('hget', KEYS[1], 'snapshotGen') or ''
+    local expectedGen = ARGV[4] or ''
+    local curReconcileGen = tonumber(redis.call('hget', KEYS[1], 'reconcileGen') or '0') or 0
+    local expectedReconcileGen = tonumber(ARGV[5] or '0') or 0
+    if curGen ~= expectedGen or curReconcileGen ~= expectedReconcileGen then
+      return -1
+    end
+  end
   local v = tonumber(redis.call('hget', KEYS[1], 'playerCount') or '0') or 0
   v = v - tonumber(ARGV[1])
   if v < 0 then v = 0 end
@@ -52,6 +64,9 @@ if hasSnapshot then
   end
   return v
 else
+  if not existed and ARGV[6] ~= nil and ARGV[6] ~= '' then
+    redis.call('hset', KEYS[1], 'uninitGen', ARGV[6])
+  end
   redis.call('hincrby', KEYS[1], 'pendingDelta', -tonumber(ARGV[1]))
   redis.call('hincrby', KEYS[1], 'countVer', 1)
   if not existed or redis.call('ttl', KEYS[1]) < 0 then
@@ -67,8 +82,12 @@ end
 // `pendingDelta` instead and returns nil so a subsequent syncRoomState can
 // reconcile the DB baseline with pending deltas.
 const INCR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
-local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
+local existed = redis.call('exists', KEYS[1]) == 1
+local hasSnapshot = existed and redis.call('hexists', KEYS[1], 'id') == 1
 local field = hasSnapshot and 'playerCount' or 'pendingDelta'
+if not hasSnapshot and not existed and ARGV[2] ~= nil and ARGV[2] ~= '' then
+  redis.call('hset', KEYS[1], 'uninitGen', ARGV[2])
+end
 local v = redis.call('hincrby', KEYS[1], field, 1)
 redis.call('hincrby', KEYS[1], 'countVer', 1)
 local ttl = redis.call('ttl', KEYS[1])
@@ -104,8 +123,9 @@ if not hasSnapshot then
   if count < 0 then count = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(count))
   redis.call('hset', KEYS[1], 'snapshotGen', ARGV[11])
+  redis.call('hset', KEYS[1], 'reconcileGen', '0')
 end
-redis.call('hdel', KEYS[1], 'pendingDelta')
+redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
 redis.call('hincrby', KEYS[1], 'countVer', 1)
 redis.call('hset', KEYS[1],
   'id', ARGV[1],
@@ -139,15 +159,65 @@ if redis.call('hexists', KEYS[1], 'id') == 1 then
   local count = tonumber(ARGV[1])
   if count < 0 then count = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(count))
-  redis.call('hdel', KEYS[1], 'pendingDelta')
+  redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
   redis.call('hincrby', KEYS[1], 'countVer', 1)
+  redis.call('hincrby', KEYS[1], 'reconcileGen', 1)
   redis.call('expire', KEYS[1], tonumber(ARGV[2]))
   return count
 end
 return nil
 `;
 
-interface RoomSnapshotInput {
+// Atomic Lua script that rebuilds a missing room snapshot Hash (HEXISTS id == 0)
+// from an authoritative DB read when hash existence, `uninitGen`, `countVer`,
+// and `pendingDelta` still match the pre-read baseline. Returns:
+// - >= 0: rebuilt playerCount (and clears `pendingDelta`/`uninitGen`, resets baseline fields)
+// - -1: snapshot appeared, hash expired/replaced, or delta changed concurrently (conflict)
+const REBUILD_MISSING_SNAPSHOT_SCRIPT = `
+if redis.call('hexists', KEYS[1], 'id') == 1 then
+  return -1
+end
+local curExists = redis.call('exists', KEYS[1]) == 1 and '1' or '0'
+local expectedExists = ARGV[12] or '0'
+if curExists ~= expectedExists then
+  return -1
+end
+local curUninitGen = redis.call('hget', KEYS[1], 'uninitGen') or ''
+local expectedUninitGen = ARGV[13] or ''
+if curUninitGen ~= expectedUninitGen then
+  return -1
+end
+local curVer = tonumber(redis.call('hget', KEYS[1], 'countVer') or '0') or 0
+local expectedVer = tonumber(ARGV[14] or '0') or 0
+if curVer ~= expectedVer then
+  return -1
+end
+local delta = tonumber(redis.call('hget', KEYS[1], 'pendingDelta') or '0') or 0
+local consumed = tonumber(ARGV[10] or '0') or 0
+if delta ~= consumed then
+  return -1
+end
+local count = tonumber(ARGV[8])
+if count < 0 then count = 0 end
+redis.call('hset', KEYS[1],
+  'id', ARGV[1],
+  'code', ARGV[2],
+  'status', ARGV[3],
+  'hostId', ARGV[4],
+  'currentMatchId', ARGV[5],
+  'timeLimit', ARGV[6],
+  'category', ARGV[7],
+  'playerCount', tostring(count),
+  'snapshotGen', ARGV[11],
+  'countVer', '0',
+  'reconcileGen', '0'
+)
+redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
+redis.call('expire', KEYS[1], tonumber(ARGV[9]))
+return count
+`;
+
+export interface RoomSnapshotInput {
   id: string;
   code: string;
   status: string;
@@ -159,6 +229,19 @@ interface RoomSnapshotInput {
 
 export interface RoomSnapshot extends RoomSnapshotInput {
   playerCount: number;
+}
+
+export interface SnapshotBaseline {
+  exists: boolean;
+  snapshotGen: string;
+  reconcileGen: number;
+}
+
+export interface MissingSnapshotBaseline {
+  exists: boolean;
+  uninitGen: string;
+  countVer: number;
+  pendingDelta: number;
 }
 
 function toRoomHashFields(room: RoomSnapshotInput): Record<string, string> {
@@ -188,6 +271,9 @@ export class RoomCacheStore {
     const fields = {
       ...toRoomHashFields(room),
       playerCount: String(playerCount),
+      snapshotGen: randomUUID(),
+      countVer: "0",
+      reconcileGen: "0",
     };
     try {
       await this.redis.hset(key, fields, ROOM_CACHE_TTL_SECONDS);
@@ -269,20 +355,38 @@ export class RoomCacheStore {
   }
 
   // Atomically decrements the room Hash's `playerCount` field and clamps
-  // the result at 0. Returns the new (clamped) value, or NaN if the Hash
-  // has no initialized snapshot (delta recorded in `pendingDelta`).
+  // the result at 0. Returns the new (clamped) value, NaN if the Hash
+  // has no initialized snapshot (delta recorded in `pendingDelta`), or -1
+  // when `expectedBaseline` no longer matches the Redis snapshot metadata.
   // On Redis error, returns NaN by default for best-effort callers, or
   // rethrows when `throwOnError` is true so retryable cleanups keep pending state.
   async decrementPlayerCountClamped(
     roomId: string,
     by: number,
-    options?: { throwOnError?: boolean },
+    options?: {
+      throwOnError?: boolean;
+      expectedBaseline?: SnapshotBaseline;
+    },
   ): Promise<number> {
     try {
+      const args = [
+        String(by),
+        String(ROOM_CACHE_TTL_SECONDS),
+        options?.expectedBaseline
+          ? options.expectedBaseline.exists
+            ? "1"
+            : "0"
+          : "",
+        options?.expectedBaseline?.snapshotGen ?? "",
+        options?.expectedBaseline
+          ? String(options.expectedBaseline.reconcileGen)
+          : "",
+        randomUUID(),
+      ];
       const result = await this.redis.eval(
         DECR_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
-        [String(by), String(ROOM_CACHE_TTL_SECONDS)],
+        args,
       );
       return result === null || result === undefined
         ? Number.NaN
@@ -297,6 +401,28 @@ export class RoomCacheStore {
         throw error;
       }
       return Number.NaN;
+    }
+  }
+
+  async readSnapshotBaseline(roomId: string): Promise<SnapshotBaseline | null> {
+    try {
+      const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+      if (!raw || !raw.id) {
+        return { exists: false, snapshotGen: "", reconcileGen: 0 };
+      }
+      const reconcileGen = Number(raw.reconcileGen ?? "0");
+      return {
+        exists: true,
+        snapshotGen: raw.snapshotGen ?? "",
+        reconcileGen: Number.isFinite(reconcileGen) ? reconcileGen : 0,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `Failed to read snapshot baseline for room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return null;
     }
   }
 
@@ -325,6 +451,57 @@ export class RoomCacheStore {
   // only when a snapshot already exists and both its `snapshotGen` and
   // `countVer` still match `expected`. Distinguishes success from missing
   // snapshot or concurrent modification conflict.
+  async readPendingDeltaForRebuild(
+    roomId: string,
+  ): Promise<MissingSnapshotBaseline | null> {
+    const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+    if (!raw || Object.keys(raw).length === 0) {
+      return { exists: false, uninitGen: "", countVer: 0, pendingDelta: 0 };
+    }
+    if (raw.id) {
+      return null;
+    }
+    const delta = Number(raw.pendingDelta);
+    const countVer = Number(raw.countVer ?? "0");
+    return {
+      exists: true,
+      uninitGen: raw.uninitGen ?? "",
+      countVer: Number.isFinite(countVer) ? countVer : 0,
+      pendingDelta: Number.isFinite(delta) ? delta : 0,
+    };
+  }
+
+  async rebuildMissingSnapshot(
+    room: RoomSnapshotInput,
+    playerCount: number,
+    expected: MissingSnapshotBaseline,
+  ): Promise<{ status: "rebuilt"; count: number } | { status: "conflict" }> {
+    const result = await this.redis.eval(
+      REBUILD_MISSING_SNAPSHOT_SCRIPT,
+      [roomSnapshotKey(room.id)],
+      [
+        room.id,
+        room.code,
+        room.status,
+        room.hostId,
+        room.currentMatchId ?? "",
+        String(room.timeLimit),
+        room.category,
+        String(playerCount),
+        String(ROOM_CACHE_TTL_SECONDS),
+        String(expected.pendingDelta),
+        randomUUID(),
+        expected.exists ? "1" : "0",
+        expected.uninitGen,
+        String(expected.countVer),
+      ],
+    );
+    if (result === null || result === undefined || Number(result) === -1) {
+      return { status: "conflict" };
+    }
+    return { status: "rebuilt", count: Number(result) };
+  }
+
   async reconcilePlayerCount(
     roomId: string,
     playerCount: number,
@@ -376,7 +553,7 @@ export class RoomCacheStore {
       const result = await this.redis.eval(
         INCR_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
-        [String(ROOM_CACHE_TTL_SECONDS)],
+        [String(ROOM_CACHE_TTL_SECONDS), randomUUID()],
       );
       return result === null || result === undefined
         ? Number.NaN

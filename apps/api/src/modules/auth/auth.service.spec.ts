@@ -934,6 +934,168 @@ describe("AuthService.refreshAccessToken", () => {
     );
   });
 
+  it("returns the reissued accessToken from resolveGraceRefresh when redis.eval times out after a short-TTL token expired", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T09:00:00Z"));
+    const { service, prisma, redis } = buildServiceForRefresh("1");
+    const store = new Map<string, string>([["refresh:old-refresh", "u-1"]]);
+    let initialAccessToken = "";
+
+    vi.mocked(redis.get).mockImplementation(
+      async (key: string) => store.get(key) ?? null,
+    );
+    vi.mocked(redis.set).mockImplementation(
+      async (key: string, value: string) => {
+        store.set(key, value);
+      },
+    );
+    vi.mocked(redis.del).mockImplementation(async (key: string) => {
+      store.delete(key);
+      return 1;
+    });
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+    vi.mocked(redis.eval).mockImplementationOnce(
+      async (_script, keys, args) => {
+        const parsed = JSON.parse(args[1]) as { accessToken: string };
+        initialAccessToken = parsed.accessToken;
+        // Simulate CAS committing before a 5s Redis timeout fires.
+        store.set(keys[1], args[1]);
+        store.delete(keys[0]);
+        vi.advanceTimersByTime(5_000);
+        throw new Error("Command timed out");
+      },
+    );
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(result.accessToken).not.toBe(initialAccessToken);
+    expect(() => jwt.verify(initialAccessToken, "test-secret")).toThrow();
+    expect(jwt.verify(result.accessToken, "test-secret")).toMatchObject({
+      userId: "u-1",
+      username: "p1",
+      role: Role.GUEST,
+      typ: ACCESS_TOKEN_TYP,
+    });
+    expect(result.guestSecret).toBe("gid");
+    expect(store.get(`refresh:${result.refreshToken}`)).toBe("u-1");
+    expect(redis.del).not.toHaveBeenCalledWith(
+      `refresh:${result.refreshToken}`,
+    );
+  });
+
+  it("returns the reissued accessToken from resolveGraceRefresh when CAS returns 0 after our own replacement won and the short-TTL token expired", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T09:00:00Z"));
+    const { service, prisma, redis } = buildServiceForRefresh("1");
+    const store = new Map<string, string>([["refresh:old-refresh", "u-1"]]);
+    let initialAccessToken = "";
+
+    vi.mocked(redis.get).mockImplementation(
+      async (key: string) => store.get(key) ?? null,
+    );
+    vi.mocked(redis.set).mockImplementation(
+      async (key: string, value: string) => {
+        store.set(key, value);
+      },
+    );
+    vi.mocked(redis.del).mockImplementation(async (key: string) => {
+      store.delete(key);
+      return 1;
+    });
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+    vi.mocked(redis.eval).mockImplementationOnce(
+      async (_script, keys, args) => {
+        const parsed = JSON.parse(args[1]) as { accessToken: string };
+        initialAccessToken = parsed.accessToken;
+        // Simulate our own replacement winning CAS and a retry returning 0 after expiry.
+        store.set(keys[1], args[1]);
+        store.delete(keys[0]);
+        vi.advanceTimersByTime(5_000);
+        return 0;
+      },
+    );
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(result.accessToken).not.toBe(initialAccessToken);
+    expect(() => jwt.verify(initialAccessToken, "test-secret")).toThrow();
+    expect(jwt.verify(result.accessToken, "test-secret")).toMatchObject({
+      userId: "u-1",
+      username: "p1",
+      role: Role.GUEST,
+      typ: ACCESS_TOKEN_TYP,
+    });
+    expect(result.guestSecret).toBe("gid");
+    expect(store.get(`refresh:${result.refreshToken}`)).toBe("u-1");
+    expect(redis.del).not.toHaveBeenCalledWith(
+      `refresh:${result.refreshToken}`,
+    );
+  });
+
+  it("reissues accessToken when a Lua resend returns 1 after a short-TTL token expired", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T09:00:00Z"));
+    const { service, prisma, redis } = buildServiceForRefresh("1");
+    const store = new Map<string, string>([["refresh:old-refresh", "u-1"]]);
+    let initialAccessToken = "";
+
+    vi.mocked(redis.get).mockImplementation(
+      async (key: string) => store.get(key) ?? null,
+    );
+    vi.mocked(redis.set).mockImplementation(
+      async (key: string, value: string) => {
+        store.set(key, value);
+      },
+    );
+    vi.mocked(redis.del).mockImplementation(async (key: string) => {
+      store.delete(key);
+      return 1;
+    });
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+    vi.mocked(redis.eval).mockImplementationOnce(
+      async (_script, keys, args) => {
+        const parsed = JSON.parse(args[1]) as { accessToken: string };
+        initialAccessToken = parsed.accessToken;
+        // Simulate idempotent Lua resend returning 1 after the original JWT expired.
+        store.set(keys[1], args[1]);
+        store.delete(keys[0]);
+        vi.advanceTimersByTime(5_000);
+        return 1;
+      },
+    );
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(result.accessToken).not.toBe(initialAccessToken);
+    expect(() => jwt.verify(initialAccessToken, "test-secret")).toThrow();
+    expect(jwt.verify(result.accessToken, "test-secret")).toMatchObject({
+      userId: "u-1",
+      username: "p1",
+      role: Role.GUEST,
+      typ: ACCESS_TOKEN_TYP,
+    });
+    expect(result.guestSecret).toBe("gid");
+    expect(store.get(`refresh:${result.refreshToken}`)).toBe("u-1");
+    expect(redis.del).not.toHaveBeenCalledWith(
+      `refresh:${result.refreshToken}`,
+    );
+  });
+
   it("discards orphaned replacement and returns the winning grace token when a concurrent rotation wins CAS", async () => {
     const { service, prisma, redis } = buildServiceForRefresh();
     const winnerAccess = jwt.sign(

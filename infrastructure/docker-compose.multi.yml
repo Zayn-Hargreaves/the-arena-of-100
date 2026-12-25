@@ -152,6 +152,33 @@ services:
     ports:
       - "3013:3001"
 
+  api4:
+    <<: *api-common
+    container_name: arena-api-4
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-4
+    ports:
+      - "3014:3001"
+
+  api5:
+    <<: *api-common
+    container_name: arena-api-5
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-5
+    ports:
+      - "3015:3001"
+
+  api6:
+    <<: *api-common
+    container_name: arena-api-6
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-6
+    ports:
+      - "3016:3001"
+
   nginx:
     image: nginx:1.27-alpine
     container_name: arena-multi-nginx
@@ -183,3 +210,6 @@ services:
       api1: { condition: service_healthy }
       api2: { condition: service_healthy }
       api3: { condition: service_healthy }
+      api4: { condition: service_healthy }
+      api5: { condition: service_healthy }
+      api6: { condition: service_healthy }

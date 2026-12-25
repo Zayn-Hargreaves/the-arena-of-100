@@ -510,26 +510,30 @@ export class AuthService {
       user: cached.user,
     };
 
+    return this.ensureFreshAccessToken(safeCached);
+  }
+
+  private ensureFreshAccessToken(auth: AuthResult): AuthResult {
     try {
-      const decoded = this.verifyToken(cached.accessToken);
+      const decoded = this.verifyToken(auth.accessToken);
       if (
-        decoded.userId === cached.user.id &&
-        decoded.username === cached.user.username &&
-        decoded.role === cached.user.role
+        decoded.userId === auth.user.id &&
+        decoded.username === auth.user.username &&
+        decoded.role === auth.user.role
       ) {
-        return safeCached;
+        return auth;
       }
     } catch {
-      // Cached access token expired or invalid; reissue below while keeping
-      // the active replacement refresh token unchanged.
+      // Access token expired or invalid; reissue below while keeping the
+      // active replacement refresh token (and caller-owned guestSecret).
     }
 
     return {
-      ...safeCached,
+      ...auth,
       accessToken: this.signAccessToken(
-        cached.user.id,
-        cached.user.username,
-        cached.user.role,
+        auth.user.id,
+        auth.user.username,
+        auth.user.role,
       ),
     };
   }
@@ -592,7 +596,7 @@ export class AuthService {
       try {
         const graceResult = await this.resolveGraceRefresh(refreshToken);
         if (graceResult?.refreshToken === tokens.refreshToken) {
-          return result;
+          return { ...result, accessToken: graceResult.accessToken };
         }
         confirmedNotCommitted = true;
       } catch {
@@ -611,7 +615,7 @@ export class AuthService {
       // a token that already won CAS before a retry/resend returned 0.
       const graceResult = await this.resolveGraceRefresh(refreshToken);
       if (graceResult?.refreshToken === tokens.refreshToken) {
-        return result;
+        return { ...result, accessToken: graceResult.accessToken };
       }
       await this.redis
         .del(this.refreshTokenKey(tokens.refreshToken))
@@ -622,7 +626,7 @@ export class AuthService {
       throw new UnauthorizedException("Invalid refresh token");
     }
 
-    return result;
+    return this.ensureFreshAccessToken(result);
   }
 
   // Logout

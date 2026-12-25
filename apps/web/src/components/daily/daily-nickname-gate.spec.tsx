@@ -3,6 +3,7 @@
 import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AuthSupersededError } from "@/stores/slices/auth.slice";
 import { DailyNicknameGate } from "./daily-nickname-gate";
 
 const storeState: {
@@ -259,5 +260,173 @@ describe("DailyNicknameGate", () => {
     expect(screen.queryByText("boom")).not.toBeInTheDocument();
     // Reopening alone must not retrigger auth; only the user can.
     expect(storeState.authenticate).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores AuthSupersededError and stale errors from a previous submit after close, reopen, and a newer submit", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveSecond!: () => void;
+    storeState.authenticate = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const onOpenChange = vi.fn();
+    const onAuthenticated = vi.fn();
+
+    const { rerender } = render(
+      <DailyNicknameGate
+        open
+        onOpenChange={onOpenChange}
+        onAuthenticated={onAuthenticated}
+        {...baseProps}
+      />,
+    );
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Alice" } });
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() =>
+      expect(storeState.authenticate).toHaveBeenCalledTimes(1),
+    );
+
+    // User closes the dialog via X while attempt A is still pending.
+    const closeButton = screen
+      .getAllByRole("button", { name: /cancel/i })
+      .find((btn) => !(btn as HTMLButtonElement).disabled);
+    expect(closeButton).toBeDefined();
+    fireEvent.click(closeButton!);
+    rerender(
+      <DailyNicknameGate
+        open={false}
+        onOpenChange={onOpenChange}
+        onAuthenticated={onAuthenticated}
+        {...baseProps}
+      />,
+    );
+
+    // User reopens and starts attempt B.
+    rerender(
+      <DailyNicknameGate
+        open
+        onOpenChange={onOpenChange}
+        onAuthenticated={onAuthenticated}
+        {...baseProps}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Bob" } });
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() =>
+      expect(storeState.authenticate).toHaveBeenCalledTimes(2),
+    );
+
+    // Attempt A rejects with AuthSupersededError while B is still pending.
+    rejectFirst(new AuthSupersededError());
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(
+      screen.queryByText("Authentication superseded by a newer session"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /continue/i })).toBeDisabled();
+    expect(screen.getByRole("textbox")).toBeDisabled();
+
+    resolveSecond();
+    await waitFor(() => expect(onAuthenticated).toHaveBeenCalledTimes(1));
+  });
+
+  it("clears submitting without displaying the internal message on an active AuthSupersededError", async () => {
+    storeState.authenticate = vi.fn(async () => {
+      throw new AuthSupersededError();
+    });
+
+    render(
+      <DailyNicknameGate
+        open
+        onOpenChange={() => undefined}
+        onAuthenticated={() => undefined}
+        {...baseProps}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "X" } });
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /continue/i })).toBeEnabled(),
+    );
+    expect(
+      screen.queryByText("Authentication superseded by a newer session"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("ignores a stale non-superseded error from a closed submit after a newer submit starts", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    storeState.authenticate = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(() => new Promise<void>(() => undefined));
+    const onOpenChange = vi.fn();
+
+    const { rerender } = render(
+      <DailyNicknameGate
+        open
+        onOpenChange={onOpenChange}
+        onAuthenticated={() => undefined}
+        {...baseProps}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Alice" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() =>
+      expect(storeState.authenticate).toHaveBeenCalledTimes(1),
+    );
+
+    rerender(
+      <DailyNicknameGate
+        open={false}
+        onOpenChange={onOpenChange}
+        onAuthenticated={() => undefined}
+        {...baseProps}
+      />,
+    );
+    rerender(
+      <DailyNicknameGate
+        open
+        onOpenChange={onOpenChange}
+        onAuthenticated={() => undefined}
+        {...baseProps}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Bob" } });
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() =>
+      expect(storeState.authenticate).toHaveBeenCalledTimes(2),
+    );
+
+    rejectFirst(new Error("old network error"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.queryByText("old network error")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /continue/i })).toBeDisabled();
   });
 });
