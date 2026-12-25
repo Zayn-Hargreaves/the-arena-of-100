@@ -1,7 +1,12 @@
 import "reflect-metadata";
 import { APP_GUARD } from "@nestjs/core";
-import { describe, it, expect } from "vitest";
-import { AppModule } from "./app.module";
+import { describe, it, expect, vi } from "vitest";
+import {
+  AppModule,
+  RedisThrottlerStorage,
+  resolveThrottleTracker,
+} from "./app.module";
+import type { RedisService } from "./modules/redis/redis.service";
 import { UsersModule } from "./modules/users/users.module";
 import { RankingsModule } from "./modules/rankings/rankings.module";
 import { GameGateway } from "./gateways/game.gateway";
@@ -45,5 +50,110 @@ describe("AppModule", () => {
     expect(guardClasses).toContain(RolesGuard);
     expect(guardClasses).toContain(CsrfGuard);
     expect(guardClasses).toContain(ThrottlerGuard);
+  });
+});
+
+describe("resolveThrottleTracker", () => {
+  it("keys authenticated requests by userId", () => {
+    expect(
+      resolveThrottleTracker({
+        user: { userId: "user-42" },
+        ip: "10.0.0.1",
+      }),
+    ).toBe("user:user-42");
+  });
+
+  it("falls back to first forwarded IP or req.ip for unauthenticated requests", () => {
+    expect(
+      resolveThrottleTracker({
+        ips: ["203.0.113.5", "10.0.0.1"],
+        ip: "10.0.0.1",
+      }),
+    ).toBe("ip:203.0.113.5");
+    expect(resolveThrottleTracker({ ip: "198.51.100.7" })).toBe(
+      "ip:198.51.100.7",
+    );
+    expect(resolveThrottleTracker({})).toBe("ip:unknown");
+  });
+});
+
+describe("RedisThrottlerStorage", () => {
+  it("uses defineCommand when available and maps blocked/unblocked records to seconds", async () => {
+    const customCmd = vi
+      .fn()
+      .mockResolvedValueOnce([3, 45_200, 0, 0])
+      .mockResolvedValueOnce([101, 30_000, 1, 12_100]);
+    const client: Record<string, unknown> = {
+      defineCommand: vi.fn((name: string) => {
+        client[name] = customCmd;
+      }),
+    };
+    const redis = {
+      getClient: vi.fn().mockReturnValue(client),
+      eval: vi.fn(),
+    } as unknown as RedisService;
+
+    const storage = new RedisThrottlerStorage(redis);
+
+    const first = await storage.increment(
+      "tracker-key",
+      60_000,
+      100,
+      60_000,
+      "default",
+    );
+    expect(first).toEqual({
+      totalHits: 3,
+      timeToExpire: 46,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+
+    const second = await storage.increment(
+      "tracker-key",
+      60_000,
+      100,
+      60_000,
+      "default",
+    );
+    expect(second).toEqual({
+      totalHits: 101,
+      timeToExpire: 30,
+      isBlocked: true,
+      timeToBlockExpire: 13,
+    });
+
+    expect(client.defineCommand).toHaveBeenCalledTimes(1);
+    expect(client.defineCommand).toHaveBeenCalledWith(
+      "throttleIncrement",
+      expect.objectContaining({ numberOfKeys: 2 }),
+    );
+    expect(customCmd).toHaveBeenNthCalledWith(
+      1,
+      "throttle:default:tracker-key",
+      "throttle:default:tracker-key:block",
+      "60000",
+      "100",
+      "60000",
+    );
+    expect(redis.eval).not.toHaveBeenCalled();
+  });
+
+  it("falls back to redis.eval when client does not support defineCommand", async () => {
+    const redis = {
+      getClient: vi.fn().mockReturnValue({}),
+      eval: vi.fn().mockResolvedValueOnce([1, 60_000, 0, 0]),
+    } as unknown as RedisService;
+
+    const storage = new RedisThrottlerStorage(redis);
+    const result = await storage.increment("k", 60_000, 10, 0, "default");
+
+    expect(result).toEqual({
+      totalHits: 1,
+      timeToExpire: 60,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(1);
   });
 });

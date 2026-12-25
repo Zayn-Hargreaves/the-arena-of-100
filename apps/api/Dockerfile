@@ -17,7 +17,7 @@ FROM node@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc
 # `inject-workspace-packages=true` (or injected workspace deps) unless `--legacy`
 # is used. Preserve the existing pnpm 9 + deploy flow unchanged here.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssl ca-certificates \
+ && apt-get install -y --no-install-recommends openssl ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \
  && corepack enable && corepack prepare pnpm@9.15.4 --activate
 WORKDIR /app
@@ -26,7 +26,7 @@ WORKDIR /app
 FROM node@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0 AS runtime-base
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends openssl ca-certificates \
+ && apt-get install -y --no-install-recommends openssl ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \
  && corepack disable \
  && rm -rf /usr/local/lib/node_modules/npm \
@@ -113,6 +113,10 @@ EXPOSE 3001
 # only reads its files and talks to Postgres/Redis over the network, so
 # read-only access as a non-root user is sufficient.
 USER node
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "-e", "require('http').get('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/v1/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+# tini as PID 1 forwards SIGTERM/SIGINT cleanly and reaps zombie children.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 # main.ts listens on PORT||3001 on 0.0.0.0.
 CMD ["node", "dist/main.js"]
 

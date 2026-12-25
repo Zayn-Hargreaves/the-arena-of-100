@@ -2,9 +2,16 @@
 // Health Controller - System Health Check
 // ============================================================
 
-import { Controller, Get, NotFoundException } from "@nestjs/common";
+import {
+  Controller,
+  Get,
+  HttpStatus,
+  NotFoundException,
+  Res,
+} from "@nestjs/common";
 import { ApiBearerAuth } from "@nestjs/swagger";
 import { Role } from "@prisma/client";
+import type { FastifyReply } from "fastify";
 import { RoomStatus } from "@arena/shared";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { PrismaService } from "../prisma/prisma.service";
@@ -97,7 +104,9 @@ export class HealthController {
 
   @Get()
   @Public()
-  async check(): Promise<HealthCheckResponse> {
+  async check(
+    @Res({ passthrough: true }) reply?: FastifyReply,
+  ): Promise<HealthCheckResponse> {
     const [databaseHealth, redisHealth] = await Promise.all([
       this.checkDatabase(),
       this.checkRedis(),
@@ -106,6 +115,10 @@ export class HealthController {
     const allHealthy =
       databaseHealth.status === "connected" &&
       redisHealth.status === "connected";
+
+    if (!allHealthy) {
+      reply?.code(HttpStatus.SERVICE_UNAVAILABLE);
+    }
 
     return {
       status: allHealthy ? "ok" : "unhealthy",

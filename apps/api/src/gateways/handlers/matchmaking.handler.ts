@@ -6,6 +6,9 @@ import { Injectable, Logger } from "@nestjs/common";
 import { Socket } from "socket.io";
 import {
   ClientEvent,
+  ERROR_MESSAGE_KEYS,
+  ErrorCode,
+  RoomError,
   ServerEvent,
   type JoinMatchmakingPayload,
 } from "@arena/shared";
@@ -50,7 +53,10 @@ export class MatchmakingHandler extends BaseHandler {
       (error) => {
         this.logger.error("Error handling join_matchmaking", error);
         const code = this.getErrorCode(error);
-        const message = this.getErrorMessage(error);
+        const message =
+          error instanceof RoomError
+            ? this.getErrorMessage(error)
+            : ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
         this.emitError(client, code, message, ClientEvent.JOIN_MATCHMAKING);
       },
     );
@@ -72,7 +78,10 @@ export class MatchmakingHandler extends BaseHandler {
       (error) => {
         this.logger.error("Error handling leave_matchmaking", error);
         const code = this.getErrorCode(error);
-        const message = this.getErrorMessage(error);
+        const message =
+          error instanceof RoomError
+            ? this.getErrorMessage(error)
+            : ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
         this.emitError(client, code, message, ClientEvent.LEAVE_MATCHMAKING);
       },
     );
