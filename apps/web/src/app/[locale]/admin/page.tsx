@@ -5,8 +5,14 @@ import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { useToast } from "@/hooks/use-toast";
 import { useSocketStore } from "@/stores/socket-store";
-import { apiFetch } from "@/lib/api";
-import { ApiError, apiSendJson } from "@/lib/api-client";
+import { ApiError } from "@/lib/api-client";
+import {
+  getAdminHealth,
+  getAdminMonitoring,
+  resetAdminSystem,
+  syncAdminQuestions,
+  terminateAdminRoom,
+} from "@/lib/api/admin";
 import { AdminAccessDenied } from "@/components/admin/admin-access-denied";
 import { AdminHeader } from "@/components/admin/admin-header";
 import { AdminMetricsGrid } from "@/components/admin/admin-metrics-grid";
@@ -17,20 +23,6 @@ import {
 import { AdminKillSwitch } from "@/components/admin/admin-kill-switch";
 import { AdminDangerZone } from "@/components/admin/admin-danger-zone";
 import { AdminConfirmModals } from "@/components/admin/admin-confirm-modals";
-
-interface MonitoringResponse {
-  cpuUsage?: number;
-  memoryUsageMb?: number;
-  totalMemoryMb?: number;
-  roomCount?: number;
-}
-
-interface HealthCheckResponse {
-  services?: {
-    database?: { status?: string };
-    redis?: { status?: string };
-  };
-}
 
 export default function AdminPage() {
   const t = useTranslations("admin");
@@ -61,26 +53,12 @@ export default function AdminPage() {
 
     const fetchMonitoring = async () => {
       try {
-        const response = await apiFetch("/api/v1/health/monitoring", {
-          credentials: "include",
+        const data = await getAdminMonitoring({
+          token: accessToken ?? undefined,
           signal: controller.signal,
-          headers: {
-            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-          },
         });
 
-        if (controller.signal.aborted || !response.ok) return;
-        const raw = (await response.json()) as unknown;
         if (controller.signal.aborted) return;
-        const data = (
-          raw &&
-          typeof raw === "object" &&
-          "data" in raw &&
-          (raw as { data: unknown }).data
-            ? (raw as { data: MonitoringResponse }).data
-            : raw
-        ) as MonitoringResponse;
-
         setMetrics({
           cpuUsage: data.cpuUsage ?? 0,
           memoryUsageMb: data.memoryUsageMb ?? 0,
@@ -97,32 +75,13 @@ export default function AdminPage() {
       setRedisStatusState("loading");
 
       try {
-        const response = await apiFetch("/api/v1/health", {
-          credentials: "include",
+        const data = await getAdminHealth({
+          token: accessToken ?? undefined,
           signal: controller.signal,
-          headers: {
-            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-          },
+          timeoutMs: 10_000,
         });
 
         if (controller.signal.aborted) return;
-        if (!response.ok) {
-          setDbStatusState("error");
-          setRedisStatusState("error");
-          return;
-        }
-
-        const raw = (await response.json()) as unknown;
-        if (controller.signal.aborted) return;
-        const data = (
-          raw &&
-          typeof raw === "object" &&
-          "data" in raw &&
-          (raw as { data: unknown }).data
-            ? (raw as { data: HealthCheckResponse }).data
-            : raw
-        ) as HealthCheckResponse;
-
         const dbStatus = data.services?.database?.status;
         const redisStatus = data.services?.redis?.status;
 
@@ -150,18 +109,7 @@ export default function AdminPage() {
   const handleSeedQuestions = async () => {
     setSeeding(true);
     try {
-      const response = await apiFetch("/api/v1/admin/questions/sync", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.message || "Failed to sync questions");
-      }
+      await syncAdminQuestions(accessToken ?? undefined);
 
       toast({
         title: "Database Seed Successful",
@@ -190,18 +138,7 @@ export default function AdminPage() {
     setShowResetModal(false);
     setResetting(true);
     try {
-      const response = await apiFetch("/api/v1/admin/system/reset", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.message || "Failed to reset system");
-      }
+      await resetAdminSystem(accessToken ?? undefined);
 
       toast({
         title: "System Reset Successful",
@@ -239,19 +176,9 @@ export default function AdminPage() {
 
     setTerminating(true);
     try {
-      const response = await apiSendJson<{
-        success: boolean;
-        partial?: boolean;
-        cleanupError?: string;
-        roomId: string;
-        matchId: string | null;
-        message: string;
-      }>(
-        `/api/v1/admin/rooms/${encodeURIComponent(trimmedRoomId)}/terminate`,
-        "POST",
-        {
-          message: terminateMessage.trim() || undefined,
-        },
+      const response = await terminateAdminRoom(
+        trimmedRoomId,
+        terminateMessage.trim() || undefined,
         accessToken ?? undefined,
       );
 

@@ -1724,4 +1724,285 @@ describe("socket-store connect heartbeat ownership", () => {
       }
     });
   });
+
+  describe("stale refresh handling during connect()", () => {
+    it.each(["resolve", "reject"] as const)(
+      "does not clean up a newer session started via updateAuth when a stale refresh %ss",
+      async (settlement) => {
+        const hadCsrfCookie = document.cookie.includes("csrf_token=");
+        document.cookie = "csrf_token=test-csrf";
+        const refreshDeferred = deferred<Response>();
+        const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+        vi.stubGlobal("fetch", fetchMock);
+        waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+        useSocketStore.setState({
+          accessToken: null,
+          isAuthenticated: false,
+          userId: null,
+          username: null,
+          userRole: null,
+          error: null,
+        });
+
+        let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+        try {
+          const connectPromise = useSocketStore.getState().connect();
+          await vi.waitFor(() =>
+            expect(useSocketStore.getState().socket).not.toBeNull(),
+          );
+          socket = useSocketStore.getState().socket;
+          await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+          // Simulate the newly created socket already being connected when updateAuth runs.
+          Object.defineProperty(socket, "connected", {
+            configurable: true,
+            get: () => true,
+          });
+          const disconnectSpy = vi.spyOn(
+            socket as unknown as { disconnect: () => void },
+            "disconnect",
+          );
+
+          await useSocketStore.getState().updateAuth({
+            accessToken: "admin-jwt",
+            userId: "admin-1",
+            username: "admin",
+            userRole: "ADMIN",
+          });
+
+          if (settlement === "resolve") {
+            refreshDeferred.resolve({
+              ok: true,
+              json: async () => ({
+                accessToken: "stale-jwt",
+                user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+              }),
+            } as Response);
+          } else {
+            refreshDeferred.reject(new Error("Request timed out"));
+          }
+
+          await expect(connectPromise).resolves.toBeUndefined();
+
+          const state = useSocketStore.getState();
+          expect(state.socket).toBe(socket);
+          expect(state.isAuthenticated).toBe(true);
+          expect(state.accessToken).toBe("admin-jwt");
+          expect(state.userId).toBe("admin-1");
+          expect(state.username).toBe("admin");
+          expect(state.userRole).toBe("ADMIN");
+          expect(state.error).toBeNull();
+          expect(state.heartbeatInterval).not.toBeNull();
+          expect(disconnectSpy).not.toHaveBeenCalled();
+        } finally {
+          const hb = useSocketStore.getState().heartbeatInterval;
+          if (hb) {
+            clearInterval(hb);
+            useSocketStore.setState({ heartbeatInterval: null });
+          }
+          vi.unstubAllGlobals();
+          if (!hadCsrfCookie) {
+            document.cookie = "csrf_token=; Max-Age=0";
+          }
+          socket?.removeAllListeners();
+        }
+      },
+    );
+
+    it("starts heartbeat emitting HEARTBEAT after 25s when updateAuth finishes during a stale refresh", async () => {
+      vi.useFakeTimers();
+      const hadCsrfCookie = document.cookie.includes("csrf_token=");
+      document.cookie = "csrf_token=test-csrf";
+      const refreshDeferred = deferred<Response>();
+      const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+      vi.stubGlobal("fetch", fetchMock);
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+      useSocketStore.setState({
+        accessToken: null,
+        isAuthenticated: false,
+        userId: null,
+        username: null,
+        userRole: null,
+        heartbeatInterval: null,
+        room: {
+          id: "r-hb",
+          code: "HB1234",
+          status: RoomStatus.WAITING,
+          hostId: "admin-1",
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          joinMode: "PLAYER",
+          players: [],
+        },
+        error: null,
+      });
+
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      try {
+        const connectPromise = useSocketStore.getState().connect();
+        await vi.waitFor(() =>
+          expect(useSocketStore.getState().socket).not.toBeNull(),
+        );
+        socket = useSocketStore.getState().socket;
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+        Object.defineProperty(socket, "connected", {
+          configurable: true,
+          get: () => true,
+        });
+        const emitSpy = vi.spyOn(
+          socket as unknown as { emit: (...args: unknown[]) => unknown },
+          "emit",
+        );
+
+        await useSocketStore.getState().updateAuth({
+          accessToken: "admin-jwt",
+          userId: "admin-1",
+          username: "admin",
+          userRole: "ADMIN",
+        });
+
+        refreshDeferred.resolve({
+          ok: true,
+          json: async () => ({
+            accessToken: "stale-jwt",
+            user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+          }),
+        } as Response);
+
+        await expect(connectPromise).resolves.toBeUndefined();
+        expect(useSocketStore.getState().heartbeatInterval).not.toBeNull();
+
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(emitSpy).toHaveBeenCalledWith(
+          ClientEvent.HEARTBEAT,
+          expect.objectContaining({ roomId: "r-hb" }),
+        );
+      } finally {
+        const hb = useSocketStore.getState().heartbeatInterval;
+        if (hb) {
+          clearInterval(hb);
+          useSocketStore.setState({ heartbeatInterval: null });
+        }
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        if (!hadCsrfCookie) {
+          document.cookie = "csrf_token=; Max-Age=0";
+        }
+        socket?.removeAllListeners();
+      }
+    });
+
+    it("completes handshake with the new token when updateAuth runs while the socket is still disconnected and the old refresh turns stale", async () => {
+      const hadCsrfCookie = document.cookie.includes("csrf_token=");
+      document.cookie = "csrf_token=test-csrf";
+      const refreshDeferred = deferred<Response>();
+      const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+      vi.stubGlobal("fetch", fetchMock);
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+      useSocketStore.setState({
+        accessToken: null,
+        isAuthenticated: false,
+        userId: null,
+        username: null,
+        userRole: null,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      try {
+        const connectPromise = useSocketStore.getState().connect();
+        await vi.waitFor(() =>
+          expect(useSocketStore.getState().socket).not.toBeNull(),
+        );
+        socket = useSocketStore.getState().socket;
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+        // Ensure socket is NOT connected when updateAuth runs, so updateAuth
+        // delegates the handshake to the in-flight connect() promise.
+        Object.defineProperty(socket, "connected", {
+          configurable: true,
+          get: () => false,
+        });
+        const emitSpy = vi.spyOn(
+          socket as unknown as { emit: (...args: unknown[]) => unknown },
+          "emit",
+        );
+
+        const updateAuthPromise = useSocketStore.getState().updateAuth({
+          accessToken: "admin-jwt",
+          userId: "admin-1",
+          username: "admin",
+          userRole: "ADMIN",
+        });
+
+        refreshDeferred.resolve({
+          ok: true,
+          json: async () => ({
+            accessToken: "stale-jwt",
+            user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+          }),
+        } as Response);
+
+        await Promise.all([connectPromise, updateAuthPromise]);
+
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+          token: "admin-jwt",
+        });
+        expect(emitSpy).not.toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+          token: "stale-jwt",
+        });
+        expect(useSocketStore.getState().heartbeatInterval).not.toBeNull();
+        expect(useSocketStore.getState().accessToken).toBe("admin-jwt");
+        expect(useSocketStore.getState().userId).toBe("admin-1");
+      } finally {
+        const hb = useSocketStore.getState().heartbeatInterval;
+        if (hb) {
+          clearInterval(hb);
+          useSocketStore.setState({ heartbeatInterval: null });
+        }
+        vi.unstubAllGlobals();
+        if (!hadCsrfCookie) {
+          document.cookie = "csrf_token=; Max-Age=0";
+        }
+        socket?.removeAllListeners();
+      }
+    });
+
+    it("ignores a stale AUTHENTICATED event whose userId does not match the active session", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+
+      try {
+        await useSocketStore.getState().connect();
+        socket = useSocketStore.getState().socket;
+
+        useSocketStore.setState({
+          userId: "user-b",
+          username: "Bob",
+          accessToken: "token-b",
+          isAuthenticated: false,
+        });
+
+        triggerSocketEvent(socket, ServerEvent.AUTHENTICATED, {
+          userId: "user-a",
+          username: "Alice",
+        });
+
+        const state = useSocketStore.getState();
+        expect(state.userId).toBe("user-b");
+        expect(state.username).toBe("Bob");
+        expect(state.isAuthenticated).toBe(false);
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+  });
 });

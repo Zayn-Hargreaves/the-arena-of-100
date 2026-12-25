@@ -51,10 +51,6 @@ vi.mock("next-intl", async () => {
         }
         return translations[key] ?? key;
       };
-      // Phase 3 — companion `has()` predicate so CardTile's i18n
-      // fallback can short-circuit on missing keys without throwing.
-      (t as { has: (key: string) => boolean }).has = (key: string) =>
-        key in translations;
       return t;
     }),
     useLocale: () => "en",

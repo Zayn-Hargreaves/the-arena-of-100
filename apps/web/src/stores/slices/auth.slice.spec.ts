@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ClientEvent } from "@arena/shared";
-import { createAuthSlice } from "./auth.slice";
+import { AuthSupersededError, createAuthSlice } from "./auth.slice";
 import type { SocketState } from "../socket-store.types";
 
 const apiFetchMock = vi.hoisted(() => vi.fn());
@@ -62,55 +62,7 @@ describe("auth.slice", () => {
     return { socket, getState: get };
   }
 
-  it("sends legacy guestSecret to migrate to HttpOnly cookie and persists callsign without persisting new secret", async () => {
-    const { socket, getState } = setupAuthStore();
-
-    localStorage.setItem("avatarSeed", "jellyfrog");
-    localStorage.setItem("guestSecret:Hero", "legacy-secret");
-
-    apiFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        accessToken: "access-jwt-123",
-        guestSecret: "new-secret-must-not-be-persisted",
-        user: {
-          id: "user-1",
-          username: "Hero",
-          role: "GUEST",
-        },
-      }),
-    });
-    waitForAuthAckMock.mockResolvedValue(undefined);
-
-    await getState().authenticate("Hero");
-
-    expect(apiFetchMock).toHaveBeenCalledWith(
-      "/api/v1/auth/guest",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({
-          username: "Hero",
-          avatar: "jellyfrog",
-          guestSecret: "legacy-secret",
-        }),
-      }),
-    );
-
-    expect(localStorage.getItem("userId")).toBe("user-1");
-    expect(localStorage.getItem("callsign")).toBe("Hero");
-    expect(localStorage.getItem("guestSecret:Hero")).toBe("legacy-secret");
-
-    expect(getState().accessToken).toBe("access-jwt-123");
-    expect(getState().userId).toBe("user-1");
-    expect(getState().username).toBe("Hero");
-    expect(getState().userRole).toBe("GUEST");
-
-    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
-      token: "access-jwt-123",
-    });
-  });
-
-  it("authenticates guest via HttpOnly cookie only when no legacy guestSecret exists", async () => {
+  it("authenticates guest via HttpOnly cookie without sending guestSecret in body", async () => {
     const { socket, getState } = setupAuthStore();
 
     localStorage.setItem("avatarSeed", "jellyfrog");
@@ -159,5 +111,201 @@ describe("auth.slice", () => {
     expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
       token: "access-jwt-456",
     });
+  });
+
+  it("ignores a stale refresh failure after updateAuth starts a newer session", async () => {
+    const { getState } = setupAuthStore();
+
+    let rejectRefresh!: (reason?: unknown) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        rejectRefresh = reject;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const refreshPromise = getState().refreshAccessToken();
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    rejectRefresh(new Error("Request timed out"));
+    const refreshedToken = await refreshPromise;
+
+    expect(refreshedToken).toBeNull();
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().userId).toBe("admin-1");
+    expect(getState().username).toBe("admin");
+    expect(getState().userRole).toBe("ADMIN");
+    expect(getState().isAuthenticated).toBe(true);
+  });
+
+  it("ignores a stale refresh success after updateAuth starts a newer session", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveRefresh!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const refreshPromise = getState().refreshAccessToken();
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    resolveRefresh({
+      ok: true,
+      json: async () => ({
+        accessToken: "stale-jwt",
+        user: {
+          id: "guest-1",
+          username: "OldGuest",
+          role: "GUEST",
+        },
+      }),
+    } as Response);
+    const refreshedToken = await refreshPromise;
+
+    expect(refreshedToken).toBeNull();
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().userId).toBe("admin-1");
+    expect(getState().username).toBe("admin");
+    expect(getState().userRole).toBe("ADMIN");
+    expect(getState().isAuthenticated).toBe(true);
+  });
+
+  it("coalesces concurrent refreshAccessToken calls in the same session so all callers get the token", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveRefresh!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+
+    const firstRefresh = getState().refreshAccessToken();
+    const secondRefresh = getState().refreshAccessToken();
+
+    expect(secondRefresh).toBe(firstRefresh);
+    expect(apiFetchMock).toHaveBeenCalledTimes(1);
+
+    resolveRefresh({
+      ok: true,
+      json: async () => ({
+        accessToken: "shared-jwt",
+        user: {
+          id: "guest-1",
+          username: "PlayerOne",
+          role: "GUEST",
+        },
+      }),
+    } as Response);
+
+    const [firstToken, secondToken] = await Promise.all([
+      firstRefresh,
+      secondRefresh,
+    ]);
+
+    expect(firstToken).toBe("shared-jwt");
+    expect(secondToken).toBe("shared-jwt");
+    expect(getState().accessToken).toBe("shared-jwt");
+  });
+
+  it("does not reuse an in-flight refresh promise after updateAuth starts a new session", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveFirst!: (value: Response) => void;
+    let resolveSecond!: (value: Response) => void;
+    apiFetchMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveSecond = resolve;
+        }),
+      );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const firstRefresh = getState().refreshAccessToken();
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    const secondRefresh = getState().refreshAccessToken();
+    expect(secondRefresh).not.toBe(firstRefresh);
+    expect(apiFetchMock).toHaveBeenCalledTimes(2);
+
+    resolveFirst({
+      ok: true,
+      json: async () => ({
+        accessToken: "stale-jwt",
+        user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+      }),
+    } as Response);
+    resolveSecond({
+      ok: true,
+      json: async () => ({
+        accessToken: "fresh-admin-jwt",
+        user: { id: "admin-1", username: "admin", role: "ADMIN" },
+      }),
+    } as Response);
+
+    expect(await firstRefresh).toBeNull();
+    expect(await secondRefresh).toBe("fresh-admin-jwt");
+    expect(getState().accessToken).toBe("fresh-admin-jwt");
+  });
+
+  it("rejects with AuthSupersededError when updateAuth replaces the session while authenticate is awaiting guest login", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveGuestLogin!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveGuestLogin = resolve;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const guestAuthPromise = getState().authenticate("OldGuest");
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    resolveGuestLogin({
+      ok: true,
+      json: async () => ({
+        accessToken: "guest-jwt",
+        user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+      }),
+    } as Response);
+
+    await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().userId).toBe("admin-1");
+    expect(getState().userRole).toBe("ADMIN");
+    expect(getState().isAuthenticated).toBe(true);
   });
 });

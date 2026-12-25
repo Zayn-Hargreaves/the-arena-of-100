@@ -19,16 +19,16 @@ interface AppProvidersProps {
 // not see stale data from the previous session.
 function ProfileCacheInvalidator() {
   const queryClient = useQueryClient();
-  const username = useSocketStore((state) => state.username);
-  const previousUsernameRef = React.useRef<string | null>(username);
+  const userId = useSocketStore((state) => state.userId);
+  const previousUserIdRef = React.useRef<string | null>(userId);
 
   React.useEffect(() => {
-    const previous = previousUsernameRef.current;
-    if (previous !== username) {
+    const previous = previousUserIdRef.current;
+    if (previous !== userId) {
       queryClient.removeQueries({ queryKey: ["profile"] });
     }
-    previousUsernameRef.current = username;
-  }, [username, queryClient]);
+    previousUserIdRef.current = userId;
+  }, [userId, queryClient]);
 
   return null;
 }

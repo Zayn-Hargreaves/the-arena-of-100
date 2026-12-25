@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useCallback } from "react";
+import React from "react";
 import { useTranslations } from "next-intl";
 import { MessageCard } from "@/components/ui/message-card";
 import { StatValue, QueryErrorCard } from "./profile-stat-common";
 import { formatPercent } from "@/lib/formatters";
-import type { ClassId, ClassStats } from "@arena/shared";
+import { CLASS_IDS, type ClassId, type ClassStats } from "@arena/shared";
 import type { useClassStats } from "@/hooks/use-profile-stats";
 import {
   FlameStreakSvg,
@@ -20,6 +20,7 @@ interface ClassStyleTokens {
   pill: string;
   text: string;
   meter: string;
+  Icon: React.ComponentType<{ size?: number }>;
 }
 
 const CLASS_THEME: Record<ClassId, ClassStyleTokens> = {
@@ -28,12 +29,14 @@ const CLASS_THEME: Record<ClassId, ClassStyleTokens> = {
     pill: "bg-candy-red text-white border-candy-ink",
     text: "text-candy-red",
     meter: "bg-candy-red",
+    Icon: SwordsClashSvg,
   },
   DEFENSE: {
     badge: "bg-candy-blue",
     pill: "bg-candy-blue text-white border-candy-ink",
     text: "text-candy-blue",
     meter: "bg-candy-blue",
+    Icon: ShieldGuardianSvg,
   },
 };
 
@@ -54,6 +57,20 @@ function ClassStatCard({
 }: Readonly<ClassStatCardProps>) {
   const t = useTranslations("profile");
 
+  let matchSubtext = t("classStats.noClassMatches");
+  if (stats && stats.plays > 0) {
+    matchSubtext = `${stats.wins} / ${stats.plays} ${t("classStats.matchesWon")}`;
+  } else if (isLoading) {
+    matchSubtext = "...";
+  }
+
+  let winRateDisplay = "0%";
+  if (stats) {
+    winRateDisplay = formatPercent(stats.winRate);
+  } else if (isLoading) {
+    winRateDisplay = "--";
+  }
+
   return (
     <div className="bg-candy-cloud/70 border-2 border-candy-ink rounded-2xl p-4 space-y-3">
       <div className="flex items-center justify-between">
@@ -70,16 +87,12 @@ function ClassStatCard({
               {t(`classStats.class.${classId}`)}
             </span>
             <p className="text-[11px] font-mono font-bold text-candy-ink/70 mt-0.5">
-              {stats && stats.plays > 0
-                ? `${stats.wins} / ${stats.plays} ${t("classStats.matchesWon")}`
-                : isLoading
-                  ? "..."
-                  : t("classStats.noClassMatches")}
+              {matchSubtext}
             </p>
           </div>
         </div>
         <span className={`font-display font-black text-2xl ${colorClass.text}`}>
-          {stats ? formatPercent(stats.winRate) : isLoading ? "--" : "0%"}
+          {winRateDisplay}
         </span>
       </div>
 
@@ -99,20 +112,15 @@ function ClassStatCard({
 function pickBestClass(
   classWinrate: ClassStats["classWinrate"],
 ): { classId: ClassId; winRate: number } | null {
-  const attack = classWinrate.ATTACK;
-  const defense = classWinrate.DEFENSE;
-  const attackPlayed = (attack?.plays ?? 0) > 0;
-  const defensePlayed = (defense?.plays ?? 0) > 0;
-  if (!attackPlayed && !defensePlayed) return null;
-  if (!defensePlayed) {
-    return { classId: "ATTACK", winRate: attack?.winRate ?? 0 };
+  let best: { classId: ClassId; winRate: number } | null = null;
+  for (const classId of CLASS_IDS) {
+    const entry = classWinrate[classId];
+    if (!entry || entry.plays <= 0) continue;
+    if (!best || entry.winRate > best.winRate) {
+      best = { classId, winRate: entry.winRate };
+    }
   }
-  if (!attackPlayed) {
-    return { classId: "DEFENSE", winRate: defense?.winRate ?? 0 };
-  }
-  return (attack?.winRate ?? 0) >= (defense?.winRate ?? 0)
-    ? { classId: "ATTACK", winRate: attack?.winRate ?? 0 }
-    : { classId: "DEFENSE", winRate: defense?.winRate ?? 0 };
+  return best;
 }
 
 interface ProfileClassStatsProps {
@@ -126,9 +134,9 @@ export function ProfileClassStats({
 }: Readonly<ProfileClassStatsProps>) {
   const t = useTranslations("profile");
 
-  const handleRetry = useCallback(() => {
-    classStatsQuery.refetch();
-  }, [classStatsQuery]);
+  const handleRetry = () => {
+    void classStatsQuery.refetch();
+  };
 
   if (isUnauthorized) {
     return <MessageCard message={t("error.signinRequired")} />;
@@ -138,8 +146,6 @@ export function ProfileClassStats({
   }
 
   const data = classStatsQuery.data?.stats;
-  const attack = data?.classWinrate.ATTACK;
-  const defense = data?.classWinrate.DEFENSE;
   const best = data ? pickBestClass(data.classWinrate) : null;
 
   return (
@@ -229,20 +235,20 @@ export function ProfileClassStats({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <ClassStatCard
-            classId="ATTACK"
-            stats={attack}
-            isLoading={classStatsQuery.isLoading}
-            icon={<SwordsClashSvg size={18} />}
-            colorClass={CLASS_THEME.ATTACK}
-          />
-          <ClassStatCard
-            classId="DEFENSE"
-            stats={defense}
-            isLoading={classStatsQuery.isLoading}
-            icon={<ShieldGuardianSvg size={18} />}
-            colorClass={CLASS_THEME.DEFENSE}
-          />
+          {CLASS_IDS.map((classId) => {
+            const theme = CLASS_THEME[classId];
+            const Icon = theme.Icon;
+            return (
+              <ClassStatCard
+                key={classId}
+                classId={classId}
+                stats={data?.classWinrate[classId]}
+                isLoading={classStatsQuery.isLoading}
+                icon={<Icon size={18} />}
+                colorClass={theme}
+              />
+            );
+          })}
         </div>
       </div>
     </div>

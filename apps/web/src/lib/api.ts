@@ -46,6 +46,33 @@ export async function ensureCsrfToken(): Promise<string | null> {
   return csrfTokenPromise;
 }
 
+function awaitWithSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal | null,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function apiFetch(
   path: string,
   options: RequestInit = {},
@@ -62,7 +89,7 @@ export async function apiFetch(
     // validate the double-submit pattern on cross-origin requests.
     let csrfToken = getCsrfToken();
     if (!csrfToken && typeof window !== "undefined") {
-      csrfToken = await ensureCsrfToken();
+      csrfToken = await awaitWithSignal(ensureCsrfToken(), options.signal);
     }
     if (csrfToken) {
       headers.set("X-CSRF-Token", csrfToken);

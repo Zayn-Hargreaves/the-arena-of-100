@@ -151,6 +151,7 @@ function makeState(overrides: Partial<SocketState> = {}): SocketState {
     authenticate: () => Promise.resolve(),
     updateAuth: vi.fn(() => Promise.resolve()),
     refreshAccessToken: () => Promise.resolve(null),
+    getAuthGeneration: () => 0,
     createRoom: () => Promise.resolve("ROOM"),
     joinRoom: () => Promise.resolve(),
     leaveRoom: () => {},
@@ -3324,6 +3325,147 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       const resFinished = applySnapshotState(state, finishedSnapshot);
       expect(resFinished.match?.status).toBe(MatchStatus.FINISHED);
       expect(resFinished.match?.roundEndTime).toBeNull();
+    });
+  });
+
+  describe("applyPlayerLeftState — hostVersion ordering", () => {
+    it("ignores an out-of-order PLAYER_LEFT host transfer with an older hostVersion while still removing the departed player", () => {
+      const state = makeState({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          status: RoomStatus.WAITING,
+          hostId: "host-C",
+          hostVersion: 2,
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          joinMode: "PLAYER",
+          players: [
+            {
+              id: "host-A",
+              name: "Alice",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+            {
+              id: "host-B",
+              name: "Bob",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+            {
+              id: "host-C",
+              name: "Charlie",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+          ],
+        },
+      });
+
+      const res = applyPlayerLeftState(state, {
+        roomId: "r1",
+        playerId: "host-A",
+        reason: "LEFT",
+        hostId: "host-B",
+        hostVersion: 1,
+      }) as Partial<SocketState>;
+
+      expect(res.room?.hostId).toBe("host-C");
+      expect(res.room?.hostVersion).toBe(2);
+      expect(res.room?.players.map((p) => p.id)).toEqual(["host-B", "host-C"]);
+    });
+
+    it("applies a PLAYER_LEFT host transfer when hostVersion is strictly newer", () => {
+      const state = makeState({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          status: RoomStatus.WAITING,
+          hostId: "host-A",
+          hostVersion: 0,
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          joinMode: "PLAYER",
+          players: [
+            {
+              id: "host-A",
+              name: "Alice",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+            {
+              id: "host-B",
+              name: "Bob",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+          ],
+        },
+      });
+
+      const res = applyPlayerLeftState(state, {
+        roomId: "r1",
+        playerId: "host-A",
+        reason: "LEFT",
+        hostId: "host-B",
+        hostVersion: 1,
+      }) as Partial<SocketState>;
+
+      expect(res.room?.hostId).toBe("host-B");
+      expect(res.room?.hostVersion).toBe(1);
+      expect(res.room?.players.map((p) => p.id)).toEqual(["host-B"]);
+    });
+
+    it("ignores a legacy PLAYER_LEFT host transfer without hostVersion when the target host is no longer in the room", () => {
+      const state = makeState({
+        room: {
+          id: "r1",
+          code: "ABC123",
+          status: RoomStatus.WAITING,
+          hostId: "host-C",
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          joinMode: "PLAYER",
+          players: [
+            {
+              id: "host-A",
+              name: "Alice",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+            {
+              id: "host-C",
+              name: "Charlie",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+          ],
+        },
+      });
+
+      const res = applyPlayerLeftState(state, {
+        roomId: "r1",
+        playerId: "host-A",
+        reason: "LEFT",
+        hostId: "host-B",
+      }) as Partial<SocketState>;
+
+      expect(res.room?.hostId).toBe("host-C");
+      expect(res.room?.players.map((p) => p.id)).toEqual(["host-C"]);
     });
   });
 });

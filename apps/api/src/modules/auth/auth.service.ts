@@ -65,6 +65,36 @@ export const DAILY_SESSION_TYP = "daily-session";
 /** Session-token lifetime. Generous: the Daily Challenge is not a race. */
 export const DAILY_SESSION_TTL_SECONDS = 30 * 60;
 
+/**
+ * Brief grace window allowing an idempotent retry with a just-rotated refresh
+ * token if the client timed out before receiving the new Set-Cookie headers.
+ */
+export const REFRESH_ROTATION_GRACE_SECONDS = 30;
+
+// Atomically write the grace entry and delete the old refresh token only if
+// the old token is still active for the expected user. Prevents both:
+// 1. Concurrent rotations from minting two live replacement tokens where grace
+//    points to a different token than the one the browser received/logged out.
+// 2. A rotation recreating a grace entry after logout(oldRefreshToken) ran.
+// KEYS[1] = refresh:<oldRefreshToken>
+// KEYS[2] = refresh:grace:<oldRefreshToken>
+// KEYS[3] = refresh:<newRefreshToken>
+// ARGV[1] = expectedUserId
+// ARGV[2] = graceJson (without guestSecret)
+// ARGV[3] = graceTtlSeconds
+const ROTATE_REFRESH_TOKEN_SCRIPT = `
+local current = redis.call('GET', KEYS[1])
+if current ~= ARGV[1] then
+  if current == false and redis.call('GET', KEYS[2]) == ARGV[2] and redis.call('GET', KEYS[3]) == ARGV[1] then
+    return 1
+  end
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+redis.call('DEL', KEYS[1])
+return 1
+`;
+
 function normalizeReservedUsername(value: string): string {
   return baseNormalize(value);
 }
@@ -287,21 +317,25 @@ export class AuthService {
     );
   }
 
+  private signAccessToken(
+    userId: string,
+    username: string,
+    role: Role,
+  ): string {
+    const payload: TokenPayload = { userId, username, role };
+
+    return jwt.sign({ ...payload, typ: ACCESS_TOKEN_TYP }, this.jwtSecret, {
+      expiresIn: this.accessTokenTtlSeconds,
+    } as jwt.SignOptions);
+  }
+
   // Generate JWT tokens
   private async generateTokens(
     userId: string,
     username: string,
     role: Role,
   ): Promise<AuthResult> {
-    const payload: TokenPayload = { userId, username, role };
-
-    const accessToken = jwt.sign(
-      { ...payload, typ: ACCESS_TOKEN_TYP },
-      this.jwtSecret,
-      {
-        expiresIn: this.accessTokenTtlSeconds,
-      } as jwt.SignOptions,
-    );
+    const accessToken = this.signAccessToken(userId, username, role);
 
     const refreshToken = nanoid(64);
 
@@ -428,11 +462,91 @@ export class AuthService {
     };
   }
 
+  private refreshTokenKey(token: string): string {
+    return `refresh:${token}`;
+  }
+
+  private refreshGraceKey(token: string): string {
+    return `refresh:grace:${token}`;
+  }
+
+  private async resolveGraceRefresh(
+    oldRefreshToken: string,
+  ): Promise<AuthResult | null> {
+    const raw = await this.redis.get(this.refreshGraceKey(oldRefreshToken));
+    if (!raw) {
+      return null;
+    }
+
+    let cached: AuthResult;
+    try {
+      cached = JSON.parse(raw) as AuthResult;
+    } catch {
+      return null;
+    }
+
+    if (
+      !cached?.refreshToken ||
+      !cached?.accessToken ||
+      !cached?.user?.id ||
+      typeof cached.user.username !== "string" ||
+      !cached.user.role
+    ) {
+      return null;
+    }
+
+    // Only reuse the cached rotation result while the new token is still active.
+    const activeUserId = await this.redis.get(
+      this.refreshTokenKey(cached.refreshToken),
+    );
+    if (activeUserId !== cached.user.id) {
+      return null;
+    }
+
+    // Never return or re-issue long-lived guestSecret on a grace replay.
+    const safeCached: AuthResult = {
+      accessToken: cached.accessToken,
+      refreshToken: cached.refreshToken,
+      user: cached.user,
+    };
+
+    return this.ensureFreshAccessToken(safeCached);
+  }
+
+  private ensureFreshAccessToken(auth: AuthResult): AuthResult {
+    try {
+      const decoded = this.verifyToken(auth.accessToken);
+      if (
+        decoded.userId === auth.user.id &&
+        decoded.username === auth.user.username &&
+        decoded.role === auth.user.role
+      ) {
+        return auth;
+      }
+    } catch {
+      // Access token expired or invalid; reissue below while keeping the
+      // active replacement refresh token (and caller-owned guestSecret).
+    }
+
+    return {
+      ...auth,
+      accessToken: this.signAccessToken(
+        auth.user.id,
+        auth.user.username,
+        auth.user.role,
+      ),
+    };
+  }
+
   // Refresh token
   async refreshAccessToken(refreshToken: string): Promise<AuthResult> {
-    const userId = await this.redis.get(`refresh:${refreshToken}`);
+    const userId = await this.redis.get(this.refreshTokenKey(refreshToken));
 
     if (!userId) {
+      const graceResult = await this.resolveGraceRefresh(refreshToken);
+      if (graceResult) {
+        return graceResult;
+      }
       throw new UnauthorizedException("Invalid refresh token");
     }
 
@@ -444,20 +558,81 @@ export class AuthService {
       throw new UnauthorizedException("User not found");
     }
 
-    // Delete old refresh token
-    await this.redis.del(`refresh:${refreshToken}`);
-
     const tokens = await this.generateTokens(user.id, user.username, user.role);
-    return {
+    const result: AuthResult = {
       ...tokens,
       guestSecret:
         user.role === Role.GUEST ? (user.guestId ?? undefined) : undefined,
     };
+    // Omit long-lived guestSecret from the grace entry stored in Redis so a
+    // grace replay cannot re-issue the 30-day guest cookie (and Redis exposure
+    // does not leak guest login secrets).
+    const graceEntry: AuthResult = {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      user: tokens.user,
+    };
+
+    let rotated: unknown;
+    try {
+      rotated = await this.redis.eval(
+        ROTATE_REFRESH_TOKEN_SCRIPT,
+        [
+          this.refreshTokenKey(refreshToken),
+          this.refreshGraceKey(refreshToken),
+          this.refreshTokenKey(tokens.refreshToken),
+        ],
+        [
+          userId,
+          JSON.stringify(graceEntry),
+          String(REFRESH_ROTATION_GRACE_SECONDS),
+        ],
+      );
+    } catch (error) {
+      // A timeout or dropped reply does not prove the Lua script aborted.
+      // Only delete our replacement token when we can confirm grace does not
+      // already point to it; if grace points to our token, the rotation won.
+      let confirmedNotCommitted = false;
+      try {
+        const graceResult = await this.resolveGraceRefresh(refreshToken);
+        if (graceResult?.refreshToken === tokens.refreshToken) {
+          return { ...result, accessToken: graceResult.accessToken };
+        }
+        confirmedNotCommitted = true;
+      } catch {
+        // Leave the replacement token intact if we cannot verify grace state.
+      }
+      if (confirmedNotCommitted) {
+        await this.redis
+          .del(this.refreshTokenKey(tokens.refreshToken))
+          .catch(() => undefined);
+      }
+      throw error;
+    }
+
+    if (Number(rotated) !== 1) {
+      // Check grace before deleting our replacement token so we never delete
+      // a token that already won CAS before a retry/resend returned 0.
+      const graceResult = await this.resolveGraceRefresh(refreshToken);
+      if (graceResult?.refreshToken === tokens.refreshToken) {
+        return { ...result, accessToken: graceResult.accessToken };
+      }
+      await this.redis
+        .del(this.refreshTokenKey(tokens.refreshToken))
+        .catch(() => undefined);
+      if (graceResult) {
+        return graceResult;
+      }
+      throw new UnauthorizedException("Invalid refresh token");
+    }
+
+    return this.ensureFreshAccessToken(result);
   }
 
   // Logout
   async logout(refreshToken: string): Promise<void> {
-    await this.redis.del(`refresh:${refreshToken}`);
+    await this.redis.del(this.refreshTokenKey(refreshToken));
+    await this.redis.del(this.refreshGraceKey(refreshToken));
   }
 
   getRefreshTokenTtlSeconds(): number {

@@ -55,8 +55,8 @@ export const OpponentsSidebar: React.FC<OpponentsSidebarProps> = ({
       return selfAvatar;
     }
     let hash = 0;
-    for (let i = 0; i < name.length; i++) {
-      hash += name.charCodeAt(i);
+    for (const char of name) {
+      hash += char.codePointAt(0) ?? 0;
     }
     const index = hash % avatars.length;
     const avatar = avatars[index]!;

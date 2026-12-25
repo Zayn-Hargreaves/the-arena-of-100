@@ -90,6 +90,9 @@ describe("RoomCacheStore", () => {
           currentMatchId: "",
           timeLimit: "30",
           category: "SCIENCE",
+          snapshotGen: expect.any(String),
+          countVer: "0",
+          reconcileGen: "0",
         },
         ROOM_CACHE_TTL_SECONDS,
       );
@@ -256,6 +259,9 @@ describe("RoomCacheStore", () => {
       expect(script).toContain("if delta ~= consumed then");
       expect(script).not.toContain("(delta - consumed)");
       expect(script).toContain("redis.call('type', KEYS[1]).ok");
+      expect(script).toContain(
+        "redis.call('hset', KEYS[1], 'reconcileGen', '0')",
+      );
     });
 
     it("deletes legacy non-Hash keys on WRONGTYPE in setSnapshot and getSnapshot", async () => {
@@ -336,7 +342,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.stringContaining("pendingDelta"),
         ["room:r1"],
-        ["1", String(ROOM_CACHE_TTL_SECONDS)],
+        ["1", String(ROOM_CACHE_TTL_SECONDS), "", "", "", expect.any(String)],
       );
     });
 
@@ -356,7 +362,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.any(String),
         ["room:r1"],
-        ["2", String(ROOM_CACHE_TTL_SECONDS)],
+        ["2", String(ROOM_CACHE_TTL_SECONDS), "", "", "", expect.any(String)],
       );
     });
 
@@ -375,6 +381,206 @@ describe("RoomCacheStore", () => {
 
       expect(Number.isNaN(result)).toBe(true);
     });
+
+    it("rethrows on Redis error when throwOnError is true", async () => {
+      const err = new Error("redis eval failed");
+      vi.mocked(redis.eval).mockRejectedValueOnce(err);
+
+      await expect(
+        store.decrementPlayerCountClamped("r1", 1, { throwOnError: true }),
+      ).rejects.toThrow(err);
+    });
+
+    it("still returns NaN without throwing on nil Lua result when throwOnError is true", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+
+      const result = await store.decrementPlayerCountClamped("r1", 1, {
+        throwOnError: true,
+      });
+
+      expect(Number.isNaN(result)).toBe(true);
+    });
+
+    it("passes shared baseline args and returns -1 on cross-instance conflict", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(-1);
+
+      const result = await store.decrementPlayerCountClamped("r1", 1, {
+        throwOnError: true,
+        expectedBaseline: {
+          exists: true,
+          snapshotGen: "gen-1",
+          reconcileGen: 2,
+        },
+      });
+
+      expect(result).toBe(-1);
+      const [script, keys, args] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain("curReconcileGen ~= expectedReconcileGen");
+      expect(keys).toEqual(["room:r1"]);
+      expect(args).toEqual([
+        "1",
+        String(ROOM_CACHE_TTL_SECONDS),
+        "1",
+        "gen-1",
+        "2",
+        expect.any(String),
+      ]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // readSnapshotBaseline & reconcilePlayerCount
+  // -------------------------------------------------------------------------
+
+  describe("readSnapshotBaseline", () => {
+    it("returns exists=false when snapshot is absent or uninitialized", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      await expect(store.readSnapshotBaseline("r1")).resolves.toEqual({
+        exists: false,
+        snapshotGen: "",
+        reconcileGen: 0,
+      });
+
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "1" });
+      await expect(store.readSnapshotBaseline("r1")).resolves.toEqual({
+        exists: false,
+        snapshotGen: "",
+        reconcileGen: 0,
+      });
+    });
+
+    it("returns snapshotGen and reconcileGen when snapshot exists", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        snapshotGen: "gen-abc",
+        reconcileGen: "4",
+      });
+      await expect(store.readSnapshotBaseline("r1")).resolves.toEqual({
+        exists: true,
+        snapshotGen: "gen-abc",
+        reconcileGen: 4,
+      });
+    });
+
+    it("returns null on Redis errors (including WRONGTYPE) without deleting the key", async () => {
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(new Error("timeout"));
+      await expect(store.readSnapshotBaseline("r1")).resolves.toBeNull();
+      expect(redis.del).not.toHaveBeenCalled();
+
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(
+        new Error("WRONGTYPE Operation against a key holding the wrong kind"),
+      );
+      await expect(store.readSnapshotBaseline("r1")).resolves.toBeNull();
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("reconcilePlayerCount", () => {
+    it("increments reconcileGen in the Lua script when reconciling", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(3);
+
+      const res = await store.reconcilePlayerCount("r1", 3, {
+        version: 5,
+        generation: "gen-1",
+      });
+
+      expect(res).toEqual({ status: "reconciled", count: 3 });
+      const [script] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain(
+        "redis.call('hincrby', KEYS[1], 'reconcileGen', 1)",
+      );
+    });
+  });
+
+  describe("readPendingDeltaForRebuild & rebuildMissingSnapshot", () => {
+    it("reads full uninitialized baseline, returns null if snapshot reappeared, and rethrows Redis errors (including WRONGTYPE) without deleting", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      await expect(store.readPendingDeltaForRebuild("r1")).resolves.toEqual({
+        exists: false,
+        uninitGen: "",
+        countVer: 0,
+        pendingDelta: 0,
+      });
+
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        pendingDelta: "-2",
+        countVer: "5",
+        uninitGen: "uninit-1",
+      });
+      await expect(store.readPendingDeltaForRebuild("r1")).resolves.toEqual({
+        exists: true,
+        uninitGen: "uninit-1",
+        countVer: 5,
+        pendingDelta: -2,
+      });
+
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        pendingDelta: "1",
+      });
+      await expect(store.readPendingDeltaForRebuild("r1")).resolves.toBeNull();
+
+      const boom = new Error("Redis unavailable");
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(boom);
+      await expect(store.readPendingDeltaForRebuild("r1")).rejects.toThrow(
+        boom,
+      );
+
+      const wrongType = new Error(
+        "WRONGTYPE Operation against a key holding the wrong kind",
+      );
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(wrongType);
+      await expect(store.readPendingDeltaForRebuild("r1")).rejects.toThrow(
+        wrongType,
+      );
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+
+    it("atomically rebuilds a missing snapshot only when existence, uninitGen, countVer, and pendingDelta all match (without legacy key dropping)", async () => {
+      const baseline = {
+        exists: true,
+        uninitGen: "uninit-1",
+        countVer: 3,
+        pendingDelta: -1,
+      };
+      vi.mocked(redis.eval).mockResolvedValueOnce(2);
+
+      const res = await store.rebuildMissingSnapshot(baseRoom, 2, baseline);
+
+      expect(res).toEqual({ status: "rebuilt", count: 2 });
+      const [script, keys, args] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).not.toContain("redis.call('type', KEYS[1]).ok");
+      expect(script).toContain("if redis.call('hexists', KEYS[1], 'id') == 1");
+      expect(script).toContain("if curExists ~= expectedExists then");
+      expect(script).toContain("if curUninitGen ~= expectedUninitGen then");
+      expect(script).toContain("if curVer ~= expectedVer then");
+      expect(script).toContain("if delta ~= consumed then");
+      expect(script).toContain(
+        "redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')",
+      );
+      expect(keys).toEqual(["room:r1"]);
+      expect(args).toEqual([
+        "r1",
+        "ABC123",
+        "WAITING",
+        "u1",
+        "",
+        "30",
+        "SCIENCE",
+        "2",
+        String(ROOM_CACHE_TTL_SECONDS),
+        "-1",
+        expect.any(String),
+        "1",
+        "uninit-1",
+        "3",
+      ]);
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(-1);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, baseline),
+      ).resolves.toEqual({ status: "conflict" });
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -391,7 +597,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.stringContaining("hincrby"),
         ["room:r1"],
-        [String(ROOM_CACHE_TTL_SECONDS)],
+        [String(ROOM_CACHE_TTL_SECONDS), expect.any(String)],
       );
     });
 
@@ -411,7 +617,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.any(String),
         ["room:r1"],
-        [String(ROOM_CACHE_TTL_SECONDS)],
+        [String(ROOM_CACHE_TTL_SECONDS), expect.any(String)],
       );
     });
 
@@ -431,6 +637,15 @@ describe("RoomCacheStore", () => {
       const result = await store.incrementPlayerCount("r1");
 
       expect(Number.isNaN(result)).toBe(true);
+    });
+
+    it("rethrows on Redis error when throwOnError is true", async () => {
+      const err = new Error("redis incr failed");
+      vi.mocked(redis.eval).mockRejectedValueOnce(err);
+
+      await expect(
+        store.incrementPlayerCount("r1", { throwOnError: true }),
+      ).rejects.toThrow(err);
     });
   });
 });

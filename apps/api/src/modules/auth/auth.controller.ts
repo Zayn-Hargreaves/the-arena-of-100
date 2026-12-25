@@ -62,37 +62,15 @@ export class AuthController {
     @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponse> {
-    // Prefer the HttpOnly per-username cookie secret, but if it is rejected
-    // (e.g. stale cookie) and the client provided a different body secret, let
-    // AuthService verify the body secret.
     const cookieSecret = getGuestSecretForUsername(
       request.headers.cookie,
       guestLoginDto.username,
     );
-    const bodySecret = guestLoginDto.guestSecret;
-    const primarySecret = cookieSecret ?? bodySecret;
-    let authResult: AuthResult;
-    try {
-      authResult = await this.authService.guestLogin(
-        guestLoginDto.username,
-        primarySecret,
-        guestLoginDto.avatar,
-      );
-    } catch (error) {
-      if (
-        bodySecret &&
-        bodySecret !== cookieSecret &&
-        error instanceof UnauthorizedException
-      ) {
-        authResult = await this.authService.guestLogin(
-          guestLoginDto.username,
-          bodySecret,
-          guestLoginDto.avatar,
-        );
-      } else {
-        throw error;
-      }
-    }
+    const authResult = await this.authService.guestLogin(
+      guestLoginDto.username,
+      cookieSecret,
+      guestLoginDto.avatar,
+    );
     this.writeAuthCookies(
       reply,
       authResult.accessToken,
