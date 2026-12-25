@@ -24,6 +24,7 @@ import {
   type CommandEnvelope,
   commandEnvelopeSchema,
   type OwnerCommandBody,
+  type PlayerReconnectBody,
   type SubmitAnswerBody,
   type CardPickBody,
   type CardPlayBody,
@@ -32,6 +33,7 @@ import {
 import {
   applyAnswerCommand,
   applyDisconnectCommand,
+  applyReconnectCommand,
   type AuthoritativeCommandContext,
 } from "./match-command-authoritative";
 import {
@@ -46,6 +48,7 @@ export {
   commandEnvelopeSchema,
   type OwnerCommandBody,
   type PlayerDisconnectBody,
+  type PlayerReconnectBody,
   type SubmitAnswerBody,
   type CardPickBody,
   type CardPlayBody,
@@ -178,6 +181,7 @@ export class MatchCommandService implements OnModuleDestroy {
   private readonly registered = new Map<string, Registration>();
   private readonly inFlight = new Set<string>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private lastDeadLetterSweepAt = 0;
 
   constructor(
     private readonly redis: RedisService,
@@ -231,20 +235,29 @@ export class MatchCommandService implements OnModuleDestroy {
       existing.server = server;
       return;
     }
-    this.registered.set(matchId, {
+    const reg: Registration = {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
-    });
+    };
+    this.registered.set(matchId, reg);
     try {
       await this.redis.xgroupCreate(this.streamKey(matchId), OWNER_GROUP, {
         mkStream: true,
       });
     } catch (err) {
-      this.logger.error(
-        `registerMatch: xgroupCreate failed for ${matchId}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("BUSYGROUP")) {
+        if (this.registered.get(matchId) === reg) {
+          this.registered.delete(matchId);
+        }
+        this.logger.error(
+          `registerMatch: xgroupCreate failed for ${matchId}: ${msg}`,
+        );
+        throw err;
+      }
+      this.logger.debug(
+        `registerMatch: consumer group already exists for ${matchId}`,
       );
     }
     this.ensurePolling();
@@ -546,13 +559,31 @@ export class MatchCommandService implements OnModuleDestroy {
         server,
       );
     }
+    if (env.body.type === "player_reconnect") {
+      return this.applyReconnectAuthoritative(
+        env as CommandEnvelope<PlayerReconnectBody>,
+      );
+    }
     // player_disconnect → B5 (optional until wired). eventId dedup mirrors
     // submit_answer so a redelivery / XAUTOCLAIM of an already-applied
     // disconnect is acked without re-broadcasting PLAYER_LEFT.
-    if (this.sideEffects?.handlePlayerDisconnect) {
+    if (
+      env.body.type === "player_disconnect" &&
+      this.sideEffects?.handlePlayerDisconnect
+    ) {
       return this.applyDisconnectAuthoritative(env, owner, server);
     }
     return "RETRY";
+  }
+
+  /**
+   * B4b authoritative reconnect apply. eventId-deduped so a redelivery of an
+   * already-applied reconnect is an ackable no-op.
+   */
+  private async applyReconnectAuthoritative(
+    env: CommandEnvelope<PlayerReconnectBody>,
+  ): Promise<CommandOutcome> {
+    return applyReconnectCommand(this.authoritativeContext(), env);
   }
 
   /**
@@ -695,6 +726,7 @@ export class MatchCommandService implements OnModuleDestroy {
         entry.data,
         CMD_DEAD_LETTER_TTL_SEC,
       );
+      await this.boundDeadLetterSetBestEffort();
       this.logger.warn(
         `dead-lettered invalid command entry ${entry.id} on match:cmd:${matchId}`,
       );
@@ -706,6 +738,48 @@ export class MatchCommandService implements OnModuleDestroy {
         }`,
       );
       return false;
+    }
+  }
+
+  /**
+   * Keep the ops-facing dead-letter index set bounded by sliding TTL and a
+   * periodic hard cardinality cap so malformed-command spikes cannot grow
+   * `match:cmd:dead-letter` unboundedly. Best-effort: never flips a persisted
+   * dead-letter entry back to retry.
+   */
+  private async boundDeadLetterSetBestEffort(): Promise<void> {
+    if (typeof this.redis.getClient !== "function") return;
+    const client = this.redis.getClient();
+    if (!client) return;
+    try {
+      if (typeof client.expire === "function") {
+        await client.expire(CMD_DEAD_LETTER_SET, CMD_DEAD_LETTER_TTL_SEC);
+      }
+      const now = Date.now();
+      if (
+        now - this.lastDeadLetterSweepAt <
+        CMD_DEAD_LETTER_SWEEP_INTERVAL_MS
+      ) {
+        return;
+      }
+      this.lastDeadLetterSweepAt = now;
+      if (
+        typeof client.scard === "function" &&
+        typeof client.spop === "function"
+      ) {
+        const count = await client.scard(CMD_DEAD_LETTER_SET);
+        if (count > CMD_DEAD_LETTER_MAX_MATCHES) {
+          const excess = count - CMD_DEAD_LETTER_MAX_MATCHES;
+          await client.spop(CMD_DEAD_LETTER_SET, excess);
+          this.logger.warn(
+            `boundDeadLetterSet: trimmed ${excess} entries from ${CMD_DEAD_LETTER_SET} (cap=${CMD_DEAD_LETTER_MAX_MATCHES})`,
+          );
+        }
+      }
+    } catch (err) {
+      this.logger.warn(
+        `boundDeadLetterSet failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -728,3 +802,5 @@ export class MatchCommandService implements OnModuleDestroy {
 export const CMD_DEAD_LETTER_SET = "match:cmd:dead-letter";
 const CMD_DEAD_LETTER_PREFIX = "match:cmd:dead-letter:";
 const CMD_DEAD_LETTER_TTL_SEC = 604_800; // 7d, matches other dead-letter retention
+export const CMD_DEAD_LETTER_MAX_MATCHES = 1_000;
+const CMD_DEAD_LETTER_SWEEP_INTERVAL_MS = 60 * 60 * 1000; // 1h

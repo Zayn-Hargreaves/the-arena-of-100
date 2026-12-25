@@ -867,11 +867,6 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     matchId: string,
     roomId: string,
   ): Promise<FinishResult | null> {
-    this.roundRunner.cancelMatchLoop(matchId);
-    // B2b: release the owner lease + match:active entry once for this teardown,
-    // covering every branch below (already-finishing, idempotent no-op, finish).
-    await this.matchOwnership.release(matchId);
-
     if (this.roundRunner.isMatchFinishing(matchId)) {
       this.logger.warn(
         `forceFinishMatchForDisband: match ${matchId} already finishing; skipping SM/DB finish`,
@@ -879,19 +874,26 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       // B1.1: wait for the in-flight natural finish to complete before
       // returning, so the caller (e.g. PresenceService.sweep) does not
       // race ahead and disband the room while the finish transaction is
-      // still persisting. Return null: the in-flight natural finish
-      // already broadcast its own MATCH_FINISHED, so the caller MUST NOT
-      // re-emit. Natural finish also disposes the command stream.
+      // still persisting. Keep the loop and lease intact until it settles
+      // so we do not revoke ownership out from under the natural finish.
+      // Return null: the in-flight natural finish already broadcast its
+      // own MATCH_FINISHED, so the caller MUST NOT re-emit.
       await this.roundRunner.awaitFinish(matchId);
       this.logger.log(
         `forceFinishMatchForDisband: match ${matchId} awaited in-flight finish`,
       );
-      // Defence-in-depth: natural finish should have cleaned the stream; if it
-      // aborted early (lease lost) we still drop any residual keys here.
+      // Defence-in-depth: natural finish should have cleaned the lease and
+      // stream; if it aborted early (lease lost) release/drop residuals here.
+      await this.matchOwnership.release(matchId);
       this.matchCommand.deregisterMatch(matchId);
       await this.matchCommand.disposeStream(matchId);
       return null;
     }
+
+    this.roundRunner.cancelMatchLoop(matchId);
+    // B2b: release the owner lease + match:active entry once for this teardown,
+    // covering every remaining branch below (idempotent no-op, finish).
+    await this.matchOwnership.release(matchId);
 
     // Capture the state machine's totalRounds BEFORE finishMatch() so we
     // can return the canonical value to the caller. Mirror the natural

@@ -1,6 +1,6 @@
 import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
-import { ClientEvent } from "@arena/shared";
+import { ClientEvent, ErrorCode, PlayerStatus, RoomError } from "@arena/shared";
 import type { RedisService } from "../redis/redis.service";
 import type { MatchService } from "./match.service";
 import type { MatchOwnershipService } from "./match-ownership.service";
@@ -10,6 +10,7 @@ import type {
 } from "./match-command.service";
 import type {
   CommandEnvelope,
+  PlayerReconnectBody,
   SubmitAnswerBody,
 } from "./dto/match-command.dto";
 import { appliedSetKey } from "./match-command.keys";
@@ -57,6 +58,42 @@ export async function applyDisconnectCommand(
   return outcome;
 }
 
+export async function applyReconnectCommand(
+  context: AuthoritativeCommandContext,
+  env: CommandEnvelope<PlayerReconnectBody>,
+): Promise<CommandOutcome> {
+  const applied = appliedSetKey(env.matchId);
+  let alreadyApplied: boolean;
+  try {
+    alreadyApplied = await context.redis.sismember(applied, env.eventId);
+  } catch (error) {
+    context.logger.warn(
+      `applyReconnectAuthoritative: dedup read failed for ${env.matchId} (RETRY): ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "RETRY";
+  }
+  if (alreadyApplied) return "DUPLICATE_EVENT";
+
+  const stateMachine = await context.matchService.getStateMachine(env.matchId);
+  if (!stateMachine) return "RETRY";
+
+  stateMachine.reconnectPlayer(env.body.userId);
+  const persisted = await context.matchService.persistStateMachine(env.matchId);
+  if (persisted !== "APPLIED") {
+    context.matchService.evictStateMachine(env.matchId);
+    return "RETRY";
+  }
+
+  try {
+    await context.redis.sadd(applied, env.eventId);
+  } catch (error) {
+    context.logger.warn(
+      `applyReconnectAuthoritative: sadd applied marker failed for ${env.matchId}/${env.eventId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return "APPLIED";
+}
+
 export async function applyAnswerCommand(
   context: AuthoritativeCommandContext,
   env: CommandEnvelope<SubmitAnswerBody>,
@@ -81,6 +118,35 @@ export async function applyAnswerCommand(
   const existing = round?.answers.get(env.body.userId);
   if (existing?.submissionId === env.body.submissionId) {
     return recoverDuplicateAnswer(context, env, server);
+  }
+
+  const players = stateMachine.getState().players;
+  if (players) {
+    const player = players.get(env.body.userId);
+    if (!player) {
+      emitPlayerCommandError(
+        context.logger,
+        server,
+        env.body.userId,
+        ClientEvent.SUBMIT_ANSWER,
+        env.body.commandId,
+        new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER),
+        { submissionId: env.body.submissionId },
+      );
+      return "DUPLICATE_SUBMISSION";
+    }
+    if (player.status === PlayerStatus.DISCONNECTED) {
+      emitPlayerCommandError(
+        context.logger,
+        server,
+        env.body.userId,
+        ClientEvent.SUBMIT_ANSWER,
+        env.body.commandId,
+        new RoomError(ErrorCode.PLAYER_DISCONNECTED),
+        { submissionId: env.body.submissionId },
+      );
+      return "DUPLICATE_SUBMISSION";
+    }
   }
 
   let result;
