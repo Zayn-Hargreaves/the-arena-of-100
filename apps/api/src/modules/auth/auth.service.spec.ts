@@ -746,7 +746,11 @@ describe("AuthService.refreshAccessToken", () => {
     expect(redis.set).toHaveBeenCalledTimes(1);
     expect(redis.eval).toHaveBeenCalledWith(
       expect.stringContaining("redis.call('SET', KEYS[2]"),
-      ["refresh:old-refresh", "refresh:grace:old-refresh"],
+      [
+        "refresh:old-refresh",
+        "refresh:grace:old-refresh",
+        `refresh:${result.refreshToken}`,
+      ],
       ["u-1", JSON.stringify(expectedGraceEntry), "30"],
     );
     expect(result.user.id).toBe("u-1");
@@ -889,6 +893,45 @@ describe("AuthService.refreshAccessToken", () => {
     expect(redis.del).not.toHaveBeenCalledWith("refresh:old-refresh");
     const newTokenKey = vi.mocked(redis.set).mock.calls[0]?.[0];
     expect(redis.del).toHaveBeenCalledWith(newTokenKey);
+  });
+
+  it("keeps the committed replacement token when redis.eval times out after grace was written", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    const store = new Map<string, string>([["refresh:old-refresh", "u-1"]]);
+    vi.mocked(redis.get).mockImplementation(
+      async (key: string) => store.get(key) ?? null,
+    );
+    vi.mocked(redis.set).mockImplementation(
+      async (key: string, value: string) => {
+        store.set(key, value);
+      },
+    );
+    vi.mocked(redis.del).mockImplementation(async (key: string) => {
+      store.delete(key);
+      return 1;
+    });
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+    vi.mocked(redis.eval).mockImplementationOnce(
+      async (_script, keys, args) => {
+        // Simulate server committing CAS before client commandTimeout fires.
+        store.set(keys[1], args[1]);
+        store.delete(keys[0]);
+        throw new Error("Command timed out");
+      },
+    );
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(store.get(`refresh:${result.refreshToken}`)).toBe("u-1");
+    expect(store.has("refresh:old-refresh")).toBe(false);
+    expect(redis.del).not.toHaveBeenCalledWith(
+      `refresh:${result.refreshToken}`,
+    );
   });
 
   it("discards orphaned replacement and returns the winning grace token when a concurrent rotation wins CAS", async () => {
@@ -1454,6 +1497,150 @@ describe("AuthService.refreshAccessToken (real Redis Lua CAS)", () => {
     await expect(service.refreshAccessToken(r0)).rejects.toThrow(
       UnauthorizedException,
     );
+  });
+
+  it("treats an identical real Lua CAS resend as idempotent success without deleting the replacement token", async (ctx) => {
+    if (!redisAvailable || !client) {
+      ctx.skip();
+      return;
+    }
+
+    const r0 = "r0-resend";
+    createdKeys.add(`refresh:${r0}`);
+    createdKeys.add(`refresh:grace:${r0}`);
+    await client.set(`refresh:${r0}`, "u-1", "EX", 60);
+
+    const findUnique = vi.fn().mockResolvedValue({
+      id: "u-1",
+      username: "p1",
+      guestId: "secret-gid",
+      role: Role.GUEST,
+    });
+
+    const activeClient = client;
+    let firstEvalArgs: {
+      script: string;
+      keys: string[];
+      args: string[];
+    } | null = null;
+    const redisService = {
+      get: async (key: string) => activeClient.get(key),
+      set: async (key: string, value: string, ttl?: number) => {
+        createdKeys.add(key);
+        if (ttl) {
+          await activeClient.set(key, value, "EX", ttl);
+        } else {
+          await activeClient.set(key, value);
+        }
+      },
+      del: async (key: string) => {
+        await activeClient.del(key);
+      },
+      eval: async (script: string, keys: string[], args: string[]) => {
+        keys.forEach((k) => createdKeys.add(k));
+        firstEvalArgs = { script, keys, args };
+        const firstResult = await luaEval(activeClient, script, keys, args);
+        // Simulate ioredis autoResendUnfulfilledCommands replaying the exact same EVAL.
+        const resentResult = await luaEval(activeClient, script, keys, args);
+        expect(firstResult).toBe(1);
+        expect(resentResult).toBe(1);
+        return resentResult;
+      },
+    } as unknown as RedisService;
+
+    const configService = {
+      get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "JWT_SECRET") return "test-secret";
+        if (key === "JWT_EXPIRES_IN") return "1h";
+        if (key === "REFRESH_EXPIRES_IN") return 604800;
+        return fallback;
+      }),
+    } as unknown as ConfigService;
+
+    const service = new AuthService(
+      { user: { findUnique } } as unknown as PrismaService,
+      redisService,
+      configService,
+    );
+
+    const result = await service.refreshAccessToken(r0);
+
+    expect(firstEvalArgs).not.toBeNull();
+    expect(await activeClient.get(`refresh:${result.refreshToken}`)).toBe(
+      "u-1",
+    );
+    expect(await activeClient.get(`refresh:${r0}`)).toBeNull();
+    const graceRaw = await activeClient.get(`refresh:grace:${r0}`);
+    expect(graceRaw).toBeTruthy();
+    expect(JSON.parse(graceRaw as string).refreshToken).toBe(
+      result.refreshToken,
+    );
+  });
+
+  it("rejects an identical real Lua CAS resend when the replacement token R1 was consumed between the two EVAL calls", async (ctx) => {
+    if (!redisAvailable || !client) {
+      ctx.skip();
+      return;
+    }
+
+    const r0 = "r0-r1-consumed";
+    createdKeys.add(`refresh:${r0}`);
+    createdKeys.add(`refresh:grace:${r0}`);
+    await client.set(`refresh:${r0}`, "u-1", "EX", 60);
+
+    const findUnique = vi.fn().mockResolvedValue({
+      id: "u-1",
+      username: "p1",
+      guestId: "secret-gid",
+      role: Role.GUEST,
+    });
+
+    const activeClient = client;
+    let firstResult: unknown;
+    let resentResult: unknown;
+    const redisService = {
+      get: async (key: string) => activeClient.get(key),
+      set: async (key: string, value: string, ttl?: number) => {
+        createdKeys.add(key);
+        if (ttl) {
+          await activeClient.set(key, value, "EX", ttl);
+        } else {
+          await activeClient.set(key, value);
+        }
+      },
+      del: async (key: string) => {
+        await activeClient.del(key);
+      },
+      eval: async (script: string, keys: string[], args: string[]) => {
+        keys.forEach((k) => createdKeys.add(k));
+        firstResult = await luaEval(activeClient, script, keys, args);
+        // Simulate R1 being consumed/revoked before ioredis resends the same EVAL.
+        await activeClient.del(keys[2]);
+        resentResult = await luaEval(activeClient, script, keys, args);
+        return resentResult;
+      },
+    } as unknown as RedisService;
+
+    const configService = {
+      get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "JWT_SECRET") return "test-secret";
+        if (key === "JWT_EXPIRES_IN") return "1h";
+        if (key === "REFRESH_EXPIRES_IN") return 604800;
+        return fallback;
+      }),
+    } as unknown as ConfigService;
+
+    const service = new AuthService(
+      { user: { findUnique } } as unknown as PrismaService,
+      redisService,
+      configService,
+    );
+
+    await expect(service.refreshAccessToken(r0)).rejects.toThrow(
+      UnauthorizedException,
+    );
+    expect(firstResult).toBe(1);
+    expect(resentResult).toBe(0);
   });
 });
 

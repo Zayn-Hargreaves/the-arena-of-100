@@ -3351,6 +3351,13 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
               isOnline: true,
             },
             {
+              id: "host-B",
+              name: "Bob",
+              status: PlayerStatus.ACTIVE,
+              score: 0,
+              isOnline: true,
+            },
+            {
               id: "host-C",
               name: "Charlie",
               status: PlayerStatus.ACTIVE,
@@ -3371,7 +3378,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
 
       expect(res.room?.hostId).toBe("host-C");
       expect(res.room?.hostVersion).toBe(2);
-      expect(res.room?.players.map((p) => p.id)).toEqual(["host-C"]);
+      expect(res.room?.players.map((p) => p.id)).toEqual(["host-B", "host-C"]);
     });
 
     it("applies a PLAYER_LEFT host transfer when hostVersion is strictly newer", () => {

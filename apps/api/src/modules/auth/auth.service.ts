@@ -76,9 +76,18 @@ export const REFRESH_ROTATION_GRACE_SECONDS = 30;
 // 1. Concurrent rotations from minting two live replacement tokens where grace
 //    points to a different token than the one the browser received/logged out.
 // 2. A rotation recreating a grace entry after logout(oldRefreshToken) ran.
+// KEYS[1] = refresh:<oldRefreshToken>
+// KEYS[2] = refresh:grace:<oldRefreshToken>
+// KEYS[3] = refresh:<newRefreshToken>
+// ARGV[1] = expectedUserId
+// ARGV[2] = graceJson (without guestSecret)
+// ARGV[3] = graceTtlSeconds
 const ROTATE_REFRESH_TOKEN_SCRIPT = `
 local current = redis.call('GET', KEYS[1])
 if current ~= ARGV[1] then
+  if current == false and redis.call('GET', KEYS[2]) == ARGV[2] and redis.call('GET', KEYS[3]) == ARGV[1] then
+    return 1
+  end
   return 0
 end
 redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
@@ -567,6 +576,7 @@ export class AuthService {
         [
           this.refreshTokenKey(refreshToken),
           this.refreshGraceKey(refreshToken),
+          this.refreshTokenKey(tokens.refreshToken),
         ],
         [
           userId,
@@ -575,19 +585,37 @@ export class AuthService {
         ],
       );
     } catch (error) {
-      await this.redis
-        .del(this.refreshTokenKey(tokens.refreshToken))
-        .catch(() => undefined);
+      // A timeout or dropped reply does not prove the Lua script aborted.
+      // Only delete our replacement token when we can confirm grace does not
+      // already point to it; if grace points to our token, the rotation won.
+      let confirmedNotCommitted = false;
+      try {
+        const graceResult = await this.resolveGraceRefresh(refreshToken);
+        if (graceResult?.refreshToken === tokens.refreshToken) {
+          return result;
+        }
+        confirmedNotCommitted = true;
+      } catch {
+        // Leave the replacement token intact if we cannot verify grace state.
+      }
+      if (confirmedNotCommitted) {
+        await this.redis
+          .del(this.refreshTokenKey(tokens.refreshToken))
+          .catch(() => undefined);
+      }
       throw error;
     }
 
     if (Number(rotated) !== 1) {
-      // Either another concurrent rotation or logout(refreshToken) consumed
-      // the old token before our CAS ran; discard our orphaned replacement.
+      // Check grace before deleting our replacement token so we never delete
+      // a token that already won CAS before a retry/resend returned 0.
+      const graceResult = await this.resolveGraceRefresh(refreshToken);
+      if (graceResult?.refreshToken === tokens.refreshToken) {
+        return result;
+      }
       await this.redis
         .del(this.refreshTokenKey(tokens.refreshToken))
         .catch(() => undefined);
-      const graceResult = await this.resolveGraceRefresh(refreshToken);
       if (graceResult) {
         return graceResult;
       }

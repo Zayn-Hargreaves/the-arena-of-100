@@ -8,6 +8,13 @@ import {
   waitForAuthAck,
 } from "../socket-store.helpers";
 
+export class AuthSupersededError extends Error {
+  constructor() {
+    super("Authentication superseded by a newer session");
+    this.name = "AuthSupersededError";
+  }
+}
+
 export interface AuthSlice {
   isAuthenticated: boolean;
   userId: string | null;
@@ -160,7 +167,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       try {
         const data = await loginAsGuest(nickname, avatar);
         if (generation !== authGeneration) {
-          return;
+          throw new AuthSupersededError();
         }
         persistGuestIdentity(data.user.id, data.user.username);
 
@@ -173,6 +180,9 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         token = data.accessToken;
         userId = data.user.id;
       } catch (err) {
+        if (err instanceof AuthSupersededError) {
+          throw err;
+        }
         const message =
           err instanceof Error ? err.message : "Failed to authenticate";
         if (generation === authGeneration) {
