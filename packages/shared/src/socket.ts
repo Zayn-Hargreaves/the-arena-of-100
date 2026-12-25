@@ -3,6 +3,7 @@
 // Client-Server Communication Protocol
 // ============================================================
 
+import type { ClassId } from "./classes";
 import type { RoomTerminationReason } from "./events";
 import type { RoomStatus, RoomStatusValue, RoomType } from "./state";
 
@@ -291,6 +292,12 @@ export interface RoomTerminatedPayload {
   matchId: string | null;
   message?: string;
   terminatedAt: number;
+}
+
+export interface ClassAssignedSocketPayload {
+  matchId: string;
+  playerId: string;
+  classId: ClassId;
 }
 
 // Socket Channel Helpers

@@ -49,6 +49,48 @@ export interface StateTransitionHandler {
   onExit(matchState: MatchState): void;
 }
 
+// Lightweight checkpoint covering only the mutable structures touched by
+// card moves (`pickOffer`, `pickCard`, `playCard`) and `submitAnswer`.
+// Avoids full `serialize()` / `deserialize()` JSON round-trips on bot rollbacks.
+export interface CardMoveCheckpoint {
+  readonly eventLogLength: number;
+  readonly eventSeqCounter: number;
+  readonly activeEffects: Map<
+    string,
+    Array<{
+      sourceSeqNo: number;
+      effect: CardEffect;
+      expiresAtServer: number;
+      persistedDurationMs: number;
+    }>
+  >;
+  readonly secondChancePlayers: Set<string>;
+  readonly aoeCountByRound: Map<number, number>;
+  readonly playerPlayedCards: Map<string, Set<CardId>>;
+  readonly playerPickedCards: Map<string, Set<CardId>>;
+  readonly playerHands: Map<string, CardId[]>;
+  readonly playerOffers: Map<
+    string,
+    {
+      roundNo: number;
+      offerSeqNo: number;
+      offeredCardIds: readonly [CardId, CardId, CardId];
+      expiresAt: number | null;
+      picked: boolean;
+    }
+  >;
+  readonly cardOffersBySeqNo: Map<
+    number,
+    {
+      playerId: string;
+      offeredCardIds: readonly [CardId, CardId, CardId];
+      expiresAt: number | null;
+    }
+  >;
+  readonly currentRoundRef: RoundRuntimeState | null;
+  readonly currentRoundAnswers: Map<string, AnswerState> | null;
+}
+
 // Valid State Transitions
 const VALID_TRANSITIONS: Record<MatchStatus, MatchStatus[]> = {
   [MatchStatus.CREATED]: [MatchStatus.COUNTDOWN, MatchStatus.TOPIC_VOTING],
@@ -132,6 +174,17 @@ export class MatchStateMachine {
       picked: boolean;
     }
   > = new Map();
+  // O(1) index of all issued CARD_OFFER envelopes keyed by offerSeqNo.
+  // Backs `getCardOfferForPlayer` / `getCardOfferDeadline` without scanning
+  // the event log. Maintained incrementally and rebuilt on rehydrate.
+  private readonly cardOffersBySeqNo: Map<
+    number,
+    {
+      playerId: string;
+      offeredCardIds: readonly [CardId, CardId, CardId];
+      expiresAt: number | null;
+    }
+  > = new Map();
 
   constructor(matchId: string, roomId: string, players: PlayerInfo[]) {
     this.state = {
@@ -212,6 +265,138 @@ export class MatchStateMachine {
     return this.currentRound?.correctAnswer;
   }
 
+  // Lightweight scalar getters (zero-allocation alternatives to `getState()`
+  // when callers only need a single field).
+  getStatus(): MatchStatus {
+    return this.state.status;
+  }
+
+  getCurrentRoundNo(): number {
+    return this.state.currentRoundNo;
+  }
+
+  getSurvivingCount(): number {
+    return this.state.survivingPlayerIds.length;
+  }
+
+  getPhaseEndsAt(): number | null {
+    return this.state.phaseEndsAt;
+  }
+
+  captureCardMoveCheckpoint(): CardMoveCheckpoint {
+    const activeEffects = new Map<
+      string,
+      Array<{
+        sourceSeqNo: number;
+        effect: CardEffect;
+        expiresAtServer: number;
+        persistedDurationMs: number;
+      }>
+    >();
+    for (const [k, list] of this.activeEffects.entries()) {
+      activeEffects.set(k, [...list]);
+    }
+
+    const playerPlayedCards = new Map<string, Set<CardId>>();
+    for (const [k, set] of this.playerPlayedCards.entries()) {
+      playerPlayedCards.set(k, new Set(set));
+    }
+
+    const playerPickedCards = new Map<string, Set<CardId>>();
+    for (const [k, set] of this.playerPickedCards.entries()) {
+      playerPickedCards.set(k, new Set(set));
+    }
+
+    const playerHands = new Map<string, CardId[]>();
+    for (const [k, hand] of this.playerHands.entries()) {
+      playerHands.set(k, [...hand]);
+    }
+
+    const playerOffers = new Map<
+      string,
+      {
+        roundNo: number;
+        offerSeqNo: number;
+        offeredCardIds: readonly [CardId, CardId, CardId];
+        expiresAt: number | null;
+        picked: boolean;
+      }
+    >();
+    for (const [k, offer] of this.playerOffers.entries()) {
+      playerOffers.set(k, { ...offer });
+    }
+
+    return {
+      eventLogLength: this.eventLog.length,
+      eventSeqCounter: this.eventSeqCounter,
+      activeEffects,
+      secondChancePlayers: new Set(this.secondChancePlayers),
+      aoeCountByRound: new Map(this.aoeCountByRound),
+      playerPlayedCards,
+      playerPickedCards,
+      playerHands,
+      playerOffers,
+      cardOffersBySeqNo: new Map(this.cardOffersBySeqNo),
+      currentRoundRef: this.currentRound,
+      currentRoundAnswers: this.currentRound
+        ? new Map(this.currentRound.answers)
+        : null,
+    };
+  }
+
+  restoreCardMoveCheckpoint(checkpoint: CardMoveCheckpoint): void {
+    this.eventLog.length = checkpoint.eventLogLength;
+    this.eventSeqCounter = checkpoint.eventSeqCounter;
+
+    this.activeEffects.clear();
+    for (const [k, list] of checkpoint.activeEffects.entries()) {
+      this.activeEffects.set(k, [...list]);
+    }
+
+    this.secondChancePlayers.clear();
+    for (const pid of checkpoint.secondChancePlayers) {
+      this.secondChancePlayers.add(pid);
+    }
+
+    this.aoeCountByRound.clear();
+    for (const [roundNo, count] of checkpoint.aoeCountByRound.entries()) {
+      this.aoeCountByRound.set(roundNo, count);
+    }
+
+    this.playerPlayedCards.clear();
+    for (const [k, set] of checkpoint.playerPlayedCards.entries()) {
+      this.playerPlayedCards.set(k, new Set(set));
+    }
+
+    this.playerPickedCards.clear();
+    for (const [k, set] of checkpoint.playerPickedCards.entries()) {
+      this.playerPickedCards.set(k, new Set(set));
+    }
+
+    this.playerHands.clear();
+    for (const [k, hand] of checkpoint.playerHands.entries()) {
+      this.playerHands.set(k, [...hand]);
+    }
+
+    this.playerOffers.clear();
+    for (const [k, offer] of checkpoint.playerOffers.entries()) {
+      this.playerOffers.set(k, { ...offer });
+    }
+
+    this.cardOffersBySeqNo.clear();
+    for (const [seqNo, offer] of checkpoint.cardOffersBySeqNo.entries()) {
+      this.cardOffersBySeqNo.set(seqNo, offer);
+    }
+
+    if (
+      this.currentRound &&
+      this.currentRound === checkpoint.currentRoundRef &&
+      checkpoint.currentRoundAnswers
+    ) {
+      this.currentRound.answers = new Map(checkpoint.currentRoundAnswers);
+    }
+  }
+
   // Validate Transition (Guard)
   canTransition(to: MatchStatus): boolean {
     return VALID_TRANSITIONS[this.state.status]?.includes(to) ?? false;
@@ -235,17 +420,20 @@ export class MatchStateMachine {
     // failover rebuilds the next timer from) and roundResultStartedAt (the
     // result-phase anchor), so no stale value survives a phase change.
     switch (to) {
-      case MatchStatus.TOPIC_VOTING:
-        this.state.startedAt = Date.now();
-        this.state.phaseEndsAt =
-          Date.now() + GAME_CONFIG.TOPIC_VOTING_DURATION_MS;
+      case MatchStatus.TOPIC_VOTING: {
+        const now = Date.now();
+        this.state.startedAt = now;
+        this.state.phaseEndsAt = now + GAME_CONFIG.TOPIC_VOTING_DURATION_MS;
         this.state.roundResultStartedAt = null;
         break;
-      case MatchStatus.COUNTDOWN:
-        this.state.startedAt = Date.now();
-        this.state.phaseEndsAt = Date.now() + GAME_CONFIG.COUNTDOWN_DURATION_MS;
+      }
+      case MatchStatus.COUNTDOWN: {
+        const now = Date.now();
+        this.state.startedAt = now;
+        this.state.phaseEndsAt = now + GAME_CONFIG.COUNTDOWN_DURATION_MS;
         this.state.roundResultStartedAt = null;
         break;
+      }
       case MatchStatus.ROUND_RESULT: {
         // Read the clock ONCE so the codec invariant
         // phaseEndsAt === roundResultStartedAt + RESULT_DISPLAY_MS holds
@@ -362,7 +550,7 @@ export class MatchStateMachine {
         // the defensive-copy pattern used by `getCurrentRound()`.
         return { ...existingAnswer };
       }
-      if (this.secondChancePlayers.has(playerId)) {
+      if (!existingAnswer.isCorrect && this.secondChancePlayers.has(playerId)) {
         isSecondChanceRetry = true;
       } else {
         throw new RoomError(ErrorCode.ALREADY_ANSWERED);
@@ -742,6 +930,9 @@ export class MatchStateMachine {
       seqNo,
     });
     this.eventLog.push(entry);
+    if (type === "CARD_OFFER") {
+      this.indexCardOffer(seqNo, entry.payload);
+    }
     return seqNo;
   }
 
@@ -775,15 +966,36 @@ export class MatchStateMachine {
     payload: unknown;
     seqNo: number;
   }> {
-    return this.eventLog
-      .filter((e) => e.seqNo > lastSeenSeqNo)
-      .map((e) => ({
+    // `eventLog` has strictly increasing `seqNo`, so binary search finds
+    // the first entry with `seqNo > lastSeenSeqNo` in O(log E).
+    let lo = 0;
+    let hi = this.eventLog.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.eventLog[mid]!.seqNo <= lastSeenSeqNo) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    const result: Array<{
+      id: string;
+      type: string;
+      timestamp: number;
+      payload: unknown;
+      seqNo: number;
+    }> = [];
+    for (let i = lo; i < this.eventLog.length; i++) {
+      const e = this.eventLog[i]!;
+      result.push({
         id: `${this.state.id}:${e.seqNo}`,
         type: e.type,
         timestamp: e.timestamp,
         payload: e.payload ?? null,
         seqNo: e.seqNo,
-      }));
+      });
+    }
+    return result;
   }
 
   getEventLog(): ReadonlyArray<{
@@ -1227,17 +1439,20 @@ export class MatchStateMachine {
       roundNo,
     } = params;
     if (isTemporary) {
-      const list = this.activeEffects.get(playedByPlayerId) ?? [];
-      list.push({
-        sourceSeqNo: seqNo,
-        effect: resolvedEffect,
-        // `isTemporary` above already gated on `isTemporaryEffectKind`,
-        // so `expiresAtServer` is the (serverNow + durationMs) sum —
-        // never the `0` fallback used for MUTATION effects.
-        expiresAtServer,
-        persistedDurationMs: getDurationMs(resolvedEffect),
-      });
-      this.activeEffects.set(playedByPlayerId, list);
+      const persistedDurationMs = getDurationMs(resolvedEffect);
+      for (const targetId of new Set(targetPlayerIds)) {
+        const list = this.activeEffects.get(targetId) ?? [];
+        list.push({
+          sourceSeqNo: seqNo,
+          effect: resolvedEffect,
+          // `isTemporary` above already gated on `isTemporaryEffectKind`,
+          // so `expiresAtServer` is the (serverNow + durationMs) sum —
+          // never the `0` fallback used for MUTATION effects.
+          expiresAtServer,
+          persistedDurationMs,
+        });
+        this.activeEffects.set(targetId, list);
+      }
     }
 
     if (resolvedEffect.kind === "SECOND_CHANCE") {
@@ -1291,31 +1506,15 @@ export class MatchStateMachine {
     playerId: string,
     offerSeqNo: number,
   ): readonly CardId[] | null {
-    for (const e of this.eventLog) {
-      if (e.type !== "CARD_OFFER") continue;
-      if (e.seqNo !== offerSeqNo) continue;
-      const payload = (e.payload ?? {}) as Record<string, unknown>;
-      if (payload.playerId !== playerId) continue;
-      const ids = (payload.offeredCardIds ?? []) as CardId[];
-      if (ids.length !== 3) return null;
-      return ids;
-    }
-    return null;
+    const offer = this.cardOffersBySeqNo.get(offerSeqNo);
+    if (!offer || offer.playerId !== playerId) return null;
+    return offer.offeredCardIds;
   }
 
   getCardOfferDeadline(playerId: string, offerSeqNo: number): number | null {
-    const cached = this.playerOffers.get(playerId);
-    if (cached?.offerSeqNo === offerSeqNo) {
-      return cached.expiresAt;
-    }
-    for (const e of this.eventLog) {
-      if (e.type !== "CARD_OFFER") continue;
-      if (e.seqNo !== offerSeqNo) continue;
-      const payload = (e.payload ?? {}) as Record<string, unknown>;
-      if (payload.playerId !== playerId) continue;
-      return typeof payload.expiresAt === "number" ? payload.expiresAt : null;
-    }
-    return null;
+    const offer = this.cardOffersBySeqNo.get(offerSeqNo);
+    if (!offer || offer.playerId !== playerId) return null;
+    return offer.expiresAt;
   }
 
   getPendingCardOffers(): Array<{
@@ -1415,6 +1614,7 @@ export class MatchStateMachine {
     this.aoeCountByRound.clear();
     this.secondChancePlayers.clear();
     this.playerOffers.clear();
+    this.cardOffersBySeqNo.clear();
     for (const e of this.eventLog) {
       this.rehydrateEvent(e);
     }
@@ -1465,21 +1665,42 @@ export class MatchStateMachine {
     }
   }
 
+  private indexCardOffer(seqNo: number, payload: unknown): void {
+    const p = (payload ?? {}) as Record<string, unknown>;
+    const playerId = p.playerId;
+    const ids = p.offeredCardIds;
+    if (
+      typeof playerId !== "string" ||
+      !Array.isArray(ids) ||
+      ids.length !== 3
+    ) {
+      return;
+    }
+    this.cardOffersBySeqNo.set(seqNo, {
+      playerId,
+      offeredCardIds: ids as [CardId, CardId, CardId],
+      expiresAt: typeof p.expiresAt === "number" ? p.expiresAt : null,
+    });
+  }
+
   private rehydrateCardOffer(
     seqNo: number,
     payload: Record<string, unknown>,
   ): void {
+    this.indexCardOffer(seqNo, payload);
     const playerId = payload.playerId as string;
     const ids = (payload.offeredCardIds ?? []) as CardId[];
     if (ids.length === 3) {
-      this.playerHands.set(playerId, ids);
+      const offerTuple = ids as [CardId, CardId, CardId];
+      const expiresAt =
+        typeof payload.expiresAt === "number" ? payload.expiresAt : null;
+      this.playerHands.set(playerId, offerTuple);
       this.playerPickedCards.delete(playerId);
       this.playerOffers.set(playerId, {
         roundNo: Number(payload.roundNo ?? 0),
         offerSeqNo: seqNo,
-        offeredCardIds: ids as [CardId, CardId, CardId],
-        expiresAt:
-          typeof payload.expiresAt === "number" ? payload.expiresAt : null,
+        offeredCardIds: offerTuple,
+        expiresAt,
         picked: false,
       });
     }
@@ -1522,17 +1743,21 @@ export class MatchStateMachine {
     }
     played.add(cardId);
     this.playerPickedCards.get(playedBy)?.delete(cardId);
-    if (payload.resolution === "TEMPORARY") {
-      const list = this.activeEffects.get(playedBy) ?? [];
-      list.push({
-        sourceSeqNo: seqNo,
-        effect: payload.effect as CardEffect,
-        expiresAtServer: payload.expiresAtServer as number,
-        persistedDurationMs: getDurationMs(payload.effect as CardEffect),
-      });
-      this.activeEffects.set(playedBy, list);
-    }
     const targets = (payload.targetPlayerIds ?? []) as string[];
+    if (payload.resolution === "TEMPORARY") {
+      const effect = payload.effect as CardEffect;
+      const persistedDurationMs = getDurationMs(effect);
+      for (const targetId of new Set(targets)) {
+        const list = this.activeEffects.get(targetId) ?? [];
+        list.push({
+          sourceSeqNo: seqNo,
+          effect,
+          expiresAtServer: payload.expiresAtServer as number,
+          persistedDurationMs,
+        });
+        this.activeEffects.set(targetId, list);
+      }
+    }
     if (targets.length > 1) {
       const roundNo = payload.roundNo as number;
       const current = this.aoeCountByRound.get(roundNo) ?? 0;
@@ -1615,10 +1840,18 @@ function extractTemporaryEffect(
   return effect as ActiveEffectSnapshot["effect"];
 }
 
-// Deep-freeze an event-log entry. We recurse into the payload
-// (which is the only mutable field on a frozen entry) so a
-// callback that accidentally writes `entry.payload.x = ...`
-// also throws. `undefined` payloads are preserved.
+function shouldDeepFreezeEvents(): boolean {
+  return (
+    typeof process === "undefined" || process.env?.NODE_ENV !== "production"
+  );
+}
+
+// Deep-freeze an event-log entry in non-production environments. We
+// recurse into the payload (which is the only mutable field on a
+// frozen entry) so a callback that accidentally writes
+// `entry.payload.x = ...` also throws. `undefined` payloads are
+// preserved. Skipped in production to avoid recursive walks and
+// WeakSet allocations on the hot path.
 function deepFreezeEventEntry<
   E extends {
     type: string;
@@ -1627,6 +1860,9 @@ function deepFreezeEventEntry<
     seqNo: number;
   },
 >(entry: E): Readonly<E> {
+  if (!shouldDeepFreezeEvents()) {
+    return entry;
+  }
   const frozenPayload =
     entry.payload === undefined
       ? undefined

@@ -986,4 +986,251 @@ describe("pickOffer / pickCard — server-authoritative offer deadline", () => {
       restoredAfterPick.getPendingCardOffers().map((o) => o.playerId),
     ).toEqual(["p1"]);
   });
+
+  it("indexes multiple offers per player in O(1) including superseded offers and after deserialize", () => {
+    const m = makeMachine();
+    m.classAssignment(["p1"], "multi-offer-seed");
+
+    const offer1 = m.pickOffer("p1", 5, "mo-1", 5_000);
+    const seq1 = m.getHeadSeqNo();
+    const offer2 = m.pickOffer("p1", 12, "mo-2", 12_000);
+    const seq2 = m.getHeadSeqNo();
+
+    expect(m.getCardOfferForPlayer("p1", seq1)).toEqual(offer1);
+    expect(m.getCardOfferDeadline("p1", seq1)).toBe(5_000);
+    expect(m.getCardOfferForPlayer("p1", seq2)).toEqual(offer2);
+    expect(m.getCardOfferDeadline("p1", seq2)).toBe(12_000);
+    expect(m.getCardOfferForPlayer("p2", seq1)).toBeNull();
+    expect(m.getCardOfferDeadline("p2", seq1)).toBeNull();
+
+    const restored = MatchStateMachine.deserialize(m.serialize());
+    expect(restored.getCardOfferForPlayer("p1", seq1)).toEqual(offer1);
+    expect(restored.getCardOfferDeadline("p1", seq1)).toBe(5_000);
+    expect(restored.getCardOfferForPlayer("p1", seq2)).toEqual(offer2);
+    expect(restored.getCardOfferDeadline("p1", seq2)).toBe(12_000);
+  });
+
+  it("indexes CARD_OFFER entries appended directly via logEvent so getCardOfferForPlayer / getCardOfferDeadline stay in sync", () => {
+    const m = makeMachine();
+    const offerSeqNo = (
+      m as unknown as { logEvent: (t: string, p: unknown) => number }
+    ).logEvent("CARD_OFFER", {
+      roundNo: 5,
+      playerId: "p1",
+      offeredCardIds: ["CB-1", "CB-2", "CB-3"],
+      seedUsed: "direct-log",
+      expiresAt: 9_999,
+    });
+    expect(m.getCardOfferForPlayer("p1", offerSeqNo)).toEqual([
+      "CB-1",
+      "CB-2",
+      "CB-3",
+    ]);
+    expect(m.getCardOfferDeadline("p1", offerSeqNo)).toBe(9_999);
+    expect(m.getCardOfferForPlayer("p2", offerSeqNo)).toBeNull();
+  });
+});
+
+describe("Batch 2 — activeEffects target keying & SECOND_CHANCE guard", () => {
+  it("keys TEMPORARY activeEffects by targetPlayerIds (deduplicated) instead of playedByPlayerId and preserves on rehydrate", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    m.classAssignment(["p1"], "target-seed");
+    const cards = m.pickOffer("p1", 5, "t-1");
+    const card = cards[0]!;
+    m.pickCard("p1", card, 1);
+
+    const effect: CardEffect = {
+      kind: "OPTION_DISABLE",
+      indexes: [0],
+      count: 1,
+      availableAtResolution: 3,
+      durationMs: 10_000,
+    };
+    m.playCard("p1", card, 1, effect, ["p2", "p3", "p2"], 1_000);
+
+    expect(m.getActiveEffects("p1", 5_000)).toHaveLength(0);
+    expect(m.getActiveEffects("p2", 5_000)).toHaveLength(1);
+    expect(m.getActiveEffects("p3", 5_000)).toHaveLength(1);
+    expect(m.getActiveEffects("p2", 5_000)[0]!.remainingMs).toBe(6_000);
+
+    const restored = MatchStateMachine.deserialize(m.serialize());
+    expect(restored.getActiveEffects("p1", 5_000)).toHaveLength(0);
+    expect(restored.getActiveEffects("p2", 5_000)).toHaveLength(1);
+    expect(restored.getActiveEffects("p3", 5_000)).toHaveLength(1);
+  });
+
+  it("does not apply TEMPORARY attack effect to caster when targetPlayerIds is empty", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    m.classAssignment(["p1"], "empty-target-seed");
+    const cards = m.pickOffer("p1", 5, "et-1");
+    const card = cards[0]!;
+    m.pickCard("p1", card, 1);
+
+    const effect: CardEffect = {
+      kind: "SEMANTIC_FLIP",
+      durationMs: 5_000,
+    };
+    m.playCard("p1", card, 1, effect, [], 1_000);
+
+    expect(m.getActiveEffects("p1", 2_000)).toHaveLength(0);
+    const restored = MatchStateMachine.deserialize(m.serialize());
+    expect(restored.getActiveEffects("p1", 2_000)).toHaveLength(0);
+  });
+
+  it("does NOT overwrite an already-correct answer when SECOND_CHANCE is active", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    m.classAssignment(["p1"], "sc-correct-seed");
+    const cards = m.pickOffer("p1", 5, "sc-1");
+    const card = cards[0]!;
+    m.pickCard("p1", card, 1);
+    m.playCard("p1", card, 1, { kind: "SECOND_CHANCE" }, ["p1"], 1_000);
+
+    const round = m.getCurrentRound()!;
+    const first = m.submitAnswer("p1", "B", round.startedAt + 100, "sub-1");
+    expect(first.isCorrect).toBe(true);
+
+    expect(() =>
+      m.submitAnswer("p1", "A", round.startedAt + 200, "sub-2"),
+    ).toThrow(
+      expect.objectContaining({
+        code: ErrorCode.ALREADY_ANSWERED,
+      }),
+    );
+
+    const stored = m.getCurrentRound()!.answers.get("p1");
+    expect(stored?.answer).toBe("B");
+    expect(stored?.isCorrect).toBe(true);
+    expect(
+      m.getEventLog().some((e) => e.type === "SECOND_CHANCE_CONSUMED"),
+    ).toBe(false);
+  });
+
+  it("skips recursive deep freeze in production NODE_ENV", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      const m = makeMachine();
+      makeActiveRound(m);
+      m.classAssignment(["p1"], "prod-freeze-seed");
+      const cards = m.pickOffer("p1", 5, "pf-1");
+      const card = cards[0]!;
+      m.pickCard("p1", card, 1);
+      m.playCard(
+        "p1",
+        card,
+        1,
+        {
+          kind: "OPTION_DISABLE",
+          indexes: [0],
+          count: 1,
+          availableAtResolution: 3,
+          durationMs: 5_000,
+        },
+        ["p2"],
+        1_000,
+      );
+      let resolvedEntry: { readonly payload?: unknown } | undefined;
+      m.forEachEvent((entry) => {
+        if (entry.type === "CARD_RESOLVED") {
+          resolvedEntry = entry;
+          return false;
+        }
+        return true;
+      });
+      expect(resolvedEntry).toBeDefined();
+      expect(Object.isFrozen(resolvedEntry)).toBe(false);
+      expect(Object.isFrozen(resolvedEntry!.payload)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("MatchStateMachine — captureCardMoveCheckpoint / restoreCardMoveCheckpoint", () => {
+  it("restores eventLog, seqNo, card state, and round answers exactly without serialize/deserialize", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    m.classAssignment(["p1", "p2"], "ckpt-seed");
+    const offer1 = m.pickOffer("p1", 5, "ckpt-offer-1");
+    const card1 = offer1[0]!;
+    const offerSeqNo = m.getPendingCardOffers()[0]!.offerSeqNo;
+    m.pickCard("p1", card1, offerSeqNo);
+
+    const beforeSerialized = m.serialize();
+    const checkpoint = m.captureCardMoveCheckpoint();
+    const beforeHead = m.getHeadSeqNo();
+    const beforeHand = [...m.getHand("p1")];
+    const beforePicked = new Set(m.getPickedCards("p1"));
+
+    // Mutate via playCard (TEMPORARY + AOE), second chance, and submitAnswer
+    m.playCard(
+      "p1",
+      card1,
+      offerSeqNo,
+      {
+        kind: "OPTION_DISABLE",
+        indexes: [0],
+        count: 1,
+        availableAtResolution: 3,
+        durationMs: 5_000,
+      },
+      ["p2", "p3"],
+      1_000,
+    );
+    m.playCard(
+      "p1",
+      "TN-1",
+      offerSeqNo,
+      { kind: "SECOND_CHANCE" },
+      ["p1"],
+      1_000,
+    );
+    m.submitAnswer("p2", "A", 1_100, "sub-ckpt-1");
+
+    expect(m.getHeadSeqNo()).toBeGreaterThan(beforeHead);
+    expect(m.getPlayedCards("p1").has(card1)).toBe(true);
+    expect(m.getActiveEffects("p2", 1_500)).toHaveLength(1);
+    expect(m.getAoeCountForRound(1)).toBe(1);
+    expect(m.getCurrentRound()!.answers.has("p2")).toBe(true);
+
+    m.restoreCardMoveCheckpoint(checkpoint);
+
+    expect(m.getHeadSeqNo()).toBe(beforeHead);
+    expect(m.getPlayedCards("p1").has(card1)).toBe(false);
+    expect(m.getHand("p1")).toEqual(beforeHand);
+    expect(m.getPickedCards("p1")).toEqual(beforePicked);
+    expect(m.getActiveEffects("p2", 1_500)).toHaveLength(0);
+    expect(m.getAoeCountForRound(1)).toBe(0);
+    expect(m.getCurrentRound()!.answers.has("p2")).toBe(false);
+    expect(m.serialize()).toBe(beforeSerialized);
+  });
+
+  it("restores pickOffer and pickCard mutations cleanly", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    m.classAssignment(["p1"], "ckpt-pick-seed");
+    const offer1 = m.pickOffer("p1", 5, "ckpt-pick-1");
+    const offerSeqNo = m.getPendingCardOffers()[0]!.offerSeqNo;
+
+    const beforeSerialized = m.serialize();
+    const checkpoint = m.captureCardMoveCheckpoint();
+
+    m.pickCard("p1", offer1[0]!, offerSeqNo);
+    expect(m.getPendingCardOffers()).toHaveLength(0);
+    expect(m.getHand("p1")).toHaveLength(2);
+
+    m.pickOffer("p1", 12, "ckpt-pick-2");
+    expect(m.getPendingCardOffers()).toHaveLength(1);
+    expect(m.getPendingCardOffers()[0]!.roundNo).toBe(12);
+
+    m.restoreCardMoveCheckpoint(checkpoint);
+
+    expect(m.getPendingCardOffers()).toHaveLength(1);
+    expect(m.getPendingCardOffers()[0]!.offerSeqNo).toBe(offerSeqNo);
+    expect(m.getPendingCardOffers()[0]!.roundNo).toBe(5);
+    expect(m.getHand("p1")).toEqual(offer1);
+    expect(m.serialize()).toBe(beforeSerialized);
+  });
 });

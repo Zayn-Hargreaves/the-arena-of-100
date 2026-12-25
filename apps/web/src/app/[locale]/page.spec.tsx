@@ -44,9 +44,15 @@ vi.mock("@/i18n/routing", () => ({
 }));
 
 vi.mock("@/stores/socket-store", () => {
-  const storeFn = Object.assign(() => mockSocketStore, {
-    getState: () => mockSocketStore,
-  });
+  const storeFn = Object.assign(
+    (selector?: (state: typeof mockSocketStore) => unknown) =>
+      typeof selector === "function"
+        ? selector(mockSocketStore)
+        : mockSocketStore,
+    {
+      getState: () => mockSocketStore,
+    },
+  );
   return {
     useSocketStore: storeFn,
   };

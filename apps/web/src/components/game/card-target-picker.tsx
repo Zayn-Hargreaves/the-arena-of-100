@@ -140,11 +140,11 @@ export function CardTargetPicker({
     };
   }, [shouldBypassDialog]);
 
-  const filteredTargets = (() => {
+  const filteredTargets = React.useMemo(() => {
     if (!searchQuery.trim()) return targets;
     const q = searchQuery.toLowerCase().trim();
     return targets.filter((t) => t.name.toLowerCase().includes(q));
-  })();
+  }, [searchQuery, targets]);
 
   if (shouldBypassDialog) {
     return null;

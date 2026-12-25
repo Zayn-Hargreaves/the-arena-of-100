@@ -2,7 +2,9 @@
 
 import React from "react";
 import { useTranslations } from "next-intl";
+import type { MatchStatus } from "@arena/shared";
 import { MiniGlyph } from "@/components/ui/mini-glyph";
+import { useRoundCountdown } from "@/hooks/use-round-countdown";
 import { Timer, type TimeDelta } from "./timer";
 
 export interface GameStateRibbonProps {
@@ -83,3 +85,46 @@ export const GameStateRibbon: React.FC<GameStateRibbonProps> = ({
 };
 
 GameStateRibbon.displayName = "GameStateRibbon";
+
+export interface LiveGameStateRibbonProps extends Omit<
+  GameStateRibbonProps,
+  "timeLeft"
+> {
+  roundEndTime: number | null | undefined;
+  matchStatus: MatchStatus | undefined;
+  roundCompleted: boolean;
+  activeRoundNo: number | undefined;
+  timeOffsetSeconds?: number;
+  roomTerminated?: boolean;
+}
+
+export const LiveGameStateRibbon: React.FC<LiveGameStateRibbonProps> = ({
+  roundEndTime,
+  roundDuration,
+  matchStatus,
+  roundCompleted,
+  activeRoundNo,
+  timeOffsetSeconds = 0,
+  roomTerminated = false,
+  ...rest
+}) => {
+  const timeLeft = useRoundCountdown({
+    roundEndTime,
+    roundDuration,
+    matchStatus,
+    roundCompleted,
+    activeRoundNo,
+    isStopped: roomTerminated,
+  });
+  const displayTimeLeft = Math.max(0, timeLeft + timeOffsetSeconds);
+
+  return (
+    <GameStateRibbon
+      {...rest}
+      roundDuration={roundDuration}
+      timeLeft={displayTimeLeft}
+    />
+  );
+};
+
+LiveGameStateRibbon.displayName = "LiveGameStateRibbon";

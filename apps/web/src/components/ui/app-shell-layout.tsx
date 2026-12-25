@@ -15,7 +15,9 @@ export const AppShellLayout: React.FC<AppShellLayoutProps> = ({
   children,
   className = "",
 }) => {
-  const { username, connect, isConnected } = useSocketStore();
+  const username = useSocketStore((state) => state.username);
+  const connect = useSocketStore((state) => state.connect);
+  const isConnected = useSocketStore((state) => state.isConnected);
   const tCommon = useTranslations("common");
 
   // Proactively connect to WebSocket on layout mount if not connected

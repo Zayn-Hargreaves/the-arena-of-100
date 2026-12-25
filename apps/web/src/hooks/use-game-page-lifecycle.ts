@@ -11,7 +11,6 @@ interface UseGamePageLifecycleOptions {
   roomTerminated: boolean;
   roomTerminationMessage: string | null;
   requestSnapshot: (matchId: string, lastSeenSeqNo: number) => void;
-  clearCountdownTimer: () => void;
 }
 
 export function useGamePageLifecycle({
@@ -20,7 +19,6 @@ export function useGamePageLifecycle({
   roomTerminated,
   roomTerminationMessage,
   requestSnapshot,
-  clearCountdownTimer,
 }: UseGamePageLifecycleOptions) {
   const router = useRouter();
   const { toast } = useToast();
@@ -45,7 +43,6 @@ export function useGamePageLifecycle({
   useEffect(() => {
     if (!roomTerminated || terminationNotifiedRef.current) return;
     terminationNotifiedRef.current = true;
-    clearCountdownTimer();
     if (resultRedirectRef.current !== null) {
       window.clearTimeout(resultRedirectRef.current);
       resultRedirectRef.current = null;
@@ -59,14 +56,7 @@ export function useGamePageLifecycle({
       () => router.push("/"),
       1500,
     );
-  }, [
-    roomTerminated,
-    roomTerminationMessage,
-    router,
-    toast,
-    tTermination,
-    clearCountdownTimer,
-  ]);
+  }, [roomTerminated, roomTerminationMessage, router, toast, tTermination]);
 
   useEffect(
     () => () => {

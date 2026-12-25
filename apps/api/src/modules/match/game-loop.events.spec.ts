@@ -14,6 +14,7 @@ import {
   emitMatchFinished,
   emitMatchPlayerLeft,
   emitMatchDisconnected,
+  emitClassAssigned,
 } from "./game-loop.events";
 
 function makeServer() {
@@ -116,7 +117,7 @@ describe("emitRoundStarted", () => {
 });
 
 describe("emitRoundEnded", () => {
-  it("emits to the room channel with the standalone correctAnswer, surviving/eliminated IDs, and player results", () => {
+  it("emits trimmed delta payload to the room channel without survivingPlayerIds or playerResults", () => {
     const { server, to, emit } = makeServer();
     const players = new Map<string, { name: string }>([
       ["p1", { name: "Alice" }],
@@ -130,22 +131,52 @@ describe("emitRoundEnded", () => {
       matchId: "m1",
       state,
       correctAnswer: "4",
-      survivingIds: ["p1"],
+      survivingCount: 1,
       eliminatedIds: ["p2"],
+      eliminatedReasons: { p2: "WRONG_ANSWER" },
     });
 
     expect(to).toHaveBeenCalledWith(getRoomChannel("r1"));
-    expect(emit).toHaveBeenCalledWith(
-      ServerEvent.ROUND_ENDED,
-      expect.objectContaining({
-        matchId: "m1",
-        roundNo: 7,
-        correctAnswer: "4",
-        survivingPlayerIds: ["p1"],
-        eliminatedPlayerIds: ["p2"],
-        playerResults: [{ name: "Alice" }, { name: "Bob" }],
-      }),
+    expect(emit).toHaveBeenCalledWith(ServerEvent.ROUND_ENDED, {
+      matchId: "m1",
+      roundNo: 7,
+      correctAnswer: "4",
+      survivingCount: 1,
+      eliminatedPlayerIds: ["p2"],
+      eliminatedReasons: { p2: "WRONG_ANSWER" },
+    });
+  });
+});
+
+describe("emitClassAssigned", () => {
+  it("routes each assignment privately to player:${userId}, skips bots, and omits seedUsed", () => {
+    const { server, to, emit } = makeServer();
+
+    emitClassAssigned(
+      server,
+      "m1",
+      [
+        { playerId: "p1", classId: "ATTACK" },
+        { playerId: "bot-1", classId: "DEFENSE" },
+        { playerId: "p2", classId: "SUPPORT" },
+      ],
+      new Set(["bot-1"]),
     );
+
+    expect(to).toHaveBeenCalledTimes(2);
+    expect(to).toHaveBeenNthCalledWith(1, getPlayerChannel("p1"));
+    expect(to).toHaveBeenNthCalledWith(2, getPlayerChannel("p2"));
+    expect(to).not.toHaveBeenCalledWith(getPlayerChannel("bot-1"));
+    expect(emit).toHaveBeenNthCalledWith(1, ServerEvent.CLASS_ASSIGNED, {
+      matchId: "m1",
+      playerId: "p1",
+      classId: "ATTACK",
+    });
+    expect(emit).toHaveBeenNthCalledWith(2, ServerEvent.CLASS_ASSIGNED, {
+      matchId: "m1",
+      playerId: "p2",
+      classId: "SUPPORT",
+    });
   });
 });
 

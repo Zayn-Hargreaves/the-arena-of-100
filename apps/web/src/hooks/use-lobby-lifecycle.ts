@@ -16,7 +16,12 @@ import { useSocketStore } from "@/stores/socket-store";
  * `useTranslations("lobby.status")` so the hook stays a pure domain adapter.
  */
 export function useLobbyLifecycle(roomCode: string) {
-  const { room, userId, username, isConnected, joinRoom } = useSocketStore();
+  const room = useSocketStore((state) => state.room);
+  const userId = useSocketStore((state) => state.userId);
+  const username = useSocketStore((state) => state.username);
+  const isConnected = useSocketStore((state) => state.isConnected);
+  const joinRoom = useSocketStore((state) => state.joinRoom);
+  const isInTargetRoom = room?.code === roomCode;
 
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -45,7 +50,7 @@ export function useLobbyLifecycle(roomCode: string) {
 
   // Auto-join when the socket is ready and we are not already in the room.
   useEffect(() => {
-    if (!isConnected || room?.code === roomCode) {
+    if (!isConnected || isInTargetRoom) {
       return;
     }
 
@@ -91,7 +96,7 @@ export function useLobbyLifecycle(roomCode: string) {
     return () => {
       cancelled = true;
     };
-  }, [isConnected, roomCode, room, joinRoom]);
+  }, [isConnected, roomCode, isInTargetRoom, joinRoom]);
 
   // Drive the countdown display from the server-authoritative
   // `countdownEndsAt` timestamp.

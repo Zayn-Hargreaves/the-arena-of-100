@@ -165,21 +165,12 @@ export function applyRoundStartedState(
 function updateRoundEndedPlayers(
   basePlayers: Player[],
   eliminatedSet: Set<string>,
-  survivingSet: Set<string> | null,
 ): Player[] {
   return basePlayers.map((player) => {
     if (eliminatedSet.has(player.id)) {
       return { ...player, status: PlayerStatus.ELIMINATED };
     }
-    if (survivingSet === null) {
-      return player;
-    }
-    if (!survivingSet.has(player.id)) {
-      return { ...player, status: PlayerStatus.ELIMINATED };
-    }
-    return player.status === PlayerStatus.ELIMINATED
-      ? { ...player, status: PlayerStatus.ACTIVE }
-      : player;
+    return player;
   });
 }
 
@@ -187,12 +178,10 @@ function resolveRoundEndedIsEliminated(
   userId: string | null,
   fallback: boolean,
   eliminatedSet: Set<string>,
-  survivingSet: Set<string> | null,
   updatedPlayers: Player[],
 ): boolean {
   if (!userId) return fallback;
   if (eliminatedSet.has(userId)) return true;
-  if (survivingSet?.has(userId)) return false;
 
   const localPlayer = updatedPlayers.find((p) => p.id === userId);
   return localPlayer
@@ -227,16 +216,7 @@ function buildRoundEndedAnswerResult(
 
 export function applyRoundEndedState(
   state: SocketState,
-  data:
-    | RoundEndedPayload
-    | {
-        matchId: string;
-        roundNo: number;
-        correctAnswer: string;
-        eliminatedPlayerIds: string[];
-        survivingCount?: number;
-        survivingPlayerIds?: string[];
-      },
+  data: RoundEndedPayload,
   priorForThisRound: LastAnswerResult | null = null,
 ): Partial<SocketState> {
   const activeMatchId = state.room?.currentMatchId ?? state.match?.id ?? null;
@@ -245,31 +225,23 @@ export function applyRoundEndedState(
   const currentMatch = state.match?.id === data.matchId ? state.match : null;
   const basePlayers = currentMatch?.players ?? state.room?.players ?? [];
   const eliminatedSet = new Set(data.eliminatedPlayerIds);
-  const survivingSet =
-    "survivingPlayerIds" in data && Array.isArray(data.survivingPlayerIds)
-      ? new Set(data.survivingPlayerIds)
-      : null;
 
-  const updatedPlayers = updateRoundEndedPlayers(
-    basePlayers,
-    eliminatedSet,
-    survivingSet,
-  );
-
-  const survivingCount =
-    "survivingCount" in data && typeof data.survivingCount === "number"
-      ? data.survivingCount
-      : (survivingSet?.size ?? null);
+  const updatedPlayers = updateRoundEndedPlayers(basePlayers, eliminatedSet);
 
   const isEliminated = resolveRoundEndedIsEliminated(
     state.userId,
     state.isEliminated,
     eliminatedSet,
-    survivingSet,
     updatedPlayers,
   );
 
-  const eliminationReason = isEliminated ? state.eliminationReason : null;
+  const batchedReason =
+    state.userId && eliminatedSet.has(state.userId)
+      ? data.eliminatedReasons?.[state.userId]
+      : undefined;
+  const eliminationReason = isEliminated
+    ? (batchedReason ?? state.eliminationReason)
+    : null;
 
   return {
     match: currentMatch
@@ -294,7 +266,7 @@ export function applyRoundEndedState(
       data.correctAnswer,
       priorForThisRound,
     ),
-    remainingCount: survivingCount,
+    remainingCount: data.survivingCount,
     isEliminated,
     eliminationReason,
     pendingAnswer:
@@ -310,6 +282,13 @@ export function applyPlayerEliminatedState(
   data: PlayerEliminatedPayload,
 ): Partial<SocketState> | SocketState {
   if (!state.match) return state;
+
+  const target = state.match.players.find(
+    (player) => player.id === data.playerId,
+  );
+  if (!target || target.status === PlayerStatus.ELIMINATED) {
+    return state;
+  }
 
   return {
     match: {
@@ -715,6 +694,13 @@ function computeIsEliminated(
   return player.status === PlayerStatus.ELIMINATED;
 }
 
+const HANDLED_REPLAY_EVENT_TYPES = new Set([
+  "STATE_TRANSITION",
+  "ROUND_STARTED",
+  "ROUND_EVALUATED",
+  "MATCH_FINISHED",
+]);
+
 export function applyEventBatchState(
   state: SocketState,
   data: EventBatchPayload,
@@ -736,6 +722,10 @@ export function applyEventBatchState(
 
   for (const rawEvent of data.events) {
     if (rawEvent.seqNo <= cursor) continue;
+    if (!HANDLED_REPLAY_EVENT_TYPES.has(rawEvent.type)) {
+      cursor = rawEvent.seqNo;
+      continue;
+    }
 
     const parsed = ReplayEventSchema.safeParse({
       type: rawEvent.type,

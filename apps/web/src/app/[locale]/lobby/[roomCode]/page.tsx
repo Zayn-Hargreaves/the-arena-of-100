@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState, use } from "react";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { Users, AlertCircle, Eye, Trophy } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSocketStore } from "@/stores/socket-store";
 import { useRouter } from "@/i18n/routing";
 import { useToast } from "@/hooks/use-toast";
@@ -85,7 +86,16 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
     roomTerminated,
     roomTerminationMessage,
     room,
-  } = useSocketStore();
+  } = useSocketStore(
+    useShallow((state) => ({
+      match: state.match,
+      leaveRoom: state.leaveRoom,
+      startMatch: state.startMatch,
+      roomTerminated: state.roomTerminated,
+      roomTerminationMessage: state.roomTerminationMessage,
+      room: state.room,
+    })),
+  );
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const t = useTranslations("lobby.page");
   const tStatus = useTranslations("lobby.status");

@@ -308,4 +308,34 @@ describe("auth.slice", () => {
     expect(getState().userRole).toBe("ADMIN");
     expect(getState().isAuthenticated).toBe(true);
   });
+
+  it("rejects without setting auth state or emitting when socket drops mid-loginAsGuest", async () => {
+    const { socket, getState } = setupAuthStore();
+
+    let resolveGuestLogin!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveGuestLogin = resolve;
+      }),
+    );
+
+    const guestAuthPromise = getState().authenticate("Hero");
+
+    // Simulate socket disappearing while loginAsGuest is in flight
+    socket.connected = false;
+    (getState() as { socket: unknown }).socket = null;
+
+    resolveGuestLogin({
+      ok: true,
+      json: async () => ({
+        accessToken: "guest-jwt",
+        user: { id: "guest-1", username: "Hero", role: "GUEST" },
+      }),
+    } as Response);
+
+    await expect(guestAuthPromise).rejects.toThrow("Socket not initialized");
+    expect(getState().accessToken).toBeNull();
+    expect(getState().userId).toBeNull();
+    expect(socket.emit).not.toHaveBeenCalled();
+  });
 });

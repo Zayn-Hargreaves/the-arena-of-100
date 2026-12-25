@@ -155,6 +155,54 @@ export const INITIAL_CARD_STATE: Readonly<CardState> = Object.freeze({
   consumedEffectIds: Object.freeze([]) as unknown as string[],
 });
 
+export function getMatchSessionResetState(): Pick<
+  SocketState,
+  | "match"
+  | "cardState"
+  | "topicVoting"
+  | "lastAnswerResult"
+  | "pendingAnswer"
+  | "remainingCount"
+  | "lastSeenSeqNo"
+  | "isEliminated"
+  | "eliminationReason"
+> {
+  return {
+    match: null,
+    cardState: createInitialCardState(),
+    topicVoting: null,
+    lastAnswerResult: null,
+    pendingAnswer: null,
+    remainingCount: null,
+    lastSeenSeqNo: 0,
+    isEliminated: false,
+    eliminationReason: null,
+  };
+}
+
+export function getMatchLeavingResetState(): Pick<
+  SocketState,
+  | "room"
+  | "match"
+  | "cardState"
+  | "topicVoting"
+  | "lastAnswerResult"
+  | "pendingAnswer"
+  | "remainingCount"
+  | "lastSeenSeqNo"
+  | "isEliminated"
+  | "eliminationReason"
+  | "roomTerminated"
+  | "roomTerminationMessage"
+> {
+  return {
+    room: null,
+    ...getMatchSessionResetState(),
+    roomTerminated: false,
+    roomTerminationMessage: null,
+  };
+}
+
 export interface SocketState extends ConnectionState {
   socket: Socket | null;
   room: Room | null;

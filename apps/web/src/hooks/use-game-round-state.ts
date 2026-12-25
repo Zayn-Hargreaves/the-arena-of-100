@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { GAME_CONFIG, MatchStatus } from "@arena/shared";
 import type {
   LastAnswerResult,
@@ -6,7 +6,6 @@ import type {
   PendingAnswer,
 } from "@/stores/socket-store.types";
 import {
-  calculateRemainingSeconds,
   determineTileVariant,
   resolveRevealedCorrectAnswer,
 } from "@/lib/game-round-helpers";
@@ -54,7 +53,6 @@ export function useGameRoundState({
       ? lastAnswerResult
       : null;
 
-  const [timeLeft, setTimeLeft] = useState(roundDuration);
   const [selection, setSelection] = useState<{
     matchId: string;
     roundNo: number | undefined;
@@ -70,42 +68,10 @@ export function useGameRoundState({
     activePendingAnswer?.answer ??
     activeAnswerResult?.submittedAnswer ??
     null;
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const clearCountdownTimer = useCallback(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-  }, []);
 
   const isRoundResultPhase = match?.status === MatchStatus.ROUND_RESULT;
   const roundCompleted =
     isRoundResultPhase || match?.status === MatchStatus.FINISHED;
-
-  // Countdown timer: runs whenever status is ROUND_ACTIVE
-  const roundEndTime = match?.roundEndTime;
-  useEffect(() => {
-    if (match?.status !== MatchStatus.ROUND_ACTIVE || roundCompleted) {
-      clearCountdownTimer();
-      return;
-    }
-    const computeTimeLeft = () =>
-      calculateRemainingSeconds(roundEndTime, roundDuration);
-    clearCountdownTimer();
-    setTimeLeft(computeTimeLeft());
-    intervalRef.current = setInterval(() => {
-      setTimeLeft(computeTimeLeft());
-    }, 1000);
-    return clearCountdownTimer;
-  }, [
-    roundEndTime,
-    roundDuration,
-    match?.status,
-    roundCompleted,
-    activeRoundNo,
-    clearCountdownTimer,
-  ]);
 
   const revealedCorrectAnswer = isRoundResultPhase
     ? resolveRevealedCorrectAnswer(
@@ -147,7 +113,6 @@ export function useGameRoundState({
   return {
     activeAnswerResult,
     activePendingAnswer,
-    clearCountdownTimer,
     getTileVariant,
     handleSelectAnswer,
     hasCurrentQuestion,
@@ -155,6 +120,5 @@ export function useGameRoundState({
     questionText,
     roundCompleted,
     roundDuration,
-    timeLeft,
   };
 }

@@ -215,7 +215,7 @@ describe("applyRoundEndedState — stale state.match guard", () => {
         matchId: "m-new",
         roundNo: 1,
         correctAnswer: "A",
-        survivingPlayerIds: ["p1", "p2"],
+        survivingCount: 2,
         eliminatedPlayerIds: [],
       },
       null,
@@ -246,7 +246,7 @@ describe("applyRoundEndedState — stale state.match guard", () => {
         matchId: "m1",
         roundNo: 1,
         correctAnswer: "A",
-        survivingPlayerIds: ["p1", "p2"],
+        survivingCount: 1,
         eliminatedPlayerIds: ["p1"],
       },
       null,
@@ -1930,8 +1930,8 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
           matchId: "m1",
           roundNo: 1,
           correctAnswer: "A",
+          survivingCount: 2,
           eliminatedPlayerIds: [],
-          survivingPlayerIds: ["p1", "p2"],
         },
         {
           matchId: "m1",
@@ -2312,6 +2312,23 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       });
       expect(res).toBe(state);
     });
+
+    it("applyPlayerEliminatedState returns state unchanged when player is already eliminated", () => {
+      const state = makeState({
+        match: makeMatch({
+          players: basePlayers.map((p) =>
+            p.id === "p1" ? { ...p, status: PlayerStatus.ELIMINATED } : p,
+          ),
+        }),
+      });
+      const res = applyPlayerEliminatedState(state, {
+        matchId: "m1",
+        roundNo: 1,
+        playerId: "p1",
+        reason: "WRONG_ANSWER",
+      });
+      expect(res).toBe(state);
+    });
   });
 
   describe("Topic Voting additional branch coverage", () => {
@@ -2544,28 +2561,33 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
 
       const res = applyClassAssignedState(state, {
         matchId: "m1",
-        assignments: [
-          { playerId: "p1", classId: "ATTACK" as ClassId },
-          { playerId: "p2", classId: "DEFENSE" as ClassId },
-        ],
-        seedUsed: "seed-1",
+        playerId: "p1",
+        classId: "ATTACK" as ClassId,
       });
 
       expect(res.cardState?.classId).toBe("ATTACK");
       expect(res.room?.players.find((p) => p.id === "p1")?.classId).toBe(
         "ATTACK",
       );
-      expect(res.room?.players.find((p) => p.id === "p2")?.classId).toBe(
-        "DEFENSE",
-      );
+      expect(
+        res.room?.players.find((p) => p.id === "p2")?.classId,
+      ).toBeUndefined();
       const matchP1 = res.match?.players.find((p) => p.id === "p1");
       const matchP2 = res.match?.players.find((p) => p.id === "p2");
       expect(matchP1?.classId).toBe("ATTACK");
       expect(matchP1?.status).toBe(PlayerStatus.ACTIVE);
       expect(matchP1?.score).toBe(100);
-      expect(matchP2?.classId).toBe("DEFENSE");
+      expect(matchP2?.classId).toBeUndefined();
       expect(matchP2?.status).toBe(PlayerStatus.ACTIVE);
       expect(matchP2?.score).toBe(200);
+
+      // Ignores private CLASS_ASSIGNED payloads belonging to another player
+      const ignored = applyClassAssignedState(state, {
+        matchId: "m1",
+        playerId: "p2",
+        classId: "DEFENSE" as ClassId,
+      });
+      expect(ignored).toEqual({});
     });
 
     it("applyCardOfferState sets currentOffer for matching player", () => {
@@ -2819,8 +2841,9 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.cardState?.lastResolvedEffect).toBeNull();
     });
 
-    it("applyRoundEndedState marks unlisted players as ELIMINATED when survivingPlayerIds is provided", () => {
+    it("applyRoundEndedState updates eliminated players and remainingCount from delta payload", () => {
       const state = makeState({
+        userId: "p5",
         match: {
           id: "m1",
           status: MatchStatus.ROUND_ACTIVE,
@@ -2850,7 +2873,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
             {
               id: "p4",
               name: "P4",
-              status: PlayerStatus.ACTIVE,
+              status: PlayerStatus.ELIMINATED,
               score: 10,
               isOnline: true,
             },
@@ -2867,20 +2890,22 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         },
       });
 
-      // Round ended where only p1, p2, p3 survived (p4 and p5 eliminated in earlier or current rounds)
       const res = applyRoundEndedState(
         state,
         {
           matchId: "m1",
           roundNo: 7,
           correctAnswer: "A",
-          survivingPlayerIds: ["p1", "p2", "p3"],
+          survivingCount: 3,
           eliminatedPlayerIds: ["p5"],
+          eliminatedReasons: { p5: "WRONG_ANSWER" },
         },
         null,
       );
 
       expect(res.remainingCount).toBe(3);
+      expect(res.isEliminated).toBe(true);
+      expect(res.eliminationReason).toBe("WRONG_ANSWER");
       const alive = res.match?.players?.filter(
         (p) => p.status !== PlayerStatus.ELIMINATED,
       );
@@ -2914,7 +2939,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
           matchId: "m1",
           roundNo: 2,
           correctAnswer: "B",
-          survivingPlayerIds: ["p1"],
+          survivingCount: 1,
           eliminatedPlayerIds: [],
         },
         null,
@@ -2945,13 +2970,15 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
           matchId: "m1",
           roundNo: 2,
           correctAnswer: "B",
-          survivingPlayerIds: [],
+          survivingCount: 0,
           eliminatedPlayerIds: ["p_local"],
+          eliminatedReasons: { p_local: "AFK" },
         },
         null,
       );
 
       expect(res.isEliminated).toBe(true);
+      expect(res.eliminationReason).toBe("AFK");
     });
   });
 

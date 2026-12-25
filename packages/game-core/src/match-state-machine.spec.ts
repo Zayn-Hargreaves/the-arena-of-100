@@ -1,6 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { MatchStateMachine } from "./match-state-machine";
-import { ErrorCode, MatchStatus, PlayerStatus, RoomError } from "@arena/shared";
+import {
+  ErrorCode,
+  GAME_CONFIG,
+  MatchStatus,
+  PlayerStatus,
+  RoomError,
+} from "@arena/shared";
 import { UNAVAILABLE } from "./round-elimination";
 
 function expectRoomError(operation: () => unknown, code: ErrorCode) {
@@ -1361,43 +1367,47 @@ describe("MatchStateMachine guard branches", () => {
     expect(machine.getState().winnerId).toBe("p2");
   });
 
-  it("tieBreak uses alphabetical player ID as deterministic fallback", () => {
-    const players = [
-      {
-        id: "p2",
-        name: "Bob",
-        status: PlayerStatus.ACTIVE,
-        score: 0,
-        totalResponseTimeMs: 500,
-        correctAnswers: 2,
-        isOnline: true,
-      },
-      {
-        id: "p1",
-        name: "Alice",
-        status: PlayerStatus.ACTIVE,
-        score: 0,
-        totalResponseTimeMs: 500,
-        correctAnswers: 2,
-        isOnline: true,
-      },
-    ];
-    // Both players have identical responseTime (500) and correctAnswers (2)
-    // Alphabetically, "p1" is less than "p2", so "p1" should win deterministically
-    const machine = new MatchStateMachine("m1", "r1", players);
-    machine.transition(MatchStatus.COUNTDOWN);
-    machine.transition(MatchStatus.ROUND_ACTIVE);
-    machine.startRound({
-      id: "q1",
-      content: "Q?",
-      options: ["A", "B"],
-      correctAnswer: "A",
-    });
-    machine.transition(MatchStatus.ROUND_EVALUATING);
-    machine.evaluateRound();
-    machine.transition(MatchStatus.FINISHED);
-    machine.finishMatch();
-    expect(machine.getState().winnerId).toBe("p1");
+  it("tieBreak is deterministic and independent of player input order for tied stats", () => {
+    const p1 = {
+      id: "p1",
+      name: "Alice",
+      status: PlayerStatus.ACTIVE,
+      score: 0,
+      totalResponseTimeMs: 500,
+      correctAnswers: 2,
+      isOnline: true,
+    };
+    const p2 = {
+      id: "p2",
+      name: "Bob",
+      status: PlayerStatus.ACTIVE,
+      score: 0,
+      totalResponseTimeMs: 500,
+      correctAnswers: 2,
+      isOnline: true,
+    };
+    const runMatch = (players: Array<typeof p1>) => {
+      const machine = new MatchStateMachine("m1", "r1", players);
+      machine.transition(MatchStatus.COUNTDOWN);
+      machine.transition(MatchStatus.ROUND_ACTIVE);
+      machine.startRound({
+        id: "q1",
+        content: "Q?",
+        options: ["A", "B"],
+        correctAnswer: "A",
+      });
+      machine.transition(MatchStatus.ROUND_EVALUATING);
+      machine.evaluateRound();
+      machine.transition(MatchStatus.FINISHED);
+      machine.finishMatch();
+      return machine.getState().winnerId;
+    };
+    // Both input orders must yield the exact same deterministic winner
+    // (seeded by matchId after sorting activePlayerIds ascending).
+    const winnerReversed = runMatch([p2, p1]);
+    const winnerSorted = runMatch([p1, p2]);
+    expect(winnerReversed).toBe("p2");
+    expect(winnerReversed).toBe(winnerSorted);
   });
 
   it("uses custom roundDurationMs if provided in startRound", () => {
@@ -2017,6 +2027,53 @@ describe("MatchStateMachine score accumulation (B2)", () => {
       expect(["p1", "p2"]).toContain(resultA);
       expect(["p1", "p2"]).toContain(resultB);
     });
+
+    it("produces the same winner regardless of input playerIds order", () => {
+      const players = [
+        {
+          id: "p1",
+          name: "P1",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 1000,
+          correctAnswers: 1,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "P2",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 1000,
+          correctAnswers: 1,
+          isOnline: true,
+        },
+        {
+          id: "p3",
+          name: "P3",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 1000,
+          correctAnswers: 1,
+          isOnline: true,
+        },
+      ];
+      const machine = new MatchStateMachine("perm-match", "r1", players);
+      const tieBreak = (
+        machine as unknown as { tieBreak: (ids: string[]) => string | null }
+      ).tieBreak.bind(machine);
+
+      const permutations = [
+        ["p1", "p2", "p3"],
+        ["p1", "p3", "p2"],
+        ["p2", "p1", "p3"],
+        ["p2", "p3", "p1"],
+        ["p3", "p1", "p2"],
+        ["p3", "p2", "p1"],
+      ];
+      const winners = permutations.map((order) => tieBreak(order));
+      expect(new Set(winners).size).toBe(1);
+    });
   });
 });
 
@@ -2182,6 +2239,50 @@ describe("MatchStateMachine phase deadlines (B1b)", () => {
     expect(state.roundResultStartedAt!).toBeGreaterThanOrEqual(before - 50);
     // GAME_CONFIG.RESULT_DISPLAY_MS === 3000; invariant holds exactly (one read).
     expect(state.phaseEndsAt).toBe(state.roundResultStartedAt! + 3000);
+  });
+
+  it("derives phaseEndsAt and startedAt from one clock read on TOPIC_VOTING and COUNTDOWN", () => {
+    const spy = vi.spyOn(Date, "now");
+    spy
+      .mockReturnValueOnce(1_000)
+      .mockReturnValueOnce(1_001)
+      .mockReturnValueOnce(1_002);
+    const votingMachine = new MatchStateMachine("m-v", "r", makePlayers());
+    votingMachine.transition(MatchStatus.TOPIC_VOTING);
+    const votingState = votingMachine.getState();
+    expect(votingState.phaseEndsAt).toBe(
+      votingState.startedAt! + GAME_CONFIG.TOPIC_VOTING_DURATION_MS,
+    );
+
+    spy.mockReset();
+    spy
+      .mockReturnValueOnce(2_000)
+      .mockReturnValueOnce(2_001)
+      .mockReturnValueOnce(2_002);
+    const countdownMachine = new MatchStateMachine("m-c", "r", makePlayers());
+    countdownMachine.transition(MatchStatus.COUNTDOWN);
+    const countdownState = countdownMachine.getState();
+    expect(countdownState.phaseEndsAt).toBe(
+      countdownState.startedAt! + GAME_CONFIG.COUNTDOWN_DURATION_MS,
+    );
+    spy.mockRestore();
+  });
+
+  it("exposes lightweight scalar getters matching getState()", () => {
+    const machine = new MatchStateMachine("m-s", "r", makePlayers());
+    expect(machine.getStatus()).toBe(MatchStatus.CREATED);
+    expect(machine.getCurrentRoundNo()).toBe(0);
+    expect(machine.getSurvivingCount()).toBe(makePlayers().length);
+    expect(machine.getPhaseEndsAt()).toBeNull();
+
+    machine.transition(MatchStatus.COUNTDOWN);
+    expect(machine.getStatus()).toBe(MatchStatus.COUNTDOWN);
+    expect(machine.getPhaseEndsAt()).toBe(machine.getState().phaseEndsAt);
+
+    machine.transition(MatchStatus.ROUND_ACTIVE);
+    machine.startRound(startQuestion);
+    expect(machine.getCurrentRoundNo()).toBe(1);
+    expect(machine.getPhaseEndsAt()).toBe(machine.getState().phaseEndsAt);
   });
 
   it("clears both deadline anchors on ROUND_EVALUATING and FINISHED", () => {

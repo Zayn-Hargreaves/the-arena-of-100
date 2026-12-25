@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslations } from "next-intl";
+import { useShallow } from "zustand/react/shallow";
 import { useSocketStore } from "@/stores/socket-store";
 import { useRouter } from "@/i18n/routing";
 import { ZapSvg, CloseSvg } from "@/components/home/home-icons";
@@ -33,7 +34,15 @@ export function MatchmakingModal() {
     clearMatchmakingMatched,
     joinRoom,
     leaveRoom,
-  } = useSocketStore();
+  } = useSocketStore(
+    useShallow((state) => ({
+      matchmaking: state.matchmaking,
+      leaveMatchmaking: state.leaveMatchmaking,
+      clearMatchmakingMatched: state.clearMatchmakingMatched,
+      joinRoom: state.joinRoom,
+      leaveRoom: state.leaveRoom,
+    })),
+  );
 
   const [displaySeconds, setDisplaySeconds] = useState<{
     queuedAt: number | null;
