@@ -2,8 +2,14 @@ import { RedisService } from "../redis/redis.service";
 import {
   RoomCacheStore,
   ROOM_CACHE_TTL_SECONDS,
+  ROOM_DETAILS_CACHE_TTL_SECONDS,
+  ROOM_CODE_CACHE_TTL_SECONDS,
+  PUBLIC_ROOMS_CACHE_TTL_SECONDS,
+  PUBLIC_ROOMS_CACHE_KEY,
   roomSnapshotKey,
   roomPlayersKey,
+  roomDetailsKey,
+  roomCodeIndexKey,
 } from "./room-cache.store";
 
 // ---------------------------------------------------------------------------
@@ -646,6 +652,123 @@ describe("RoomCacheStore", () => {
       await expect(
         store.incrementPlayerCount("r1", { throwOnError: true }),
       ).rejects.toThrow(err);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // defineCommand / EVALSHA registration + fallback
+  // -------------------------------------------------------------------------
+
+  describe("defineCommand / EVALSHA", () => {
+    it("registers Lua commands once per client via defineCommand and invokes them directly", async () => {
+      const cmdFn = vi.fn().mockResolvedValue(7);
+      const mockClient: Record<string, unknown> = {
+        defineCommand: vi.fn((name: string) => {
+          mockClient[name] = cmdFn;
+        }),
+      };
+      vi.mocked(redis.getClient).mockReturnValue(mockClient as any);
+
+      const first = await store.incrementPlayerCount("r1");
+      const second = await store.incrementPlayerCount("r2");
+
+      expect(first).toBe(7);
+      expect(second).toBe(7);
+      expect(mockClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(mockClient.defineCommand).toHaveBeenCalledWith(
+        "roomCacheIncrPlayerCount",
+        expect.objectContaining({
+          numberOfKeys: 1,
+          lua: expect.stringContaining("hincrby"),
+        }),
+      );
+      expect(cmdFn).toHaveBeenCalledTimes(2);
+      expect(redis.eval).not.toHaveBeenCalled();
+    });
+
+    it("falls back to redis.eval when defineCommand does not attach the command method", async () => {
+      const mockClient = {
+        defineCommand: vi.fn(),
+      };
+      vi.mocked(redis.getClient).mockReturnValue(mockClient as any);
+      vi.mocked(redis.eval).mockResolvedValueOnce(3);
+
+      const result = await store.incrementPlayerCount("r1");
+
+      expect(result).toBe(3);
+      expect(mockClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(redis.eval).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Read-through room details / code index / public rooms cache
+  // -------------------------------------------------------------------------
+
+  describe("room details & public rooms cache", () => {
+    it("serializes and revives Date fields for getRoomDetails/setRoomDetails", async () => {
+      const createdAt = new Date("2026-12-25T10:00:00.000Z");
+      const joinedAt = new Date("2026-12-25T10:01:00.000Z");
+      const room = {
+        ...baseRoom,
+        createdAt,
+        players: [{ userId: "u1", joinedAt }],
+      };
+
+      await store.setRoomDetails("r1", room, "ABC123");
+
+      expect(redis.set).toHaveBeenCalledWith(
+        roomDetailsKey("r1"),
+        JSON.stringify(room),
+        ROOM_DETAILS_CACHE_TTL_SECONDS,
+      );
+      expect(redis.set).toHaveBeenCalledWith(
+        roomCodeIndexKey("ABC123"),
+        "r1",
+        ROOM_CODE_CACHE_TTL_SECONDS,
+      );
+
+      vi.mocked(redis.get).mockResolvedValueOnce(JSON.stringify(room));
+      const parsed = await store.getRoomDetails<typeof room>("r1");
+      expect(parsed?.createdAt).toBeInstanceOf(Date);
+      expect(parsed?.createdAt.toISOString()).toBe(createdAt.toISOString());
+      expect(parsed?.players[0].joinedAt).toBeInstanceOf(Date);
+      expect(parsed?.players[0].joinedAt.toISOString()).toBe(
+        joinedAt.toISOString(),
+      );
+    });
+
+    it("fails open (returns null) on corrupt JSON or Redis error in getRoomDetails", async () => {
+      vi.mocked(redis.get).mockResolvedValueOnce("{not-json");
+      await expect(store.getRoomDetails("r1")).resolves.toBeNull();
+
+      vi.mocked(redis.get).mockRejectedValueOnce(new Error("Redis down"));
+      await expect(store.getRoomDetails("r1")).resolves.toBeNull();
+    });
+
+    it("invalidates room details and optional code index keys", async () => {
+      await store.invalidateRoomDetails("r1", "ABC123");
+      expect(redis.del).toHaveBeenCalledWith(roomDetailsKey("r1"));
+      expect(redis.del).toHaveBeenCalledWith(roomCodeIndexKey("ABC123"));
+    });
+
+    it("caches, revives dates, and invalidates public rooms list", async () => {
+      const createdAt = new Date("2026-12-25T12:00:00.000Z");
+      const list = [{ id: "r1", createdAt }];
+
+      await store.setPublicRooms(list);
+      expect(redis.set).toHaveBeenCalledWith(
+        PUBLIC_ROOMS_CACHE_KEY,
+        JSON.stringify(list),
+        PUBLIC_ROOMS_CACHE_TTL_SECONDS,
+      );
+
+      vi.mocked(redis.get).mockResolvedValueOnce(JSON.stringify(list));
+      const cached = await store.getPublicRooms<typeof list>();
+      expect(cached?.[0].createdAt).toBeInstanceOf(Date);
+
+      await store.invalidatePublicRooms();
+      expect(redis.del).toHaveBeenCalledWith(PUBLIC_ROOMS_CACHE_KEY);
     });
   });
 });

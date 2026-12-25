@@ -37,6 +37,7 @@ describe("RoomHandler", () => {
     } as unknown as RoomService;
     presenceService = {
       isPresent: vi.fn().mockResolvedValue(false),
+      arePresent: vi.fn().mockResolvedValue(new Map()),
       updatePresence: vi.fn().mockResolvedValue(undefined),
     } as unknown as PresenceService;
     gameLoopService = {
@@ -581,7 +582,7 @@ describe("RoomHandler", () => {
           },
         ],
       } as any);
-      vi.mocked(presenceService.isPresent).mockRejectedValueOnce(
+      vi.mocked(presenceService.arePresent).mockRejectedValueOnce(
         new Error("Redis connection timeout"),
       );
       const logger = (
@@ -606,11 +607,11 @@ describe("RoomHandler", () => {
           ],
         }),
       );
-      // Operator-facing warning must include the player and room ids so the
+      // Operator-facing warning must include the room id so the
       // failure is diagnosable from the logs.
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringMatching(
-          /Presence lookup failed for player u2 in room r1[\s\S]*Redis connection timeout/,
+          /Presence batch lookup failed for room r1[\s\S]*Redis connection timeout/,
         ),
       );
     });
@@ -637,7 +638,7 @@ describe("RoomHandler", () => {
           },
         ],
       } as any);
-      vi.mocked(presenceService.isPresent).mockRejectedValueOnce(
+      vi.mocked(presenceService.arePresent).mockRejectedValueOnce(
         "string thrown from upstream" as unknown as Error,
       );
       const logger = (
@@ -698,6 +699,50 @@ describe("RoomHandler", () => {
         expect.objectContaining({
           code: ErrorCode.INTERNAL_ERROR,
           message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+        }),
+      );
+    });
+
+    it("batches online status checks for all non-joining players via presenceService.arePresent", async () => {
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r1",
+        code: "ABC123",
+        hostId: "u2",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        maxPlayers: 100,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [
+          { userId: "u1", user: { username: "Alice" } },
+          { userId: "u2", user: { username: "Bob" } },
+          { userId: "u3", user: { username: "Charlie" } },
+        ],
+      } as any);
+      vi.mocked(presenceService.arePresent).mockResolvedValueOnce(
+        new Map([
+          ["u2", true],
+          ["u3", false],
+        ]),
+      );
+
+      await handler.handleJoinRoom(client, { roomCode: "ABC123" });
+
+      expect(presenceService.arePresent).toHaveBeenCalledTimes(1);
+      expect(presenceService.arePresent).toHaveBeenCalledWith("r1", [
+        "u2",
+        "u3",
+      ]);
+      expect(presenceService.isPresent).not.toHaveBeenCalled();
+      expect(client.emit).toHaveBeenCalledWith(
+        ServerEvent.ROOM_JOINED,
+        expect.objectContaining({
+          players: [
+            { playerId: "u1", playerName: "Alice", isOnline: true },
+            { playerId: "u2", playerName: "Bob", isOnline: true },
+            { playerId: "u3", playerName: "Charlie", isOnline: false },
+          ],
         }),
       );
     });
@@ -796,6 +841,44 @@ describe("RoomHandler", () => {
       expect(server.to).not.toHaveBeenCalled();
       // The COUNTDOWN path is NOT taken.
       expect(lobbyCountdownService.handleRoomPlayerLeft).not.toHaveBeenCalled();
+    });
+
+    it("awaits client.leave before dispatching PLAYER_LEFT", async () => {
+      const order: string[] = [];
+      let resolveLeave!: () => void;
+      vi.mocked(client.leave).mockImplementationOnce(async () => {
+        order.push("leave:start");
+        await new Promise<void>((res) => {
+          resolveLeave = res;
+        });
+        order.push("leave:end");
+      });
+      vi.mocked(roomService.leaveRoomWithResult).mockResolvedValue({
+        room: {
+          id: "r1",
+          currentMatchId: null,
+          status: RoomStatus.WAITING,
+        },
+      } as any);
+      vi.mocked(server.to).mockImplementation(
+        () =>
+          ({
+            emit: vi.fn(() => {
+              order.push("emit:PLAYER_LEFT");
+            }),
+          }) as any,
+      );
+
+      const leavePromise = handler.handleLeaveRoom(client, server, {
+        roomId: "r1",
+      });
+      await new Promise((res) => setImmediate(res));
+      expect(order).toEqual(["leave:start"]);
+
+      resolveLeave();
+      await leavePromise;
+
+      expect(order).toEqual(["leave:start", "leave:end", "emit:PLAYER_LEFT"]);
     });
 
     it("C1 fix: notifies the game loop when leaving a FINISHED room", async () => {
