@@ -112,14 +112,18 @@ function TopicBadge({
 
 export function TopicVotingOverlay() {
   const t = useTranslations("Game.topicVoting");
-  const { topicVoting, voteBanTopic, match } = useSocketStore();
+  const topicVoting = useSocketStore((state) => state.topicVoting);
+  const voteBanTopic = useSocketStore((state) => state.voteBanTopic);
+  const matchStatus = useSocketStore((state) => state.match?.status);
 
   const [timeLeft, setTimeLeft] = useState<number>(10);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const previousActiveElement = useRef<HTMLElement | null>(null);
 
   const isPhaseValid =
-    !match || match.status === "TOPIC_VOTING" || match.status === "COUNTDOWN";
+    !matchStatus ||
+    matchStatus === "TOPIC_VOTING" ||
+    matchStatus === "COUNTDOWN";
   const isOpen = Boolean(topicVoting && isPhaseValid);
 
   useEffect(() => {

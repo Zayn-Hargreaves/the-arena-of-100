@@ -17,6 +17,7 @@ import {
 } from "@arena/shared";
 import {
   createInitialCardState,
+  getMatchSessionResetState,
   type MatchmakingState,
   type Player,
   type SocketState,
@@ -73,15 +74,7 @@ function createRoomEnteredState(
   countdownEndsAt: number | null,
 ): Partial<SocketState> {
   return {
-    match: null,
-    cardState: createInitialCardState(),
-    topicVoting: null,
-    lastAnswerResult: null,
-    pendingAnswer: null,
-    remainingCount: null,
-    lastSeenSeqNo: 0,
-    isEliminated: false,
-    eliminationReason: null,
+    ...getMatchSessionResetState(),
     // Entering a room supersedes any previous room's termination notice.
     ...CLEARED_ROOM_TERMINATION_STATE,
     room: buildRoomState(data, countdownEndsAt),
@@ -277,15 +270,7 @@ export function applyRoomTerminatedState(
 
   return {
     room: null,
-    match: null,
-    topicVoting: null,
-    lastSeenSeqNo: 0,
-    cardState: createInitialCardState(),
-    remainingCount: null,
-    lastAnswerResult: null,
-    pendingAnswer: null,
-    isEliminated: false,
-    eliminationReason: null,
+    ...getMatchSessionResetState(),
     roomTerminated: true,
     roomTerminationMessage: data.message ?? null,
     terminatedRoomId: data.roomId,

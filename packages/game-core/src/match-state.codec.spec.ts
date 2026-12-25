@@ -467,12 +467,41 @@ describe("match-state.codec v2 + back-compat (B1c)", () => {
       expect(() => deserializeMatch(JSON.stringify(parsed))).toThrow();
     });
 
-    it("F18: rewrites v2 ROUND_RESULT phaseEndsAt from the result anchor", () => {
+    it("rejects v2 ROUND_RESULT when phaseEndsAt mismatches roundResultStartedAt + RESULT_DISPLAY_MS", () => {
       const state = buildState();
       state.status = "ROUND_RESULT" as MatchState["status"];
       state.roundResultStartedAt = 10_000;
-      // Corrupt wire value — deserializer must ignore it and derive from anchor.
       state.phaseEndsAt = 99_999;
+      const round = buildRound({
+        startedAt: 1000,
+        endsAt: 16_000,
+        status: "COMPLETED",
+      });
+      expect(() =>
+        deserializeMatch(serializeMatch(state, round, [])),
+      ).toThrow();
+    });
+
+    it("rejects v2 ROUND_RESULT when phaseEndsAt is non-null but roundResultStartedAt is missing", () => {
+      const state = buildState();
+      state.status = "ROUND_RESULT" as MatchState["status"];
+      state.roundResultStartedAt = null;
+      state.phaseEndsAt = 50_000;
+      const round = buildRound({
+        startedAt: 1000,
+        endsAt: 16_000,
+        status: "COMPLETED",
+      });
+      expect(() =>
+        deserializeMatch(serializeMatch(state, round, [])),
+      ).toThrow();
+    });
+
+    it("accepts a valid v2 ROUND_RESULT blob when phaseEndsAt matches the result anchor", () => {
+      const state = buildState();
+      state.status = "ROUND_RESULT" as MatchState["status"];
+      state.roundResultStartedAt = 10_000;
+      state.phaseEndsAt = 10_000 + GAME_CONFIG.RESULT_DISPLAY_MS;
       const round = buildRound({
         startedAt: 1000,
         endsAt: 16_000,
@@ -485,19 +514,44 @@ describe("match-state.codec v2 + back-compat (B1c)", () => {
       expect(decoded.state.roundResultStartedAt).toBe(10_000);
     });
 
-    it("F18: nulls v2 ROUND_RESULT phaseEndsAt when the result anchor is missing", () => {
-      const state = buildState();
-      state.status = "ROUND_RESULT" as MatchState["status"];
-      state.roundResultStartedAt = null;
-      state.phaseEndsAt = 50_000;
-      const round = buildRound({
-        startedAt: 1000,
-        endsAt: 16_000,
-        status: "COMPLETED",
-      });
-      const decoded = deserializeMatch(serializeMatch(state, round, []));
-      expect(decoded.state.phaseEndsAt).toBeNull();
-      expect(decoded.state.roundResultStartedAt).toBeNull();
+    it("validates full MatchState schema fields in deserializeMatch", () => {
+      const base = () => JSON.parse(serializeMatch(buildState(), null, []));
+
+      // Invalid player tuple (length !== 2)
+      const badTuple = base();
+      badTuple.state.players = [["p1"]];
+      expect(() => deserializeMatch(JSON.stringify(badTuple))).toThrow();
+
+      // Mismatched player map key vs player.id
+      const mismatchId = base();
+      mismatchId.state.players[0][1].id = "other";
+      expect(() => deserializeMatch(JSON.stringify(mismatchId))).toThrow();
+
+      // Invalid player status
+      const badPlayerStatus = base();
+      badPlayerStatus.state.players[0][1].status = "SPECTATING";
+      expect(() => deserializeMatch(JSON.stringify(badPlayerStatus))).toThrow();
+
+      // Invalid match status
+      const badMatchStatus = base();
+      badMatchStatus.state.status = "BOGUS";
+      expect(() => deserializeMatch(JSON.stringify(badMatchStatus))).toThrow();
+
+      // Invalid currentRoundNo / totalRounds
+      const badRoundNo = base();
+      badRoundNo.state.currentRoundNo = -1;
+      expect(() => deserializeMatch(JSON.stringify(badRoundNo))).toThrow();
+      const badTotalRounds = base();
+      badTotalRounds.state.totalRounds = 1.5;
+      expect(() => deserializeMatch(JSON.stringify(badTotalRounds))).toThrow();
+
+      // Invalid survivingPlayerIds / eliminatedPlayerIds
+      const badSurviving = base();
+      badSurviving.state.survivingPlayerIds = [123];
+      expect(() => deserializeMatch(JSON.stringify(badSurviving))).toThrow();
+      const badEliminated = base();
+      badEliminated.state.eliminatedPlayerIds = "p1";
+      expect(() => deserializeMatch(JSON.stringify(badEliminated))).toThrow();
     });
 
     it("backfills phaseEndsAt to null for terminal statuses without anchors", () => {

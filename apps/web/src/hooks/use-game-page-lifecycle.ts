@@ -15,7 +15,6 @@ interface UseGamePageLifecycleOptions {
   terminatedMatchId?: string | null;
   currentRoomId?: string | null;
   requestSnapshot: (matchId: string, lastSeenSeqNo: number) => void;
-  clearCountdownTimer: () => void;
 }
 
 export function useGamePageLifecycle({
@@ -27,7 +26,6 @@ export function useGamePageLifecycle({
   terminatedMatchId = null,
   currentRoomId = null,
   requestSnapshot,
-  clearCountdownTimer,
 }: UseGamePageLifecycleOptions) {
   const router = useRouter();
   const { toast } = useToast();
@@ -72,7 +70,6 @@ export function useGamePageLifecycle({
   useEffect(() => {
     if (!isCurrentMatchTerminated || terminationNotifiedRef.current) return;
     terminationNotifiedRef.current = true;
-    clearCountdownTimer();
     if (resultRedirectRef.current !== null) {
       window.clearTimeout(resultRedirectRef.current);
       resultRedirectRef.current = null;
@@ -93,7 +90,6 @@ export function useGamePageLifecycle({
     router,
     toast,
     tTermination,
-    clearCountdownTimer,
   ]);
 
   useEffect(() => {

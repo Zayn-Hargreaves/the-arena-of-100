@@ -68,6 +68,7 @@ export function useLobbyLifecycle(roomCode: string) {
       joinRoom: state.joinRoom,
     })),
   );
+  const isInTargetRoom = room?.code === roomCode;
 
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -181,7 +182,7 @@ export function useLobbyLifecycle(roomCode: string) {
 
   // Auto-join when the socket is ready and we are not already in the room.
   useEffect(() => {
-    if (room?.code === roomCode) {
+    if (isInTargetRoom) {
       if (inFlightJoinRef.current?.roomCode === roomCode) {
         inFlightJoinRef.current = null;
         joinAttemptIdRef.current += 1;
@@ -260,7 +261,7 @@ export function useLobbyLifecycle(roomCode: string) {
     };
 
     void autoJoin();
-  }, [isConnected, isCurrentRoomTerminated, roomCode, room, joinRoom]);
+  }, [isConnected, isCurrentRoomTerminated, roomCode, isInTargetRoom, joinRoom]);
 
   // Drive the countdown display from the server-authoritative
   // `countdownEndsAt` timestamp.

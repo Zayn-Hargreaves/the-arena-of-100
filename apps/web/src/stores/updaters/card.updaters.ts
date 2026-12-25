@@ -2,8 +2,8 @@ import {
   ClientEvent,
   GAME_CONFIG,
   type CardId,
-  type ClassId,
   type CardEffectEvent,
+  type ClassAssignedSocketPayload,
 } from "@arena/shared";
 import type { SocketState } from "../socket-store.types";
 import type {
@@ -48,41 +48,28 @@ export function hasSecondChance(
 
 export function applyClassAssignedState(
   state: SocketState,
-  data: {
-    matchId: string;
-    assignments: Array<{ playerId: string; classId: ClassId }>;
-    seedUsed: string;
-  },
+  data: ClassAssignedSocketPayload,
 ): Partial<SocketState> {
   const activeMatchId = state.room?.currentMatchId ?? state.match?.id ?? null;
   if (!activeMatchId || data.matchId !== activeMatchId) {
     return {};
   }
-
-  const assignmentMap = new Map<string, ClassId>();
-  for (const a of data.assignments) {
-    assignmentMap.set(a.playerId, a.classId);
+  if (state.userId && data.playerId !== state.userId) {
+    return {};
   }
 
-  const ownClassId =
-    (state.userId ? assignmentMap.get(state.userId) : undefined) ??
-    state.cardState.classId;
+  const updatedRoomPlayers = state.room?.players.map((p) =>
+    p.id === data.playerId ? { ...p, classId: data.classId } : p,
+  );
 
-  // Independently map room and match player rosters
-  const updatedRoomPlayers = state.room?.players.map((p) => {
-    const classId = assignmentMap.get(p.id);
-    return classId !== undefined ? { ...p, classId } : p;
-  });
-
-  const updatedMatchPlayers = state.match?.players.map((p) => {
-    const classId = assignmentMap.get(p.id);
-    return classId !== undefined ? { ...p, classId } : p;
-  });
+  const updatedMatchPlayers = state.match?.players.map((p) =>
+    p.id === data.playerId ? { ...p, classId: data.classId } : p,
+  );
 
   return {
     cardState: {
       ...state.cardState,
-      classId: ownClassId,
+      classId: data.classId,
     },
     room:
       state.room && updatedRoomPlayers

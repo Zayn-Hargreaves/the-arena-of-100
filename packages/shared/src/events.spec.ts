@@ -130,4 +130,25 @@ describe("createEvent — boundary immutability", () => {
     expect(Object.isFrozen(event.payload.left)).toBe(true);
     expect(Object.isFrozen(event.payload.right)).toBe(true);
   });
+
+  it("clones null-prototype objects and preserves own __proto__ keys without prototype pollution", () => {
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.a = 1;
+    Object.defineProperty(nullProto, "__proto__", {
+      value: { polluted: true },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+
+    const event = createEvent<Record<string, unknown>>("TEST", nullProto, 1);
+    expect(Object.getPrototypeOf(event.payload)).toBeNull();
+    expect(event.payload.a).toBe(1);
+    expect(
+      Object.prototype.hasOwnProperty.call(event.payload, "__proto__"),
+    ).toBe(true);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.isFrozen(event.payload)).toBe(true);
+    expect(Object.isFrozen(event.payload["__proto__"])).toBe(true);
+  });
 });

@@ -15,6 +15,7 @@
 import {
   GAME_CONFIG,
   MatchStatus,
+  PlayerStatus,
   type MatchState,
   type RoundState,
   type AnswerState,
@@ -32,6 +33,8 @@ type RoundWithAnswer = RoundState & {
 // format. Both 1 and 2 are readable; v1 blobs are backfilled on deserialize.
 const SERIALIZED_STATE_VERSION = 2;
 const SUPPORTED_STATE_VERSIONS = new Set([1, 2]);
+const VALID_MATCH_STATUSES = new Set<string>(Object.values(MatchStatus));
+const VALID_PLAYER_STATUSES = new Set<string>(Object.values(PlayerStatus));
 const VALID_ROUND_STATUSES = new Set([
   "PENDING",
   "ACTIVE",
@@ -222,7 +225,7 @@ function serializeRound(currentRound: RoundWithAnswer) {
 export function deserializeMatch(json: string): DecodedMatchState {
   const { parsed, version } = parseSerializedMatch(json);
   const timing = validateMatchTiming(parsed, version, json.length);
-  const state = decodeMatchState(parsed, version, timing);
+  const state = decodeMatchState(parsed, version, timing, json.length);
   const currentRound = decodeCurrentRound(
     parsed.currentRound,
     version,
@@ -260,18 +263,72 @@ function parseSerializedMatch(json: string): {
   const version = (parsed as { _stateVersion: SupportedStateVersion })
     ._stateVersion;
 
-  if (
-    !parsed.state ||
-    !Array.isArray(parsed.state.players) ||
-    !Array.isArray(parsed.eventLog)
-  ) {
+  if (!parsed.state || !Array.isArray(parsed.eventLog)) {
     throw invalidMatchData(json.length);
   }
+  validateMatchStateShape(parsed.state, json.length);
   if (parsed.currentRound) {
     validateCurrentRoundShape(parsed.currentRound, version, json.length);
   }
 
   return { parsed, version };
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === "string")
+  );
+}
+
+function isValidPlayerEntry(entry: unknown): boolean {
+  if (!Array.isArray(entry) || entry.length !== 2) {
+    return false;
+  }
+  const [playerId, rawPlayer] = entry;
+  if (
+    typeof playerId !== "string" ||
+    rawPlayer == null ||
+    typeof rawPlayer !== "object"
+  ) {
+    return false;
+  }
+  const player = rawPlayer as Record<string, unknown>;
+  return (
+    typeof player.id === "string" &&
+    player.id === playerId &&
+    typeof player.name === "string" &&
+    typeof player.status === "string" &&
+    VALID_PLAYER_STATUSES.has(player.status) &&
+    isFiniteNumber(player.score) &&
+    isFiniteNumber(player.totalResponseTimeMs) &&
+    isFiniteNumber(player.correctAnswers) &&
+    typeof player.isOnline === "boolean"
+  );
+}
+
+function validateMatchStateShape(
+  state: DeserializedMatch["state"],
+  payloadLength: number,
+): void {
+  const validPlayers =
+    Array.isArray(state.players) &&
+    state.players.every((entry) => isValidPlayerEntry(entry));
+  const validStatus =
+    typeof state.status === "string" && VALID_MATCH_STATUSES.has(state.status);
+  const validRounds =
+    isNonNegativeInteger(state.currentRoundNo) &&
+    isNonNegativeInteger(state.totalRounds);
+  const validPlayerIdLists =
+    isStringArray(state.survivingPlayerIds) &&
+    isStringArray(state.eliminatedPlayerIds);
+
+  if (!validPlayers || !validStatus || !validRounds || !validPlayerIdLists) {
+    throw invalidMatchData(payloadLength);
+  }
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -386,6 +443,7 @@ function decodeMatchState(
   parsed: DeserializedMatch,
   version: SupportedStateVersion,
   timing: ValidatedTimingFields,
+  payloadLength: number,
 ): MatchState {
   const status = parsed.state.status;
   const roundResultStartedAt =
@@ -393,7 +451,7 @@ function decodeMatchState(
     typeof timing.roundResultStartedAt === "number"
       ? timing.roundResultStartedAt
       : null;
-  let phaseEndsAt =
+  const phaseEndsAt =
     timing.phaseEndsAt !== undefined
       ? timing.phaseEndsAt
       : backfillPhaseEndsAt(
@@ -405,14 +463,17 @@ function decodeMatchState(
         );
 
   if (version === 2 && status === MatchStatus.ROUND_RESULT) {
-    const expected =
+    const derived =
       typeof roundResultStartedAt === "number"
         ? roundResultStartedAt + GAME_CONFIG.RESULT_DISPLAY_MS
         : null;
-    phaseEndsAt =
-      typeof expected === "number" && Number.isFinite(expected)
-        ? expected
-        : null;
+    const expected =
+      typeof derived === "number" && Number.isFinite(derived) ? derived : null;
+    if (timing.phaseEndsAt !== expected) {
+      throw new Error(
+        `Invalid MatchStateMachine data: v2 ROUND_RESULT phaseEndsAt does not match roundResultStartedAt + RESULT_DISPLAY_MS (payload omitted; length=${payloadLength})`,
+      );
+    }
   }
 
   return {

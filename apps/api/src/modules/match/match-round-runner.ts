@@ -10,6 +10,7 @@ import {
   getCardDefinition,
   type CardId,
   type ClassId,
+  type EliminationReason,
 } from "@arena/shared";
 import { MatchService, type PersistOutcome } from "./match.service";
 import { MatchOwnershipService } from "./match-ownership.service";
@@ -20,7 +21,6 @@ import { emitMatchStarted, emitRoomStatusUpdated } from "./game-loop.helpers";
 import {
   emitAnswerResult,
   emitMatchFinished,
-  emitPlayerEliminated,
   emitRoundEnded,
   emitRoundStarted,
   emitTopicVotingStarted,
@@ -143,6 +143,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `startMatchLoop: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping TOPIC_VOTING broadcast`,
         );
+        this.timers.disposeMatch(matchId);
         return;
       }
 
@@ -183,6 +184,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `startMatchLoop: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping MATCH_STARTED broadcast and countdown`,
       );
+      this.timers.disposeMatch(matchId);
       return;
     }
 
@@ -238,7 +240,10 @@ export class MatchRoundRunner {
     remaining: number,
   ): void {
     const timerSet = this.timers.ensureMatch(matchId);
-    const timer = setTimeout(callback, remaining);
+    const timer = setTimeout(() => {
+      timerSet.delete(timer);
+      callback();
+    }, remaining);
     timerSet.add(timer);
   }
 
@@ -296,6 +301,7 @@ export class MatchRoundRunner {
           this.matchService.evictStateMachine(matchId);
           const canonical = MatchStateMachine.deserialize(serialized);
           Object.assign(sm, canonical);
+          this.timers.disposeMatch(matchId);
           this.logger.warn(
             `topicVoting callback: persistStateMachine returned ${persistOutcome} for ${matchId}, returning without publishing state`,
           );
@@ -731,6 +737,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `executeRound: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping ROUND_STARTED broadcast and round timer`,
       );
+      this.timers.disposeMatch(matchId);
       return;
     }
 
@@ -863,16 +870,16 @@ export class MatchRoundRunner {
       this.matchService.evictStateMachine(matchId);
       const canonical = MatchStateMachine.deserialize(serialized);
       Object.assign(stateMachine, canonical);
+      this.timers.disposeMatch(matchId);
       return new Map();
     }
 
     if (classAssignmentEvent) {
       emitClassAssigned(
         server,
-        roomId,
         matchId,
         classAssignmentEvent.assignments,
-        classAssignmentEvent.seedUsed,
+        botIds,
       );
     }
 
@@ -1015,6 +1022,8 @@ export class MatchRoundRunner {
           Object.assign(sm, canonical);
           if (await this.ownership.assertOwnership(matchId)) {
             await scheduleRetry();
+          } else {
+            this.timers.disposeMatch(matchId);
           }
           return;
         }
@@ -1371,15 +1380,15 @@ export class MatchRoundRunner {
     sm: MatchStateMachine,
     mutate: () => T,
   ): Promise<T | null> {
-    const serialized = sm.serialize();
+    const checkpoint = sm.captureCardMoveCheckpoint();
     const rollback = () => {
       this.matchService.evictStateMachine(matchId);
-      const canonical = MatchStateMachine.deserialize(serialized);
-      Object.assign(sm, canonical);
+      sm.restoreCardMoveCheckpoint(checkpoint);
     };
-    const result = mutate();
+    let result: T;
     let outcome: PersistOutcome;
     try {
+      result = mutate();
       outcome = await this.matchService.persistStateMachine(matchId);
     } catch (err) {
       rollback();
@@ -1390,6 +1399,7 @@ export class MatchRoundRunner {
         `${actionLabel}: persistStateMachine returned ${outcome} for match ${matchId} bot ${botId}`,
       );
       rollback();
+      this.timers.disposeMatch(matchId);
       return null;
     }
     return result;
@@ -1473,6 +1483,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `endRound: eval-phase persist ${evalOutcome} for ${matchId} — no confirmed canonical write, aborting before ROUND_RESULT transition/broadcast`,
         );
+        this.timers.disposeMatch(matchId);
         return;
       }
 
@@ -1484,31 +1495,29 @@ export class MatchRoundRunner {
         this.logger.warn(
           `endRound: result-phase persist ${resultOutcome} for ${matchId} — no confirmed canonical write, skipping ROUND_ENDED broadcast`,
         );
+        this.timers.disposeMatch(matchId);
         return;
       }
 
-      // 8. Broadcast ROUND_ENDED (KHÔNG gửi correctAnswer trong question object)
+      // 8. Broadcast trimmed ROUND_ENDED delta with batched eliminatedReasons
+      // (KHÔNG gửi correctAnswer trong question object)
+      const eliminatedReasons = this.buildEliminatedReasons(
+        stateMachine,
+        state,
+        eliminatedIds,
+      );
       emitRoundEnded({
         server,
         roomId,
         matchId,
         state,
         correctAnswer,
-        survivingIds,
+        survivingCount: survivingIds.length,
         eliminatedIds,
+        eliminatedReasons,
       });
 
-      // 10. Per-player eliminated notification
-      this.notifyEliminatedPlayers(
-        server,
-        roomId,
-        matchId,
-        stateMachine,
-        state,
-        eliminatedIds,
-      );
-
-      // 11. Set 3s timer → checkMatchEnd
+      // 9. Set 3s timer → checkMatchEnd
       this.scheduleMatchEndCheck(matchId, roomId, server);
     } finally {
       this.timers.endEndRound(matchId);
@@ -1595,29 +1604,25 @@ export class MatchRoundRunner {
     }
   }
 
-  private notifyEliminatedPlayers(
-    server: Server,
-    roomId: string,
-    matchId: string,
+  private buildEliminatedReasons(
     stateMachine: MatchStateMachine,
     state: ReturnType<MatchStateMachine["getState"]>,
     eliminatedIds: string[],
-  ): void {
+  ): Record<string, EliminationReason> {
     const currentRound = stateMachine.getCurrentRound();
+    const reasons: Record<string, EliminationReason> = {};
     for (const playerId of eliminatedIds) {
       const player = state.players.get(playerId);
       if (!player) continue;
-      emitPlayerEliminated({
-        server,
-        roomId,
-        matchId,
-        state,
-        playerId,
-        playerName: player.name,
-        answeredThisRound: currentRound?.answers.has(playerId) ?? false,
-        wasOnline: player.isOnline,
-      });
+      if (currentRound?.answers.has(playerId)) {
+        reasons[playerId] = "WRONG_ANSWER";
+      } else if (player.isOnline) {
+        reasons[playerId] = "AFK";
+      } else {
+        reasons[playerId] = "TIMEOUT";
+      }
     }
+    return reasons;
   }
 
   private async handleActiveRoundEnd(
@@ -1642,6 +1647,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `handleActiveRoundEnd: eval-snapshot persist ${outcome} for ${matchId} — no confirmed canonical write, aborting before DB write / ROUND_RESULT`,
       );
+      this.timers.disposeMatch(matchId);
       return null;
     }
 
@@ -1812,6 +1818,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `finishMatchLoopInner: fenced persist ${outcome} for ${matchId} — no confirmed canonical write, deferring finish/broadcast to the owner`,
       );
+      this.timers.disposeMatch(matchId);
       return;
     }
 

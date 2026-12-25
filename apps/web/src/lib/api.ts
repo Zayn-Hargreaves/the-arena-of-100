@@ -7,8 +7,13 @@ export const API_URL =
 
 export function getCsrfToken(): string | null {
   if (typeof document === "undefined") return null;
-  const match = new RegExp(/csrf_token=([^;]+)/).exec(document.cookie);
-  return match ? decodeURIComponent(match[1]) : null;
+  const match = /(?:^|;\s*)csrf_token=([^;]+)/.exec(document.cookie);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
 }
 
 let csrfTokenPromise: Promise<string | null> | null = null;

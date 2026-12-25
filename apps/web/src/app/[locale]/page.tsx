@@ -23,7 +23,10 @@ export default function HomePage() {
   const t = useTranslations("HomePage");
   const tErrors = useTranslations("Errors");
   const { toast } = useToast();
-  const { username, connect, authenticate, joinMatchmaking } = useSocketStore();
+  const username = useSocketStore((state) => state.username);
+  const connect = useSocketStore((state) => state.connect);
+  const authenticate = useSocketStore((state) => state.authenticate);
+  const joinMatchmaking = useSocketStore((state) => state.joinMatchmaking);
 
   const [nickname, setNickname] = useState("");
   const [roomCode, setRoomCode] = useState("");
@@ -34,6 +37,16 @@ export default function HomePage() {
 
   const confettiCanvasRef = useRef<HTMLCanvasElement>(null);
   const confettiInstanceRef = useRef<CreateTypes | null>(null);
+  const squashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (squashTimerRef.current !== null) {
+        clearTimeout(squashTimerRef.current);
+        squashTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -278,8 +291,12 @@ export default function HomePage() {
   };
 
   const cycleAvatar = (direction: number) => {
+    if (squashTimerRef.current !== null) {
+      clearTimeout(squashTimerRef.current);
+    }
     setSquash(true);
-    setTimeout(() => {
+    squashTimerRef.current = setTimeout(() => {
+      squashTimerRef.current = null;
       setAvatarIndex(
         (prev) => (prev + direction + avatars.length) % avatars.length,
       );

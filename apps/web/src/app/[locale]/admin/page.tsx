@@ -29,7 +29,8 @@ export default function AdminPage() {
   const tTerminate = useTranslations("admin.terminateRoom");
   const tAccessDenied = useTranslations("admin.accessDenied");
   const { toast } = useToast();
-  const { accessToken, userRole } = useSocketStore();
+  const accessToken = useSocketStore((state) => state.accessToken);
+  const userRole = useSocketStore((state) => state.userRole);
 
   const [dbStatusState, setDbStatusState] = useState<ServiceStatus>("loading");
   const [redisStatusState, setRedisStatusState] =

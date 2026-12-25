@@ -6,6 +6,7 @@ import {
   ErrorCode,
   type AnswerResultPayload,
   type CardId,
+  type ClassAssignedSocketPayload,
   type ErrorPayload,
   type EventBatchPayload,
   type MatchFinishedPayload,
@@ -31,6 +32,7 @@ import {
 import { API_URL } from "@/lib/api";
 import {
   createInitialCardState,
+  getMatchLeavingResetState,
   type SocketState,
 } from "../socket-store.types";
 import {
@@ -299,6 +301,7 @@ function handleSocketError(
       clearCardCommandState();
       set((state) => applyUnauthorizedErrorState(data.message, state));
     }
+    newSocket.removeAllListeners();
     newSocket.disconnect();
   }
 
@@ -345,6 +348,7 @@ function clearSocketAuthFailure(
       error,
     });
   }
+  newSocket.removeAllListeners();
   newSocket.disconnect();
 }
 
@@ -355,6 +359,7 @@ function startHeartbeatInterval(
 ): void {
   const currentState = get();
   if (currentState.socket !== newSocket) {
+    newSocket.removeAllListeners();
     newSocket.disconnect();
     return;
   }
@@ -373,6 +378,7 @@ function startHeartbeatInterval(
 
   if (get().socket !== newSocket) {
     clearInterval(interval);
+    newSocket.removeAllListeners();
     newSocket.disconnect();
     return;
   }
@@ -1405,11 +1411,14 @@ export const createConnectionSlice: StateCreator<
             },
           );
 
-          newSocket.on(ServerEvent.CLASS_ASSIGNED, (data) => {
-            if (get().socket !== newSocket) return;
-            set((state) => applyClassAssignedState(state, data));
-            debugLog("🛡️ Class assigned", { matchId: data.matchId });
-          });
+          newSocket.on(
+            ServerEvent.CLASS_ASSIGNED,
+            (data: ClassAssignedSocketPayload) => {
+              if (get().socket !== newSocket) return;
+              set((state) => applyClassAssignedState(state, data));
+              debugLog("🛡️ Class assigned", { matchId: data.matchId });
+            },
+          );
 
           newSocket.on(ServerEvent.CARD_OFFER, (data) => {
             if (get().socket !== newSocket) return;
@@ -1779,6 +1788,7 @@ export const createConnectionSlice: StateCreator<
         socket.removeAllListeners();
         socket.disconnect();
         set((state) => ({
+          ...getMatchLeavingResetState(),
           socket: null,
           isConnected: false,
           isAuthenticated: false,
@@ -1786,15 +1796,7 @@ export const createConnectionSlice: StateCreator<
           username: null,
           accessToken: null,
           userRole: null,
-          room: null,
-          match: null,
-          cardState: createInitialCardState(),
-          topicVoting: null,
-          remainingCount: null,
-          lastAnswerResult: null,
-          pendingAnswer: null,
-          isEliminated: false,
-          eliminationReason: null,
+          ...getMatchLeavingResetState(),
           heartbeatInterval: null,
           ...CLEARED_ROOM_TERMINATION_STATE,
           matchmaking: {
@@ -1808,7 +1810,6 @@ export const createConnectionSlice: StateCreator<
             matchedMatchId: state.matchmaking.matchedMatchId,
             queueAttemptId: null,
           },
-          lastSeenSeqNo: 0,
         }));
       }
     },

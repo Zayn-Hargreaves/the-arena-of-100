@@ -168,6 +168,28 @@ describe("apiFetch CSRF signal handling", () => {
   });
 });
 
+describe("getCsrfToken cookie parsing", () => {
+  afterEach(() => {
+    document.cookie = "csrf_token=; Max-Age=0; path=/";
+    document.cookie = "foo_csrf_token=; Max-Age=0; path=/";
+  });
+
+  it("matches only the exact csrf_token cookie name", async () => {
+    document.cookie = "foo_csrf_token=wrong; path=/";
+    const { getCsrfToken } = await import("./api");
+    expect(getCsrfToken()).toBeNull();
+
+    document.cookie = "csrf_token=right; path=/";
+    expect(getCsrfToken()).toBe("right");
+  });
+
+  it("returns null instead of throwing on malformed percent-encoding", async () => {
+    document.cookie = "csrf_token=%E0%A4%A; path=/";
+    const { getCsrfToken } = await import("./api");
+    expect(getCsrfToken()).toBeNull();
+  });
+});
+
 // Restoration of NEXT_PUBLIC_API_URL must run AFTER the entire suite,
 // not inside an `it` block (where beforeEach would already have deleted
 // the env var). Putting it in afterAll guarantees the post-suite state
