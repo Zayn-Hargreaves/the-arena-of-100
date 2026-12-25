@@ -1812,6 +1812,102 @@ describe("RoomService", () => {
       }
     });
 
+    it("does not rebuild a missing snapshot when a late join reconcile runs after the room is FINISHED", async () => {
+      vi.useFakeTimers();
+      let resolveLateIncrement!: (val: number) => void;
+      vi.mocked(prisma.$queryRaw)
+        .mockResolvedValueOnce([] as any)
+        .mockResolvedValueOnce([
+          {
+            id: "r-fin",
+            maxPlayers: 10,
+            status: RoomStatus.WAITING,
+            type: "PUBLIC",
+            hostId: "u-host",
+          },
+        ] as any)
+        .mockResolvedValueOnce([
+          {
+            id: "r-fin",
+            code: "FIN01",
+            status: RoomStatus.FINISHED,
+            hostId: "u-host",
+            currentMatchId: null,
+            timeLimit: 15,
+            category: "ALL",
+          },
+        ] as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(1);
+      vi.mocked(prisma.roomPlayer.create).mockResolvedValueOnce({
+        id: "rp-2",
+      } as any);
+      vi.mocked(prisma.roomPlayer.findMany).mockResolvedValueOnce([]);
+      vi.spyOn(service, "getRoom").mockResolvedValueOnce({
+        id: "r-fin",
+        code: "FIN01",
+        players: [{ userId: "u-host" }, { userId: "u2" }],
+      } as any);
+      vi.spyOn(
+        (service as any).cache,
+        "incrementPlayerCount",
+      ).mockReturnValueOnce(
+        new Promise<number>((resolve) => {
+          resolveLateIncrement = resolve;
+        }),
+      );
+      const readVersionSpy = vi
+        .spyOn((service as any).cache, "readCountVersion")
+        .mockResolvedValueOnce(null);
+      const readPendingSpy = vi.spyOn(
+        (service as any).cache,
+        "readPendingDeltaForRebuild",
+      );
+      const rebuildSpy = vi.spyOn(
+        (service as any).cache,
+        "rebuildMissingSnapshot",
+      );
+      const reconcileSpy = vi.spyOn(
+        (service as any).cache,
+        "reconcilePlayerCount",
+      );
+      const warnSpy = vi
+        .spyOn((service as any).logger, "warn")
+        .mockImplementation(() => {});
+
+      try {
+        (service as any).bumpSnapshotBaselineVersion("r-fin");
+        const joinPromise = (service as any).joinWaitingRoom(
+          { id: "r-fin", code: "FIN01" },
+          "u2",
+        );
+        await vi.advanceTimersByTimeAsync(600);
+        await joinPromise;
+
+        resolveLateIncrement(Number.NaN);
+        await Promise.resolve();
+        await vi.waitFor(() => {
+          expect(readVersionSpy).toHaveBeenCalledWith("r-fin");
+          expect((service as any).pendingJoinReconciles.has("r-fin")).toBe(
+            false,
+          );
+        });
+
+        expect(readPendingSpy).not.toHaveBeenCalled();
+        expect(rebuildSpy).not.toHaveBeenCalled();
+        expect(reconcileSpy).not.toHaveBeenCalled();
+        expect((service as any).snapshotBaselineVersions.has("r-fin")).toBe(
+          false,
+        );
+        expect(warnSpy).not.toHaveBeenCalledWith(
+          expect.stringContaining("Failed to reconcile"),
+        );
+      } finally {
+        warnSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
     it("still deletes room snapshot in cleanupAutoLeftRooms when decrementPlayerCountClamped fails", async () => {
       vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce(null);
       vi.mocked(redis.srem).mockResolvedValueOnce(1 as any);
@@ -2811,6 +2907,79 @@ describe("RoomService", () => {
         version: 4,
         generation: "gen-fallback",
       });
+    });
+
+    it("falls back to null baseline and completes DB deletion when readSnapshotBaseline hangs in leaveRoomWithResult, removePlayer, and removePlayerBatch", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(
+          (service as any).cache,
+          "readSnapshotBaseline",
+        ).mockImplementation(() => new Promise(() => {}));
+        const decrSpy = vi.spyOn(
+          (service as any).cache,
+          "decrementPlayerCountClamped",
+        );
+        vi.spyOn((service as any).cache, "readCountVersion").mockResolvedValue({
+          version: 4,
+          generation: "gen-timeout",
+        });
+        const reconcileSpy = vi
+          .spyOn((service as any).cache, "reconcilePlayerCount")
+          .mockResolvedValue({ status: "reconciled", count: 1 });
+
+        // 1. leaveRoomWithResult
+        vi.mocked(prisma.$queryRaw)
+          .mockResolvedValueOnce([
+            { type: "PUBLIC", status: RoomStatus.WAITING, hostId: "u-host" },
+          ] as any)
+          .mockResolvedValueOnce([{ id: "r-leave" }] as any);
+        vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce({
+          id: "rp-u1",
+        } as any);
+        vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+          count: 1,
+        } as any);
+        vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(1);
+        vi.spyOn(service, "getRoom").mockResolvedValueOnce({
+          id: "r-leave",
+          hostId: "u-host",
+          players: [{ userId: "u-host" }],
+        } as any);
+        const leavePromise = service.leaveRoomWithResult("r-leave", "u1");
+        await vi.advanceTimersByTimeAsync(500);
+        await leavePromise;
+
+        // 2. removePlayer
+        vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+          count: 1,
+        } as any);
+        vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+          { id: "r-rem" },
+        ] as any);
+        vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(1);
+        const removePromise = service.removePlayer("r-rem", "u2");
+        await vi.advanceTimersByTimeAsync(500);
+        await removePromise;
+
+        // 3. removePlayerBatch
+        vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+          count: 2,
+        } as any);
+        vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+          { id: "r-batch" },
+        ] as any);
+        vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(1);
+        const batchPromise = service.removePlayerBatch("r-batch", ["u3", "u4"]);
+        await vi.advanceTimersByTimeAsync(500);
+        await batchPromise;
+
+        expect(prisma.roomPlayer.deleteMany).toHaveBeenCalledTimes(3);
+        expect(decrSpy).not.toHaveBeenCalled();
+        expect(reconcileSpy).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("rebuilds the missing snapshot under room lock instead of failing or replaying decrement when retrying after host leave deleted the snapshot", async () => {

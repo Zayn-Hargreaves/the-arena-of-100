@@ -553,7 +553,7 @@ export class RoomService {
       const pendingKey = `${roomId}:${userId}`;
       const baselineVersionBeforeTx = this.getSnapshotBaselineVersion(roomId);
       const sharedBaselineBeforeTx =
-        await this.cache.readSnapshotBaseline(roomId);
+        await this.readSnapshotBaselineWithTimeout(roomId);
       const removed = await this.prisma.$transaction(async (tx) => {
         return this.removeUserFromSingleActiveRoomInTx(tx, userId, roomId);
       });
@@ -1071,6 +1071,7 @@ export class RoomService {
 
   private async reconcileRoomPlayerCount(roomId: string): Promise<void> {
     let observedJoinReconcileGen: number | undefined;
+    let skippedRebuildForFinished = false;
     await this.prisma.$transaction(async (tx) => {
       // Acquire the same room row lock held by joinRoom/leaveRoom so a
       // concurrent join cannot commit a RoomPlayer row between counting
@@ -1090,6 +1091,12 @@ export class RoomService {
       observedJoinReconcileGen = this.pendingJoinReconciles.get(roomId);
       const expectedVersion = await this.cache.readCountVersion(roomId);
       if (expectedVersion === null) {
+        // Do not recreate a Redis snapshot for a disbanded/FINISHED room kept
+        // in PostgreSQL for match history.
+        if (lockedRoom[0].status === RoomStatus.FINISHED) {
+          skippedRebuildForFinished = true;
+          return;
+        }
         const missingBaseline =
           await this.cache.readPendingDeltaForRebuild(roomId);
         if (missingBaseline === null) {
@@ -1126,12 +1133,17 @@ export class RoomService {
         );
       }
     });
-    this.bumpSnapshotBaselineVersion(roomId);
+    if (!skippedRebuildForFinished) {
+      this.bumpSnapshotBaselineVersion(roomId);
+    }
     if (
       observedJoinReconcileGen !== undefined &&
       this.pendingJoinReconciles.get(roomId) === observedJoinReconcileGen
     ) {
       this.pendingJoinReconciles.delete(roomId);
+    }
+    if (skippedRebuildForFinished) {
+      this.cleanupSnapshotBaselineVersionIfIdle(roomId);
     }
   }
 
@@ -1626,7 +1638,7 @@ export class RoomService {
 
   async removePlayer(roomId: string, userId: string) {
     const baselineVersion = this.getSnapshotBaselineVersion(roomId);
-    const sharedBaseline = await this.cache.readSnapshotBaseline(roomId);
+    const sharedBaseline = await this.readSnapshotBaselineWithTimeout(roomId);
     const result = await this.prisma.roomPlayer.deleteMany({
       where: { roomId, userId },
     });
@@ -1649,7 +1661,7 @@ export class RoomService {
     if (userIds.length === 0) return;
 
     const baselineVersion = this.getSnapshotBaselineVersion(roomId);
-    const sharedBaseline = await this.cache.readSnapshotBaseline(roomId);
+    const sharedBaseline = await this.readSnapshotBaselineWithTimeout(roomId);
     const result = await this.prisma.roomPlayer.deleteMany({
       where: {
         roomId,
