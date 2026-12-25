@@ -11,12 +11,10 @@ function assertValidAuthResponse(data: AuthResponse): AuthResponse {
 export async function loginAsGuest(
   username: string,
   avatar?: string,
-  guestSecret?: string,
 ): Promise<AuthResponse> {
   const data = await apiSendJson<AuthResponse>("/api/v1/auth/guest", "POST", {
     username,
     avatar,
-    guestSecret,
   });
   return assertValidAuthResponse(data);
 }
