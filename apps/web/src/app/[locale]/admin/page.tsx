@@ -78,6 +78,7 @@ export default function AdminPage() {
         const data = await getAdminHealth({
           token: accessToken ?? undefined,
           signal: controller.signal,
+          timeoutMs: 10_000,
         });
 
         if (controller.signal.aborted) return;

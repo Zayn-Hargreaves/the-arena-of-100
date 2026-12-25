@@ -10,6 +10,8 @@ import {
   ApiError,
   TimeoutError,
   apiGetJson,
+  apiSend,
+  apiSendJson,
   parseErrorPayload,
 } from "./api-client";
 
@@ -332,6 +334,148 @@ describe("api-client error normalization", () => {
       );
 
       const promise = apiGetJson("/test", { timeoutMs: 100 });
+      const assertion = expect(promise).rejects.toBeInstanceOf(TimeoutError);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("apiSend", () => {
+  beforeEach(() => {
+    apiFetchMock.mockReset();
+  });
+
+  it("resolves on HTTP 200 even when the response body is invalid JSON", async () => {
+    apiFetchMock.mockResolvedValue(
+      new Response("not-json", {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await expect(
+      apiSend("/api/v1/admin/system/reset", "POST", {}, "tok-1"),
+    ).resolves.toBeUndefined();
+
+    expect(apiFetchMock).toHaveBeenCalledWith(
+      "/api/v1/admin/system/reset",
+      expect.objectContaining({
+        method: "POST",
+        body: "{}",
+        headers: expect.objectContaining({
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-1",
+        }),
+      }),
+    );
+  });
+
+  it("throws ApiError with HTTP status when response is not ok", async () => {
+    apiFetchMock.mockResolvedValue(
+      jsonResponse(500, { message: "reset failed" }),
+    );
+
+    await expectApiError(
+      apiSend("/api/v1/admin/system/reset", "POST", {}, "tok-1"),
+      {
+        message: "reset failed",
+        status: 500,
+      },
+    );
+  });
+});
+
+describe("apiSendJson timeout handling", () => {
+  beforeEach(() => {
+    apiFetchMock.mockReset();
+  });
+
+  it("preserves HTTP error status when reading error body times out", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      apiFetchMock.mockImplementationOnce(
+        (_input: unknown, init?: RequestInit) => {
+          capturedSignal = init?.signal ?? undefined;
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: vi.fn().mockImplementation(
+              () =>
+                new Promise((_resolve, reject) => {
+                  capturedSignal?.addEventListener(
+                    "abort",
+                    () =>
+                      reject(
+                        Object.assign(new Error("aborted"), {
+                          name: "AbortError",
+                        }),
+                      ),
+                    { once: true },
+                  );
+                }),
+            ),
+          } as unknown as Response);
+        },
+      );
+
+      const promise = apiSendJson(
+        "/api/v1/auth/refresh",
+        "POST",
+        {},
+        { timeoutMs: 100 },
+      );
+      const assertion = expectApiError(promise, {
+        message: "Request failed with status 401",
+        status: 401,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throws TimeoutError when reading a successful response body times out", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      apiFetchMock.mockImplementationOnce(
+        (_input: unknown, init?: RequestInit) => {
+          capturedSignal = init?.signal ?? undefined;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: vi.fn().mockImplementation(
+              () =>
+                new Promise((_resolve, reject) => {
+                  capturedSignal?.addEventListener(
+                    "abort",
+                    () =>
+                      reject(
+                        Object.assign(new Error("aborted"), {
+                          name: "AbortError",
+                        }),
+                      ),
+                    { once: true },
+                  );
+                }),
+            ),
+          } as unknown as Response);
+        },
+      );
+
+      const promise = apiSendJson(
+        "/api/v1/auth/refresh",
+        "POST",
+        {},
+        { timeoutMs: 100 },
+      );
       const assertion = expect(promise).rejects.toBeInstanceOf(TimeoutError);
 
       await vi.advanceTimersByTimeAsync(100);

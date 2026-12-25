@@ -38,6 +38,7 @@ export async function refreshAuthToken(): Promise<AuthResponse> {
     "/api/v1/auth/refresh",
     "POST",
     {},
+    { timeoutMs: 10_000 },
   );
   return assertValidAuthResponse(data);
 }

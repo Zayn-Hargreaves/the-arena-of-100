@@ -1,4 +1,9 @@
-import { apiGetJson, apiSendJson, type ApiGetOptions } from "@/lib/api-client";
+import {
+  apiGetJson,
+  apiSend,
+  apiSendJson,
+  type ApiGetOptions,
+} from "@/lib/api-client";
 
 export type ServiceHealthStatus = "connected" | "disconnected";
 
@@ -53,17 +58,12 @@ export async function getAdminHealth(
   });
 }
 
-export async function syncAdminQuestions(token?: string): Promise<unknown> {
-  return apiSendJson<unknown>(
-    "/api/v1/admin/questions/sync",
-    "POST",
-    {},
-    token,
-  );
+export async function syncAdminQuestions(token?: string): Promise<void> {
+  return apiSend("/api/v1/admin/questions/sync", "POST", {}, token);
 }
 
-export async function resetAdminSystem(token?: string): Promise<unknown> {
-  return apiSendJson<unknown>("/api/v1/admin/system/reset", "POST", {}, token);
+export async function resetAdminSystem(token?: string): Promise<void> {
+  return apiSend("/api/v1/admin/system/reset", "POST", {}, token);
 }
 
 export async function terminateAdminRoom(
