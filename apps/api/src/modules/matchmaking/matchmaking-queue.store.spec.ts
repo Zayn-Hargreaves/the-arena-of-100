@@ -335,4 +335,101 @@ describe("MatchmakingQueueStore", () => {
     expect(popped).toEqual([]);
     expect(mockClient.eval).not.toHaveBeenCalled();
   });
+
+  it("paginates getAllTickets across bounded pages and prunes stale entries after traversal", async () => {
+    const ticket = (id: string, elo: number) =>
+      JSON.stringify({
+        userId: id,
+        username: id,
+        elo,
+        socketId: `s-${id}`,
+        joinedAt: 1000,
+      });
+
+    mockClient.zrange
+      .mockResolvedValueOnce(["u1", "u2"])
+      .mockResolvedValueOnce(["u3", "u4"])
+      .mockResolvedValueOnce(["u5"]);
+    mockClient.mget
+      .mockResolvedValueOnce([ticket("u1", 1000), null])
+      .mockResolvedValueOnce([ticket("u3", 1100), "bad-json"])
+      .mockResolvedValueOnce([ticket("u5", 1200)]);
+
+    const tickets = await store.getAllTickets(2);
+
+    expect(tickets.map((t) => t.userId)).toEqual(["u1", "u3", "u5"]);
+    expect(mockClient.zrange).toHaveBeenNthCalledWith(
+      1,
+      MATCHMAKING_QUEUE_ZSET,
+      0,
+      1,
+    );
+    expect(mockClient.zrange).toHaveBeenNthCalledWith(
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      2,
+      3,
+    );
+    expect(mockClient.zrange).toHaveBeenNthCalledWith(
+      3,
+      MATCHMAKING_QUEUE_ZSET,
+      4,
+      5,
+    );
+    expect(mockClient.zrem).toHaveBeenCalledWith(
+      MATCHMAKING_QUEUE_ZSET,
+      "u2",
+      "u4",
+    );
+  });
+
+  it("registers and invokes defineCommand EVALSHA scripts when supported by client", async () => {
+    const definedCommands: Record<string, ReturnType<typeof vi.fn>> = {};
+    const evalShaClient: any = {
+      defineCommand: vi.fn((name: string) => {
+        definedCommands[name] = vi.fn().mockImplementation(async () => {
+          if (name === "mmRemoveTicketIfSocket") return 1;
+          return [
+            JSON.stringify({
+              userId: "u1",
+              username: "Alice",
+              elo: 1200,
+              socketId: "s1",
+              joinedAt: 1000,
+            }),
+          ];
+        });
+        evalShaClient[name] = definedCommands[name];
+      }),
+      eval: vi.fn(),
+    };
+    mockRedis.getClient.mockReturnValue(evalShaClient);
+
+    const removed = await store.removeTicket("u1", "s1");
+    expect(removed).toBe(true);
+    expect(evalShaClient.defineCommand).toHaveBeenCalledWith(
+      "mmRemoveTicketIfSocket",
+      expect.objectContaining({ numberOfKeys: 2 }),
+    );
+    expect(definedCommands.mmRemoveTicketIfSocket).toHaveBeenCalledWith(
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      MATCHMAKING_QUEUE_ZSET,
+      "u1",
+      "s1",
+    );
+
+    const popped = await store.atomicPopTickets(["u1"]);
+    expect(popped).toHaveLength(1);
+    expect(evalShaClient.defineCommand).toHaveBeenCalledWith(
+      "mmAtomicPopTickets",
+      expect.objectContaining({ lua: expect.any(String) }),
+    );
+    expect(definedCommands.mmAtomicPopTickets).toHaveBeenCalledWith(
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      "u1",
+    );
+    expect(evalShaClient.eval).not.toHaveBeenCalled();
+  });
 });

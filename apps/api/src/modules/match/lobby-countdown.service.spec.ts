@@ -43,6 +43,7 @@ describe("LobbyCountdownService", () => {
     } as unknown as RoomService;
 
     redisService = createMockRedisService();
+    redisService.getClient().set.mockResolvedValue("OK");
 
     mockServer = {
       to: vi.fn().mockReturnValue({ emit: vi.fn() }),
@@ -79,6 +80,7 @@ describe("LobbyCountdownService", () => {
     redisOverrides: { smembers?: unknown; get?: unknown } = {},
   ) {
     const redis = createMockRedisService() as any;
+    redis.getClient().set.mockResolvedValue("OK");
     const multiSpy = vi.fn(() => ({
       set: () => ({ sadd: () => ({ exec: () => Promise.resolve([]) }) }),
       del: () => ({ srem: () => ({ exec: () => Promise.resolve([]) }) }),
@@ -566,13 +568,12 @@ describe("LobbyCountdownService", () => {
       vi.spyOn(svc as any, "clearPersistedCountdown").mockResolvedValue(true);
 
       svc.setServer(mockServer as unknown as Server);
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.waitFor(() => {
+        expect(launchSpy).toHaveBeenCalledWith("rExpired", mockServer);
+      });
 
       // The buffer is drained atomically.
       expect((svc as any).pendingRecovery).toEqual([]);
-      // Expired entry → launchRoomMatch was called.
-      expect(launchSpy).toHaveBeenCalledWith("rExpired", mockServer);
       // Future entry → the lobbyCountdowns map was populated.
       expect((svc as any).lobbyCountdowns.has("rFuture")).toBe(true);
     });
@@ -604,9 +605,9 @@ describe("LobbyCountdownService", () => {
 
       // setServer drains the buffer; server is now set.
       svc.setServer(mockServer as unknown as Server);
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(launchSpy).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => {
+        expect(launchSpy).toHaveBeenCalledTimes(1);
+      });
       expect((svc as any).pendingRecovery).toEqual([]);
 
       // Second recovery (server set) → launches directly, no
@@ -614,8 +615,9 @@ describe("LobbyCountdownService", () => {
       // second time (idempotency is launchRoomMatch's own
       // responsibility, tested elsewhere).
       await (svc as any).onModuleInit();
-      await Promise.resolve();
-      expect(launchSpy).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => {
+        expect(launchSpy).toHaveBeenCalledTimes(2);
+      });
       expect((svc as any).pendingRecovery).toEqual([]);
     });
 
@@ -847,6 +849,7 @@ describe("LobbyCountdownService", () => {
     // needing a real Redis.
     function buildServiceWithFailingMulti(throwFrom: "set" | "del") {
       const redis = createMockRedisService() as any;
+      redis.getClient().set.mockResolvedValue("OK");
       const failingExec = vi.fn().mockRejectedValue(new Error("redis down"));
       const multiSpy = vi.fn(() => {
         const mockMulti: any = {};
@@ -898,6 +901,7 @@ describe("LobbyCountdownService", () => {
 
     it("logs and swallows non-Error rejections thrown by clearPersistedCountdown (string DEL chain fail)", async () => {
       const redis = createMockRedisService() as any;
+      redis.getClient().set.mockResolvedValue("OK");
       const multiSpy = vi.fn(() => {
         const mockMulti: any = {};
         mockMulti.set = vi.fn().mockReturnValue(mockMulti);
@@ -1081,19 +1085,14 @@ describe("LobbyCountdownService", () => {
       const errorSpy = vi.spyOn((service as any).logger, "error");
 
       service.setServer(mockServer as unknown as Server);
-      // Flush the void promise chain several times — the
-      // rejected promise is detached. The chain is now:
-      // clearPersistedCountdown() → .then(launchRoomMatch) → .catch(logger.error)
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(errorSpy).toHaveBeenCalledWith(
-        "Pending-recovery launch failed for room rExpired:",
-        launchError,
-      );
+      // Flush the void promise chain — clearPersistedCountdown() →
+      // launchWithLock() (acquire → launch → release) → .catch(logger.error).
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalledWith(
+          "Pending-recovery launch failed for room rExpired:",
+          launchError,
+        );
+      });
       // The buffer is drained atomically even on the failure
       // path — we never leave the entry behind.
       expect((service as any).pendingRecovery).toEqual([]);
@@ -1541,6 +1540,88 @@ describe("LobbyCountdownService", () => {
           false,
         );
         globalThis.clearTimeout(fakeTimer); // clean up just in case
+      });
+
+      it("armLobbyCountdownTimer clears an existing timer before overwriting the slot", () => {
+        vi.useFakeTimers();
+        const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+        const firstTimer = globalThis.setTimeout(() => {}, 10000);
+        (service as any).lobbyCountdowns.set("room-overwrite", {
+          timer: firstTimer,
+          countdownEndsAt: Date.now() + 10000,
+        });
+
+        (service as any).armLobbyCountdownTimer(
+          "room-overwrite",
+          Date.now() + 5000,
+          mockServer,
+        );
+
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(firstTimer);
+        service.onModuleDestroy();
+      });
+
+      it("onModuleDestroy clears all countdown and recovery retry timers", () => {
+        vi.useFakeTimers();
+        const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+        const countdownTimer = globalThis.setTimeout(() => {}, 10000);
+        const retryTimer = globalThis.setTimeout(() => {}, 10000);
+
+        (service as any).lobbyCountdowns.set("room-a", {
+          timer: countdownTimer,
+          countdownEndsAt: Date.now() + 10000,
+        });
+        (service as any).recoveryRetryTimers.set("room-b", retryTimer);
+        (service as any).activeRecoveryRetries.add("room-b");
+        (service as any).pendingRecovery.push({
+          roomId: "room-b",
+          countdownEndsAt: Date.now() - 1000,
+          expired: true,
+        });
+
+        service.onModuleDestroy();
+
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(countdownTimer);
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(retryTimer);
+        expect((service as any).lobbyCountdowns.size).toBe(0);
+        expect((service as any).recoveryRetryTimers.size).toBe(0);
+        expect((service as any).activeRecoveryRetries.size).toBe(0);
+        expect((service as any).pendingRecovery).toHaveLength(0);
+      });
+
+      it("skips launch when distributed SET NX launch lock is held by another node", async () => {
+        vi.useFakeTimers();
+        const { svc, redis } = buildLobbyCountdown();
+        redis.getClient().set.mockResolvedValueOnce(null);
+        const launchSpy = vi.fn().mockResolvedValue({ id: "m1" });
+        svc.setLauncher(launchSpy);
+
+        (svc as any).armLobbyCountdownTimer(
+          "room-locked",
+          Date.now() + 1000,
+          mockServer,
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(redis.getClient().set).toHaveBeenCalledWith(
+          "room:countdown:launch-lock:room-locked",
+          expect.any(String),
+          "EX",
+          30,
+          "NX",
+        );
+        expect(launchSpy).not.toHaveBeenCalled();
+      });
+
+      it("clearCountdown deletes persisted Redis key even when room is absent from local map", async () => {
+        const clearSpy = vi
+          .spyOn(service as any, "clearPersistedCountdown")
+          .mockResolvedValueOnce(true);
+
+        expect((service as any).lobbyCountdowns.has("room-remote")).toBe(false);
+        await service.clearCountdown("room-remote");
+
+        expect(clearSpy).toHaveBeenCalledWith("room-remote");
       });
     });
   });

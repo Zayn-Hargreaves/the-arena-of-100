@@ -114,6 +114,20 @@ describe("PresenceService", () => {
       updatePresence: vi.fn().mockResolvedValue(undefined),
       clearPresence: vi.fn().mockResolvedValue(undefined),
       checkPresence: vi.fn().mockResolvedValue(true),
+      checkPresenceBatch: vi
+        .fn()
+        .mockImplementation(async (roomId: string, userIds: string[]) => {
+          const entries = await Promise.all(
+            userIds.map(
+              async (userId) =>
+                [
+                  userId,
+                  await roomService.checkPresence(roomId, userId),
+                ] as const,
+            ),
+          );
+          return new Map(entries);
+        }),
       getActiveRooms: vi.fn().mockResolvedValue([]),
       getRoom: vi
         .fn()
@@ -178,6 +192,21 @@ describe("PresenceService", () => {
       vi.mocked(roomService.checkPresence).mockResolvedValueOnce(true);
       await expect(service.isPresent("r1", "u1")).resolves.toBe(true);
       expect(roomService.checkPresence).toHaveBeenCalledWith("r1", "u1");
+    });
+
+    it("arePresent delegates to roomService.checkPresenceBatch", async () => {
+      const expected = new Map([
+        ["u1", true],
+        ["u2", false],
+      ]);
+      vi.mocked(roomService.checkPresenceBatch).mockResolvedValueOnce(expected);
+      await expect(service.arePresent("r1", ["u1", "u2"])).resolves.toEqual(
+        expected,
+      );
+      expect(roomService.checkPresenceBatch).toHaveBeenCalledWith("r1", [
+        "u1",
+        "u2",
+      ]);
     });
   });
 
@@ -1468,6 +1497,83 @@ describe("PresenceService", () => {
         expect.anything(),
       );
       expect((service as any).leaderToken).toBeUndefined();
+    });
+
+    it("paginates through active rooms using cursor when a full page is returned", async () => {
+      service.setServer(mockServer as unknown as Server);
+      const page1 = Array.from({ length: 200 }, (_, i) =>
+        makeActiveRoom({
+          id: `r-${String(i).padStart(3, "0")}`,
+          createdAt: new Date(),
+        }),
+      );
+      const page2 = [makeActiveRoom({ id: "r-200", createdAt: new Date() })];
+      vi.mocked(roomService.getActiveRooms)
+        .mockResolvedValueOnce(page1)
+        .mockResolvedValueOnce(page2);
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.getActiveRooms).toHaveBeenCalledTimes(2);
+      expect(roomService.getActiveRooms).toHaveBeenNthCalledWith(1, {
+        limit: 200,
+      });
+      expect(roomService.getActiveRooms).toHaveBeenNthCalledWith(2, {
+        limit: 200,
+        cursor: "r-199",
+      });
+    });
+
+    it("uses checkPresenceBatch once per room instead of N+1 checkPresence calls", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rBatch",
+          players: [{ userId: "host1" }, { userId: "p2" }, { userId: "p3" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresenceBatch).mockResolvedValueOnce(
+        new Map([
+          ["host1", true],
+          ["p2", false],
+          ["p3", true],
+        ]),
+      );
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.checkPresenceBatch).toHaveBeenCalledTimes(1);
+      expect(roomService.checkPresenceBatch).toHaveBeenCalledWith("rBatch", [
+        "host1",
+        "p2",
+        "p3",
+      ]);
+      expect(roomService.checkPresence).not.toHaveBeenCalled();
+      expect(roomService.removePlayerBatch).toHaveBeenCalledWith("rBatch", [
+        "p2",
+      ]);
+    });
+
+    it("does not clear obsolete host strikes when the sweep aborts mid-way due to leadership loss", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rUntouched", {
+        hostId: "host9",
+        strikes: 1,
+      });
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({ id: "r1", code: "ROOM1" }),
+      ]);
+      vi.mocked(roomService.checkPresenceBatch).mockResolvedValueOnce(
+        new Map([
+          ["p1", false],
+          ["p2", false],
+        ]),
+      );
+      redis.renewLease.mockResolvedValueOnce(false);
+
+      await (service as any).sweep("node-a:5");
+
+      expect((service as any).hostStaleStrikes.has("rUntouched")).toBe(true);
     });
   });
 });

@@ -51,6 +51,9 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private isProcessing = false;
   private server?: Server;
   private leaderToken?: string;
+  private activeLaunches = 0;
+  private launchLeaseRenewTimer: NodeJS.Timeout | null = null;
+  private launchLeaseRenewInFlight = false;
   private readonly pendingBotCleanups = new Map<string, string[]>();
 
   constructor(
@@ -78,6 +81,8 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.activeLaunches = 0;
+    this.stopLaunchLeaseRenewalTimer();
     if (this.leaderToken) {
       try {
         await this.redis.releaseLease(MATCHMAKING_LEADER_KEY, this.leaderToken);
@@ -90,6 +95,8 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Acquire or renew matchmaking worker leadership across cluster instances.
+   * Uses atomic acquireLeaseWithFence so non-leader ticks never increment the
+   * fence counter when another node holds the lease.
    */
   private async acquireOrRenewLeadership(): Promise<string | null> {
     if (this.leaderToken) {
@@ -101,15 +108,69 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       if (renewed) return this.leaderToken;
       this.leaderToken = undefined;
     }
-    const fence = await this.redis.incr(MATCHMAKING_LEADER_FENCE_KEY);
-    const token = `${this.clusterService.nodeId}:${fence}`;
-    const acquired = await this.redis.acquireLease(
+    const acquired = await this.redis.acquireLeaseWithFence(
       MATCHMAKING_LEADER_KEY,
-      token,
+      MATCHMAKING_LEADER_FENCE_KEY,
+      this.clusterService.nodeId,
       MATCHMAKING_LEADER_TTL_SEC,
     );
-    this.leaderToken = acquired ? token : undefined;
-    return acquired ? token : null;
+    this.leaderToken = acquired ? acquired.leaseValue : undefined;
+    return acquired ? acquired.leaseValue : null;
+  }
+
+  private startLaunchLeaseRenewal(): () => void {
+    this.activeLaunches += 1;
+    if (!this.launchLeaseRenewTimer && this.leaderToken) {
+      const intervalMs = Math.max(
+        1000,
+        Math.floor((MATCHMAKING_LEADER_TTL_SEC * 1000) / 2),
+      );
+      this.launchLeaseRenewTimer = setInterval(() => {
+        if (!this.leaderToken || this.launchLeaseRenewInFlight) {
+          return;
+        }
+        const token = this.leaderToken;
+        this.launchLeaseRenewInFlight = true;
+        void this.redis
+          .renewLease(MATCHMAKING_LEADER_KEY, token, MATCHMAKING_LEADER_TTL_SEC)
+          .then((renewed) => {
+            if (!renewed && this.leaderToken === token) {
+              this.leaderToken = undefined;
+              this.stopLaunchLeaseRenewalTimer();
+              this.logger.warn(
+                "Lost matchmaking leadership lease during in-flight launch",
+              );
+            }
+          })
+          .catch((err) => {
+            this.logger.warn(
+              "Failed to renew matchmaking leadership lease during launch",
+              err,
+            );
+          })
+          .finally(() => {
+            this.launchLeaseRenewInFlight = false;
+          });
+      }, intervalMs);
+      this.launchLeaseRenewTimer.unref?.();
+    }
+
+    let stopped = false;
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      this.activeLaunches = Math.max(0, this.activeLaunches - 1);
+      if (this.activeLaunches === 0) {
+        this.stopLaunchLeaseRenewalTimer();
+      }
+    };
+  }
+
+  private stopLaunchLeaseRenewalTimer(): void {
+    if (this.launchLeaseRenewTimer) {
+      clearInterval(this.launchLeaseRenewTimer);
+      this.launchLeaseRenewTimer = null;
+    }
   }
 
   /**
@@ -248,55 +309,66 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     const server = this.server;
     if (!server || players.length === 0) return;
 
-    const host = players[0];
-    // 1. Create PUBLIC room in Postgres (pre-room creation phase)
-    const created = await this.createRoomOrRequeue(players, host);
-    if (!created) return;
-    const { room, hostMembershipId } = created;
-
-    let matchStarted = false;
-    // Post-room creation phase: room is created in DB; failed player tickets are cleaned up and re-enqueued to queueStore
+    const stopLeaseRenewal = this.startLaunchLeaseRenewal();
     try {
-      // 2. Add remaining human players to the room and collect membership IDs
-      const { successfulPlayers, membershipIdsByUserId } =
-        await this.addRemainingHumanPlayers(
+      const host = players[0];
+      // 1. Create PUBLIC room in Postgres (pre-room creation phase)
+      const created = await this.createRoomOrRequeue(players, host);
+      if (!created) return;
+      const { room, hostMembershipId } = created;
+
+      let matchStarted = false;
+      let rollbackPlayers: MatchmakingTicket[] = players;
+      // Post-room creation phase: room is created in DB; failed player tickets are cleaned up and re-enqueued to queueStore
+      try {
+        // 2. Add remaining human players to the room and collect membership IDs
+        const { successfulPlayers, membershipIdsByUserId } =
+          await this.addRemainingHumanPlayers(
+            room.id,
+            host,
+            hostMembershipId,
+            players.slice(1),
+          );
+        rollbackPlayers = successfulPlayers;
+
+        // 3. Auto-fill bots if enabled
+        await this.autoFillBotsForRoom(room.id, room.code, successfulPlayers);
+
+        // 4. Join human player sockets to the room channel (and versioned membership channel)
+        const joined = await this.joinPlayerSocketsToRoom(
+          server,
           room.id,
-          host,
-          hostMembershipId,
-          players.slice(1),
+          successfulPlayers,
+          membershipIdsByUserId,
         );
+        if (!joined) return;
 
-      // 3. Auto-fill bots if enabled
-      await this.autoFillBotsForRoom(room.id, room.code, successfulPlayers);
+        // 5. Trigger game loop launch
+        const match = await this.startRoomMatchOrRollback(
+          server,
+          room.id,
+          successfulPlayers,
+        );
+        if (!match) return;
+        matchStarted = true;
 
-      // 4. Join human player sockets to the room channel (and versioned membership channel)
-      const joined = await this.joinPlayerSocketsToRoom(
-        server,
-        room.id,
-        successfulPlayers,
-        membershipIdsByUserId,
-      );
-      if (!joined) return;
-
-      // 5. Trigger game loop launch
-      const match = await this.startRoomMatchOrRollback(
-        server,
-        room.id,
-        successfulPlayers,
-      );
-      if (!match) return;
-      matchStarted = true;
-
-      // 6. Notify human clients via WebSocket
-      this.notifyPlayersMatched(server, room, match.id, successfulPlayers);
-    } catch (error) {
-      if (!matchStarted) {
-        await this.releaseRoomBotReservationsSafely(room.id);
+        // 6. Notify human clients via WebSocket
+        this.notifyPlayersMatched(server, room, match.id, successfulPlayers);
+      } catch (error) {
+        if (!matchStarted) {
+          await this.rollbackMatchedRoom(
+            room.id,
+            rollbackPlayers,
+            "after unexpected launch error",
+          );
+        }
+        this.logger.error(
+          `Failed to complete post-creation launch for room ${room.id}`,
+          error,
+        );
       }
-      this.logger.error(
-        `Failed to complete post-creation launch for room ${room.id}`,
-        error,
-      );
+    } finally {
+      stopLeaseRenewal();
     }
   }
 
