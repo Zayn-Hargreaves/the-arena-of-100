@@ -164,11 +164,13 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const avatar = getStoredAvatarSeed();
       let token: string;
       let userId: string;
+      let activeSocket;
       try {
         const data = await loginAsGuest(nickname, avatar);
         if (generation !== authGeneration) {
           throw new AuthSupersededError();
         }
+        activeSocket = requireSocket(get().socket);
         persistGuestIdentity(data.user.id, data.user.username);
 
         set({
@@ -192,19 +194,17 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         throw err instanceof Error ? err : new Error(message);
       }
 
-      const socket = requireSocket(get().socket);
+      const ack = waitForAuthAck(activeSocket, userId);
 
-      const ack = waitForAuthAck(socket, userId);
-
-      emitIfConnected(socket, ClientEvent.AUTHENTICATE, {
+      emitIfConnected(activeSocket, ClientEvent.AUTHENTICATE, {
         token,
       });
 
       try {
         await ack;
       } catch (err) {
-        if (generation === authGeneration && get().socket === socket) {
-          socket.disconnect();
+        if (generation === authGeneration && get().socket === activeSocket) {
+          activeSocket.disconnect();
         }
         throw err;
       }

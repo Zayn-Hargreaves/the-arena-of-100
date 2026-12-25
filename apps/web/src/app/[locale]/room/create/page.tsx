@@ -12,7 +12,7 @@ export default function CreateRoomPage() {
   const t = useTranslations("createRoomPage");
   const tCategory = useTranslations("profile.roomCategory");
   const router = useRouter();
-  const { createRoom } = useSocketStore();
+  const createRoom = useSocketStore((state) => state.createRoom);
   const [roomType, setRoomType] = useState<"PUBLIC" | "PRIVATE">("PUBLIC");
   const [timeLimit, setTimeLimit] = useState(15);
   const [maxPlayers, setMaxPlayers] = useState(100);

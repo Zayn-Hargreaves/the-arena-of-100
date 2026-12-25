@@ -417,24 +417,24 @@ describe("MatchRoundRunner", () => {
     // Check that state was persisted
     expect(matchService.persistStateMachine).toHaveBeenCalledWith("match-1");
 
-    // Check that events were emitted
+    // Check that events were emitted (batched in ROUND_ENDED; no per-player PLAYER_ELIMINATED)
     expect(emitSpy).toHaveBeenCalledWith(
       ServerEvent.ROUND_ENDED,
       expect.objectContaining({
         matchId: "match-1",
         roundNo: 1,
         correctAnswer: "A",
+        survivingCount: 1,
+        eliminatedPlayerIds: ["p2"],
+        eliminatedReasons: { p2: "WRONG_ANSWER" },
       }),
     );
 
-    expect(emitSpy).toHaveBeenCalledWith(
-      ServerEvent.PLAYER_ELIMINATED,
-      expect.objectContaining({
-        matchId: "match-1",
-        playerId: "p2",
-        reason: "WRONG_ANSWER",
-      }),
-    );
+    expect(
+      emitSpy.mock.calls.some(
+        (call) => call[0] === ServerEvent.PLAYER_ELIMINATED,
+      ),
+    ).toBe(false);
 
     vi.useRealTimers();
   });
@@ -461,13 +461,18 @@ describe("MatchRoundRunner", () => {
     await (runner as any).endRound("match-1", "room-1", mockServer);
 
     expect(emitSpy).toHaveBeenCalledWith(
-      ServerEvent.PLAYER_ELIMINATED,
+      ServerEvent.ROUND_ENDED,
       expect.objectContaining({
         matchId: "match-1",
-        playerId: "p2",
-        reason: "AFK",
+        eliminatedPlayerIds: ["p2"],
+        eliminatedReasons: { p2: "AFK" },
       }),
     );
+    expect(
+      emitSpy.mock.calls.some(
+        (call) => call[0] === ServerEvent.PLAYER_ELIMINATED,
+      ),
+    ).toBe(false);
 
     vi.useRealTimers();
   });
@@ -494,13 +499,18 @@ describe("MatchRoundRunner", () => {
     await (runner as any).endRound("match-1", "room-1", mockServer);
 
     expect(emitSpy).toHaveBeenCalledWith(
-      ServerEvent.PLAYER_ELIMINATED,
+      ServerEvent.ROUND_ENDED,
       expect.objectContaining({
         matchId: "match-1",
-        playerId: "p2",
-        reason: "TIMEOUT",
+        eliminatedPlayerIds: ["p2"],
+        eliminatedReasons: { p2: "TIMEOUT" },
       }),
     );
+    expect(
+      emitSpy.mock.calls.some(
+        (call) => call[0] === ServerEvent.PLAYER_ELIMINATED,
+      ),
+    ).toBe(false);
 
     vi.useRealTimers();
   });
@@ -1347,13 +1357,18 @@ describe("MatchRoundRunner", () => {
         mockServer,
       );
 
-      // No PLAYER_ELIMINATED event for a missing player; the branch is
-      // the `continue` path in the loop.
+      // No PLAYER_ELIMINATED or eliminatedReasons entry for a missing player.
       expect(
         emitSpy.mock.calls.some(
           (call) => call[0] === ServerEvent.PLAYER_ELIMINATED,
         ),
       ).toBe(false);
+      expect(emitSpy).toHaveBeenCalledWith(
+        ServerEvent.ROUND_ENDED,
+        expect.objectContaining({
+          eliminatedReasons: {},
+        }),
+      );
     });
 
     it("logs timeout callback failures when checkMatchEnd rejects with a non-Error", async () => {
@@ -2349,6 +2364,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2432,6 +2448,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2498,6 +2515,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2528,13 +2546,16 @@ describe("MatchRoundRunner", () => {
           matchId: "match-1",
           roundNo: 1,
           correctAnswer: "A",
+          survivingCount: 1,
           eliminatedPlayerIds: ["p2"],
+          eliminatedReasons: { p2: "WRONG_ANSWER" },
         }),
       );
-      expect(emitSpy).toHaveBeenCalledWith(
-        ServerEvent.PLAYER_ELIMINATED,
-        expect.objectContaining({ playerId: "p2" }),
-      );
+      expect(
+        emitSpy.mock.calls.some(
+          (call) => call[0] === ServerEvent.PLAYER_ELIMINATED,
+        ),
+      ).toBe(false);
       expect(matchService.saveRoundAndAnswers).toHaveBeenCalledTimes(1);
     });
 
@@ -2571,6 +2592,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2638,6 +2660,7 @@ describe("MatchRoundRunner", () => {
         }),
         getCurrentRound: () => round,
         getEventLog: () => [],
+        forEachEvent: () => {},
         transition: vi.fn(),
       } as any;
       vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(
@@ -2659,13 +2682,16 @@ describe("MatchRoundRunner", () => {
           matchId: "match-1",
           roundNo: 1,
           correctAnswer: "A",
+          survivingCount: 1,
           eliminatedPlayerIds: ["p2"],
+          eliminatedReasons: { p2: "WRONG_ANSWER" },
         }),
       );
-      expect(emitSpy).toHaveBeenCalledWith(
-        ServerEvent.PLAYER_ELIMINATED,
-        expect.objectContaining({ playerId: "p2" }),
-      );
+      expect(
+        emitSpy.mock.calls.some(
+          (call) => call[0] === ServerEvent.PLAYER_ELIMINATED,
+        ),
+      ).toBe(false);
       expect(matchService.saveRoundAndAnswers).toHaveBeenCalledTimes(1);
     });
   });
@@ -3273,6 +3299,7 @@ describe("MatchRoundRunner", () => {
       );
       (matchService.getStateMachine as any).mockResolvedValue(sm);
       (matchService.persistStateMachine as any).mockResolvedValue("RETRY");
+      const serializeSpy = vi.spyOn(sm, "serialize");
 
       (runner as any).scheduleBotCardPlays(
         "match-bot-rollback",
@@ -3291,6 +3318,7 @@ describe("MatchRoundRunner", () => {
 
       await vi.advanceTimersByTimeAsync(3000);
 
+      expect(serializeSpy).not.toHaveBeenCalled();
       expect(matchService.evictStateMachine).toHaveBeenCalledWith(
         "match-bot-rollback",
       );
@@ -4368,6 +4396,52 @@ describe("MatchRoundRunner", () => {
 
       await (runner as any).endRound("m-rr", "r-1", server);
       expect(checkSpy).toHaveBeenCalledWith("m-rr", "r-1", server);
+    });
+
+    it("armPhaseTimer removes timer handle from active timer set when it fires", () => {
+      vi.useFakeTimers();
+      try {
+        const callback = vi.fn();
+        (runner as any).armPhaseTimer("m-timer-clean", callback, 100);
+        const timerSet: Set<NodeJS.Timeout> = (
+          runner as any
+        ).timers.ensureMatch("m-timer-clean");
+        expect(timerSet.size).toBe(1);
+
+        vi.advanceTimersByTime(100);
+
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(timerSet.size).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("disposes match timers when persistStateMachine returns RETRY or BLIND in endRound and finishMatchLoopInner", async () => {
+      const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+      const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      stateMachine.startRound({
+        id: "q-disp",
+        content: "Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+        difficulty: "EASY",
+      });
+      vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
+        "BLIND",
+      );
+      await (runner as any).endRound("match-1", "room-1", server);
+      expect(disposeSpy).toHaveBeenCalledWith("match-1");
+
+      disposeSpy.mockClear();
+      vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
+        "RETRY",
+      );
+      await (runner as any).finishMatchLoop("match-1", "room-1", server);
+      expect(disposeSpy).toHaveBeenCalledWith("match-1");
     });
   });
 });

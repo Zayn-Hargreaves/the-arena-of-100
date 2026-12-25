@@ -5,7 +5,10 @@
 
 // State Machine
 export { MatchStateMachine } from "./match-state-machine";
-export type { StateTransitionHandler } from "./match-state-machine";
+export type {
+  StateTransitionHandler,
+  CardMoveCheckpoint,
+} from "./match-state-machine";
 export {
   eliminationsForRound,
   isAnswerMatch,

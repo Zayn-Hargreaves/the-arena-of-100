@@ -124,10 +124,18 @@ const SHA256_K = new Uint32Array([
   0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
+const SHA256_INIT = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+  0x1f83d9ab, 0x5be0cd19,
+]);
+// Module-level scratch buffers reused across synchronous `sha256Bytes` calls
+// (safe because JS is single-threaded and `sha256Bytes` invokes no callbacks
+// and always returns a fresh 32-byte digest `Uint8Array`).
+const SHA256_H = new Uint32Array(8);
+const SHA256_W = new Uint32Array(64);
+
 function utf8Encode(s: string): number[] {
   const out: number[] = [];
-  // U+FFFD in UTF-8: 0xEF 0xBF 0xBD.
-  const REPLACEMENT = [0xef, 0xbf, 0xbd];
   const isSurrogate = (c: number) => c >= 0xd800 && c < 0xe000;
   for (let i = 0; i < s.length; i++) {
     const c = s.codePointAt(i) ?? 0;
@@ -144,9 +152,9 @@ function utf8Encode(s: string): number[] {
         0x80 | (c & 0x3f),
       );
     } else if (isSurrogate(c)) {
-      // Unpaired high or low surrogate — encode as U+FFFD
+      // Unpaired high or low surrogate — encode as U+FFFD (0xEF 0xBF 0xBD)
       // (matches the WHATWG Encoding Standard used by TextEncoder).
-      out.push(...REPLACEMENT);
+      out.push(0xef, 0xbf, 0xbd);
     } else {
       out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
     }
@@ -168,24 +176,34 @@ export function sha256Bytes(bytes: readonly number[]): Uint8Array {
   const buf = new Uint8Array(total);
   for (let i = 0; i < len; i++) buf[i] = bytes[i] ?? 0;
   buf[len] = 0x80;
-  // Append 64-bit big-endian length-in-bits. We compute the
-  // high/low 32-bit words from a single BigInt shift so very large
-  // inputs (>2^32 bits) do NOT silently overflow a JS `>>> 32`.
-  const bitLen = BigInt(len) * 8n;
-  buf[total - 8] = Number((bitLen >> 56n) & 0xffn);
-  buf[total - 7] = Number((bitLen >> 48n) & 0xffn);
-  buf[total - 6] = Number((bitLen >> 40n) & 0xffn);
-  buf[total - 5] = Number((bitLen >> 32n) & 0xffn);
-  buf[total - 4] = Number((bitLen >> 24n) & 0xffn);
-  buf[total - 3] = Number((bitLen >> 16n) & 0xffn);
-  buf[total - 2] = Number((bitLen >> 8n) & 0xffn);
-  buf[total - 1] = Number(bitLen & 0xffn);
+  // Append 64-bit big-endian length-in-bits. Fast 32-bit math avoids
+  // BigInt allocations for all inputs < 512 MiB; larger inputs fall
+  // back to BigInt so high bits never overflow `>>> 32`.
+  if (len < 0x20000000) {
+    const bitLenLow = (len << 3) >>> 0;
+    buf[total - 8] = 0;
+    buf[total - 7] = 0;
+    buf[total - 6] = 0;
+    buf[total - 5] = 0;
+    buf[total - 4] = (bitLenLow >>> 24) & 0xff;
+    buf[total - 3] = (bitLenLow >>> 16) & 0xff;
+    buf[total - 2] = (bitLenLow >>> 8) & 0xff;
+    buf[total - 1] = bitLenLow & 0xff;
+  } else {
+    const bitLen = BigInt(len) * 8n;
+    buf[total - 8] = Number((bitLen >> 56n) & 0xffn);
+    buf[total - 7] = Number((bitLen >> 48n) & 0xffn);
+    buf[total - 6] = Number((bitLen >> 40n) & 0xffn);
+    buf[total - 5] = Number((bitLen >> 32n) & 0xffn);
+    buf[total - 4] = Number((bitLen >> 24n) & 0xffn);
+    buf[total - 3] = Number((bitLen >> 16n) & 0xffn);
+    buf[total - 2] = Number((bitLen >> 8n) & 0xffn);
+    buf[total - 1] = Number(bitLen & 0xffn);
+  }
 
-  const H = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-    0x1f83d9ab, 0x5be0cd19,
-  ]);
-  const W = new Uint32Array(64);
+  SHA256_H.set(SHA256_INIT);
+  const H = SHA256_H;
+  const W = SHA256_W;
 
   for (let block = 0; block < total; block += 64) {
     for (let i = 0; i < 16; i++) {

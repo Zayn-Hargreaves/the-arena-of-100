@@ -12,7 +12,10 @@ import {
   applyOptimisticCardPick,
   applyOptimisticCardPlay,
 } from "../updaters/card.updaters";
-import { trackPendingCardCommand } from "../socket-store.state-maps";
+import {
+  hasPendingCardCommand,
+  trackPendingCardCommand,
+} from "../socket-store.state-maps";
 
 export interface CardSlice {
   cardState: CardState;
@@ -39,6 +42,7 @@ export const createCardSlice: StateCreator<SocketState, [], [], CardSlice> = (
     const socket = get().socket;
     const matchId = get().room?.currentMatchId ?? get().match?.id;
     if (!socket?.connected || !matchId) return;
+    if (hasPendingCardCommand("PICK", matchId, offerSeqNo)) return;
 
     const commandId = generateId();
     const currentCardState = get().cardState;
@@ -71,6 +75,7 @@ export const createCardSlice: StateCreator<SocketState, [], [], CardSlice> = (
     const socket = get().socket;
     const matchId = get().room?.currentMatchId ?? get().match?.id;
     if (!socket?.connected || !matchId) return;
+    if (hasPendingCardCommand("PLAY", matchId, offerSeqNo, cardId)) return;
 
     const commandId = generateId();
     const currentCardState = get().cardState;

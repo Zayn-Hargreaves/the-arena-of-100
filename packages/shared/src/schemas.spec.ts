@@ -4,9 +4,10 @@
 // these tests give the same guarantee a vitest run so a regression
 // shows up in the test summary too.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   ReplayEventSchema,
+  SubmitAnswerPayloadSchema,
   JoinMatchmakingPayloadSchema,
   MatchmakingStatusPayloadSchema,
   MatchmakingMatchedPayloadSchema,
@@ -97,6 +98,56 @@ describe("ReplayEvent schema <-> type derivation", () => {
       },
     };
     expect(ReplayEventSchema.parse(sample).type).toBe("ROUND_STARTED");
+  });
+
+  describe("SubmitAnswerPayloadSchema clientTimestamp validation", () => {
+    const basePayload = {
+      matchId: "m1",
+      roundNo: 1,
+      answer: "A",
+      submissionId: "sub-1",
+    };
+
+    it("accepts timestamps within the allowed skew window using a single Date.now() read", () => {
+      const now = 1_700_000_000_000;
+      const spy = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        const result = SubmitAnswerPayloadSchema.safeParse({
+          ...basePayload,
+          clientTimestamp: now,
+        });
+        expect(result.success).toBe(true);
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("rejects timestamps too far in the past or future with distinct messages", () => {
+      const now = 1_700_000_000_000;
+      const spy = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        const past = SubmitAnswerPayloadSchema.safeParse({
+          ...basePayload,
+          clientTimestamp: now - 5 * 60 * 1000 - 1,
+        });
+        expect(past.success).toBe(false);
+        expect(past.error?.issues[0]?.message).toBe(
+          "clientTimestamp too far in the past",
+        );
+
+        const future = SubmitAnswerPayloadSchema.safeParse({
+          ...basePayload,
+          clientTimestamp: now + 5 * 60 * 1000 + 1,
+        });
+        expect(future.success).toBe(false);
+        expect(future.error?.issues[0]?.message).toBe(
+          "clientTimestamp too far in the future",
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 
   describe("Matchmaking schemas", () => {

@@ -177,8 +177,9 @@ export interface RoundEndedPayload {
   matchId: string;
   roundNo: number;
   correctAnswer: string;
-  survivingPlayerIds: string[];
+  survivingCount: number;
   eliminatedPlayerIds: string[];
+  eliminatedReasons?: Record<string, EliminationReason>;
 }
 
 export interface AnswerSubmittedPayload {
@@ -570,9 +571,11 @@ function cloneAndFreezeInner<T>(value: T, seen: WeakSet<object>): T {
     // a shallow-frozen parent to keep mutable children reachable
     // from the returned event payload.
     if (Array.isArray(value)) {
-      return Object.freeze(
-        [...value].map((v) => cloneAndFreezeInner(v, seen)) as unknown as T[],
-      ) as T;
+      const arr = new Array(value.length);
+      for (let i = 0; i < value.length; i++) {
+        arr[i] = cloneAndFreezeInner(value[i], seen);
+      }
+      return Object.freeze(arr) as T;
     }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
@@ -584,15 +587,27 @@ function cloneAndFreezeInner<T>(value: T, seen: WeakSet<object>): T {
         `createEvent: ${ctor ?? "class"} instance is not a serializable plain object payload`,
       );
     }
-    // `Object.entries` walks enumerable string-keyed properties and invokes
+    // `Object.keys` walks enumerable string-keyed properties and evaluates
     // each accessor (getter) exactly once to capture its return value.
     // Symbol-keyed and non-enumerable properties are intentionally omitted.
-    const cloned = Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
-        k,
-        cloneAndFreezeInner(v, seen),
-      ]),
-    ) as T;
+    const src = value as Record<string, unknown>;
+    const keys = Object.keys(src);
+    const cloned: Record<string, unknown> =
+      proto === null ? Object.create(null) : {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const v = cloneAndFreezeInner(src[k], seen);
+      if (k === "__proto__") {
+        Object.defineProperty(cloned, k, {
+          value: v,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        cloned[k] = v;
+      }
+    }
     return Object.freeze(cloned) as T;
   } finally {
     // Drop the object from the recursion path so a sibling reference

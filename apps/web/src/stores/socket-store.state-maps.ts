@@ -68,6 +68,25 @@ export function trackPendingCardCommand(cmd: PendingCardCommand): void {
   pendingCardCommands.set(cmd.commandId, cmd);
 }
 
+export function hasPendingCardCommand(
+  type: "PICK" | "PLAY",
+  matchId: string,
+  offerSeqNo: number,
+  cardId?: CardId,
+): boolean {
+  for (const cmd of pendingCardCommands.values()) {
+    if (
+      cmd.type === type &&
+      cmd.matchId === matchId &&
+      cmd.offerSeqNo === offerSeqNo &&
+      (cardId === undefined || cmd.cardId === cardId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function recordPendingSecondChanceConsumption(
   submissionId: string,
   entry: PendingSecondChanceConsumption,

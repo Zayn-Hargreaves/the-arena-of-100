@@ -8,6 +8,9 @@ import {
   type TopicVotingFinishedPayload,
   type CardId,
   type ClassId,
+  type ClassAssignedSocketPayload,
+  type EliminationReason,
+  type RoundEndedPayload,
 } from "@arena/shared";
 import type { Server } from "socket.io";
 
@@ -85,8 +88,9 @@ export interface RoundEndedEmitContext {
   matchId: string;
   state: MatchStateLike;
   correctAnswer: string;
-  survivingIds: string[];
+  survivingCount: number;
   eliminatedIds: string[];
+  eliminatedReasons?: Record<string, EliminationReason>;
 }
 
 export function emitRoundEnded(ctx: RoundEndedEmitContext) {
@@ -96,21 +100,21 @@ export function emitRoundEnded(ctx: RoundEndedEmitContext) {
     matchId,
     state,
     correctAnswer,
-    survivingIds,
+    survivingCount,
     eliminatedIds,
+    eliminatedReasons,
   } = ctx;
   const channel = getRoomChannel(roomId);
-  // Convert Maps to arrays for Socket.io serialization
-  const playerInfos = Array.from(state.players.values());
-  // Broadcast ROUND_ENDED (KHÔNG gửi correctAnswer trong question object)
-  server.to(channel).emit(ServerEvent.ROUND_ENDED, {
+  const payload: RoundEndedPayload = {
     matchId,
     roundNo: state.currentRoundNo,
     correctAnswer, // standalone field, NOT inside question
-    survivingPlayerIds: survivingIds,
+    survivingCount,
     eliminatedPlayerIds: eliminatedIds,
-    playerResults: playerInfos,
-  });
+    ...(eliminatedReasons ? { eliminatedReasons } : {}),
+  };
+  // Broadcast trimmed ROUND_ENDED delta (no full survivingPlayerIds or playerResults list)
+  server.to(channel).emit(ServerEvent.ROUND_ENDED, payload);
 }
 
 export interface PlayerEliminatedReason {
@@ -263,17 +267,21 @@ export function emitTopicVotingFinished(
 
 export function emitClassAssigned(
   server: Server,
-  roomId: string,
   matchId: string,
   assignments: Array<{ playerId: string; classId: ClassId }>,
-  seedUsed: string,
-) {
-  const channel = getRoomChannel(roomId);
-  server.to(channel).emit(ServerEvent.CLASS_ASSIGNED, {
-    matchId,
-    assignments,
-    seedUsed,
-  });
+  botIds?: ReadonlySet<string>,
+): void {
+  for (const assignment of assignments) {
+    if (botIds?.has(assignment.playerId)) continue;
+    const payload: ClassAssignedSocketPayload = {
+      matchId,
+      playerId: assignment.playerId,
+      classId: assignment.classId,
+    };
+    server
+      .to(getPlayerChannel(assignment.playerId))
+      .emit(ServerEvent.CLASS_ASSIGNED, payload);
+  }
 }
 
 export interface CardOfferEmitContext {

@@ -9,7 +9,10 @@ const mockConnect = vi.fn().mockResolvedValue(undefined);
 const mockUseSocketStore = vi.fn();
 
 vi.mock("@/stores/socket-store", () => ({
-  useSocketStore: () => mockUseSocketStore(),
+  useSocketStore: (selector?: (state: unknown) => unknown) => {
+    const state = mockUseSocketStore();
+    return typeof selector === "function" ? selector(state) : state;
+  },
 }));
 
 import { AppShellLayout } from "./app-shell-layout";

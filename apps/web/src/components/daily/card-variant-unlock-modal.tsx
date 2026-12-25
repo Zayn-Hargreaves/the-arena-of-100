@@ -58,6 +58,16 @@ export function CardVariantUnlockModal({
   const t = useTranslations("Cards");
   const containerRef = React.useRef<HTMLDialogElement>(null);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Focus management — move focus into the modal when it opens,
   // trap Tab/Shift+Tab within its interactive controls while open,
@@ -153,7 +163,13 @@ export function CardVariantUnlockModal({
     try {
       await navigator.clipboard.writeText(shareText);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {
       // Fall through silently — share modal stays open.
     }

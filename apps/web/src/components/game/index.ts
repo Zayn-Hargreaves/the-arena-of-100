@@ -7,7 +7,9 @@ export { EliminatedOverlay } from "./eliminated-overlay";
 export { SpectatorBanner } from "./spectator-banner";
 export {
   GameStateRibbon,
+  LiveGameStateRibbon,
   type GameStateRibbonProps,
+  type LiveGameStateRibbonProps,
 } from "./game-state-ribbon";
 export { QuestionCard, type QuestionCardProps } from "./question-card";
 export { AnswerPanel, type AnswerPanelProps } from "./answer-panel";

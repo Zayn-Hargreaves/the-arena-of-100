@@ -41,13 +41,16 @@ const store: StoreSnapshot = {
 };
 
 vi.mock("@/stores/socket-store", () => ({
-  useSocketStore: () => ({
-    isConnected: store.isConnected,
-    userId: store.userId,
-    username: store.username,
-    room: store.room,
-    joinRoom: store.joinRoom,
-  }),
+  useSocketStore: (selector?: (state: StoreSnapshot) => unknown) => {
+    const state: StoreSnapshot = {
+      isConnected: store.isConnected,
+      userId: store.userId,
+      username: store.username,
+      room: store.room,
+      joinRoom: store.joinRoom,
+    };
+    return typeof selector === "function" ? selector(state) : state;
+  },
 }));
 
 import { useLobbyLifecycle } from "./use-lobby-lifecycle";

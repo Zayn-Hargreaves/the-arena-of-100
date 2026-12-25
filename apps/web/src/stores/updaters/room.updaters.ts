@@ -17,6 +17,7 @@ import {
 } from "@arena/shared";
 import {
   createInitialCardState,
+  getMatchSessionResetState,
   type Player,
   type SocketState,
 } from "../socket-store.types";
@@ -50,15 +51,7 @@ function createRoomEnteredState(
   countdownEndsAt: number | null,
 ): Partial<SocketState> {
   return {
-    match: null,
-    cardState: createInitialCardState(),
-    topicVoting: null,
-    lastAnswerResult: null,
-    pendingAnswer: null,
-    remainingCount: null,
-    lastSeenSeqNo: 0,
-    isEliminated: false,
-    eliminationReason: null,
+    ...getMatchSessionResetState(),
     room: {
       id: data.roomId,
       code: data.code,
@@ -246,15 +239,7 @@ export function applyRoomTerminatedState(
 ): Partial<SocketState> {
   return {
     room: null,
-    match: null,
-    topicVoting: null,
-    lastSeenSeqNo: 0,
-    cardState: createInitialCardState(),
-    remainingCount: null,
-    lastAnswerResult: null,
-    pendingAnswer: null,
-    isEliminated: false,
-    eliminationReason: null,
+    ...getMatchSessionResetState(),
     roomTerminated: true,
     roomTerminationMessage: data.message ?? null,
   };

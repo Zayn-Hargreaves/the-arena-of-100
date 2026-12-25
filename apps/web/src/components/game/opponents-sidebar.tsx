@@ -26,7 +26,7 @@ export interface OpponentsSidebarProps {
  * deterministic join order within each group. Falls back to a neutral
  * "waiting for player list" hint when the roster is empty.
  */
-export const OpponentsSidebar: React.FC<OpponentsSidebarProps> = ({
+const OpponentsSidebarBase: React.FC<OpponentsSidebarProps> = ({
   players,
   userId,
 }) => {
@@ -49,6 +49,19 @@ export const OpponentsSidebar: React.FC<OpponentsSidebarProps> = ({
       spritesheet: localStorage.getItem("avatarSpritesheet") || "",
     });
   }, []);
+
+  const sortedPlayers = React.useMemo(
+    () =>
+      [...players].sort((a, b) => {
+        const aEliminated = a.status === "ELIMINATED";
+        const bEliminated = b.status === "ELIMINATED";
+        if (aEliminated !== bEliminated) {
+          return aEliminated ? 1 : -1;
+        }
+        return 0;
+      }),
+    [players],
+  );
 
   const getPlayerAvatar = (name: string, id: string) => {
     if (id === userId) {
@@ -80,7 +93,7 @@ export const OpponentsSidebar: React.FC<OpponentsSidebarProps> = ({
       </h3>
 
       <div className="space-y-3 max-h-[300px] overflow-y-auto pr-1">
-        {players.length === 0 ? (
+        {sortedPlayers.length === 0 ? (
           <div
             data-testid="opponents-empty"
             className="text-xs text-candy-ink/50 italic px-2 py-3 text-center"
@@ -88,66 +101,58 @@ export const OpponentsSidebar: React.FC<OpponentsSidebarProps> = ({
             {t("opponentsEmpty")}
           </div>
         ) : (
-          [...players]
-            .sort((a, b) => {
-              const aEliminated = a.status === "ELIMINATED";
-              const bEliminated = b.status === "ELIMINATED";
-              if (aEliminated !== bEliminated) {
-                return aEliminated ? 1 : -1;
-              }
-              return 0;
-            })
-            .map((player) => {
-              const avatarDetail = getPlayerAvatar(player.name, player.id);
-              const isAlive = player.status !== "ELIMINATED";
+          sortedPlayers.map((player) => {
+            const avatarDetail = getPlayerAvatar(player.name, player.id);
+            const isAlive = player.status !== "ELIMINATED";
 
-              return (
-                <div
-                  key={player.id}
-                  data-testid={`opponent-${player.id}`}
-                  className="flex items-center justify-between p-2.5 rounded-xl bg-candy-cloud border-[2px] border-candy-ink text-xs shadow-[2px_2px_0_0_#2B2D42]"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <AvatarFrame size="xs" className="bg-white">
-                      {avatarDetail.isAnimated && avatarDetail.spritesheet ? (
-                        <AnimatedSprite
-                          src={avatarDetail.spritesheet}
-                          width="28px"
-                          height="28px"
-                          scale={0.16}
-                          row={0}
-                          speed={120}
-                        />
-                      ) : (
-                        <Avatar
-                          size="xs"
-                          fallback={avatarDetail.seed}
-                          className="border-0 shadow-none"
-                        />
-                      )}
-                    </AvatarFrame>
-                    <span className="font-display font-black text-candy-ink truncate max-w-[80px]">
-                      {player.name}
-                    </span>
-                  </div>
-                  <div className="shrink-0 ml-1">
-                    {isAlive ? (
-                      <span className="text-[9px] font-display font-black text-candy-ink bg-candy-mint border-[1.5px] border-candy-ink px-1.5 py-0.5 rounded-md shadow-[1px_1px_0_0_#2B2D42]">
-                        {t("aliveStatus")}
-                      </span>
+            return (
+              <div
+                key={player.id}
+                data-testid={`opponent-${player.id}`}
+                className="flex items-center justify-between p-2.5 rounded-xl bg-candy-cloud border-[2px] border-candy-ink text-xs shadow-[2px_2px_0_0_#2B2D42]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AvatarFrame size="xs" className="bg-white">
+                    {avatarDetail.isAnimated && avatarDetail.spritesheet ? (
+                      <AnimatedSprite
+                        src={avatarDetail.spritesheet}
+                        width="28px"
+                        height="28px"
+                        scale={0.16}
+                        row={0}
+                        speed={120}
+                      />
                     ) : (
-                      <span className="text-[9px] font-display font-black text-white bg-candy-red border-[1.5px] border-candy-ink px-1.5 py-0.5 rounded-md shadow-[1px_1px_0_0_#2B2D42]">
-                        {t("eliminatedStatus")}
-                      </span>
+                      <Avatar
+                        size="xs"
+                        fallback={avatarDetail.seed}
+                        className="border-0 shadow-none"
+                      />
                     )}
-                  </div>
+                  </AvatarFrame>
+                  <span className="font-display font-black text-candy-ink truncate max-w-[80px]">
+                    {player.name}
+                  </span>
                 </div>
-              );
-            })
+                <div className="shrink-0 ml-1">
+                  {isAlive ? (
+                    <span className="text-[9px] font-display font-black text-candy-ink bg-candy-mint border-[1.5px] border-candy-ink px-1.5 py-0.5 rounded-md shadow-[1px_1px_0_0_#2B2D42]">
+                      {t("aliveStatus")}
+                    </span>
+                  ) : (
+                    <span className="text-[9px] font-display font-black text-white bg-candy-red border-[1.5px] border-candy-ink px-1.5 py-0.5 rounded-md shadow-[1px_1px_0_0_#2B2D42]">
+                      {t("eliminatedStatus")}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })
         )}
       </div>
     </div>
   );
 };
 
+export const OpponentsSidebar = React.memo(OpponentsSidebarBase);
 OpponentsSidebar.displayName = "OpponentsSidebar";
