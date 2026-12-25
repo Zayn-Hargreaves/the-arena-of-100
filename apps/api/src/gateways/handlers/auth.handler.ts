@@ -20,6 +20,11 @@ import { MatchService } from "../../modules/match/match.service";
 import { GameLoopService } from "../../modules/match/game-loop.service";
 import { LobbyCountdownService } from "../../modules/match/lobby-countdown.service";
 import { PresenceService } from "../../modules/match/presence.service";
+import {
+  MatchCommandService,
+  makeCommandEnvelope,
+} from "../../modules/match/match-command.service";
+import { ClusterService } from "../../modules/cluster/cluster.service";
 import { BaseHandler } from "./base.handler";
 
 @Injectable()
@@ -52,6 +57,8 @@ export class AuthHandler extends BaseHandler {
     private readonly gameLoopService: GameLoopService,
     private readonly lobbyCountdownService: LobbyCountdownService,
     private readonly presenceService: PresenceService,
+    private readonly matchCommand: MatchCommandService,
+    private readonly cluster: ClusterService,
   ) {
     super();
   }
@@ -96,15 +103,24 @@ export class AuthHandler extends BaseHandler {
         // B4b (revert): the per-player `player:${userId}` channel is the
         // submitter-private destination for the owner's canonical
         // ANSWER_RESULT. Cross-node delivery is handled by the Socket.io
-        // Redis adapter. Leave any previously-joined `player:*` channel
-        // first (user-switch on a reused socket), then join the new one.
+        // Redis adapter. Leave any OTHER previously-joined `player:*`
+        // channel (user-switch on a reused socket) and await all leaves
+        // before joining the target so a re-auth cannot race and drop the
+        // socket from its own channel.
+        const targetPlayerChannel = getPlayerChannel(decoded.userId);
+        const stalePlayerLeaves: Promise<unknown>[] = [];
         for (const roomName of Array.from(client.rooms ?? [])) {
-          if (roomName === client.id) continue;
+          if (roomName === client.id || roomName === targetPlayerChannel) {
+            continue;
+          }
           if (roomName.startsWith("player:")) {
-            void client.leave(roomName);
+            stalePlayerLeaves.push(Promise.resolve(client.leave(roomName)));
           }
         }
-        await client.join(getPlayerChannel(decoded.userId));
+        if (stalePlayerLeaves.length > 0) {
+          await Promise.all(stalePlayerLeaves);
+        }
+        await client.join(targetPlayerChannel);
 
         if (
           previousUserId &&
@@ -137,7 +153,7 @@ export class AuthHandler extends BaseHandler {
             // or the socket was force-closed for an unrelated
             // reason). The stale entry was already overwritten by
             // the set above, so no further cleanup is needed here.
-            this.logger.log(
+            this.logger.debug(
               `Connected-players map had stale entry for user ${decoded.userId} (socket ${oldSocketId} no longer in namespace); cleaned up by overwrite`,
             );
           }
@@ -148,7 +164,7 @@ export class AuthHandler extends BaseHandler {
           username: decoded.username,
         } satisfies AuthenticatedPayload);
 
-        this.logger.log(`Player authenticated: ${decoded.username}`);
+        this.logger.debug(`Player authenticated: ${decoded.username}`);
 
         // Reconnection sync: restore room/match state
         await this.syncReconnection(client, decoded.userId);
@@ -206,7 +222,7 @@ export class AuthHandler extends BaseHandler {
           client,
         );
 
-        this.logger.log(`Player disconnected: ${userId}`);
+        this.logger.debug(`Player disconnected: ${userId}`);
       }
     }
   }
@@ -347,13 +363,19 @@ export class AuthHandler extends BaseHandler {
           await this.presenceService.updatePresence(room.id, userId);
 
           if (room.currentMatchId) {
-            const stateMachine = await this.matchService.getStateMachine(
-              room.currentMatchId,
+            // B4b single-writer: forward `player_reconnect` to the owner's
+            // durable command stream instead of mutating stateMachine and
+            // blind-persisting from a potentially non-owner node.
+            await this.matchCommand.forward(
+              makeCommandEnvelope({
+                matchId: room.currentMatchId,
+                emittedByNodeId: this.cluster.nodeId,
+                body: {
+                  type: "player_reconnect",
+                  userId,
+                },
+              }),
             );
-            if (stateMachine) {
-              stateMachine.reconnectPlayer(userId);
-              await this.matchService.persistStateMachine(room.currentMatchId);
-            }
           }
         }),
       );
@@ -367,19 +389,16 @@ export class AuthHandler extends BaseHandler {
         mostRecentRoom.id,
       );
 
-      const mostRecentRoomPlayers = await Promise.all(
-        mostRecentRoom.players.map(async (p) => {
-          const isOnline = await this.presenceService.isPresent(
-            mostRecentRoom.id,
-            p.userId,
-          );
-          return {
-            playerId: p.userId,
-            playerName: p.user.username,
-            isOnline,
-          };
-        }),
-      );
+      const playerIds = mostRecentRoom.players.map((p) => p.userId);
+      const presenceMap =
+        playerIds.length > 0
+          ? await this.presenceService.arePresent(mostRecentRoom.id, playerIds)
+          : new Map<string, boolean>();
+      const mostRecentRoomPlayers = mostRecentRoom.players.map((p) => ({
+        playerId: p.userId,
+        playerName: p.user.username,
+        isOnline: presenceMap.get(p.userId) ?? false,
+      }));
 
       client.emit(ServerEvent.ROOM_JOINED, {
         roomId: mostRecentRoom.id,
@@ -415,7 +434,7 @@ export class AuthHandler extends BaseHandler {
       }
 
       if (userActiveRooms.length > 1) {
-        this.logger.log(
+        this.logger.debug(
           `Reconnected user ${userId} to ${userActiveRooms.length} active rooms; ` +
             `primary channel=${mostRecentRoom.id}, also joined: ${sortedByJoinedAt
               .slice(1)
@@ -423,7 +442,7 @@ export class AuthHandler extends BaseHandler {
               .join(", ")}`,
         );
       } else {
-        this.logger.log(
+        this.logger.debug(
           `Reconnected user ${userId} to room ${mostRecentRoom.id}`,
         );
       }

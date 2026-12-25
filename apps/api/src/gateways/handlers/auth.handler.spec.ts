@@ -7,6 +7,8 @@ import { MatchService } from "../../modules/match/match.service";
 import { GameLoopService } from "../../modules/match/game-loop.service";
 import { LobbyCountdownService } from "../../modules/match/lobby-countdown.service";
 import { PresenceService } from "../../modules/match/presence.service";
+import { MatchCommandService } from "../../modules/match/match-command.service";
+import { ClusterService } from "../../modules/cluster/cluster.service";
 
 describe("AuthHandler", () => {
   let handler: AuthHandler;
@@ -16,6 +18,8 @@ describe("AuthHandler", () => {
   let gameLoopService: GameLoopService;
   let lobbyCountdownService: LobbyCountdownService;
   let presenceService: PresenceService;
+  let matchCommand: MatchCommandService;
+  let cluster: ClusterService;
   let client: Socket;
 
   let mockSockets: Map<string, any>;
@@ -37,8 +41,18 @@ describe("AuthHandler", () => {
     } as unknown as LobbyCountdownService;
     presenceService = {
       isPresent: vi.fn().mockResolvedValue(true),
+      arePresent: vi
+        .fn()
+        .mockImplementation(
+          async (_roomId: string, userIds: string[]) =>
+            new Map(userIds.map((id) => [id, true])),
+        ),
       updatePresence: vi.fn().mockResolvedValue(undefined),
     } as unknown as PresenceService;
+    matchCommand = {
+      forward: vi.fn().mockResolvedValue(undefined),
+    } as unknown as MatchCommandService;
+    cluster = { nodeId: "node-a" } as unknown as ClusterService;
     handler = new AuthHandler(
       authService,
       roomService,
@@ -46,6 +60,8 @@ describe("AuthHandler", () => {
       gameLoopService,
       lobbyCountdownService,
       presenceService,
+      matchCommand,
+      cluster,
     );
     mockSockets = new Map();
     client = {
@@ -559,7 +575,9 @@ describe("AuthHandler", () => {
       expect(updatePresenceOrder).toBeDefined();
       expect(emitOrder).toBeDefined();
       expect(updatePresenceOrder).toBeLessThan(emitOrder as number);
-      expect(presenceService.isPresent).toHaveBeenCalledWith("r1", "u1");
+      expect(presenceService.arePresent).toHaveBeenCalledTimes(1);
+      expect(presenceService.arePresent).toHaveBeenCalledWith("r1", ["u1"]);
+      expect(presenceService.isPresent).not.toHaveBeenCalled();
       expect(client.emit).toHaveBeenCalledWith(
         ServerEvent.ROOM_JOINED,
         expect.objectContaining({
@@ -606,8 +624,16 @@ describe("AuthHandler", () => {
 
       await handler.handleAuthenticate(client, { token: "t" });
 
-      expect(mockStateMachine.reconnectPlayer).toHaveBeenCalledWith("u1");
-      expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
+      expect(matchCommand.forward).toHaveBeenCalledWith(
+        expect.objectContaining({
+          schemaVersion: 1,
+          matchId: "m1",
+          emittedByNodeId: "node-a",
+          body: { type: "player_reconnect", userId: "u1" },
+        }),
+      );
+      expect(mockStateMachine.reconnectPlayer).not.toHaveBeenCalled();
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
       expect(mockStateMachine.getSnapshot).toHaveBeenCalledWith(17, "u1");
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
     });
@@ -700,11 +726,23 @@ describe("AuthHandler", () => {
         expect(presenceRooms).toContain("r2");
         expect(presenceCalls).toHaveLength(2);
 
-        // The match state machine is reconnected for r1.
-        expect(mockSm1.reconnectPlayer).toHaveBeenCalledWith("u1");
-        // The persistence call uses the matchId (m1) for the IN_GAME
-        // room.
-        expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
+        // The match reconnect command is forwarded to the owner for r1.
+        expect(matchCommand.forward).toHaveBeenCalledWith(
+          expect.objectContaining({
+            matchId: "m1",
+            emittedByNodeId: "node-a",
+            body: { type: "player_reconnect", userId: "u1" },
+          }),
+        );
+        expect(mockSm1.reconnectPlayer).not.toHaveBeenCalled();
+        expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+
+        expect(presenceService.arePresent).toHaveBeenCalledTimes(1);
+        expect(presenceService.arePresent).toHaveBeenCalledWith("r2", [
+          "u1",
+          "u2",
+        ]);
+        expect(presenceService.isPresent).not.toHaveBeenCalled();
 
         // ROOM_JOINED is emitted ONCE — for the most recent room
         // (r2, joinedAt=10:05). The web store has a single
@@ -815,6 +853,54 @@ describe("AuthHandler", () => {
         expect(client.emit).toHaveBeenCalledWith(
           ServerEvent.ROOM_JOINED,
           expect.objectContaining({ roomId: "r1" }),
+        );
+      });
+
+      it("maps batched arePresent online/offline statuses into ROOM_JOINED", async () => {
+        vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+          {
+            joinedAt: new Date(),
+            room: {
+              id: "r-batch",
+              code: "BAT",
+              type: "PUBLIC",
+              status: "WAITING",
+              hostId: "u1",
+              maxPlayers: 100,
+              currentMatchId: null,
+              players: [
+                { userId: "u1", user: { username: "Alice" } },
+                { userId: "u2", user: { username: "Bob" } },
+                { userId: "u3", user: { username: "Carol" } },
+              ],
+            },
+          },
+        ] as any);
+        vi.mocked(presenceService.arePresent).mockResolvedValueOnce(
+          new Map([
+            ["u1", true],
+            ["u2", false],
+          ]),
+        );
+
+        await handler.handleAuthenticate(client, { token: "t" });
+
+        expect(presenceService.arePresent).toHaveBeenCalledTimes(1);
+        expect(presenceService.arePresent).toHaveBeenCalledWith("r-batch", [
+          "u1",
+          "u2",
+          "u3",
+        ]);
+        expect(client.emit).toHaveBeenCalledWith(
+          ServerEvent.ROOM_JOINED,
+          expect.objectContaining({
+            roomId: "r-batch",
+            players: [
+              { playerId: "u1", playerName: "Alice", isOnline: true },
+              { playerId: "u2", playerName: "Bob", isOnline: false },
+              { playerId: "u3", playerName: "Carol", isOnline: false },
+            ],
+          }),
         );
       });
 

@@ -5,6 +5,8 @@ import {
   INCR_MATCH_GENERATION_SCRIPT,
   MATCH_CACHE_TTL_SEC,
   GENERATION_INVALIDATION_TIMEOUT_MS,
+  STATE_MACHINE_CACHE_MAX_SIZE,
+  STATE_MACHINE_CACHE_TTL_MS,
 } from "./match.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
@@ -54,6 +56,7 @@ describe("MatchService", () => {
         update: vi.fn().mockResolvedValue({}),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
+      $executeRaw: vi.fn().mockResolvedValue(1),
       $transaction: vi.fn(async (ops) => {
         // Execute all operations sequentially for test fidelity
         if (Array.isArray(ops)) {
@@ -110,6 +113,7 @@ describe("MatchService", () => {
       const result = await service.createMatch("r1");
 
       expect(result.id).toBe("m1");
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
       expect(prisma.matchPlayer.createMany).toHaveBeenCalled();
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r1" },
@@ -1352,13 +1356,11 @@ describe("MatchService", () => {
       // Redis state cleaned
       expect(redis.del).toHaveBeenCalledWith("match:state:m1");
       // H2 fix: the match+room update is wrapped in $transaction.
-      // The interactive transaction contains no score updateMany ops
-      // (isAdminTermination is true) but DOES contain match.updateMany +
-      // room.update.
-      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-      const txArg = vi.mocked(prisma.$transaction).mock.calls[0][0];
+      // createMatch also uses $transaction (1), plus finishMatch (1) = 2.
+      expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+      const txArg = vi.mocked(prisma.$transaction).mock.calls[1][0];
       expect(typeof txArg).toBe("function");
-      expect(prisma.matchPlayer.updateMany).not.toHaveBeenCalled();
+      expect(prisma.$executeRaw).not.toHaveBeenCalled();
     });
 
     it("persists scores for a natural match ending with no winner (isAdminTermination = false)", async () => {
@@ -1403,8 +1405,8 @@ describe("MatchService", () => {
         where: { id: "r1" },
         data: { status: "FINISHED" },
       });
-      // Since it ended naturally, buildScoreUpdateOps runs and calls updateMany for players
-      expect(prisma.matchPlayer.updateMany).toHaveBeenCalled();
+      // Since it ended naturally, buildScoreUpdateOps runs bulk SQL updates
+      expect(prisma.$executeRaw).toHaveBeenCalled();
     });
 
     it("swallows non-Error Redis delete failures when finishing a match", async () => {
@@ -1595,9 +1597,7 @@ describe("MatchService", () => {
         return ops(prisma);
       });
 
-      const matchPlayerUpdateManyBefore = vi.mocked(
-        prisma.matchPlayer.updateMany,
-      ).mock.calls.length;
+      const executeRawBefore = vi.mocked(prisma.$executeRaw).mock.calls.length;
       const redisDelBefore = vi.mocked(redis.del).mock.calls.length;
 
       // Kick off both finishMatch calls BEFORE awaiting either.
@@ -1620,9 +1620,7 @@ describe("MatchService", () => {
         secondPromise,
       ]);
 
-      const matchPlayerUpdateManyAfter = vi.mocked(
-        prisma.matchPlayer.updateMany,
-      ).mock.calls.length;
+      const executeRawAfter = vi.mocked(prisma.$executeRaw).mock.calls.length;
       const redisDelAfter = vi.mocked(redis.del).mock.calls.length;
 
       // Both calls return the canonical match row.
@@ -1641,56 +1639,15 @@ describe("MatchService", () => {
       );
       expect(counts).toEqual([0, 1]);
 
-      // The in-transaction re-claim returning count: 0 is the
-      // expected successful outcome — it must NOT block the
-      // winner's path through to Redis cleanup. Verify the
-      // winner-side Redis ops ran (see lines further down for the
-      // full Redis-cleanup assertion block).
-
-      // Phase 3 — data-field assertions for the two
-      // `matchPlayer.updateMany` calls. The two-phase claim ensures
-      // ONLY the successful claimant runs `buildScoreUpdateOps` and
-      // submits the score writes — the loser's pre-check returns
-      // count: 0 and short-circuits before any score work is done.
-      // Both finishMatch calls share the in-memory state machine
-      // (the test only calls `createMatch` once, so the event log is
-      // empty here). `cardsPlayed`/`classId` fall back to `0` / `null`
-      // for each player from the empty event log.
-      const playerUpdateCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls;
-      expect(playerUpdateCalls.length).toBe(2);
-
-      const seenData = playerUpdateCalls.map(
-        (call) => call[0]?.data as Record<string, unknown>,
+      // Only the winner executed bulk score + ELO SQL updates (2 statements max:
+      // 1 match_players UPDATE, optional 1 users ELO UPDATE).
+      expect(executeRawAfter - executeRawBefore).toBe(2);
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      expect(mpSql.values).toEqual(
+        expect.arrayContaining(["m_concurrent", "u1", "u2", 0, null]),
       );
-      // Every data payload has the expected keys + types.
-      for (const data of seenData) {
-        expect(data).toMatchObject({
-          score: expect.any(Number) as unknown,
-          cardsPlayed: 0,
-          classId: null,
-        });
-      }
-      // Each (matchId, userId) pair was written exactly once — only
-      // the winner ran scoreUpdateOps, so no per-player duplicate
-      // writes occur.
-      const wherePairs = new Set(
-        playerUpdateCalls
-          .map(
-            (call) =>
-              (call[0]?.where as { matchId: string; userId: string }) ?? null,
-          )
-          .filter((p): p is { matchId: string; userId: string } => p !== null)
-          .map((p) => `${p.matchId}::${p.userId}`),
-      );
-      expect(wherePairs.has("m_concurrent::u1")).toBe(true);
-      expect(wherePairs.has("m_concurrent::u2")).toBe(true);
-
-      // Score persistence runs ONLY in the winner's path — the two-
-      // phase claim short-circuits the loser before any score work.
-      // The winner's `buildScoreUpdateOps` produces one
-      // matchPlayer.updateMany per player (2 here).
-      expect(matchPlayerUpdateManyAfter - matchPlayerUpdateManyBefore).toBe(2);
 
       // Redis cleanup ran only on the winner's path — the winner reaches
       // the post-transaction block which deletes stateKey + revisionKey
@@ -2295,56 +2252,41 @@ describe("MatchService", () => {
       // contains the two score updates we're verifying below.
       const finishResult = await service.finishMatch("m1", "u1", "r1");
 
-      // Verify $transaction was invoked with an interactive transaction function
-      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-      const txArg = vi.mocked(prisma.$transaction).mock.calls[0][0];
+      // Verify $transaction was invoked for createMatch + finishMatch
+      expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+      const txArg = vi.mocked(prisma.$transaction).mock.calls[1][0];
       expect(typeof txArg).toBe("function");
 
-      // Regression for the H2 + scoreUpdateOps spread bug: the
-      // returned match object must be the result of match.update
-      // (at index `scoreUpdateOps.length` = 2), NOT the first
-      // score-updateMany result. With the previous `[match]`
-      // destructuring, this assertion would fail because the
-      // destructured value was `{ count }` from updateMany.
-      // The scoreUpdateOps here is `[u1Update, u2Update]`
-      // (length 2), so the match.update result is at index 2.
       expect(finishResult).toEqual(
         expect.objectContaining({ id: "m1", roomId: "r1" }),
       );
 
-      // Inspect each updateMany call's args to verify scores and ELO
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u1Call = updateManyCalls.find((c) => c[0].where.userId === "u1");
-      const u2Call = updateManyCalls.find((c) => c[0].where.userId === "u2");
-      expect(u1Call).toBeDefined();
-      expect(u2Call).toBeDefined();
-      // u1: rt=200 → (10000-200)/200 = 49 → total=149
-      expect(u1Call![0].where.matchId).toBe("m1");
-      expect(u1Call![0].data.score).toBe(149);
-      expect(u1Call![0].data.eloBefore).toBe(1200);
-      expect(u1Call![0].data.eloAfter).toBe(1216);
-      expect(u1Call![0].data.eloDelta).toBe(16);
-
-      // u2: rt=8000 → (10000-8000)/200 = 10 → total=110
-      expect(u2Call![0].data.score).toBe(110);
-      expect(u2Call![0].data.eloBefore).toBe(1200);
-      expect(u2Call![0].data.eloAfter).toBe(1184);
-      expect(u2Call![0].data.eloDelta).toBe(-16);
-
-      // Inspect user.updateMany ELO delta updates
-      const userUpdateManyCalls = vi.mocked(prisma.user.updateMany).mock
-        .calls as any[][];
-      const u1UserCall = userUpdateManyCalls.find((c) =>
-        c[0].where.id.in.includes("u1"),
+      // Bulk SQL updates: 1 UPDATE "match_players" + 1 UPDATE "users"
+      const rawCalls = vi.mocked(prisma.$executeRaw).mock.calls as Array<
+        [{ sql: string; values: unknown[] }]
+      >;
+      expect(rawCalls).toHaveLength(2);
+      // match_players rows: (matchId, userId, score, cardsPlayed, classId, eloBefore, eloAfter, eloDelta)
+      expect(rawCalls[0][0].sql).toContain('UPDATE "match_players"');
+      expect(rawCalls[0][0].values).toEqual(
+        expect.arrayContaining([
+          "m1",
+          "u1",
+          149,
+          0,
+          null,
+          1200,
+          1216,
+          16,
+          "u2",
+          110,
+          1184,
+          -16,
+        ]),
       );
-      const u2UserCall = userUpdateManyCalls.find((c) =>
-        c[0].where.id.in.includes("u2"),
-      );
-      expect(u1UserCall).toBeDefined();
-      expect(u2UserCall).toBeDefined();
-      expect(u1UserCall![0].data.elo).toEqual({ increment: 16 });
-      expect(u2UserCall![0].data.elo).toEqual({ increment: -16 });
+      // users rows: (id, delta)
+      expect(rawCalls[1][0].sql).toContain('UPDATE "users"');
+      expect(rawCalls[1][0].values).toEqual(["u1", 16, "u2", -16]);
     });
 
     it("restores state machine from Redis and persists scores when evicted from memory", async () => {
@@ -2371,20 +2313,17 @@ describe("MatchService", () => {
       await service.finishMatch("m1", "u1", "r1");
 
       // Scores are persisted through the restored state machine
-      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.$transaction).toHaveBeenCalledTimes(2);
       expect(prisma.match.updateMany).toHaveBeenCalled();
       expect(prisma.room.update).toHaveBeenCalled();
-      expect(prisma.matchPlayer.updateMany).toHaveBeenCalled();
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
 
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u1Call = updateManyCalls.find((c) => c[0].where.userId === "u1");
-      const u2Call = updateManyCalls.find((c) => c[0].where.userId === "u2");
-      expect(u1Call).toBeDefined();
-      expect(u2Call).toBeDefined();
-      expect(u1Call![0].where.matchId).toBe("m1");
-      expect(u1Call![0].data.score).toBe(149);
-      expect(u2Call![0].data.score).toBe(110);
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      expect(mpSql.values).toEqual(
+        expect.arrayContaining(["m1", "u1", 149, "u2", 110]),
+      );
     });
 
     it("aborts finish transaction with error when state machine is missing from memory and Redis", async () => {
@@ -2431,11 +2370,12 @@ describe("MatchService", () => {
 
       await service.finishMatch("m1", "u1", "r1");
 
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u2Call = updateManyCalls.find((c) => c[0].where.userId === "u2");
-      expect(u2Call).toBeDefined();
-      expect(u2Call![0].data.score).toBe(0);
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      const u2Idx = mpSql.values.indexOf("u2");
+      expect(u2Idx).toBeGreaterThanOrEqual(0);
+      expect(mpSql.values[u2Idx + 1]).toBe(0);
     });
 
     it("propagates the transaction error when the atomic write fails (H2)", async () => {
@@ -2497,14 +2437,15 @@ describe("MatchService", () => {
 
       await service.finishMatch("m1", "u1", "r1");
 
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u1Call = updateManyCalls.find((c) => c[0].where.userId === "u1");
-      const u2Call = updateManyCalls.find((c) => c[0].where.userId === "u2");
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      const u1Idx = mpSql.values.indexOf("u1");
+      const u2Idx = mpSql.values.indexOf("u2");
       // u1: 149 + 149 = 298
-      expect(u1Call![0].data.score).toBe(298);
+      expect(mpSql.values[u1Idx + 1]).toBe(298);
       // u2: only round 1 correct = 130
-      expect(u2Call![0].data.score).toBe(130);
+      expect(mpSql.values[u2Idx + 1]).toBe(130);
     });
 
     it("counts CARD_RESOLVED events per player as cardsPlayed", async () => {
@@ -2561,12 +2502,13 @@ describe("MatchService", () => {
 
       await service.finishMatch("m1", "u1", "r1");
 
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u1Call = updateManyCalls.find((c) => c[0].where.userId === "u1");
-      const u2Call = updateManyCalls.find((c) => c[0].where.userId === "u2");
-      expect(u1Call![0].data.cardsPlayed).toBe(1);
-      expect(u2Call![0].data.cardsPlayed).toBe(0);
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      const u1Idx = mpSql.values.indexOf("u1");
+      const u2Idx = mpSql.values.indexOf("u2");
+      expect(mpSql.values[u1Idx + 2]).toBe(1);
+      expect(mpSql.values[u2Idx + 2]).toBe(0);
     });
 
     it("sets classId from CLASS_ASSIGNED event", async () => {
@@ -2582,10 +2524,11 @@ describe("MatchService", () => {
 
       await service.finishMatch("m1", "u1", "r1");
 
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u1Call = updateManyCalls.find((c) => c[0].where.userId === "u1");
-      const u2Call = updateManyCalls.find((c) => c[0].where.userId === "u2");
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      const u1Idx = mpSql.values.indexOf("u1");
+      const u2Idx = mpSql.values.indexOf("u2");
       const classLog = sm!
         .getEventLog()
         .find((e) => e.type === MatchEventType.CLASS_ASSIGNED)!
@@ -2593,8 +2536,8 @@ describe("MatchService", () => {
       const expectedById = new Map(
         classLog.assignments.map((a) => [a.playerId, a.classId]),
       );
-      expect(u1Call![0].data.classId).toBe(expectedById.get("u1"));
-      expect(u2Call![0].data.classId).toBe(expectedById.get("u2"));
+      expect(mpSql.values[u1Idx + 3]).toBe(expectedById.get("u1"));
+      expect(mpSql.values[u2Idx + 3]).toBe(expectedById.get("u2"));
     });
 
     it("defaults cardsPlayed to 0 and classId to null when no events exist", async () => {
@@ -2608,11 +2551,73 @@ describe("MatchService", () => {
 
       await service.finishMatch("m1", "u1", "r1");
 
-      const updateManyCalls = vi.mocked(prisma.matchPlayer.updateMany).mock
-        .calls as any[][];
-      const u1Call = updateManyCalls.find((c) => c[0].where.userId === "u1");
-      expect(u1Call![0].data.cardsPlayed).toBe(0);
-      expect(u1Call![0].data.classId).toBeNull();
+      const mpSql = vi.mocked(prisma.$executeRaw).mock.calls[0][0] as {
+        values: unknown[];
+      };
+      const u1Idx = mpSql.values.indexOf("u1");
+      expect(mpSql.values[u1Idx + 2]).toBe(0);
+      expect(mpSql.values[u1Idx + 3]).toBeNull();
+    });
+
+    it("uses defineCommand / EVALSHA for match generation invalidation when client supports it", async () => {
+      const incrMatchGeneration = vi.fn().mockResolvedValue(3);
+      const client = {
+        defineCommand: vi.fn((name: string) => {
+          (client as Record<string, unknown>)[name] = incrMatchGeneration;
+        }),
+      };
+      redis.getClient = vi.fn().mockReturnValue(client);
+
+      await service.invalidateMatchGeneration("m-evalsha");
+
+      expect(client.defineCommand).toHaveBeenCalledWith("incrMatchGeneration", {
+        lua: INCR_MATCH_GENERATION_SCRIPT,
+        numberOfKeys: 1,
+      });
+      expect(incrMatchGeneration).toHaveBeenCalledWith(
+        matchGenerationKey("m-evalsha"),
+        String(MATCH_CACHE_TTL_SEC),
+      );
+      expect(redis.eval).not.toHaveBeenCalled();
+    });
+
+    it("evicts idle and overflow non-owned stateMachines while preserving owned matches", () => {
+      const now = 1_000_000;
+      const smMap = (service as any).stateMachines as Map<string, unknown>;
+      const accessMap = (service as any).stateMachineLastAccess as Map<
+        string,
+        number
+      >;
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockImplementation((id) =>
+        id === "owned-1"
+          ? { fence: 1, leaseValue: "node-a:1", roomId: "r1" }
+          : undefined,
+      );
+
+      // Pinned owned match stays even past TTL
+      smMap.set("owned-1", {});
+      accessMap.set("owned-1", now - STATE_MACHINE_CACHE_TTL_MS - 10_000);
+
+      // Idle non-owned match is evicted
+      smMap.set("stale-1", {});
+      accessMap.set("stale-1", now - STATE_MACHINE_CACHE_TTL_MS - 1);
+
+      // Fresh overflow matches trimmed down to STATE_MACHINE_CACHE_MAX_SIZE
+      for (let i = 0; i < STATE_MACHINE_CACHE_MAX_SIZE + 5; i++) {
+        smMap.set(`fresh-${i}`, {});
+        accessMap.set(`fresh-${i}`, now - 100 + i * 0.01);
+      }
+
+      service.sweepCacheMaps(now);
+
+      expect(smMap.has("owned-1")).toBe(true);
+      expect(smMap.has("stale-1")).toBe(false);
+      expect(smMap.size).toBe(STATE_MACHINE_CACHE_MAX_SIZE);
+      expect(smMap.has("fresh-0")).toBe(false);
+      expect(smMap.has(`fresh-${STATE_MACHINE_CACHE_MAX_SIZE + 4}`)).toBe(true);
+
+      service.onModuleDestroy();
+      expect(smMap.size).toBe(0);
     });
   });
 

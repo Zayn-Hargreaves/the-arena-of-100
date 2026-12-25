@@ -45,6 +45,7 @@ describe("MatchHandler", () => {
     roomService = { getRoom: vi.fn() } as unknown as RoomService;
     matchService = {
       getStateMachine: vi.fn(),
+      getCachedStateMachine: vi.fn(),
       persistStateMachine: vi.fn(),
       getRoomIdByMatchId: vi.fn().mockResolvedValue("r1"),
     } as unknown as MatchService;
@@ -216,7 +217,7 @@ describe("MatchHandler", () => {
       }) as any;
 
     it("forwards the answer to the owner command channel instead of applying locally", async () => {
-      vi.mocked(matchService.getStateMachine).mockResolvedValue(
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(
         activeMachine(),
       );
 
@@ -246,8 +247,25 @@ describe("MatchHandler", () => {
       expect(env.eventId.length).toBeGreaterThan(0);
     });
 
+    it("does NOT call getStateMachine on non-owner SUBMIT_ANSWER path (avoids hydrating stateMachines)", async () => {
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(undefined);
+      vi.mocked(matchService.getRoomIdByMatchId).mockResolvedValue("r1");
+
+      await handler.handleSubmitAnswer(client, {
+        matchId: "m1",
+        answer: "A",
+        roundNo: 1,
+        submissionId: "s-non-owner",
+        clientTimestamp: 1234567890,
+      });
+
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(matchService.getRoomIdByMatchId).toHaveBeenCalledWith("m1");
+      expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+    });
+
     it("does NOT apply/persist/emit ANSWER_RESULT locally (owner is the sole writer)", async () => {
-      vi.mocked(matchService.getStateMachine).mockResolvedValue(
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(
         activeMachine(),
       );
 
@@ -275,7 +293,7 @@ describe("MatchHandler", () => {
         }),
         getCurrentRound: vi.fn().mockReturnValue(null),
       } as any;
-      vi.mocked(matchService.getStateMachine).mockResolvedValue(machine);
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(machine);
 
       await handler.handleSubmitAnswer(client, {
         matchId: "m1",
@@ -304,7 +322,7 @@ describe("MatchHandler", () => {
           .fn()
           .mockReturnValue({ roundNo: 1, answers: new Map() }),
       } as any;
-      vi.mocked(matchService.getStateMachine).mockResolvedValue(machine);
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(machine);
 
       await handler.handleSubmitAnswer(client, {
         matchId: "m1",
@@ -321,10 +339,9 @@ describe("MatchHandler", () => {
       );
     });
 
-    it("throws MATCH_NOT_FOUND when the match state machine is absent", async () => {
-      vi.mocked(matchService.getStateMachine).mockResolvedValue(
-        undefined as any,
-      );
+    it("throws MATCH_NOT_FOUND when the match is absent (no cached SM and no roomId)", async () => {
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(undefined);
+      vi.mocked(matchService.getRoomIdByMatchId).mockResolvedValue(undefined);
 
       await handler.handleSubmitAnswer(client, {
         matchId: "gone",
@@ -334,6 +351,7 @@ describe("MatchHandler", () => {
         clientTimestamp: 1234567890,
       });
 
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
       expect(matchCommand.forward).not.toHaveBeenCalled();
       expect(client.emit).toHaveBeenCalledWith(
         ServerEvent.ERROR,
