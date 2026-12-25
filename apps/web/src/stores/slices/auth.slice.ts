@@ -49,111 +49,123 @@ function persistGuestIdentity(userId: string, username?: string): void {
 export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
   set,
   get,
-) => ({
-  isAuthenticated: false,
-  userId: null,
-  username: null,
-  accessToken: null,
-  userRole: null,
+) => {
+  let authGeneration = 0;
 
-  refreshAccessToken: async () => {
-    try {
-      const data = await refreshAuthToken();
+  return {
+    isAuthenticated: false,
+    userId: null,
+    username: null,
+    accessToken: null,
+    userRole: null,
 
+    refreshAccessToken: async () => {
+      const generation = ++authGeneration;
+      try {
+        const data = await refreshAuthToken();
+        if (generation !== authGeneration) {
+          return null;
+        }
+
+        set({
+          accessToken: data.accessToken,
+          userId: data.user.id,
+          username: data.user.username,
+          userRole: data.user.role,
+        });
+
+        return data.accessToken;
+      } catch {
+        if (generation === authGeneration) {
+          set({
+            accessToken: null,
+            isAuthenticated: false,
+            userId: null,
+            username: null,
+            userRole: null,
+          });
+        }
+        return null;
+      }
+    },
+
+    updateAuth: async (auth: {
+      accessToken: string;
+      userId: string;
+      username: string;
+      userRole: string;
+    }): Promise<void> => {
+      authGeneration++;
       set({
-        accessToken: data.accessToken,
-        userId: data.user.id,
-        username: data.user.username,
-        userRole: data.user.role,
-      });
-
-      return data.accessToken;
-    } catch {
-      set({
-        accessToken: null,
+        accessToken: auth.accessToken,
+        userId: auth.userId,
+        username: auth.username,
+        userRole: auth.userRole,
         isAuthenticated: false,
-        userId: null,
-        username: null,
-        userRole: null,
       });
-      return null;
-    }
-  },
 
-  updateAuth: async (auth: {
-    accessToken: string;
-    userId: string;
-    username: string;
-    userRole: string;
-  }): Promise<void> => {
-    set({
-      accessToken: auth.accessToken,
-      userId: auth.userId,
-      username: auth.username,
-      userRole: auth.userRole,
-      isAuthenticated: false,
-    });
+      const socket = get().socket;
+      if (socket?.connected) {
+        const ack = waitForAuthAck(socket);
 
-    const socket = get().socket;
-    if (socket?.connected) {
+        socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
+        try {
+          await ack;
+          if (get().socket === socket) {
+            set({ isAuthenticated: true });
+          }
+        } catch (err) {
+          if (get().socket === socket) {
+            socket.disconnect();
+          }
+          throw err;
+        }
+      } else {
+        await get().connect();
+      }
+    },
+
+    authenticate: async (nickname: string): Promise<void> => {
+      requireSocket(get().socket);
+
+      authGeneration++;
+      const avatar = getStoredAvatarSeed();
+      let token: string;
+      try {
+        const data = await loginAsGuest(nickname, avatar);
+        persistGuestIdentity(data.user.id, data.user.username);
+
+        set({
+          accessToken: data.accessToken,
+          userId: data.user.id,
+          username: data.user.username,
+          userRole: data.user.role,
+        });
+        token = data.accessToken;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to authenticate";
+        set({ error: message });
+        console.error("❌ Authentication error:", err);
+        throw err instanceof Error ? err : new Error(message);
+      }
+
+      const socket = requireSocket(get().socket);
+
       const ack = waitForAuthAck(socket);
 
-      socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
+      emitIfConnected(socket, ClientEvent.AUTHENTICATE, {
+        token,
+      });
+
       try {
         await ack;
-        if (get().socket === socket) {
-          set({ isAuthenticated: true });
-        }
       } catch (err) {
         if (get().socket === socket) {
           socket.disconnect();
         }
         throw err;
       }
-    } else {
-      await get().connect();
-    }
-  },
-
-  authenticate: async (nickname: string): Promise<void> => {
-    requireSocket(get().socket);
-
-    const avatar = getStoredAvatarSeed();
-    let token: string;
-    try {
-      const data = await loginAsGuest(nickname, avatar);
-      persistGuestIdentity(data.user.id, data.user.username);
-
-      set({
-        accessToken: data.accessToken,
-        userId: data.user.id,
-        username: data.user.username,
-        userRole: data.user.role,
-      });
-      token = data.accessToken;
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Failed to authenticate";
-      set({ error: message });
-      console.error("❌ Authentication error:", err);
-      throw err instanceof Error ? err : new Error(message);
-    }
-
-    const socket = requireSocket(get().socket);
-
-    const ack = waitForAuthAck(socket);
-
-    emitIfConnected(socket, ClientEvent.AUTHENTICATE, {
-      token,
-    });
-
-    try {
-      await ack;
-    } catch (err) {
-      if (get().socket === socket) {
-        socket.disconnect();
-      }
-      throw err;
-    }
-  },
-});
+    },
+  };
+};
