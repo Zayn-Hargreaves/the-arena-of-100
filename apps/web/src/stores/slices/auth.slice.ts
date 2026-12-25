@@ -25,21 +25,6 @@ export interface AuthSlice {
   refreshAccessToken: () => Promise<string | null>;
 }
 
-function getStoredLegacyGuestSecret(nickname: string): string | undefined {
-  if (typeof window === "undefined") return undefined;
-  const trimmedNickname = nickname.trim();
-  if (!trimmedNickname) return undefined;
-  try {
-    const stored = localStorage
-      .getItem(`guestSecret:${trimmedNickname}`)
-      ?.trim();
-    if (!stored || stored.length > 128) return undefined;
-    return stored;
-  } catch {
-    return undefined;
-  }
-}
-
 function getStoredAvatarSeed(): string | undefined {
   if (typeof window === "undefined") return undefined;
   try {
@@ -134,10 +119,9 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     requireSocket(get().socket);
 
     const avatar = getStoredAvatarSeed();
-    const legacyGuestSecret = getStoredLegacyGuestSecret(nickname);
     let token: string;
     try {
-      const data = await loginAsGuest(nickname, avatar, legacyGuestSecret);
+      const data = await loginAsGuest(nickname, avatar);
       persistGuestIdentity(data.user.id, data.user.username);
 
       set({
