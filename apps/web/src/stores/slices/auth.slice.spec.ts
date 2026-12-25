@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ClientEvent } from "@arena/shared";
-import { createAuthSlice } from "./auth.slice";
+import { AuthSupersededError, createAuthSlice } from "./auth.slice";
 import type { SocketState } from "../socket-store.types";
 
 const apiFetchMock = vi.hoisted(() => vi.fn());
@@ -272,5 +272,40 @@ describe("auth.slice", () => {
     expect(await firstRefresh).toBeNull();
     expect(await secondRefresh).toBe("fresh-admin-jwt");
     expect(getState().accessToken).toBe("fresh-admin-jwt");
+  });
+
+  it("rejects with AuthSupersededError when updateAuth replaces the session while authenticate is awaiting guest login", async () => {
+    const { getState } = setupAuthStore();
+
+    let resolveGuestLogin!: (value: Response) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveGuestLogin = resolve;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const guestAuthPromise = getState().authenticate("OldGuest");
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    resolveGuestLogin({
+      ok: true,
+      json: async () => ({
+        accessToken: "guest-jwt",
+        user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+      }),
+    } as Response);
+
+    await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().userId).toBe("admin-1");
+    expect(getState().userRole).toBe("ADMIN");
+    expect(getState().isAuthenticated).toBe(true);
   });
 });

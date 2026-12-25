@@ -6,6 +6,7 @@ import { useRouter } from "@/i18n/routing";
 import { useTranslations } from "next-intl";
 import { useToast } from "@/hooks/use-toast";
 import { useSocketStore } from "@/stores/socket-store";
+import { AuthSupersededError } from "@/stores/slices/auth.slice";
 import { avatars, type AvatarOption } from "@/lib/avatars";
 import { apiSendJson } from "@/lib/api-client";
 import { DailyModeCard } from "@/components/home/daily-mode-card";
@@ -142,6 +143,9 @@ export default function HomePage() {
         await authenticate(nickname.trim());
         authenticated = true;
       } catch (err) {
+        if (err instanceof AuthSupersededError) {
+          return;
+        }
         toast({
           variant: "error",
           description: getAuthErrorMessage(err),
