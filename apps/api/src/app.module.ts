@@ -76,7 +76,10 @@ const registeredThrottleClients = new WeakSet<object>();
 
 /**
  * Keys rate limits by authenticated userId when JwtAuthGuard has populated
- * `req.user`, falling back to client IP for unauthenticated/public routes.
+ * `req.user`, falling back to Fastify's verified client IP (`req.ip`) for
+ * unauthenticated/public routes. Never read `req.ips[0]`: in Fastify,
+ * `proxyAddr.all` orders `req.ips` from nearest socket peer to client IP, so
+ * `req.ips[0]` is the reverse proxy address behind Nginx/ALB.
  */
 export function resolveThrottleTracker(req: Record<string, unknown>): string {
   const user = req?.user as { userId?: unknown } | undefined;
@@ -84,13 +87,7 @@ export function resolveThrottleTracker(req: Record<string, unknown>): string {
     return `user:${user.userId}`;
   }
 
-  const ips = req?.ips as string[] | undefined;
-  const ip =
-    Array.isArray(ips) && ips.length > 0
-      ? ips[0]
-      : typeof req?.ip === "string"
-        ? req.ip
-        : undefined;
+  const ip = typeof req?.ip === "string" ? req.ip.trim() : undefined;
   return `ip:${ip && ip.length > 0 ? ip : "unknown"}`;
 }
 

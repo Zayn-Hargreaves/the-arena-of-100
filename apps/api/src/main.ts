@@ -14,21 +14,9 @@ import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import helmet from "@fastify/helmet";
 import { RedisIoAdapter } from "./adapters/redis-io.adapter";
 import { resolveCorsOrigins } from "./common/cors";
+import { resolveTrustProxy } from "./common/config/env";
 
 const APP_CLOSE_TIMEOUT_MS = 10000;
-
-function resolveTrustProxy(
-  raw: string | undefined,
-  isProd: boolean,
-): boolean | number | string {
-  if (raw === undefined || raw.trim() === "") return isProd;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "true") return true;
-  if (normalized === "false") return false;
-  const asNumber = Number(normalized);
-  if (Number.isInteger(asNumber) && asNumber >= 0) return asNumber;
-  return raw.trim();
-}
 
 function resolveFastifyLogger(isProd: boolean): boolean | { level: string } {
   const flag = process.env.FASTIFY_LOGGER?.trim().toLowerCase();
@@ -47,7 +35,7 @@ async function bootstrap() {
     AppModule,
     new FastifyAdapter({
       logger: resolveFastifyLogger(isProd),
-      trustProxy: resolveTrustProxy(process.env.TRUST_PROXY, isProd),
+      trustProxy: resolveTrustProxy(process.env.TRUST_PROXY),
     }),
   );
 

@@ -20,3 +20,22 @@ export function positiveIntEnv(
   const n = Number.parseInt(trimmed, 10);
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
+
+/**
+ * Resolves Fastify's `trustProxy` setting from `TRUST_PROXY`. Defaults to
+ * `false` so spoofed `X-Forwarded-For` headers are never trusted unless the
+ * deployment explicitly configures trusted proxies (e.g. `"1"` for a single
+ * Nginx/ALB hop or a comma-separated list of trusted proxy IPs/CIDRs).
+ */
+export function resolveTrustProxy(
+  raw: string | undefined,
+): boolean | number | string {
+  if (raw === undefined || raw.trim() === "") return false;
+  const trimmed = raw.trim();
+  const normalized = trimmed.toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  const asNumber = Number(normalized);
+  if (Number.isInteger(asNumber) && asNumber >= 0) return asNumber;
+  return trimmed;
+}

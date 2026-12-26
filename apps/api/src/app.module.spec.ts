@@ -7,6 +7,7 @@ import {
   resolveThrottleTracker,
 } from "./app.module";
 import type { RedisService } from "./modules/redis/redis.service";
+import { resolveTrustProxy } from "./common/config/env";
 import { UsersModule } from "./modules/users/users.module";
 import { RankingsModule } from "./modules/rankings/rankings.module";
 import { GameGateway } from "./gateways/game.gateway";
@@ -63,17 +64,44 @@ describe("resolveThrottleTracker", () => {
     ).toBe("user:user-42");
   });
 
-  it("falls back to first forwarded IP or req.ip for unauthenticated requests", () => {
+  it("uses Fastify's verified req.ip instead of req.ips[0] (proxy peer) for unauthenticated requests", () => {
+    // In Fastify, `req.ips` is `[socketPeer, ...trustedProxies, clientIp]`,
+    // so `ips[0]` is Nginx and `req.ip` (`ips[ips.length - 1]`) is the client.
     expect(
       resolveThrottleTracker({
-        ips: ["203.0.113.5", "10.0.0.1"],
-        ip: "10.0.0.1",
+        ips: ["10.0.0.1", "203.0.113.5"],
+        ip: "203.0.113.5",
       }),
     ).toBe("ip:203.0.113.5");
+    expect(
+      resolveThrottleTracker({
+        ips: ["10.0.0.1", "203.0.113.5"],
+      }),
+    ).toBe("ip:unknown");
     expect(resolveThrottleTracker({ ip: "198.51.100.7" })).toBe(
       "ip:198.51.100.7",
     );
+    expect(resolveThrottleTracker({ ip: "   " })).toBe("ip:unknown");
     expect(resolveThrottleTracker({})).toBe("ip:unknown");
+  });
+});
+
+describe("resolveTrustProxy", () => {
+  it("defaults to false when TRUST_PROXY is unset or empty", () => {
+    expect(resolveTrustProxy(undefined)).toBe(false);
+    expect(resolveTrustProxy("")).toBe(false);
+    expect(resolveTrustProxy("   ")).toBe(false);
+  });
+
+  it("parses booleans, non-negative hop counts, and explicit proxy lists", () => {
+    expect(resolveTrustProxy("true")).toBe(true);
+    expect(resolveTrustProxy("FALSE")).toBe(false);
+    expect(resolveTrustProxy("0")).toBe(0);
+    expect(resolveTrustProxy("1")).toBe(1);
+    expect(resolveTrustProxy("2")).toBe(2);
+    expect(resolveTrustProxy(" 127.0.0.1, 10.0.0.0/8 ")).toBe(
+      "127.0.0.1, 10.0.0.0/8",
+    );
   });
 });
 

@@ -40,6 +40,10 @@ x-api-common: &api-common
     JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
     REFRESH_EXPIRES_IN: ${REFRESH_EXPIRES_IN:-604800}
     CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+    # Trust exactly one reverse-proxy hop (Nginx appends `$remote_addr` via
+    # `$proxy_add_x_forwarded_for`), so Fastify's `req.ip` resolves the real
+    # client IP while ignoring any client-supplied X-Forwarded-For values.
+    TRUST_PROXY: ${TRUST_PROXY:-1}
     # The throttler keys on client IP. Every k6 VU shares the host's single
     # source address (and nginx collapses them further), so the production
     # 100 req/min ceiling would 429 the guest-login storm before the load
