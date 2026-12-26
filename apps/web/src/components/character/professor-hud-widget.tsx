@@ -145,7 +145,11 @@ export const ProfessorHudWidget: React.FC<ProfessorHudWidgetProps> = ({
       isEliminated
         ? "game_eliminated"
         : hasAnswered
-          ? "game_correct_answer"
+          ? isCorrect === true
+            ? "game_correct_answer"
+            : isCorrect === false
+              ? "game_wrong_answer"
+              : "game_round_start"
           : "game_round_start",
     );
     setPokeDialogue({ mood: d.mood, key: d.key });

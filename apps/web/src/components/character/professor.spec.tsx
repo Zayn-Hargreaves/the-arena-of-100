@@ -491,15 +491,38 @@ describe("ProfessorHudWidget", () => {
     act(() => {
       pokeButton.click();
     });
-    expect(
-      screen.getByText(/dialogues\.game_correct_answer/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/dialogues\.game_round_start/)).toBeInTheDocument();
 
     // Server rejects pending answer: hasAnswered reverts to false while isCorrect stays null
     rerender(
       <ProfessorHudWidget timeLeft={9} hasAnswered={false} isCorrect={null} />,
     );
     expect(screen.getByText(/defaultRoundHint/)).toBeInTheDocument();
+  });
+
+  it("uses game_wrong_answer dialogue when poked after a wrong answer", () => {
+    const spy = vi.spyOn(roastEngine, "getRandomProfessorDialogue");
+    render(
+      <ProfessorHudWidget
+        timeLeft={10}
+        hasAnswered={true}
+        isCorrect={false}
+        isEliminated={false}
+      />,
+    );
+
+    const pokeButton = screen.getByRole("button", { name: "pokeGameTitle" });
+    spy.mockClear();
+    act(() => {
+      pokeButton.click();
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenLastCalledWith("game_wrong_answer");
+    expect(
+      screen.getByText(/dialogues\.game_wrong_answer/),
+    ).toBeInTheDocument();
+
+    spy.mockRestore();
   });
 
   it("uses game_eliminated dialogue when poked while eliminated regardless of hasAnswered", () => {

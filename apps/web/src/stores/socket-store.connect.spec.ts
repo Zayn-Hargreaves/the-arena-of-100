@@ -2004,5 +2004,78 @@ describe("socket-store connect heartbeat ownership", () => {
         socket?.disconnect();
       }
     });
+
+    it("re-authenticates with the new token when updateAuth supersedes an in-flight connect() ACK that rejects", async () => {
+      const ack1 = deferred<void>();
+      const ack2 = deferred<void>();
+      waitForSocketAckMock
+        .mockReturnValueOnce(ack1.promise)
+        .mockReturnValueOnce(ack2.promise);
+
+      useSocketStore.setState({
+        accessToken: "token-a",
+        userId: "user-a",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      try {
+        const connectPromise = useSocketStore.getState().connect();
+        await vi.waitFor(() =>
+          expect(useSocketStore.getState().socket).not.toBeNull(),
+        );
+        socket = useSocketStore.getState().socket;
+        Object.defineProperty(socket, "connected", {
+          configurable: true,
+          get: () => false,
+        });
+        const emitSpy = vi.spyOn(
+          socket as unknown as { emit: (...args: unknown[]) => unknown },
+          "emit",
+        );
+        await vi.waitFor(() =>
+          expect(waitForSocketAckMock).toHaveBeenCalledTimes(1),
+        );
+
+        const updateAuthPromise = useSocketStore.getState().updateAuth({
+          accessToken: "token-b",
+          userId: "user-b",
+          username: "Bob",
+          userRole: "ADMIN",
+        });
+
+        let updateResolved = false;
+        void updateAuthPromise.then(() => {
+          updateResolved = true;
+        });
+
+        ack1.reject(new Error("Authentication timed out"));
+        await vi.waitFor(() =>
+          expect(waitForSocketAckMock).toHaveBeenCalledTimes(2),
+        );
+        expect(updateResolved).toBe(false);
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+          token: "token-b",
+        });
+
+        ack2.resolve(undefined);
+        await Promise.all([connectPromise, updateAuthPromise]);
+
+        expect(updateResolved).toBe(true);
+        expect(useSocketStore.getState().heartbeatInterval).not.toBeNull();
+        expect(useSocketStore.getState().accessToken).toBe("token-b");
+      } finally {
+        const hb = useSocketStore.getState().heartbeatInterval;
+        if (hb) {
+          clearInterval(hb);
+          useSocketStore.setState({ heartbeatInterval: null });
+        }
+        socket?.removeAllListeners();
+      }
+    });
   });
 });

@@ -695,31 +695,69 @@ export const createConnectionSlice: StateCreator<
             throw new Error("Authentication required");
           }
 
-          const authGenAtEmit = get().getAuthGeneration();
-          const authPromise = waitForAuthAck(
-            newSocket,
-            get().userId ?? undefined,
-          );
-          newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });
-          try {
-            await authPromise;
-          } catch (error) {
+          while (true) {
             if (
-              connectGeneration !== generation ||
-              get().getAuthGeneration() !== authGenAtEmit
+              get().socket !== newSocket ||
+              connectGeneration !== generation
             ) {
               return;
             }
-            const message =
-              error instanceof Error ? error.message : "Authentication failed";
-            clearSocketAuthFailure(newSocket, get, set, message);
-            throw error;
-          }
+            const authGenAtEmit = get().getAuthGeneration();
+            const authPromise = waitForAuthAck(
+              newSocket,
+              get().userId ?? undefined,
+            );
+            newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });
+            try {
+              await authPromise;
+            } catch (error) {
+              if (
+                get().socket !== newSocket ||
+                connectGeneration !== generation
+              ) {
+                return;
+              }
+              if (get().getAuthGeneration() !== authGenAtEmit) {
+                if (get().isAuthenticated) {
+                  startHeartbeatInterval(newSocket, get, set);
+                  return;
+                }
+                const nextToken = get().accessToken;
+                if (!nextToken) {
+                  return;
+                }
+                effectiveToken = nextToken;
+                continue;
+              }
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : "Authentication failed";
+              clearSocketAuthFailure(newSocket, get, set, message);
+              throw error;
+            }
 
-          if (get().socket !== newSocket || connectGeneration !== generation) {
+            if (
+              get().socket !== newSocket ||
+              connectGeneration !== generation
+            ) {
+              return;
+            }
+            if (get().getAuthGeneration() !== authGenAtEmit) {
+              if (get().isAuthenticated) {
+                startHeartbeatInterval(newSocket, get, set);
+                return;
+              }
+              const nextToken = get().accessToken;
+              if (!nextToken) {
+                return;
+              }
+              effectiveToken = nextToken;
+              continue;
+            }
+            startHeartbeatInterval(newSocket, get, set);
             return;
           }
-          startHeartbeatInterval(newSocket, get, set);
         } finally {
           if (connectGeneration === generation) {
             inFlightConnectPromise = null;

@@ -308,4 +308,68 @@ describe("auth.slice", () => {
     expect(getState().userRole).toBe("ADMIN");
     expect(getState().isAuthenticated).toBe(true);
   });
+
+  it("rejects with AuthSupersededError when guest login rejects after updateAuth replaced the session", async () => {
+    const { getState } = setupAuthStore();
+
+    let rejectGuestLogin!: (err: Error) => void;
+    apiFetchMock.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        rejectGuestLogin = reject;
+      }),
+    );
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const guestAuthPromise = getState().authenticate("OldGuest");
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    rejectGuestLogin(new Error("Network error"));
+
+    await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().error).toBeUndefined();
+  });
+
+  it("rejects with AuthSupersededError when auth ACK rejects after updateAuth replaced the session", async () => {
+    const { getState, socket } = setupAuthStore();
+
+    let rejectGuestAck!: (err: Error) => void;
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        accessToken: "guest-jwt",
+        user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+      }),
+    } as Response);
+    waitForAuthAckMock
+      .mockReturnValueOnce(
+        new Promise<void>((_resolve, reject) => {
+          rejectGuestAck = reject;
+        }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const guestAuthPromise = getState().authenticate("OldGuest");
+    await vi.waitFor(() => expect(waitForAuthAckMock).toHaveBeenCalledTimes(1));
+
+    await getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    rejectGuestAck(new Error("Authentication timed out"));
+
+    await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(getState().accessToken).toBe("admin-jwt");
+    expect(getState().isAuthenticated).toBe(true);
+  });
 });

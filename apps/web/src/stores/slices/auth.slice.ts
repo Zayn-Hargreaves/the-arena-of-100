@@ -183,11 +183,12 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         if (err instanceof AuthSupersededError) {
           throw err;
         }
+        if (generation !== authGeneration) {
+          throw new AuthSupersededError();
+        }
         const message =
           err instanceof Error ? err.message : "Failed to authenticate";
-        if (generation === authGeneration) {
-          set({ error: message });
-        }
+        set({ error: message });
         console.error("❌ Authentication error:", err);
         throw err instanceof Error ? err : new Error(message);
       }
@@ -203,7 +204,10 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       try {
         await ack;
       } catch (err) {
-        if (generation === authGeneration && get().socket === socket) {
+        if (generation !== authGeneration) {
+          throw new AuthSupersededError();
+        }
+        if (get().socket === socket) {
           socket.disconnect();
         }
         throw err;
