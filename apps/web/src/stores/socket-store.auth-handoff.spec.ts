@@ -3,6 +3,9 @@ import { create } from "zustand";
 import { ClientEvent, ServerEvent } from "@arena/shared";
 import { createConnectionSlice } from "./slices/connection.slice";
 import { createAuthSlice } from "./slices/auth.slice";
+import { createRoomSlice } from "./slices/room.slice";
+import { createMatchSlice } from "./slices/match.slice";
+import { createCardSlice } from "./slices/card.slice";
 import type { SocketState } from "./socket-store.types";
 import { AUTH_TIMEOUT_MS } from "./socket-store.helpers";
 
@@ -57,7 +60,10 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     const store = create<SocketState>((...a) => ({
       ...createConnectionSlice(...a),
       ...createAuthSlice(...a),
-    })) as unknown as ReturnType<typeof create<SocketState>>;
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
 
     store.setState({
       accessToken: "alice-token",
