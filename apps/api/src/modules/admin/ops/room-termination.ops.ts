@@ -12,9 +12,10 @@ import { RoomService } from "../../room/room.service";
 import { roomPlayersKey, roomSnapshotKey } from "../../room/room-cache.store";
 import { MatchService } from "../../match/match.service";
 import { GameLoopService } from "../../match/game-loop.service";
+import { ROOM_STOP_RUNTIME_CHANNEL } from "../../match/game-loop.types";
 import { appendAudit } from "./admin-audit.ops";
 
-export const ROOM_STOP_RUNTIME_CHANNEL = "room:runtime:stop";
+export { ROOM_STOP_RUNTIME_CHANNEL };
 
 export interface TerminateRoomResult {
   success: boolean;

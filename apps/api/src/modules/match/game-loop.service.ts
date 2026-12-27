@@ -1,4 +1,9 @@
-import { Injectable, Logger } from "@nestjs/common";
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from "@nestjs/common";
 import { Server } from "socket.io";
 import {
   GAME_CONFIG,
@@ -11,10 +16,15 @@ import { MatchService } from "./match.service";
 import { QuestionService } from "../question/question.service";
 import { RoomService } from "../room/room.service";
 import { PrismaService } from "../prisma/prisma.service";
+import { RedisService } from "../redis/redis.service";
 import { MatchRoundRunner } from "./match-round-runner";
 import { LobbyCountdownService } from "./lobby-countdown.service";
 import { MatchOwnershipService } from "./match-ownership.service";
 import { MatchCommandService } from "./match-command.service";
+import {
+  ROOM_STOP_RUNTIME_CHANNEL,
+  type RoomStopRuntimePayload,
+} from "./game-loop.types";
 import {
   emitMatchStarting,
   emitRoomStatusUpdated,
@@ -45,8 +55,10 @@ export type FinishResult = {
   finishedAt: Date;
 };
 
+const ROOM_STOP_SUBSCRIBE_RETRY_MS = 5_000;
+
 @Injectable()
-export class GameLoopService {
+export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(GameLoopService.name);
   // The timer-driven match loop (countdown → round → finish + in-match
   // player events). GameLoopService owns it and drives it from
@@ -54,6 +66,10 @@ export class GameLoopService {
   // in-match events through this class's thin facade below.
   private readonly roundRunner: MatchRoundRunner;
   private server?: Server;
+  private isDestroyed = false;
+  private stopSubscribeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly onRoomStopMessage = (raw: string): Promise<void> =>
+    this.handleRoomStopMessage(raw);
 
   constructor(
     private readonly matchService: MatchService,
@@ -74,6 +90,8 @@ export class GameLoopService {
     private readonly matchOwnership: MatchOwnershipService,
     // B4a/B4b: owner command channel — forwarded-answer consumer + fenced apply.
     private readonly matchCommand: MatchCommandService,
+    // Cross-node admin room-termination stop signal subscriber.
+    private readonly redis: RedisService,
   ) {
     this.roundRunner = new MatchRoundRunner(
       matchService,
@@ -161,6 +179,155 @@ export class GameLoopService {
     this.lobbyCountdown.setLauncher((roomId, server) =>
       this.launchRoomMatch(roomId, server, { isAutoStart: true }),
     );
+  }
+
+  onModuleInit(): void {
+    this.isDestroyed = false;
+    void this.subscribeToRoomStopChannel();
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.isDestroyed = true;
+    if (this.stopSubscribeRetryTimer) {
+      clearTimeout(this.stopSubscribeRetryTimer);
+      this.stopSubscribeRetryTimer = null;
+    }
+    try {
+      await this.redis.unsubscribe(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        this.onRoomStopMessage,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Failed to unsubscribe from ${ROOM_STOP_RUNTIME_CHANNEL}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private async subscribeToRoomStopChannel(): Promise<void> {
+    if (this.isDestroyed) return;
+    try {
+      await this.redis.subscribe(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        this.onRoomStopMessage,
+      );
+      if (this.isDestroyed) {
+        await this.redis
+          .unsubscribe(ROOM_STOP_RUNTIME_CHANNEL, this.onRoomStopMessage)
+          .catch(() => undefined);
+        return;
+      }
+      await this.reconcileOwnedMatches();
+    } catch (error) {
+      this.logger.warn(
+        `Failed to subscribe to ${ROOM_STOP_RUNTIME_CHANNEL}; retrying in ${ROOM_STOP_SUBSCRIBE_RETRY_MS}ms: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      if (!this.isDestroyed && !this.stopSubscribeRetryTimer) {
+        this.stopSubscribeRetryTimer = setTimeout(() => {
+          this.stopSubscribeRetryTimer = null;
+          void this.subscribeToRoomStopChannel();
+        }, ROOM_STOP_SUBSCRIBE_RETRY_MS);
+        this.stopSubscribeRetryTimer.unref?.();
+      }
+    }
+  }
+
+  private parseRoomStopPayload(raw: string): RoomStopRuntimePayload | null {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object") return null;
+      const { roomId, matchId, terminatedAt } = parsed as {
+        roomId?: unknown;
+        matchId?: unknown;
+        terminatedAt?: unknown;
+      };
+      if (typeof roomId !== "string" || roomId.trim().length === 0) {
+        return null;
+      }
+      if (
+        matchId !== null &&
+        (typeof matchId !== "string" || matchId.trim().length === 0)
+      ) {
+        return null;
+      }
+      return {
+        roomId,
+        matchId,
+        ...(typeof terminatedAt === "number" ? { terminatedAt } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async handleRoomStopMessage(raw: string): Promise<void> {
+    const payload = this.parseRoomStopPayload(raw);
+    if (!payload) {
+      this.logger.warn(
+        `Ignoring malformed ${ROOM_STOP_RUNTIME_CHANNEL} payload`,
+      );
+      return;
+    }
+
+    const { roomId, matchId } = payload;
+    if (matchId && this.roundRunner.isMatchFinishing(matchId)) {
+      this.logger.warn(
+        `Ignoring ${ROOM_STOP_RUNTIME_CHANNEL} match stop for ${matchId}: natural finish is already in flight`,
+      );
+      await this.lobbyCountdown.clearCountdown(roomId).catch((error) => {
+        this.logger.warn(
+          `Failed to clear countdown for room ${roomId} during stop signal: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
+      return;
+    }
+
+    try {
+      await this.stopRoomRuntime(roomId, matchId);
+    } catch (error) {
+      this.logger.error(
+        `Failed to stop local runtime for room ${roomId}${
+          matchId ? ` (match ${matchId})` : ""
+        } after ${ROOM_STOP_RUNTIME_CHANNEL}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private async reconcileOwnedMatches(): Promise<void> {
+    const ownedIds = this.matchOwnership.getOwnedMatchIds();
+    if (ownedIds.length === 0) return;
+
+    try {
+      const finishedMatches = await this.prisma.match.findMany({
+        where: {
+          id: { in: ownedIds },
+          status: MatchStatus.FINISHED,
+        },
+        select: { id: true, roomId: true },
+      });
+
+      for (const match of finishedMatches) {
+        if (this.roundRunner.isMatchFinishing(match.id)) continue;
+        this.logger.warn(
+          `Reconciling finished match ${match.id} in room ${match.roomId}: stopping local runtime and releasing lease`,
+        );
+        await this.stopRoomRuntime(match.roomId, match.id);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Failed to reconcile owned matches after ${ROOM_STOP_RUNTIME_CHANNEL} subscribe: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /**

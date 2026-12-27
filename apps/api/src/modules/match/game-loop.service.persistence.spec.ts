@@ -119,6 +119,7 @@ describe("GameLoopService Persistence", () => {
         disposeStream: vi.fn().mockResolvedValue(undefined),
         forward: vi.fn().mockResolvedValue(undefined),
       } as any,
+      createMockRedisService() as any,
     );
   });
 

@@ -84,10 +84,8 @@ describe("GameLoopService", () => {
       to: vi.fn().mockReturnValue({ emit: vi.fn() }),
     } as unknown as Server;
 
-    lobbyCountdown = new LobbyCountdownService(
-      roomService,
-      createMockRedisService() as any,
-    );
+    const redis = createMockRedisService() as any;
+    lobbyCountdown = new LobbyCountdownService(roomService, redis);
     service = new GameLoopService(
       matchService,
       questionService,
@@ -96,6 +94,7 @@ describe("GameLoopService", () => {
       lobbyCountdown,
       createMockMatchOwnership() as any,
       createMockMatchCommand() as any,
+      redis,
     );
   });
 
@@ -123,6 +122,7 @@ describe("GameLoopService", () => {
       new LobbyCountdownService(roomService, redis),
       createMockMatchOwnership() as any,
       createMockMatchCommand() as any,
+      redis,
     );
     return { svc, redis, multiSpy };
   }
@@ -1346,6 +1346,7 @@ describe("GameLoopService", () => {
         new LobbyCountdownService(roomService, redis),
         ownership as any,
         createMockMatchCommand() as any,
+        redis,
       );
 
       await svc.stopRoomRuntime("r1", "m1");
@@ -1376,6 +1377,7 @@ describe("GameLoopService", () => {
         new LobbyCountdownService(roomService, redis),
         ownership as any,
         matchCommand as any,
+        redis,
       );
 
       await svc.forceFinishMatchForDisband("m9", "r9");
@@ -1717,6 +1719,171 @@ describe("GameLoopService", () => {
         "registerMatch",
         "roundRunner.resumeMatchLoop",
       ]);
+    });
+  });
+
+  describe("ROOM_STOP_RUNTIME_CHANNEL subscription", () => {
+    it("subscribes on init, stops local runtime on valid message, and unsubscribes on destroy", async () => {
+      const redis = createMockRedisService();
+      const ownership = {
+        ...createMockMatchOwnership(),
+        getOwnedMatchIds: vi.fn().mockReturnValue([]),
+      };
+      const matchCommand = createMockMatchCommand();
+      const svc = new GameLoopService(
+        matchService,
+        questionService,
+        roomService,
+        createMockPrismaService() as any,
+        new LobbyCountdownService(roomService, redis as any),
+        ownership as any,
+        matchCommand as any,
+        redis as any,
+      );
+      const stopSpy = vi.spyOn(svc, "stopRoomRuntime").mockResolvedValue();
+
+      svc.onModuleInit();
+      await Promise.resolve();
+
+      expect(redis.subscribe).toHaveBeenCalledWith(
+        "room:runtime:stop",
+        expect.any(Function),
+      );
+      const handler = redis.subscribe.mock.calls[0][1] as (
+        raw: string,
+      ) => Promise<void>;
+
+      await handler(
+        JSON.stringify({ roomId: "r-remote", matchId: "m-remote" }),
+      );
+      expect(stopSpy).toHaveBeenCalledWith("r-remote", "m-remote");
+
+      await handler("not-json");
+      await handler(JSON.stringify({ roomId: "", matchId: "m-bad" }));
+      await handler(JSON.stringify({ roomId: "r-ok", matchId: 123 }));
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+
+      await svc.onModuleDestroy();
+      expect(redis.unsubscribe).toHaveBeenCalledWith(
+        "room:runtime:stop",
+        handler,
+      );
+    });
+
+    it("does not cancel an in-flight natural finish on remote stop message", async () => {
+      const redis = createMockRedisService();
+      const svc = new GameLoopService(
+        matchService,
+        questionService,
+        roomService,
+        createMockPrismaService() as any,
+        new LobbyCountdownService(roomService, redis as any),
+        {
+          ...createMockMatchOwnership(),
+          getOwnedMatchIds: vi.fn().mockReturnValue([]),
+        } as any,
+        createMockMatchCommand() as any,
+        redis as any,
+      );
+      const stopSpy = vi.spyOn(svc, "stopRoomRuntime").mockResolvedValue();
+      const clearSpy = vi
+        .spyOn((svc as any).lobbyCountdown, "clearCountdown")
+        .mockResolvedValue();
+      vi.spyOn((svc as any).roundRunner, "isMatchFinishing").mockReturnValue(
+        true,
+      );
+
+      svc.onModuleInit();
+      await Promise.resolve();
+      const handler = redis.subscribe.mock.calls[0][1] as (
+        raw: string,
+      ) => Promise<void>;
+
+      await handler(JSON.stringify({ roomId: "r-nat", matchId: "m-nat" }));
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(clearSpy).toHaveBeenCalledWith("r-nat");
+      await svc.onModuleDestroy();
+    });
+
+    it("reconciles owned matches already marked FINISHED in Postgres after subscribing", async () => {
+      const redis = createMockRedisService();
+      const prisma = {
+        ...createMockPrismaService(),
+        match: {
+          findMany: vi.fn().mockResolvedValue([
+            { id: "m-finished", roomId: "r-finished" },
+            { id: "m-finishing", roomId: "r-finishing" },
+          ]),
+        },
+      };
+      const ownership = {
+        ...createMockMatchOwnership(),
+        getOwnedMatchIds: vi
+          .fn()
+          .mockReturnValue(["m-finished", "m-finishing"]),
+      };
+      const svc = new GameLoopService(
+        matchService,
+        questionService,
+        roomService,
+        prisma as any,
+        new LobbyCountdownService(roomService, redis as any),
+        ownership as any,
+        createMockMatchCommand() as any,
+        redis as any,
+      );
+      vi.spyOn((svc as any).roundRunner, "isMatchFinishing").mockImplementation(
+        (id: string) => id === "m-finishing",
+      );
+      const stopSpy = vi.spyOn(svc, "stopRoomRuntime").mockResolvedValue();
+
+      svc.onModuleInit();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(prisma.match.findMany).toHaveBeenCalledWith({
+        where: {
+          id: { in: ["m-finished", "m-finishing"] },
+          status: "FINISHED",
+        },
+        select: { id: true, roomId: true },
+      });
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(stopSpy).toHaveBeenCalledWith("r-finished", "m-finished");
+      await svc.onModuleDestroy();
+    });
+
+    it("retries subscribe after failure and cancels pending retry on destroy", async () => {
+      vi.useFakeTimers();
+      try {
+        const redis = createMockRedisService();
+        redis.subscribe
+          .mockRejectedValueOnce(new Error("redis down"))
+          .mockResolvedValueOnce(undefined);
+        const svc = new GameLoopService(
+          matchService,
+          questionService,
+          roomService,
+          createMockPrismaService() as any,
+          new LobbyCountdownService(roomService, redis as any),
+          {
+            ...createMockMatchOwnership(),
+            getOwnedMatchIds: vi.fn().mockReturnValue([]),
+          } as any,
+          createMockMatchCommand() as any,
+          redis as any,
+        );
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(redis.subscribe).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(redis.subscribe).toHaveBeenCalledTimes(2);
+
+        await svc.onModuleDestroy();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

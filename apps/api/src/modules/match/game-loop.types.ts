@@ -20,3 +20,11 @@ export interface RoomStatusUpdatePayload {
 }
 
 export type WaitingRoomReason = "PLAYER_LEFT" | "NOT_ENOUGH_PLAYERS";
+
+export const ROOM_STOP_RUNTIME_CHANNEL = "room:runtime:stop";
+
+export interface RoomStopRuntimePayload {
+  roomId: string;
+  matchId: string | null;
+  terminatedAt?: number;
+}
