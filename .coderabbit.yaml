@@ -23,6 +23,31 @@ reviews:
         Prioritize clean code, testability, and strict TypeScript types.
         Game core logic must not have external dependencies.
 
+        Source of truth:
+        - Lifecycle enums: `packages/shared/src/state.ts`
+          - MatchStatus: CREATED -> TOPIC_VOTING -> COUNTDOWN -> ROUND_ACTIVE -> ROUND_EVALUATING -> ROUND_RESULT -> FINISHED
+          - RoomStatus: WAITING -> COUNTDOWN -> STARTING -> IN_GAME -> FINISHED (never mix WAITING into MatchStatus; spectators use JoinMode)
+        - Storage tiers & distributed invariants: `memory-bank/systemPatterns.md` §4
+
+    - path: "apps/api/src/modules/{match,room,matchmaking,redis}/**/*.ts"
+      instructions: |
+        Enforce Arena of 100 distributed invariants from `memory-bank/systemPatterns.md` §4:
+        - Single-writer: match mutations must go through `MatchCommandService` (`makeCommandEnvelope` -> Redis Stream `match:cmd:<id>`) on the owner; never mutate `MatchStateMachine` directly on non-owners.
+        - Check `PersistOutcome === "APPLIED"` before broadcasts, timers, or follow-up DB writes.
+        - Do NOT suggest mixing incremental HSET writes with `match:state:<id>` single-blob CAS (intentionally deferred pending RFC).
+        - Redis keys must use exported key builders and respect `REDIS_KEY_PREFIX` in SCAN/delete paths.
+        - Lua scripts must use `defineCommand`/`EVALSHA`, document return values, and never map unknown replies to valid CAS misses.
+        - Blocking `XREADGROUP` must use a dedicated reader connection.
+        - Timers must derive from persisted deadlines (`phaseEndsAt`, `roundResultStartedAt`, `offerExpiresAt`), separate card-offer timers from phase timers, and re-check cancel/phase after `await`.
+        - Destructive queue/cache ops must keep a rollback or retry/reconcile marker on partial failure.
+        - In-memory caches must be bounded (max size + TTL/eviction).
+
+    - path: "apps/web/src/stores/**/*.{ts,tsx}"
+      instructions: |
+        Check event/snapshot replay parity with `packages/shared/src/state.ts`:
+        - Fallback snapshots must guard against stale `currentRoundNo` and must not overwrite newer server-confirmed client state.
+        - `disconnect()` and `matchId` switches must reset per-match refs and `lastSeenSeqNo`.
+
   path_filters:
     - "**/*.ts"
     - "**/*.tsx"

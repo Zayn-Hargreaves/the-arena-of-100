@@ -2,7 +2,7 @@
 
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **the-arena-of-100** (11152 symbols, 24560 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **the-arena-of-100** (12099 symbols, 27926 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 
@@ -42,3 +42,7 @@ This project is indexed by GitNexus as **the-arena-of-100** (11152 symbols, 2456
 | Index, status, clean, wiki CLI commands      | `.claude/skills/gitnexus/gitnexus-cli/SKILL.md`             |
 
 <!-- gitnexus:end -->
+
+## Architecture & Distributed Guardrails
+
+See [AGENTS.md](AGENTS.md) (`Distributed Architecture Guardrails`), [memory-bank/systemPatterns.md](memory-bank/systemPatterns.md) §4 (4-tier storage ownership matrix & invariants), [packages/shared/src/state.ts](packages/shared/src/state.ts) (exact `MatchStatus`/`RoomStatus`), and `.agents/skills/distributed-arch-review/SKILL.md` (pre-push self-review checklist).

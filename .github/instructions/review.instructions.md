@@ -32,27 +32,39 @@ You are a Senior Software Engineer and Architect reviewing code changes for the 
 
 ### C. Game State & Event Sourcing
 
-- Match state transitions (Lobby WAITING → COUNTDOWN → ROUND_ACTIVE → ROUND_EVALUATING → ROUND_RESULT → FINISHED) are handled strictly by the `MatchStateMachine` inside `game-core`.
+- Exact lifecycles (source of truth: `packages/shared/src/state.ts`):
+  - `MatchStatus`: `CREATED → TOPIC_VOTING → COUNTDOWN → ROUND_ACTIVE → ROUND_EVALUATING → ROUND_RESULT → FINISHED` (managed by `MatchStateMachine` in `game-core`).
+  - `RoomStatus`: `WAITING → COUNTDOWN → STARTING → IN_GAME → FINISHED`.
+  - Spectators are carried by socket `JoinMode` (`joinedAs`), not `PlayerStatus`.
 - All modifications to the game state MUST go through immutable, append-only events.
 - Never modify match state directly; dispatch events and evaluate the state from the event stream.
 
-### D. Concurrency & Performance
+### D. Distributed Single-Writer & Storage Ownership (ref: `memory-bank/systemPatterns.md` §4)
+
+- Storage tiers: T0 in-memory (bounded/evicted), T1 Redis cache (exported key builders + read/write generation guard), T2 Redis authoritative (`match:owner`, `match:fence`, `match:state` single-blob CAS + `match:state-revision`, `match:cmd` Streams, `match:tombstone`, `matchmaking:queue:zset`), T3 PostgreSQL (durable, ascending-ID row/advisory locks).
+- Non-owner nodes must forward mutations through `MatchCommandService` (`makeCommandEnvelope`).
+- Check `PersistOutcome === "APPLIED"` before broadcasts, timers, or DB follow-ups.
+- Do NOT suggest mixing incremental `HSET` writes with `match:state:<id>` single-blob CAS (deferred pending RFC).
+- Use `defineCommand`/`EVALSHA`, respect `REDIS_KEY_PREFIX`, isolate blocking `XREADGROUP` readers, and keep rollback/retry markers on partial failure.
+- Rebuild timers from persisted deadlines (`phaseEndsAt`, `roundResultStartedAt`, `offerExpiresAt`), separate offer timers from phase timers, and re-check cancel/phase after `await`.
+
+### E. Concurrency & Performance
 
 - Ensure Redis atomic operations (`INCR`, `SADD`, `SREM`) are used when managing concurrent lobby lists or active player sets.
 - Emotes, reactions, and micro-interactions must be batched or throttled to avoid overwhelming the Event Loop and WebSocket server.
 - Mass-spectator management should scale gracefully, utilizing SSE (Server-Sent Events) or separate batched broadcast channels with a 1-second update interval to keep payloads small.
 
-### E. Lifecycle & Resource Cleanup
+### F. Lifecycle & Resource Cleanup
 
 - Socket.io connections and Redis subscriptions MUST be cleaned up immediately upon user disconnect or room exit to prevent memory leaks.
 - Ensure timers, intervals, and observers are properly cleared.
 
-### F. Security & Moderation
+### G. Security & Moderation
 
 - Input validation at boundaries: filter and sanitize nicknames and user chat messages using profanity filters.
 - Guest logins must be fast and frictionless, but enforce persistent anonymous identities using device fingerprinting (Canvas, WebGL, User-Agent) and IP correlation to prevent abuse and enforce bans.
 
-### G. UI/UX & Accessibility (WCAG)
+### H. UI/UX & Accessibility (WCAG)
 
 - Next.js pages/components must be responsive, modern, and have high visual quality.
 - Ensure all interactive elements have ARIA labels, support keyboard navigation (correct tab indexing, focus states), and meet WCAG contrast standards.

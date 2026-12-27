@@ -60,8 +60,10 @@ graph TD
 ```mermaid
 stateDiagram-v2
     [*] --> CREATED
-    CREATED --> LOBBY_COUNTDOWN: Host Starts / Auto-Start
-    LOBBY_COUNTDOWN --> ROUND_ACTIVE: Round starts; 15s answer window
+    CREATED --> TOPIC_VOTING: Pre-match topic ban draft (optional)
+    CREATED --> COUNTDOWN: Direct start countdown
+    TOPIC_VOTING --> COUNTDOWN: Voting deadline (phaseEndsAt)
+    COUNTDOWN --> ROUND_ACTIVE: Round starts; 15s answer window
 
     state ROUND_ACTIVE {
         [*] --> QuestionBroadcast
@@ -69,26 +71,29 @@ stateDiagram-v2
         CardResolution --> AnswerSubmission: Idempotent (submissionId)
     }
 
-    ROUND_ACTIVE --> ROUND_EVALUATION: Server Deadline Cutoff
+    ROUND_ACTIVE --> ROUND_EVALUATING: Server Deadline Cutoff / All Answered
+    ROUND_EVALUATING --> ROUND_RESULT: Persist outcomes + roundResultStartedAt
 
-    state ROUND_EVALUATION {
+    state ROUND_RESULT {
         CorrectAnswer --> StayAlive
         WrongOrTimeout --> ELIMINATED
         ELIMINATED --> SpectatorMode: Drop-in Spectating UI
     }
 
-    ROUND_EVALUATION --> ROUND_ACTIVE: Survivors > 1
-    ROUND_EVALUATION --> MATCH_FINISHED: Survivor == 1 / TieBreak
-    MATCH_FINISHED --> [*]: Elo Calculation & Streak Rewards
+    ROUND_RESULT --> ROUND_ACTIVE: Survivors > 1 (after RESULT_DISPLAY_MS)
+    ROUND_RESULT --> FINISHED: Survivor <= 1 / TieBreak / Disband
+    FINISHED --> [*]: Tombstone + Elo Calculation & Streak Rewards
 ```
 
-- Encapsulates the entire match lifecycle: `CREATED` -> `LOBBY_COUNTDOWN` -> `ROUND_ACTIVE` -> `ROUND_EVALUATION` -> `MATCH_FINISHED`.
+- `MatchStatus` (source of truth: `packages/shared/src/state.ts`): `CREATED` -> `TOPIC_VOTING` -> `COUNTDOWN` -> `ROUND_ACTIVE` -> `ROUND_EVALUATING` -> `ROUND_RESULT` -> `FINISHED`.
+- `RoomStatus` (separate lifecycle): `WAITING` -> `COUNTDOWN` -> `STARTING` -> `IN_GAME` -> `FINISHED`.
+- Spectators are NOT a `PlayerStatus` value and are NOT stored in `MatchState.players`; role travels on socket `JoinMode` (`joinedAs`).
 - Handles round generation, answer validation, immediate elimination, card modifier applications, and winner determination.
 - Fully isolated and tested with 280+ pure unit tests in `@arena/game-core`.
 
 ### 2. Distributed Owner Lease & Fencing Token Pattern
 
-**Location**: `apps/api/src/modules/match/services/match-owner.service.ts`
+**Location**: `apps/api/src/modules/match/match-ownership.service.ts` + `match-ownership.store.ts`
 
 - Multi-node scalability: only one worker node holds the active execution lease for a specific match.
 - Redis-based owner key with TTL and monotonic fencing token to prevent split-brain execution during node failover.
@@ -106,7 +111,7 @@ stateDiagram-v2
 
 ### 4. Event-Driven Self-Rearming Consumer Pattern
 
-**Location**: `apps/api/src/modules/match/services/match-command.service.ts`
+**Location**: `apps/api/src/modules/match/match-command.service.ts`
 
 - High-throughput command processing for 100+ players submitting answers simultaneously in a 200ms burst.
 - Replaced timer-bound `setInterval(250ms)` with a self-rearming read loop + dynamic batching (`BATCH=128`).
@@ -114,7 +119,7 @@ stateDiagram-v2
 
 ### 5. Idempotent Command & Concurrency Control Pattern
 
-**Location**: `apps/api/src/gateways/handlers/match.handler.ts` & `room.service.ts`
+**Location**: `apps/api/src/gateways/handlers/match.handler.ts` & `apps/api/src/modules/room/room.service.ts`
 
 - **Submission Idempotency**: `submitAnswer` accepts a unique `submissionId` per client round attempt, caching the canonical result to prevent duplicate processing on network retries.
 - **Transactional Row Locking**: `SELECT ... FOR UPDATE` in PostgreSQL prevents race conditions during simultaneous room joins.
@@ -142,3 +147,27 @@ stateDiagram-v2
 1. **Redis Sentinel HA & `reconnectOnError`**: Automatically catches `READONLY` exceptions during Redis master failover and transparently redirects commands to newly elected masters.
 2. **Graceful Degradation**: If third-party question APIs fail, the system falls back to a curated local PostgreSQL question pool.
 3. **Admin Kill-Switch & Audit Event Log**: Immediate operational kill-switch with append-only database audit logs for operational security and auditability.
+
+---
+
+## 4. Storage Ownership Matrix & Distributed Invariants
+
+Single source of truth for deciding **which layer stores what**. Any change introducing a new Redis key, cache, or cross-node write path MUST fit one tier below.
+
+| Tier   | Backing Store                  | Authoritative?                  | What Lives Here                                                                                                                                                                                                                                                                                                                                                | Owner Module / Key Contract                                                                                                                                     | Mandatory Rules                                                                                                                                                                                                                                                                                                                                        |
+| :----- | :----------------------------- | :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **T0** | Node In-Memory (`Map` / `Set`) | **No** (rebuildable)            | `stateMachines` cache, `botPlayerIdsCache`, active timer handles, local countdown slots                                                                                                                                                                                                                                                                        | `MatchService`, `MatchTimerRegistry`, `LobbyCountdownService`                                                                                                   | Bounded size + TTL/eviction on terminal state; re-check guard after every `await`; never the only copy of in-flight state                                                                                                                                                                                                                              |
+| **T1** | Redis Read Cache / Hash        | **No** (derived from T2 / T3)   | `room:<id>` Hash, `room:<id>:players`, `room:details:<id>`, `room:code:<code>`, `rooms:public:list`, match read cache (`MATCH_CACHE_TTL_SEC = 5s`) + `match:gen:<id>`, leaderboard cache                                                                                                                                                                       | `RoomCacheStore` (`room-cache.store.ts`), `MatchService`, `leaderboard-cache.helper.ts`                                                                         | Always use exported key builders; invalidation must protect BOTH write and read paths (generation/epoch); never assume `countVer` inside a deletable key survives rebuild; reconcile must not overwrite in-flight deltas                                                                                                                               |
+| **T2** | Redis Authoritative Coord      | **Yes** (ephemeral distributed) | `match:owner:<id>`, `match:fence:<id>`, `match:active`, `match:tombstone:<id>`, `match:state:<id>` (fenced single-blob CAS — v2 codec), `match:state-revision:<id>`, `match:cmd:<id>` (Streams), `match:applied:<id>`, `match:cmd:dead-letter`, `match:recovery:dead-letter`, `matchmaking:queue:zset`, `botReservationKey`/`roomBotReservationsKey`, presence | `MatchOwnershipService` (`match-ownership.store.ts`), `MatchCommandService` (`match-command.keys.ts`), `matchmaking-queue.store.ts`, `bot-reservation.store.ts` | Single-writer via owner lease + fencing token; Lua scripts via `defineCommand`/`EVALSHA` with contract doc comments; unknown Lua replies must NOT map to valid CAS miss; `SCAN`/delete must respect `REDIS_KEY_PREFIX`; blocking `XREADGROUP` uses dedicated reader client; destructive pop/remove needs rollback or retry index on downstream failure |
+| **T3** | PostgreSQL (Prisma)            | **Yes** (durable SoR)           | Users, Rooms, `RoomPlayer`, Matches, `MatchPlayer`, Questions, Daily Challenge streaks, Elo ratings, Audit logs                                                                                                                                                                                                                                                | Domain services (`RoomService`, `MatchService`, `RankingsService`, `AdminService`)                                                                              | Row/advisory locks in deterministic ascending ID order for concurrent joins/launches; bulk SQL `UPDATE ... FROM (VALUES ...)` for hot batch writes; durable audit trail for admin/critical ops                                                                                                                                                         |
+
+> **Current persistence decision**: Fenced single-blob CAS (`match:state:<id>` + `match:state-revision:<id>`) is the authoritative runtime snapshot for recovery, orphan takeover, reconnect, and `finishMatch`. Do NOT mix incremental `HSET` writes with single-blob CAS unless introduced by a dedicated RFC with real Redis integration tests.
+
+### Non-Negotiable Distributed Invariants
+
+1. **Single-Writer Command Routing**: Non-owner nodes MUST NOT mutate `MatchStateMachine`. Forward `submit_answer`, `player_disconnect`, `player_reconnect`, `card_pick`, `card_play`, and `vote_ban_topic` via `MatchCommandService` (`makeCommandEnvelope` -> Redis Stream `match:cmd:<id>`).
+2. **`PersistOutcome`-Before-Side-Effects**: Evaluate the fenced CAS outcome (`APPLIED` vs non-applied/`RETRY`/`BLIND`) BEFORE emitting broadcasts, arming timers, or writing follow-up DB rows. Evict stale local state machine on non-applied outcome where required (never drop bootstrap retry state blindly before first successful write).
+3. **Lease & Tombstone Hygiene**: Heartbeats/renewals are scoped to their fence/lease token so an old heartbeat cannot release a reacquired lease. Normal finish, disband, and dead-letter write `match:tombstone:<id>` and remove from `match:active` atomically.
+4. **Dedup & Idempotency**: Every stream command carries `eventId` (dedup via `match:applied:<id>`); answer submissions also carry `submissionId`; card picks validate `offerSeqNo`.
+5. **Persisted Deadlines & Timer Groups**: Rebuild timers from `phaseEndsAt` / `roundResultStartedAt` / `offerExpiresAt`, never fixed constants. Separate card-offer expiry timers from round-phase timers so early round end never cancels offer expiry. Re-check cancellation/phase status after every `await` before arming a timer.
+6. **Client/Server Replay Parity**: Any field needed after reconnect (`targetRoundNo`, `currentRoundNo`, vote ownership, elimination reason) MUST be carried in both the live event and the replay/snapshot path. Client snapshot fallbacks must NOT overwrite newer confirmed state (e.g., newer `myVotedTopic` or mismatched `currentRoundNo`).
