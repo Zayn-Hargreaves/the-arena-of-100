@@ -48,7 +48,7 @@ reviews:
 
     - path: "apps/web/src/stores/**/*.{ts,tsx}"
       instructions: |
-        Check event/snapshot replay parity & auth races (`packages/shared/src/state.ts`, `references/frontend-testing-and-ops.md`):
+        Check event/snapshot replay parity & auth races (`packages/shared/src/state.ts`, `.agents/skills/distributed-arch-review/references/frontend-testing-and-ops.md`):
         - Guard pushed `SNAPSHOT` against deferred delta requests; reset `lastSeenSeqNo`, `eliminationReason`, pending commands, and refs on `disconnect()` / `matchId` switch; mirror live updaters in `applyEventBatchState`.
         - Guard fallback snapshots against stale `currentRoundNo` and newer confirmed votes; clear `topicVoting` on phase exit.
         - Check `authGeneration` on async auth results, clear `heartbeatInterval` before replacing socket, start `waitForAuthAck` after token refresh, key user caches by `userId` (never `username`/`accessToken`).
@@ -59,14 +59,6 @@ reviews:
     - "**/*.ts"
     - "**/*.tsx"
     - "**/*.js"
-    - "**/*.mjs"
-    - "**/*.sql"
-    - ".coderabbit.yaml"
-    - ".github/instructions/**/*.md"
-    - ".agents/skills/**/*.md"
-    - "AGENTS.md"
-    - "CLAUDE.md"
-    - "memory-bank/systemPatterns.md"
     - "!**/node_modules/**"
     - "!**/dist/**"
 
