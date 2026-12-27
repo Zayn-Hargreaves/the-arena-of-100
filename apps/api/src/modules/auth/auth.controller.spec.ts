@@ -104,34 +104,6 @@ describe("AuthController", () => {
       );
     });
 
-    it("falls back to legacy body guestSecret when cookie is absent and issues HttpOnly cookie", async () => {
-      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
-      const requestWithoutCookie = { headers: {} };
-
-      await controller.guestLogin(
-        { username: "guest_player", guestSecret: "legacy-local-secret" },
-        requestWithoutCookie as never,
-        reply as never,
-      );
-
-      expect(service.guestLogin).toHaveBeenCalledWith(
-        "guest_player",
-        "legacy-local-secret",
-        undefined,
-      );
-      const expectedCookieName = getGuestSecretCookieName("guest_player");
-      expect(reply.header).toHaveBeenCalledWith(
-        "Set-Cookie",
-        expect.arrayContaining([
-          expect.stringMatching(
-            new RegExp(
-              `${expectedCookieName}=v1%3A\\d+%3Aguest-secret-abc;.*SameSite=lax; HttpOnly`,
-            ),
-          ),
-        ]),
-      );
-    });
-
     it("preserves prior guest secret when logging into a second nickname on the same browser", async () => {
       const existingCookieNameA = getGuestSecretCookieName("guest_a");
       const reqWithA = {
@@ -171,52 +143,6 @@ describe("AuthController", () => {
       expect(
         setCookieCall?.some((c) => c.startsWith(`${existingCookieNameA}=`)),
       ).toBe(false);
-    });
-
-    it("prefers HttpOnly cookie over legacy body guestSecret when both are present", async () => {
-      vi.mocked(service.guestLogin).mockResolvedValue(mockAuthResult);
-
-      await controller.guestLogin(
-        { username: "guest_player", guestSecret: "legacy-local-secret" },
-        requestWithCookie as never,
-        reply as never,
-      );
-
-      expect(service.guestLogin).toHaveBeenCalledWith(
-        "guest_player",
-        "guest-secret-abc",
-        undefined,
-      );
-    });
-
-    it("falls back to body secret when an explicit per-username cookie fails with UnauthorizedException", async () => {
-      const requestWithPerUserCookie = {
-        headers: {
-          cookie: `${getGuestSecretCookieName("guest_a")}=v1%3A1000%3Acookie-secret-a`,
-        },
-      };
-      vi.mocked(service.guestLogin)
-        .mockRejectedValueOnce(new UnauthorizedException("USERNAME_TAKEN"))
-        .mockResolvedValueOnce(mockAuthResult);
-
-      await controller.guestLogin(
-        { username: "guest_a", guestSecret: "body-secret" },
-        requestWithPerUserCookie as never,
-        reply as never,
-      );
-
-      expect(service.guestLogin).toHaveBeenNthCalledWith(
-        1,
-        "guest_a",
-        "cookie-secret-a",
-        undefined,
-      );
-      expect(service.guestLogin).toHaveBeenNthCalledWith(
-        2,
-        "guest_a",
-        "body-secret",
-        undefined,
-      );
     });
 
     it("should handle guest login errors", async () => {

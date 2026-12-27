@@ -1,8 +1,12 @@
+import Redis from "ioredis";
+import { luaEval } from "../redis/redis.core";
 import { RedisService } from "../redis/redis.service";
 import {
   RoomCacheStore,
   ROOM_CACHE_TTL_SECONDS,
+  isDisbandedSnapshotBaseline,
   roomSnapshotKey,
+  roomSnapshotFenceKey,
   roomPlayersKey,
 } from "./room-cache.store";
 
@@ -53,6 +57,10 @@ describe("key builders", () => {
     expect(roomSnapshotKey("r1")).toBe("room:r1");
   });
 
+  it("roomSnapshotFenceKey returns the expected format", () => {
+    expect(roomSnapshotFenceKey("r1")).toBe("room:r1:snapshot-fence");
+  });
+
   it("roomPlayersKey returns the expected format", () => {
     expect(roomPlayersKey("r1")).toBe("room:r1:players");
   });
@@ -90,6 +98,10 @@ describe("RoomCacheStore", () => {
           currentMatchId: "",
           timeLimit: "30",
           category: "SCIENCE",
+          snapshotGen: expect.any(String),
+          countVer: "0",
+          reconcileGen: "0",
+          clampGen: "0",
         },
         ROOM_CACHE_TTL_SECONDS,
       );
@@ -256,6 +268,10 @@ describe("RoomCacheStore", () => {
       expect(script).toContain("if delta ~= consumed then");
       expect(script).not.toContain("(delta - consumed)");
       expect(script).toContain("redis.call('type', KEYS[1]).ok");
+      expect(script).toContain(
+        "redis.call('hset', KEYS[1], 'reconcileGen', '0')",
+      );
+      expect(script).toContain("redis.call('hset', KEYS[1], 'clampGen', '0')");
     });
 
     it("deletes legacy non-Hash keys on WRONGTYPE in setSnapshot and getSnapshot", async () => {
@@ -336,7 +352,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.stringContaining("pendingDelta"),
         ["room:r1"],
-        ["1", String(ROOM_CACHE_TTL_SECONDS)],
+        ["1", String(ROOM_CACHE_TTL_SECONDS), "", "", "", expect.any(String)],
       );
     });
 
@@ -356,7 +372,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.any(String),
         ["room:r1"],
-        ["2", String(ROOM_CACHE_TTL_SECONDS)],
+        ["2", String(ROOM_CACHE_TTL_SECONDS), "", "", "", expect.any(String)],
       );
     });
 
@@ -375,6 +391,309 @@ describe("RoomCacheStore", () => {
 
       expect(Number.isNaN(result)).toBe(true);
     });
+
+    it("rethrows on Redis error when throwOnError is true", async () => {
+      const err = new Error("redis eval failed");
+      vi.mocked(redis.eval).mockRejectedValueOnce(err);
+
+      await expect(
+        store.decrementPlayerCountClamped("r1", 1, { throwOnError: true }),
+      ).rejects.toThrow(err);
+    });
+
+    it("still returns NaN without throwing on nil Lua result when throwOnError is true", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+
+      const result = await store.decrementPlayerCountClamped("r1", 1, {
+        throwOnError: true,
+      });
+
+      expect(Number.isNaN(result)).toBe(true);
+    });
+
+    it("passes shared baseline args and returns -1 on cross-instance conflict", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(-1);
+
+      const result = await store.decrementPlayerCountClamped("r1", 1, {
+        throwOnError: true,
+        expectedBaseline: {
+          exists: true,
+          snapshotGen: "gen-1",
+          reconcileGen: 2,
+        },
+      });
+
+      expect(result).toBe(-1);
+      const [script, keys, args] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain("curReconcileGen ~= expectedReconcileGen");
+      expect(script).toContain("if v < 0 then");
+      expect(script).toContain("redis.call('hincrby', KEYS[1], 'clampGen', 1)");
+      expect(keys).toEqual(["room:r1"]);
+      expect(args).toEqual([
+        "1",
+        String(ROOM_CACHE_TTL_SECONDS),
+        "1",
+        "gen-1",
+        "2",
+        expect.any(String),
+      ]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // readSnapshotBaseline & reconcilePlayerCount
+  // -------------------------------------------------------------------------
+
+  describe("readSnapshotBaseline", () => {
+    it("returns exists=false when snapshot is absent or uninitialized", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      await expect(store.readSnapshotBaseline("r1")).resolves.toEqual({
+        exists: false,
+        snapshotGen: "",
+        reconcileGen: 0,
+      });
+
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "1" });
+      await expect(store.readSnapshotBaseline("r1")).resolves.toEqual({
+        exists: false,
+        snapshotGen: "",
+        reconcileGen: 0,
+      });
+    });
+
+    it("returns snapshotGen, reconcileGen, and clampGen when snapshot exists", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        snapshotGen: "gen-abc",
+        reconcileGen: "4",
+        clampGen: "2",
+      });
+      await expect(store.readSnapshotBaseline("r1")).resolves.toEqual({
+        exists: true,
+        snapshotGen: "gen-abc",
+        reconcileGen: 4,
+        clampGen: 2,
+      });
+    });
+
+    it("returns null on Redis errors (including WRONGTYPE) without deleting the key", async () => {
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(new Error("timeout"));
+      await expect(store.readSnapshotBaseline("r1")).resolves.toBeNull();
+      expect(redis.del).not.toHaveBeenCalled();
+
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(
+        new Error("WRONGTYPE Operation against a key holding the wrong kind"),
+      );
+      await expect(store.readSnapshotBaseline("r1")).resolves.toBeNull();
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("readCountVersion", () => {
+    it("returns null only when snapshot is absent or uninitialized", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      await expect(store.readCountVersion("r1")).resolves.toBeNull();
+
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({ pendingDelta: "1" });
+      await expect(store.readCountVersion("r1")).resolves.toBeNull();
+    });
+
+    it("returns parsed version and generation when snapshot exists", async () => {
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        countVer: "7",
+        snapshotGen: "gen-xyz",
+      });
+      await expect(store.readCountVersion("r1")).resolves.toEqual({
+        version: 7,
+        generation: "gen-xyz",
+      });
+    });
+
+    it("rethrows transient Redis errors without deleting the key", async () => {
+      const err = new Error("redis read timeout");
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(err);
+
+      await expect(store.readCountVersion("r1")).rejects.toThrow(err);
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+
+    it("deletes legacy non-hash key and still rethrows on WRONGTYPE", async () => {
+      const wrongType = new Error(
+        "WRONGTYPE Operation against a key holding the wrong kind",
+      );
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(wrongType);
+
+      await expect(store.readCountVersion("r1")).rejects.toThrow(wrongType);
+      expect(redis.del).toHaveBeenCalledWith("room:r1");
+    });
+  });
+
+  describe("reconcilePlayerCount", () => {
+    it("increments reconcileGen in the Lua script when reconciling", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(3);
+
+      const res = await store.reconcilePlayerCount("r1", 3, {
+        version: 5,
+        generation: "gen-1",
+      });
+
+      expect(res).toEqual({ status: "reconciled", count: 3 });
+      const [script] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain(
+        "redis.call('hincrby', KEYS[1], 'reconcileGen', 1)",
+      );
+    });
+  });
+
+  describe("readPendingDeltaForRebuild & rebuildMissingSnapshot", () => {
+    it("reads full uninitialized baseline with fence, handles disbanded tombstone, returns null if snapshot reappeared, and rethrows Redis errors (including WRONGTYPE) without deleting", async () => {
+      vi.mocked(redis.get).mockResolvedValueOnce(null);
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      await expect(store.readPendingDeltaForRebuild("r1")).resolves.toEqual({
+        exists: false,
+        uninitGen: "",
+        countVer: 0,
+        pendingDelta: 0,
+        fence: "0",
+      });
+
+      vi.mocked(redis.get).mockResolvedValueOnce("2");
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        pendingDelta: "-2",
+        countVer: "5",
+        uninitGen: "uninit-1",
+      });
+      await expect(store.readPendingDeltaForRebuild("r1")).resolves.toEqual({
+        exists: true,
+        uninitGen: "uninit-1",
+        countVer: 5,
+        pendingDelta: -2,
+        fence: "2",
+      });
+
+      vi.mocked(redis.get).mockResolvedValueOnce("disbanded");
+      const disbanded = await store.readPendingDeltaForRebuild("r1");
+      expect(disbanded).toEqual({
+        exists: false,
+        uninitGen: "",
+        countVer: 0,
+        pendingDelta: 0,
+        fence: "disbanded",
+      });
+      expect(isDisbandedSnapshotBaseline(disbanded!)).toBe(true);
+
+      vi.mocked(redis.get).mockResolvedValueOnce("0");
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r1",
+        pendingDelta: "1",
+      });
+      await expect(store.readPendingDeltaForRebuild("r1")).resolves.toBeNull();
+
+      const fenceBoom = new Error("Redis fence read failed");
+      vi.mocked(redis.get).mockRejectedValueOnce(fenceBoom);
+      await expect(store.readPendingDeltaForRebuild("r1")).rejects.toThrow(
+        fenceBoom,
+      );
+
+      const boom = new Error("Redis unavailable");
+      vi.mocked(redis.get).mockResolvedValueOnce("0");
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(boom);
+      await expect(store.readPendingDeltaForRebuild("r1")).rejects.toThrow(
+        boom,
+      );
+
+      const wrongType = new Error(
+        "WRONGTYPE Operation against a key holding the wrong kind",
+      );
+      vi.mocked(redis.get).mockResolvedValueOnce("0");
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(wrongType);
+      await expect(store.readPendingDeltaForRebuild("r1")).rejects.toThrow(
+        wrongType,
+      );
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+
+    it("atomically invalidates and tombstones snapshots using the lifecycle fence key", async () => {
+      await store.invalidateSnapshot("r1");
+      const [invScript, invKeys, invArgs] = vi.mocked(redis.eval).mock.calls[0];
+      expect(invScript).toContain("redis.call('del', KEYS[1])");
+      expect(invScript).toContain(
+        "if redis.call('get', KEYS[2]) ~= 'disbanded'",
+      );
+      expect(invScript).toContain("redis.call('incr', KEYS[2])");
+      expect(invScript).toContain(
+        "redis.call('expire', KEYS[2], tonumber(ARGV[1]))",
+      );
+      expect(invKeys).toEqual(["room:r1", "room:r1:snapshot-fence"]);
+      expect(invArgs).toEqual([String(ROOM_CACHE_TTL_SECONDS)]);
+
+      await store.tombstoneSnapshot("r1");
+      const [tombScript, tombKeys, tombArgs] = vi.mocked(redis.eval).mock
+        .calls[1];
+      expect(tombScript).toContain("redis.call('del', KEYS[1])");
+      expect(tombScript).toContain(
+        "redis.call('set', KEYS[2], 'disbanded', 'EX', tonumber(ARGV[1]))",
+      );
+      expect(tombKeys).toEqual(["room:r1", "room:r1:snapshot-fence"]);
+      expect(tombArgs).toEqual([String(ROOM_CACHE_TTL_SECONDS)]);
+    });
+
+    it("atomically rebuilds a missing snapshot only when fence, existence, uninitGen, countVer, and pendingDelta all match (without legacy key dropping)", async () => {
+      const baseline = {
+        exists: true,
+        uninitGen: "uninit-1",
+        countVer: 3,
+        pendingDelta: -1,
+        fence: "4",
+      };
+      vi.mocked(redis.eval).mockResolvedValueOnce(2);
+
+      const res = await store.rebuildMissingSnapshot(baseRoom, 2, baseline);
+
+      expect(res).toEqual({ status: "rebuilt", count: 2 });
+      const [script, keys, args] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).not.toContain("redis.call('type', KEYS[1]).ok");
+      expect(script).toContain("if curFence == 'disbanded' then");
+      expect(script).toContain("if curFence ~= expectedFence then");
+      expect(script).toContain("if redis.call('hexists', KEYS[1], 'id') == 1");
+      expect(script).toContain("if curExists ~= expectedExists then");
+      expect(script).toContain("if curUninitGen ~= expectedUninitGen then");
+      expect(script).toContain("if curVer ~= expectedVer then");
+      expect(script).toContain("if delta ~= consumed then");
+      expect(script).toContain(
+        "redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')",
+      );
+      expect(script).toContain("'clampGen', '0'");
+      expect(keys).toEqual(["room:r1", "room:r1:snapshot-fence"]);
+      expect(args).toEqual([
+        "r1",
+        "ABC123",
+        "WAITING",
+        "u1",
+        "",
+        "30",
+        "SCIENCE",
+        "2",
+        String(ROOM_CACHE_TTL_SECONDS),
+        "-1",
+        expect.any(String),
+        "1",
+        "uninit-1",
+        "3",
+        "4",
+      ]);
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(-1);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, baseline),
+      ).resolves.toEqual({ status: "conflict" });
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(-2);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, baseline),
+      ).resolves.toEqual({ status: "disbanded" });
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -391,7 +710,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.stringContaining("hincrby"),
         ["room:r1"],
-        [String(ROOM_CACHE_TTL_SECONDS)],
+        [String(ROOM_CACHE_TTL_SECONDS), expect.any(String), "", "", "", ""],
       );
     });
 
@@ -411,7 +730,7 @@ describe("RoomCacheStore", () => {
       expect(redis.eval).toHaveBeenCalledWith(
         expect.any(String),
         ["room:r1"],
-        [String(ROOM_CACHE_TTL_SECONDS)],
+        [String(ROOM_CACHE_TTL_SECONDS), expect.any(String), "", "", "", ""],
       );
     });
 
@@ -431,6 +750,239 @@ describe("RoomCacheStore", () => {
       const result = await store.incrementPlayerCount("r1");
 
       expect(Number.isNaN(result)).toBe(true);
+    });
+
+    it("rethrows on Redis error when throwOnError is true", async () => {
+      const err = new Error("redis incr failed");
+      vi.mocked(redis.eval).mockRejectedValueOnce(err);
+
+      await expect(
+        store.incrementPlayerCount("r1", { throwOnError: true }),
+      ).rejects.toThrow(err);
+    });
+
+    it("passes expectedBaseline fencing args (using clampGen, not countVer) and returns -1 on conflict", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(-1);
+
+      const result = await store.incrementPlayerCount("r1", {
+        throwOnError: true,
+        expectedBaseline: {
+          exists: true,
+          snapshotGen: "gen-1",
+          reconcileGen: 2,
+          clampGen: 7,
+        },
+      });
+
+      expect(result).toBe(-1);
+      const [script, keys, args] = vi.mocked(redis.eval).mock.calls[0];
+      expect(script).toContain("reconcileGen");
+      expect(script).toContain("curClampGen ~= expectedClampGen");
+      expect(script).not.toContain("curVer ~= expectedVer");
+      expect(keys).toEqual(["room:r1"]);
+      expect(args).toEqual([
+        String(ROOM_CACHE_TTL_SECONDS),
+        expect.any(String),
+        "1",
+        "gen-1",
+        "2",
+        "7",
+      ]);
+    });
+  });
+
+  describe("rebuildMissingSnapshot & reconcilePlayerCount edge replies", () => {
+    it("returns conflict when rebuildMissingSnapshot Lua returns null or undefined", async () => {
+      const expected = {
+        exists: false,
+        uninitGen: "u-1",
+        countVer: 0,
+        pendingDelta: 0,
+        fence: "0",
+      };
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, expected),
+      ).resolves.toEqual({ status: "conflict" });
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(undefined);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, expected),
+      ).resolves.toEqual({ status: "conflict" });
+    });
+
+    it("returns no_snapshot when reconcilePlayerCount Lua returns null or undefined", async () => {
+      const expected = { version: 3, generation: "gen-1" };
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+      await expect(
+        store.reconcilePlayerCount("r1", 4, expected),
+      ).resolves.toEqual({ status: "no_snapshot" });
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(undefined);
+      await expect(
+        store.reconcilePlayerCount("r1", 4, expected),
+      ).resolves.toEqual({ status: "no_snapshot" });
+    });
+
+    it("returns conflict when reconcilePlayerCount Lua returns -1", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(-1);
+      await expect(
+        store.reconcilePlayerCount("r1", 4, {
+          version: 3,
+          generation: "gen-1",
+        }),
+      ).resolves.toEqual({ status: "conflict" });
+    });
+
+    it("logs error and returns error status when reconcilePlayerCount Lua throws", async () => {
+      const errorSpy = vi
+        .spyOn((store as any).logger, "error")
+        .mockImplementation(() => {});
+      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("eval failed"));
+
+      await expect(
+        store.reconcilePlayerCount("r1", 4, {
+          version: 3,
+          generation: "gen-1",
+        }),
+      ).resolves.toEqual({ status: "error" });
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to reconcile cached player count for room r1: eval failed",
+        ),
+      );
+      errorSpy.mockRestore();
+    });
+  });
+});
+
+describe("RoomCacheStore (real Redis Lua lifecycle fence)", () => {
+  let client: Redis | null = null;
+  let redisAvailable = false;
+  let prefix = "";
+  const createdKeys = new Set<string>();
+
+  beforeEach(async () => {
+    prefix = `test:room-cache-lua:${Date.now()}:${Math.random().toString(36).slice(2)}:`;
+    createdKeys.clear();
+    const url = process.env.REDIS_URL || "redis://127.0.0.1:6379";
+    client = new Redis(url, {
+      keyPrefix: prefix,
+      lazyConnect: true,
+      maxRetriesPerRequest: 1,
+      commandTimeout: 2000,
+    });
+    client.on("error", () => undefined);
+    try {
+      await client.connect();
+      await client.ping();
+      redisAvailable = true;
+    } catch {
+      redisAvailable = false;
+    }
+  });
+
+  afterEach(async () => {
+    if (client) {
+      if (redisAvailable && createdKeys.size > 0) {
+        await client.del(...createdKeys).catch(() => undefined);
+      }
+      client.disconnect();
+      client = null;
+    }
+  });
+
+  function buildRealRedisStore(activeClient: Redis): RoomCacheStore {
+    const redisService = {
+      get: async (key: string) => activeClient.get(key),
+      hgetall: async (key: string) => activeClient.hgetall(key),
+      del: async (key: string) => {
+        createdKeys.add(key);
+        await activeClient.del(key);
+      },
+      eval: async (script: string, keys: string[], args: string[]) => {
+        keys.forEach((k) => createdKeys.add(k));
+        return luaEval(activeClient, script, keys, args);
+      },
+    } as unknown as RedisService;
+
+    return new RoomCacheStore(redisService);
+  }
+
+  it("returns disbanded and does not create a snapshot after tombstoneSnapshot", async (ctx) => {
+    if (!redisAvailable || !client) {
+      ctx.skip();
+      return;
+    }
+
+    const store = buildRealRedisStore(client);
+    const baseline = await store.readPendingDeltaForRebuild("r1");
+    expect(baseline).toEqual({
+      exists: false,
+      uninitGen: "",
+      countVer: 0,
+      pendingDelta: 0,
+      fence: "0",
+    });
+
+    await store.tombstoneSnapshot("r1");
+
+    await expect(
+      store.rebuildMissingSnapshot(baseRoom, 3, baseline!),
+    ).resolves.toEqual({ status: "disbanded" });
+    await expect(client.exists(roomSnapshotKey("r1"))).resolves.toBe(0);
+    await expect(client.hgetall(roomSnapshotKey("r1"))).resolves.toEqual({});
+    await expect(client.get(roomSnapshotFenceKey("r1"))).resolves.toBe(
+      "disbanded",
+    );
+
+    // Subsequent invalidation must preserve the 'disbanded' tombstone.
+    await store.invalidateSnapshot("r1");
+    await expect(client.get(roomSnapshotFenceKey("r1"))).resolves.toBe(
+      "disbanded",
+    );
+  });
+
+  it("returns conflict for a stale fence without creating a snapshot and rebuilds when fence matches current", async (ctx) => {
+    if (!redisAvailable || !client) {
+      ctx.skip();
+      return;
+    }
+
+    const room = { ...baseRoom, id: "r2" };
+    const store = buildRealRedisStore(client);
+    const staleBaseline = await store.readPendingDeltaForRebuild(room.id);
+    expect(staleBaseline).toEqual({
+      exists: false,
+      uninitGen: "",
+      countVer: 0,
+      pendingDelta: 0,
+      fence: "0",
+    });
+
+    await store.invalidateSnapshot(room.id);
+
+    await expect(
+      store.rebuildMissingSnapshot(room, 3, staleBaseline!),
+    ).resolves.toEqual({ status: "conflict" });
+    await expect(client.exists(roomSnapshotKey(room.id))).resolves.toBe(0);
+    await expect(client.hgetall(roomSnapshotKey(room.id))).resolves.toEqual({});
+
+    const currentBaseline = await store.readPendingDeltaForRebuild(room.id);
+    expect(currentBaseline).toEqual({
+      exists: false,
+      uninitGen: "",
+      countVer: 0,
+      pendingDelta: 0,
+      fence: "1",
+    });
+
+    await expect(
+      store.rebuildMissingSnapshot(room, 4, currentBaseline!),
+    ).resolves.toEqual({ status: "rebuilt", count: 4 });
+    await expect(store.getSnapshot(room.id)).resolves.toEqual({
+      ...room,
+      playerCount: 4,
     });
   });
 });

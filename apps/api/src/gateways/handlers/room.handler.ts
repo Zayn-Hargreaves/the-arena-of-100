@@ -102,6 +102,9 @@ export class RoomHandler extends BaseHandler {
           roomId: room.id,
           code: room.code,
           hostId: room.hostId,
+          ...(typeof room.hostVersion === "number"
+            ? { hostVersion: room.hostVersion }
+            : {}),
           roomType: room.type,
           roomStatus: RoomStatus.WAITING,
           maxPlayers: room.maxPlayers,
@@ -218,6 +221,9 @@ export class RoomHandler extends BaseHandler {
       roomId: room.id,
       code: room.code,
       hostId: room.hostId,
+      ...(typeof room.hostVersion === "number"
+        ? { hostVersion: room.hostVersion }
+        : {}),
       roomType: room.type,
       roomStatus: room.status,
       maxPlayers: room.maxPlayers,
@@ -534,7 +540,14 @@ export class RoomHandler extends BaseHandler {
         roomId,
         playerId: userId,
         reason: "LEFT",
-        ...(newHostId ? { hostId: newHostId } : {}),
+        ...(newHostId
+          ? {
+              hostId: newHostId,
+              ...(typeof updatedRoom?.hostVersion === "number"
+                ? { hostVersion: updatedRoom.hostVersion }
+                : {}),
+            }
+          : {}),
       } satisfies RoomPlayerLeftPayload);
 
       await this.lobbyCountdownService.handleRoomPlayerLeft(roomId, server);

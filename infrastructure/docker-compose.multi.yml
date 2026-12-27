@@ -25,6 +25,10 @@ x-api-common: &api-common
     target: runtime
   image: arena-api:multi
   restart: "no" # chaos test kills a node on purpose — don't auto-resurrect it
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
   environment: &api-env
     NODE_ENV: production
     PORT: "3001"
@@ -148,10 +152,41 @@ services:
     ports:
       - "3013:3001"
 
+  api4:
+    <<: *api-common
+    container_name: arena-api-4
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-4
+    ports:
+      - "3014:3001"
+
+  api5:
+    <<: *api-common
+    container_name: arena-api-5
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-5
+    ports:
+      - "3015:3001"
+
+  api6:
+    <<: *api-common
+    container_name: arena-api-6
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-6
+    ports:
+      - "3016:3001"
+
   nginx:
     image: nginx:1.27-alpine
     container_name: arena-multi-nginx
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     # LB_METHOD selects the upstream balancing directive (default least_conn
     # for the k6 load test; ip_hash for browser/polling affinity). envsubst
     # (bundled in the nginx image) fills only $LB_METHOD in the template.
@@ -175,3 +210,6 @@ services:
       api1: { condition: service_healthy }
       api2: { condition: service_healthy }
       api3: { condition: service_healthy }
+      api4: { condition: service_healthy }
+      api5: { condition: service_healthy }
+      api6: { condition: service_healthy }

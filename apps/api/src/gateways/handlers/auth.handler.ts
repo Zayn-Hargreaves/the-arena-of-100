@@ -385,6 +385,9 @@ export class AuthHandler extends BaseHandler {
         roomId: mostRecentRoom.id,
         code: mostRecentRoom.code,
         hostId: mostRecentRoom.hostId,
+        ...(typeof mostRecentRoom.hostVersion === "number"
+          ? { hostVersion: mostRecentRoom.hostVersion }
+          : {}),
         roomType: mostRecentRoom.type,
         roomStatus: mostRecentRoom.status,
         maxPlayers: mostRecentRoom.maxPlayers,
