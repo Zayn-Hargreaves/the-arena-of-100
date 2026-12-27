@@ -41,12 +41,16 @@ You are a Senior Software Engineer and Architect reviewing code changes for the 
 
 ### D. Distributed Single-Writer & Storage Ownership (ref: `memory-bank/systemPatterns.md` §4)
 
-- Storage tiers: T0 in-memory (bounded/evicted), T1 Redis cache (exported key builders + read/write generation guard), T2 Redis authoritative (`match:owner`, `match:fence`, `match:state` single-blob CAS + `match:state-revision`, `match:cmd` Streams, `match:tombstone`, `matchmaking:queue:zset`), T3 PostgreSQL (durable, ascending-ID row/advisory locks).
+Detailed checklists (distilled from PRs #68–#117): `.agents/skills/distributed-arch-review/references/backend-and-stores.md` and `frontend-testing-and-ops.md`.
+
+- Storage tiers: T0 in-memory (bounded/evicted, never cluster-wide guard), T1 Redis cache (exported key builders + read/write generation guard + discriminated `OK`/`MISSING`/`ERROR`), T2 Redis authoritative (`match:owner`, `match:fence`, `match:state` single-blob CAS + `match:state-revision`, `match:cmd` Streams, `match:tombstone`, `matchmaking:queue:zset`), T3 PostgreSQL (durable).
 - Non-owner nodes must forward mutations through `MatchCommandService` (`makeCommandEnvelope`).
-- Check `PersistOutcome === "APPLIED"` before broadcasts, timers, or DB follow-ups.
+- Gate DB writes, broadcasts, and timers on `PersistOutcome === "APPLIED"`; propagate non-`APPLIED` so streams do not prematurely `XACK`; evict mutated T0 SM on `RETRY`/`BLIND`. Natural finish must release ownership; non-terminal handoff preserves stream & `match:active`.
+- Inside `prisma.$transaction`: zero Redis / `this.prisma.*` calls and zero `try/catch` swallowing PG `25P02` aborts; lock user + old + target rooms in ascending ID order; use `SELECT 1 FROM pg_advisory_xact_lock(...)`; never pre-claim public `status = 'FINISHED'` before scores/stats commit; `CREATE INDEX CONCURRENTLY` without `BEGIN`/`COMMIT`.
+- Lua & Redis: `defineCommand`/`EVALSHA`, no unprefixed keys in `ARGV`, respect `REDIS_KEY_PREFIX`, preserve TTL on `INCR`, never map unknown Lua replies to CAS miss, handle `ioredis` `autoResendUnfulfilledCommands`, isolate blocking `XREADGROUP` (`maxRetriesPerRequest: null`), log `NOGROUP`/errors.
+- Privacy & auth: never broadcast `isCorrect`, `correctAnswer`, full `CARD_OFFER`, `CLASS_ASSIGNED`, or answer-derived card effects to whole rooms; guard actor/role/phase/deadline; mask `INTERNAL_ERROR`; `authGeneration` + `HttpOnly` per-nickname cookies only (no `localStorage` `guestSecret` shim).
+- Timers & replay: arm from persisted deadlines (`phaseEndsAt`, `roundResultStartedAt`, `offerExpiresAt`), separate offer timers from phase timers, re-check cancel/phase after `await`, keep `commandId` rollback & live/replay payloads symmetric.
 - Do NOT suggest mixing incremental `HSET` writes with `match:state:<id>` single-blob CAS (deferred pending RFC).
-- Use `defineCommand`/`EVALSHA`, respect `REDIS_KEY_PREFIX`, isolate blocking `XREADGROUP` readers, and keep rollback/retry markers on partial failure.
-- Rebuild timers from persisted deadlines (`phaseEndsAt`, `roundResultStartedAt`, `offerExpiresAt`), separate offer timers from phase timers, and re-check cancel/phase after `await`.
 
 ### E. Concurrency & Performance
 
