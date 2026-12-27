@@ -72,6 +72,32 @@ describe("CardTargetPicker", () => {
     expect(onPick).toHaveBeenCalledTimes(1);
   });
 
+  it("renders empty-target feedback with cancel action for AOE ATTACK cards when targets is empty", async () => {
+    const onPick = vi.fn();
+    const onCancel = vi.fn();
+    render(
+      <CardTargetPicker
+        cardId="CB-8"
+        offerSeqNo={4}
+        targets={[]}
+        onPick={onPick}
+        onCancel={onCancel}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "select" });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByText("picker.noMatches")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "picker.randomTarget" }),
+    ).not.toBeInTheDocument();
+    await Promise.resolve();
+    expect(onPick).not.toHaveBeenCalled();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByText("cancel"));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it("renders the dialog for single-target ATTACK cards and picks on click", async () => {
     const onPick = vi.fn();
     const onCancel = vi.fn();

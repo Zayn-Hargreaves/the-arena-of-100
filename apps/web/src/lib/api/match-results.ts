@@ -1,33 +1,11 @@
 import { z } from "zod";
-import { apiFetch } from "@/lib/api";
-import { unwrapApiData } from "@/lib/api-client";
+import {
+  ApiError,
+  TimeoutError,
+  apiGetJson,
+  unwrapApiData,
+} from "@/lib/api-client";
 import type { MatchResultApiResponse } from "@/types/match-results-types";
-
-function buildRequestSignal(
-  signal: AbortSignal,
-  timeoutMs: number,
-): { signal: AbortSignal; cancel: () => void; wasTimeout: () => boolean } {
-  const controller = new AbortController();
-  let timedOut = false;
-  const onAbort = () => controller.abort();
-  if (signal.aborted) {
-    controller.abort();
-  } else {
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-  const timeoutId = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  return {
-    signal: controller.signal,
-    cancel: () => {
-      window.clearTimeout(timeoutId);
-      signal.removeEventListener("abort", onAbort);
-    },
-    wasTimeout: () => timedOut,
-  };
-}
 
 const matchResultSchema = z
   .object({
@@ -84,56 +62,43 @@ const matchResultSchema = z
 export function parseMatchResultPayload(
   rawJson: unknown,
 ): MatchResultApiResponse | null {
-  const unwrapped = unwrapApiData(rawJson);
-  const candidate =
-    typeof unwrapped === "object" &&
-    unwrapped !== null &&
-    !Array.isArray(unwrapped) &&
-    "data" in unwrapped &&
-    unwrapped.data !== undefined &&
-    !("players" in unwrapped) &&
-    !("success" in unwrapped)
-      ? unwrapped.data
-      : unwrapped;
-
-  const parsed = matchResultSchema.safeParse(candidate);
+  const parsed = matchResultSchema.safeParse(unwrapApiData(rawJson));
   return parsed.success ? parsed.data : null;
 }
 
+export interface FetchMatchResult {
+  status: number | null;
+  data: MatchResultApiResponse | null;
+  wasTimeout: boolean;
+}
+
 /**
- * Fetch match results with a shared AbortController covering both the network
- * phase and JSON body parsing so timeouts abort stalled body reads cleanly.
+ * Fetch match results using the shared transport client with a 10s timeout
+ * covering both the network phase and JSON body parsing.
  */
 export async function fetchResult(
   matchId: string,
   signal: AbortSignal,
-): Promise<{
-  response: Response | null;
-  data: MatchResultApiResponse | null;
-  wasTimeout: boolean;
-}> {
+): Promise<FetchMatchResult> {
   const endpoint = `/api/v1/matches/${encodeURIComponent(matchId)}/results`;
-  const request = buildRequestSignal(signal, 10_000);
   try {
-    const response = await apiFetch(endpoint, {
+    const rawData = await apiGetJson<unknown>(endpoint, {
       credentials: "include",
-      signal: request.signal,
+      signal,
+      timeoutMs: 10_000,
     });
-    if (request.signal.aborted) {
-      return { response: null, data: null, wasTimeout: request.wasTimeout() };
-    }
-    if (!response.ok) {
-      return { response, data: null, wasTimeout: false };
-    }
-    const rawJson: unknown = await response.json();
-    const data = parseMatchResultPayload(rawJson);
-    return { response, data, wasTimeout: false };
+    const data = parseMatchResultPayload(rawData);
+    return { status: 200, data, wasTimeout: false };
   } catch (error) {
+    if (error instanceof TimeoutError) {
+      return { status: null, data: null, wasTimeout: true };
+    }
     if (error instanceof Error && error.name === "AbortError") {
-      return { response: null, data: null, wasTimeout: request.wasTimeout() };
+      return { status: null, data: null, wasTimeout: false };
+    }
+    if (error instanceof ApiError && error.status > 0) {
+      return { status: error.status, data: null, wasTimeout: false };
     }
     throw error;
-  } finally {
-    request.cancel();
   }
 }

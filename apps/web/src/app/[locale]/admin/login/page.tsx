@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { useToast } from "@/hooks/use-toast";
 import { useSocketStore } from "@/stores/socket-store";
-import { apiFetch } from "@/lib/api";
+import { loginAsAdmin } from "@/lib/api/auth";
 import { Link, useRouter } from "@/i18n/routing";
 
 function AdminLockBadgeSvg({
@@ -122,37 +122,7 @@ export default function AdminLoginPage() {
     setIsSubmitting(true);
 
     try {
-      const response = await apiFetch("/api/v1/auth/admin-login", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          password,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => ({}))) as {
-          message?: string;
-        };
-        throw new Error(errorData.message || t("error"));
-      }
-
-      const raw = (await response.json()) as {
-        data?: {
-          accessToken: string;
-          user: { id: string; username: string; role: string };
-        };
-        accessToken?: string;
-        user?: { id: string; username: string; role: string };
-      };
-
-      const payload = raw.data || raw;
-
-      if (!payload.user || !payload.accessToken) {
-        throw new Error(t("error"));
-      }
+      const payload = await loginAsAdmin(password);
 
       // Update global socket & auth state
       await useSocketStore.getState().updateAuth({

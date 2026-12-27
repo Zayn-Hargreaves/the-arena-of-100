@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { AlertTriangle, Inbox, RefreshCw } from "lucide-react";
 import {
@@ -155,9 +155,9 @@ export function AuditTable({
   const t = useTranslations("admin.audit");
   const locale = useLocale() as Locale;
 
-  const skeletonRows = useMemo(
-    () => Array.from({ length: Math.min(pageSize, 8) }, (_, i) => i),
-    [pageSize],
+  const skeletonRows = Array.from(
+    { length: Math.min(pageSize, 8) },
+    (_, i) => i,
   );
 
   // Error takes precedence, then first-load skeleton, then empty.
