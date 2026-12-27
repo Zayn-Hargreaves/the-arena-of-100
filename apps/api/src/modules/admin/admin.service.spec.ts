@@ -660,6 +660,76 @@ describe("AdminService", () => {
       );
     });
 
+    it("records keys deleted from earlier pages when a multi-page scan fails mid-way", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []]) // room:*
+        .mockResolvedValueOnce(["0", []]) // match:*
+        .mockResolvedValueOnce(["0", []]) // bot:*
+        .mockResolvedValueOnce(["7", ["cache:match:v2:m1"]]) // cache:match:* page 1
+        .mockRejectedValueOnce(new Error("Redis SCAN cache page 2 failed")); // page 2 fails
+      redisClient.del.mockResolvedValueOnce(1);
+
+      await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
+        "resetSystem failed",
+      );
+
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: false,
+              redisKeysDeleted: {
+                room: 0,
+                match: 0,
+                bot: 0,
+                cacheMatch: 1,
+                matchmaking: 0,
+                health: 0,
+                total: 1,
+              },
+              error: "Redis SCAN cache page 2 failed",
+            }),
+          }),
+        }),
+      );
+    });
+
+    it("records matchmaking keys deleted across queue and ticket pages before a ticket scan error", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []]) // room:*
+        .mockResolvedValueOnce(["0", []]) // match:*
+        .mockResolvedValueOnce(["0", []]) // bot:*
+        .mockResolvedValueOnce(["0", []]) // cache:match:*
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]]) // queue:*
+        .mockResolvedValueOnce(["9", ["matchmaking:ticket:u1"]]) // ticket:* page 1
+        .mockRejectedValueOnce(new Error("Redis SCAN ticket page 2 failed")); // page 2 fails
+      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+
+      await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
+        "resetSystem failed",
+      );
+
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: false,
+              redisKeysDeleted: {
+                room: 0,
+                match: 0,
+                bot: 0,
+                cacheMatch: 0,
+                matchmaking: 2,
+                health: 0,
+                total: 2,
+              },
+              error: "Redis SCAN ticket page 2 failed",
+            }),
+          }),
+        }),
+      );
+    });
+
     it("returns success message when no Redis keys are present", async () => {
       redisClient.scan.mockResolvedValue(["0", []]);
 

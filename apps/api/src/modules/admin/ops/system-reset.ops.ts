@@ -97,8 +97,15 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     // Helper function to scan and delete keys in batches (recursively to avoid await-in-loop)
     // Note: ioredis does not auto-prefix SCAN MATCH patterns, and auto-prefixes DEL args,
     // so prepend keyPrefix to MATCH and strip it from returned keys before calling DEL.
+    // Updates the shared audit counter right after each successful DEL so partial
+    // failures mid-scan still record every key actually deleted.
+    type ScanCounterBucket = Exclude<
+      keyof typeof redisKeysDeleted,
+      "health" | "total"
+    >;
     const scanAndDelete = async (
       pattern: string,
+      bucket: ScanCounterBucket,
       cursor = "0",
       deletedCount = 0,
     ): Promise<number> => {
@@ -120,46 +127,30 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
           : keys;
         const deleted = await client.del(...normalizedKeys);
         nextDeletedCount += deleted;
+        redisKeysDeleted[bucket] += deleted;
+        redisKeysDeleted.total += deleted;
       }
 
       if (nextCursor !== "0") {
-        return scanAndDelete(pattern, nextCursor, nextDeletedCount);
+        return scanAndDelete(pattern, bucket, nextCursor, nextDeletedCount);
       }
 
       return nextDeletedCount;
     };
 
     // Scan and delete room, match, bot reservation, match cache, matchmaking
-    // queue/ticket, and active-room-count cache keys. Update redisKeysDeleted
-    // immediately after each completed scan so partial failure audits in
-    // `finally` include keys already deleted before an error.
+    // queue/ticket, and active-room-count cache keys.
     // Intentionally preserves `refresh:*` (sessions), `daily:*`, `throttle:*`,
     // `leaderboard:*` (derived from User rows), and cluster leader leases.
-    const roomDeleted = await scanAndDelete("room:*");
-    redisKeysDeleted.room = roomDeleted;
-    redisKeysDeleted.total += roomDeleted;
-
-    const matchDeleted = await scanAndDelete("match:*");
-    redisKeysDeleted.match = matchDeleted;
-    redisKeysDeleted.total += matchDeleted;
-
-    const botDeleted = await scanAndDelete("bot:*");
-    redisKeysDeleted.bot = botDeleted;
-    redisKeysDeleted.total += botDeleted;
-
-    const cacheMatchDeleted = await scanAndDelete("cache:match:*");
-    redisKeysDeleted.cacheMatch = cacheMatchDeleted;
-    redisKeysDeleted.total += cacheMatchDeleted;
-
-    const matchmakingQueueDeleted = await scanAndDelete("matchmaking:queue:*");
-    redisKeysDeleted.matchmaking += matchmakingQueueDeleted;
-    redisKeysDeleted.total += matchmakingQueueDeleted;
-
-    const matchmakingTicketDeleted = await scanAndDelete(
-      "matchmaking:ticket:*",
+    const roomDeleted = await scanAndDelete("room:*", "room");
+    const matchDeleted = await scanAndDelete("match:*", "match");
+    const botDeleted = await scanAndDelete("bot:*", "bot");
+    const cacheMatchDeleted = await scanAndDelete(
+      "cache:match:*",
+      "cacheMatch",
     );
-    redisKeysDeleted.matchmaking += matchmakingTicketDeleted;
-    redisKeysDeleted.total += matchmakingTicketDeleted;
+    await scanAndDelete("matchmaking:queue:*", "matchmaking");
+    await scanAndDelete("matchmaking:ticket:*", "matchmaking");
 
     const healthDeleted = await client.del("health:active-room-count");
     redisKeysDeleted.health = healthDeleted;
