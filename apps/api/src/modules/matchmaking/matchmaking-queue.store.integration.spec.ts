@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import {
   MatchmakingQueueStore,
   MATCHMAKING_QUEUE_ZSET,
+  MATCHMAKING_RESET_LOCK_KEY,
   MATCHMAKING_TICKET_PREFIX,
   matchmakingTicketSeqKey,
   type MatchmakingTicket,
@@ -115,51 +116,32 @@ describe("MatchmakingQueueStore (Redis Integration)", () => {
     }
   });
 
-  it("removes sorted-set member when SET command result reports failure", async () => {
+  it("rejects addTicket without writing ticket key or sorted-set member while system reset lock is held", async () => {
     if (!envReady) return;
 
     const client = realRedis.getClient();
-    const uniqueId = `set_fail_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const uniqueId = `reset_block_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${uniqueId}`;
 
     const ticket: MatchmakingTicket = {
       userId: uniqueId,
-      username: "Player_SetFail",
+      username: "Player_ResetBlocked",
       elo: 1400,
       socketId: `socket_${uniqueId}`,
       joinedAt: Date.now(),
     };
 
-    // Intercept pipeline to simulate SET command error while executing real ZADD on Redis
-    const originalPipeline = client.pipeline.bind(client);
-    let pipelineCallCount = 0;
-    client.pipeline = () => {
-      pipelineCallCount++;
-      const pipe = originalPipeline();
-      if (pipelineCallCount === 1) {
-        const originalExec = pipe.exec.bind(pipe);
-        pipe.exec = async () => {
-          const results = await originalExec();
-          // Replace SET result with error
-          if (results && results[0]) {
-            results[0] = [new Error("Simulated SET failure"), null];
-          }
-          return results;
-        };
-      }
-      return pipe;
-    };
+    await client.set(MATCHMAKING_RESET_LOCK_KEY, "test-token", "EX", 30);
 
     try {
       await expect(store.addTicket(ticket)).rejects.toThrow(
-        "Simulated SET failure",
+        "System reset in progress",
       );
 
-      // Assert compensating cleanup removed the sorted-set member
-      const zscore = await client.zscore(MATCHMAKING_QUEUE_ZSET, uniqueId);
-      expect(zscore).toBeNull();
+      expect(await client.get(ticketKey)).toBeNull();
+      expect(await client.zscore(MATCHMAKING_QUEUE_ZSET, uniqueId)).toBeNull();
     } finally {
-      client.pipeline = originalPipeline;
+      await client.del(MATCHMAKING_RESET_LOCK_KEY);
       await client.del(ticketKey);
       await client.zrem(MATCHMAKING_QUEUE_ZSET, uniqueId);
     }

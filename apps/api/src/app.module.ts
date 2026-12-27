@@ -144,6 +144,25 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
       );
     }
 
+    // Keep enforcing an active local block after the Redis outage cooldown
+    // expires so recovery cannot unblock a client before blockDuration ends.
+    // Unblocked keys proceed directly to Redis.
+    const localBucket = this.fallbackBuckets.get(hitKey);
+    if (localBucket && currentNow < localBucket.blockExpiresAt) {
+      return {
+        totalHits: localBucket.hits,
+        timeToExpire: Math.max(
+          1,
+          Math.ceil(Math.max(0, localBucket.expiresAt - currentNow) / 1000),
+        ),
+        isBlocked: true,
+        timeToBlockExpire: Math.max(
+          1,
+          Math.ceil((localBucket.blockExpiresAt - currentNow) / 1000),
+        ),
+      };
+    }
+
     const blockKey = `${hitKey}:block`;
     const args = [String(safeTtlMs), String(limit), String(safeBlockMs)];
 

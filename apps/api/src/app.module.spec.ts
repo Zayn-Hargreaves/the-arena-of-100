@@ -93,15 +93,18 @@ describe("resolveTrustProxy", () => {
     expect(resolveTrustProxy("   ")).toBe(false);
   });
 
-  it("parses booleans, non-negative hop counts, and explicit proxy lists", () => {
+  it("parses booleans and explicit proxy IP/CIDR/subnet lists while rejecting numeric hop counts", () => {
     expect(resolveTrustProxy("true")).toBe(true);
     expect(resolveTrustProxy("FALSE")).toBe(false);
-    expect(resolveTrustProxy("0")).toBe(0);
-    expect(resolveTrustProxy("1")).toBe(1);
-    expect(resolveTrustProxy("2")).toBe(2);
-    expect(resolveTrustProxy(" 127.0.0.1, 10.0.0.0/8 ")).toBe(
-      "127.0.0.1, 10.0.0.0/8",
-    );
+    expect(resolveTrustProxy("0")).toBe(false);
+    expect(resolveTrustProxy("1")).toBe(false);
+    expect(resolveTrustProxy("2")).toBe(false);
+    expect(resolveTrustProxy("loopback")).toBe("loopback");
+    expect(resolveTrustProxy(" 127.0.0.1, 10.0.0.0/8 ")).toEqual([
+      "127.0.0.1",
+      "10.0.0.0/8",
+    ]);
+    expect(resolveTrustProxy(" , ")).toBe(false);
   });
 });
 
@@ -226,7 +229,30 @@ describe("RedisThrottlerStorage", () => {
     });
     expect(redis.eval).toHaveBeenCalledTimes(1);
 
-    // After cooldown expires: Redis is probed again and recovers
+    // After cooldown expires (17_000ms), unblocked keys probe Redis again,
+    // while the locally blocked key "k" stays blocked until 22_000ms.
+    now += 5_000;
+    expect(await storage.increment("k", 60_000, 2, 10_000, "default")).toEqual({
+      totalHits: 3,
+      timeToExpire: 53,
+      isBlocked: true,
+      timeToBlockExpire: 5,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+
+    // An unblocked key probes Redis immediately after cooldown expires.
+    expect(
+      await storage.increment("other", 60_000, 2, 10_000, "default"),
+    ).toEqual({
+      totalHits: 1,
+      timeToExpire: 60,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(2);
+
+    // Once the local block expires at 22_000ms, "k" resumes on Redis.
+    redis.eval = vi.fn().mockResolvedValueOnce([1, 60_000, 0, 0]);
     now += 5_000;
     expect(await storage.increment("k", 60_000, 2, 10_000, "default")).toEqual({
       totalHits: 1,
@@ -234,6 +260,6 @@ describe("RedisThrottlerStorage", () => {
       isBlocked: false,
       timeToBlockExpire: 0,
     });
-    expect(redis.eval).toHaveBeenCalledTimes(2);
+    expect(redis.eval).toHaveBeenCalledTimes(1);
   });
 });

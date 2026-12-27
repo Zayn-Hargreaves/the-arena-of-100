@@ -9,9 +9,16 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { appendAudit } from "./admin-audit.ops";
 
+const RESET_LEASE_TTL_MS = 60_000;
+const RESET_LEASE_RENEW_INTERVAL_MS = 20_000;
+const WORKER_BATCH_DRAIN_POLL_MS = 50;
+const WORKER_BATCH_DRAIN_TIMEOUT_MS = 15_000;
+
 export interface MatchmakingResetCoordinator {
   beginSystemReset(token: string): Promise<boolean>;
   endSystemReset(token: string): Promise<boolean>;
+  renewSystemReset?(token: string): Promise<boolean>;
+  hasActiveWorkerBatches?(): Promise<boolean>;
 }
 
 export interface SystemResetDeps {
@@ -62,6 +69,31 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
   let errorMessage: string | undefined;
   const resetToken = randomUUID();
   let resetLockAcquired = false;
+  let leaseLost = false;
+  let leaseLossReason: string | undefined;
+  let lastLeaseConfirmedAt = 0;
+  let leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
+  let leaseRenewInFlight = false;
+
+  const stopLeaseRenewal = () => {
+    if (leaseRenewTimer) {
+      clearInterval(leaseRenewTimer);
+      leaseRenewTimer = null;
+    }
+  };
+
+  const assertResetLeaseHeld = () => {
+    if (!resetLockAcquired || !deps.matchmakingCoordinator) return;
+    if (leaseLost) {
+      throw new Error(leaseLossReason ?? "System reset lock was lost");
+    }
+    if (Date.now() - lastLeaseConfirmedAt >= RESET_LEASE_TTL_MS) {
+      leaseLost = true;
+      leaseLossReason = "System reset lock expired before reset completed";
+      stopLeaseRenewal();
+      throw new Error(leaseLossReason);
+    }
+  };
 
   try {
     // Coordinate with MatchmakingService + worker before touching DB or Redis
@@ -73,7 +105,69 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       if (!resetLockAcquired) {
         throw new Error("Another system reset is already in progress");
       }
+      lastLeaseConfirmedAt = Date.now();
+
+      if (deps.matchmakingCoordinator.renewSystemReset) {
+        const renewFn = deps.matchmakingCoordinator.renewSystemReset.bind(
+          deps.matchmakingCoordinator,
+        );
+        leaseRenewTimer = setInterval(() => {
+          if (leaseLost || leaseRenewInFlight) return;
+          leaseRenewInFlight = true;
+          void renewFn(resetToken)
+            .then((held) => {
+              if (!held) {
+                leaseLost = true;
+                leaseLossReason = "System reset lock was lost during execution";
+                stopLeaseRenewal();
+                return;
+              }
+              lastLeaseConfirmedAt = Date.now();
+            })
+            .catch((renewErr) => {
+              const msg =
+                renewErr instanceof Error ? renewErr.message : String(renewErr);
+              logger.warn(
+                `Failed to renew matchmaking reset lock during resetSystem: ${msg}`,
+              );
+              if (Date.now() - lastLeaseConfirmedAt >= RESET_LEASE_TTL_MS) {
+                leaseLost = true;
+                leaseLossReason =
+                  "System reset lock renewal failed before expiry";
+                stopLeaseRenewal();
+              }
+            })
+            .finally(() => {
+              leaseRenewInFlight = false;
+            });
+        }, RESET_LEASE_RENEW_INTERVAL_MS);
+        leaseRenewTimer.unref?.();
+      }
+
+      // Wait for any already-admitted worker batch (cross-node) to exit before
+      // wiping DB tables or Redis keys so a late room creation cannot land
+      // after reset deletes rooms.
+      if (deps.matchmakingCoordinator.hasActiveWorkerBatches) {
+        const hasActiveFn =
+          deps.matchmakingCoordinator.hasActiveWorkerBatches.bind(
+            deps.matchmakingCoordinator,
+          );
+        const drainDeadline = Date.now() + WORKER_BATCH_DRAIN_TIMEOUT_MS;
+        while (await hasActiveFn()) {
+          assertResetLeaseHeld();
+          if (Date.now() >= drainDeadline) {
+            throw new Error(
+              "Timed out waiting for in-flight matchmaking worker batch to finish",
+            );
+          }
+          await new Promise((resolve) =>
+            setTimeout(resolve, WORKER_BATCH_DRAIN_POLL_MS),
+          );
+        }
+      }
     }
+
+    assertResetLeaseHeld();
 
     // Delete DB entries in dependent order, atomically.
     // PR 3: each deleteMany now returns `{ count }` so we can capture
@@ -111,6 +205,8 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       rooms: roomsDeleted.count,
     };
 
+    assertResetLeaseHeld();
+
     // Clear active lobby/match Redis keys using non-blocking SCAN approach
     const client = redis.getClient();
     const keyPrefix = client.options?.keyPrefix ?? "";
@@ -131,6 +227,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       deletedCount = 0,
       onBeforeDelete?: (normalizedKeys: string[]) => Promise<string[]>,
     ): Promise<number> => {
+      assertResetLeaseHeld();
       const fullPattern = `${keyPrefix}${pattern}`;
       const [nextCursor, keys] = await client.scan(
         cursor,
@@ -150,6 +247,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
         const socketIdsToNotify = onBeforeDelete
           ? await onBeforeDelete(normalizedKeys)
           : [];
+        assertResetLeaseHeld();
         const deleted = await client.del(...normalizedKeys);
         nextDeletedCount += deleted;
         redisKeysDeleted[bucket] += deleted;
@@ -236,6 +334,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       readTicketSocketIds,
     );
 
+    assertResetLeaseHeld();
     const healthDeleted = await client.del("health:active-room-count");
     redisKeysDeleted.health = healthDeleted;
     redisKeysDeleted.total += healthDeleted;
@@ -258,6 +357,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     const errStack = error instanceof Error ? error.stack : undefined;
     logger.error(`resetSystem failed: ${errorMessage}`, errStack);
   } finally {
+    stopLeaseRenewal();
     if (resetLockAcquired && deps.matchmakingCoordinator) {
       try {
         await deps.matchmakingCoordinator.endSystemReset(resetToken);

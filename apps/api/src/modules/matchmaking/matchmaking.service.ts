@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { Injectable, Logger } from "@nestjs/common";
 import {
+  MATCHMAKING_RESET_PAUSED_MESSAGE,
   MatchmakingQueueStore,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
@@ -30,6 +31,14 @@ export class MatchmakingService {
     return this.queueStore.acquireResetLock(token);
   }
 
+  renewSystemReset(token: string): Promise<boolean> {
+    return this.queueStore.renewResetLock(token);
+  }
+
+  hasActiveWorkerBatches(): Promise<boolean> {
+    return this.queueStore.hasActiveWorkerBatches();
+  }
+
   endSystemReset(token: string): Promise<boolean> {
     return this.queueStore.releaseResetLock(token);
   }
@@ -46,7 +55,7 @@ export class MatchmakingService {
     if (await this.queueStore.isResetInProgress()) {
       throw new RoomError(
         ErrorCode.INTERNAL_ERROR,
-        "System reset in progress; matchmaking is temporarily paused",
+        MATCHMAKING_RESET_PAUSED_MESSAGE,
       );
     }
 

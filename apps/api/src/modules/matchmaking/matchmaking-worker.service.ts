@@ -2,6 +2,7 @@
 // Matchmaking Worker Service - Background Matchmaker Loop
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import {
   Injectable,
   Logger,
@@ -21,6 +22,7 @@ import {
 } from "@arena/shared";
 import {
   MatchmakingQueueStore,
+  isMatchmakingResetError,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import { BotService } from "./bot.service";
@@ -195,16 +197,28 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    if (await this.queueStore.isResetInProgress()) {
+    const batchId = `${this.clusterService.nodeId}:${randomUUID()}`;
+    const entered = await this.queueStore.tryEnterWorkerBatch(batchId);
+    if (!entered) {
       this.logger.warn(
         "System reset in progress; halting matchmaking batch before popping tickets",
       );
       return;
     }
 
-    await Promise.all(
-      groups.map((selected) => this.popAndLaunchGroup(selected)),
-    );
+    try {
+      await Promise.all(
+        groups.map((selected) => this.popAndLaunchGroup(selected)),
+      );
+    } finally {
+      await this.queueStore.leaveWorkerBatch(batchId).catch((leaveErr) => {
+        this.logger.warn(
+          `Failed to clear matchmaking worker batch ${batchId}: ${
+            leaveErr instanceof Error ? leaveErr.message : String(leaveErr)
+          }`,
+        );
+      });
+    }
   }
 
   private buildMatchGroups(
@@ -280,9 +294,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       selected,
     );
     if (popped.length < MATCHMAKING_CONFIG.MIN_PLAYERS_TO_MATCH) {
-      await Promise.all(
-        popped.map((ticket) => this.queueStore.addTicket(ticket)),
-      );
+      await this.requeueTicketsBestEffort(popped);
       return;
     }
 
@@ -369,6 +381,14 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async isResetInProgressSafe(): Promise<boolean> {
+    try {
+      return await this.queueStore.isResetInProgress();
+    } catch {
+      return false;
+    }
+  }
+
   private async requeueTicketsBestEffort(
     players: MatchmakingTicket[],
   ): Promise<void> {
@@ -381,6 +401,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
             `Failed to re-enqueue ticket for user ${player.userId}`,
             reErr,
           );
+          if (
+            isMatchmakingResetError(reErr) ||
+            (await this.isResetInProgressSafe())
+          ) {
+            this.notifyQueueCanceled([player.socketId]);
+          }
         }
       }),
     );
@@ -858,6 +884,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           `Failed to re-enqueue ticket for user ${player.userId}`,
           reErr,
         );
+        if (
+          isMatchmakingResetError(reErr) ||
+          (await this.isResetInProgressSafe())
+        ) {
+          this.notifyQueueCanceled([player.socketId]);
+        }
       }
     } catch (cleanupErr) {
       this.logger.warn(

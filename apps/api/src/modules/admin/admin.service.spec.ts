@@ -109,6 +109,8 @@ describe("AdminService", () => {
   };
   let matchmakingService: {
     beginSystemReset: ReturnType<typeof vi.fn>;
+    renewSystemReset: ReturnType<typeof vi.fn>;
+    hasActiveWorkerBatches: ReturnType<typeof vi.fn>;
     endSystemReset: ReturnType<typeof vi.fn>;
   };
 
@@ -204,6 +206,8 @@ describe("AdminService", () => {
     };
     matchmakingService = {
       beginSystemReset: vi.fn().mockResolvedValue(true),
+      renewSystemReset: vi.fn().mockResolvedValue(true),
+      hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
       endSystemReset: vi.fn().mockResolvedValue(true),
     };
 
@@ -822,6 +826,28 @@ describe("AdminService", () => {
       ).toBeLessThan(prisma.$transaction.mock.invocationCallOrder[0]);
     });
 
+    it("releases reset lock with the acquired token when prisma.$transaction rejects", async () => {
+      prisma.$transaction.mockRejectedValueOnce(new Error("DB tx failed"));
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "resetSystem failed: DB tx failed",
+      );
+
+      const token = matchmakingService.beginSystemReset.mock.calls[0][0];
+      expect(matchmakingService.endSystemReset).toHaveBeenCalledWith(token);
+    });
+
+    it("releases reset lock with the acquired token when redisClient.scan rejects", async () => {
+      redisClient.scan.mockRejectedValueOnce(new Error("Redis scan failed"));
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "resetSystem failed: Redis scan failed",
+      );
+
+      const token = matchmakingService.beginSystemReset.mock.calls[0][0];
+      expect(matchmakingService.endSystemReset).toHaveBeenCalledWith(token);
+    });
+
     it("aborts reset without touching DB/Redis or releasing another owner's lock when reset is already active", async () => {
       matchmakingService.beginSystemReset.mockResolvedValueOnce(false);
 
@@ -832,6 +858,58 @@ describe("AdminService", () => {
       expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(redisClient.scan).not.toHaveBeenCalled();
       expect(matchmakingService.endSystemReset).not.toHaveBeenCalled();
+    });
+
+    it("waits for active matchmaking worker batches before resetting DB and Redis", async () => {
+      matchmakingService.hasActiveWorkerBatches
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false);
+
+      await service.resetSystem("u-admin");
+
+      expect(matchmakingService.hasActiveWorkerBatches).toHaveBeenCalledTimes(
+        2,
+      );
+      expect(
+        matchmakingService.hasActiveWorkerBatches.mock.invocationCallOrder[1],
+      ).toBeLessThan(prisma.$transaction.mock.invocationCallOrder[0]);
+    });
+
+    it("renews the reset lease during long resets and aborts before Redis deletes if lease is lost", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset.mockResolvedValueOnce(false);
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock was lost",
+        );
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(1);
+
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await assertion;
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(redisClient.del).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("returns success message when no Redis keys are present", async () => {

@@ -98,6 +98,88 @@ describe("getAdminHealth", () => {
     });
   });
 
+  it("throws ApiError(503) when one dependency status is invalid even if the other is valid", async () => {
+    apiFetchMock.mockResolvedValueOnce(
+      jsonResponse(503, {
+        status: "unhealthy",
+        services: {
+          database: { status: "connected" },
+          redis: { status: "failed" },
+        },
+      }),
+    );
+
+    await expect(getAdminHealth()).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+    });
+  });
+
+  it("returns 503 diagnostics when only one dependency is present and valid", async () => {
+    apiFetchMock.mockResolvedValueOnce(
+      jsonResponse(503, {
+        status: "unhealthy",
+        services: {
+          database: { status: "disconnected" },
+        },
+      }),
+    );
+
+    await expect(getAdminHealth()).resolves.toEqual({
+      status: "unhealthy",
+      services: {
+        database: { status: "disconnected" },
+      },
+    });
+  });
+
+  it("throws ApiError(503) when latency or top-level optional health fields have invalid types", async () => {
+    apiFetchMock.mockResolvedValueOnce(
+      jsonResponse(503, {
+        status: "unhealthy",
+        services: {
+          database: { status: "connected", latency: "5ms" },
+          redis: { status: "disconnected" },
+        },
+      }),
+    );
+
+    await expect(getAdminHealth()).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+    });
+
+    apiFetchMock.mockResolvedValueOnce(
+      jsonResponse(503, {
+        status: "unhealthy",
+        uptime: -1,
+        services: {
+          database: { status: "disconnected" },
+        },
+      }),
+    );
+
+    await expect(getAdminHealth()).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+    });
+
+    apiFetchMock.mockResolvedValueOnce(
+      jsonResponse(503, {
+        status: "unhealthy",
+        timestamp: 12345,
+        services: {
+          redis: { status: "disconnected" },
+        },
+      }),
+    );
+
+    await expect(getAdminHealth()).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+    });
+  });
+
   it("throws ApiError(503) when 503 body is non-JSON HTML", async () => {
     apiFetchMock.mockResolvedValueOnce(
       new Response("<html>503 Service Unavailable</html>", {

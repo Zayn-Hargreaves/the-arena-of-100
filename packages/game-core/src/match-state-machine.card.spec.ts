@@ -287,6 +287,58 @@ describe("pickCard — spending an offered card", () => {
       expect.objectContaining({ code: ErrorCode.CARD_NOT_IN_HAND }),
     );
   });
+
+  it("rejects picking a second card from the same offer without mutating state, including after rehydrate", () => {
+    const offerSeqNo = m.getHeadSeqNo();
+    const [firstCard, secondCard] = m.getHand("p1");
+    m.pickCard("p1", firstCard!, offerSeqNo, {
+      eventId: "evt-1",
+      commandId: "cmd-1",
+    });
+
+    const eventsBefore = m
+      .getEventLog()
+      .filter((e) => e.type === "CARD_PICKED");
+    const handBefore = m.getHand("p1");
+    expect(handBefore).toContain(secondCard);
+
+    expect(() =>
+      m.pickCard("p1", secondCard!, offerSeqNo, {
+        eventId: "evt-2",
+        commandId: "cmd-2",
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        code: ErrorCode.CARD_NOT_IN_HAND,
+        message: "Card offer has already been picked",
+      }),
+    );
+
+    expect(m.getEventLog().filter((e) => e.type === "CARD_PICKED")).toEqual(
+      eventsBefore,
+    );
+    expect(m.getHand("p1")).toEqual(handBefore);
+    expect(Array.from(m.getPickedCards("p1"))).toEqual([firstCard]);
+
+    const restored = MatchStateMachine.deserialize(m.serialize());
+    expect(() =>
+      restored.pickCard("p1", secondCard!, offerSeqNo, {
+        eventId: "evt-3",
+        commandId: "cmd-3",
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        code: ErrorCode.CARD_NOT_IN_HAND,
+        message: "Card offer has already been picked",
+      }),
+    );
+
+    // Picking from a subsequent offer still works.
+    const nextOffer = restored.pickOffer("p1", 12, "pick-2");
+    const nextOfferSeqNo = restored.getHeadSeqNo();
+    restored.pickCard("p1", nextOffer[0]!, nextOfferSeqNo);
+    expect(restored.getPickedCards("p1").has(nextOffer[0]!)).toBe(true);
+  });
 });
 
 describe("playCard — card effect resolution", () => {

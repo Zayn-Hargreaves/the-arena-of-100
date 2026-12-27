@@ -2316,6 +2316,25 @@ describe("RedisService", () => {
       expect(chainedSettled).toBe(true);
       expect(rebuildSub.subscribe).toHaveBeenCalledWith("ch-chained");
     });
+
+    it("notifies onSubscriberReady listeners on subscriber ready event and stops after dispose", async () => {
+      const readyHandlers: Array<() => void> = [];
+      subscriber.on.mockImplementation((event: string, cb: () => void) => {
+        if (event === "ready") readyHandlers.push(cb);
+      });
+      const listener = vi.fn();
+      const dispose = service.onSubscriberReady(listener);
+
+      await service.subscribe("ch-ready", () => {});
+      expect(readyHandlers).toHaveLength(1);
+
+      readyHandlers[0]!();
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      dispose();
+      readyHandlers[0]!();
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("hash operations", () => {

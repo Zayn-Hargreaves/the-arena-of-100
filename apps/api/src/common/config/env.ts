@@ -24,18 +24,26 @@ export function positiveIntEnv(
 /**
  * Resolves Fastify's `trustProxy` setting from `TRUST_PROXY`. Defaults to
  * `false` so spoofed `X-Forwarded-For` headers are never trusted unless the
- * deployment explicitly configures trusted proxies (e.g. `"1"` for a single
- * Nginx/ALB hop or a comma-separated list of trusted proxy IPs/CIDRs).
+ * deployment explicitly configures trusted proxies (e.g.
+ * `"loopback,linklocal,uniquelocal"` or a comma-separated list of trusted
+ * proxy IPs/CIDRs). Numeric hop counts are intentionally rejected because
+ * Fastify >= 5.12.1 removed numeric `trustProxy` (GHSA-3m5p-2c4r-xxw2).
  */
 export function resolveTrustProxy(
   raw: string | undefined,
-): boolean | number | string {
+): boolean | string | string[] {
   if (raw === undefined || raw.trim() === "") return false;
   const trimmed = raw.trim();
   const normalized = trimmed.toLowerCase();
   if (normalized === "true") return true;
   if (normalized === "false") return false;
-  const asNumber = Number(normalized);
-  if (Number.isInteger(asNumber) && asNumber >= 0) return asNumber;
+  if (/^[0-9]+$/.test(trimmed)) return false;
+  if (trimmed.includes(",")) {
+    const entries = trimmed
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    return entries.length > 0 ? entries : false;
+  }
   return trimmed;
 }

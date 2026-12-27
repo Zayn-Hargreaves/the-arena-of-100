@@ -6,6 +6,8 @@ import {
   MATCHMAKING_RESET_LOCK_TTL_SEC,
   MATCHMAKING_TICKET_PREFIX,
   matchmakingTicketSeqKey,
+  MATCHMAKING_WORKER_BATCHES_ZSET,
+  MATCHMAKING_WORKER_BATCH_TTL_MS,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import type { RedisService } from "../redis/redis.service";
@@ -71,50 +73,42 @@ describe("MatchmakingQueueStore", () => {
       }),
       exists: vi.fn().mockResolvedValue(false),
       acquireLease: vi.fn().mockResolvedValue(true),
+      renewLease: vi.fn().mockResolvedValue(true),
       releaseLease: vi.fn().mockResolvedValue(true),
     };
 
     store = new MatchmakingQueueStore(mockRedis as unknown as RedisService);
   });
 
-  it("adds a ticket to Redis", async () => {
+  it("adds a ticket to Redis atomically via Lua", async () => {
+    mockClient.eval.mockResolvedValueOnce(1);
     const ticket: MatchmakingTicket = {
       userId: "u1",
       username: "Alice",
       elo: 1200,
       socketId: "s1",
       joinedAt: 1000,
+      ticketId: "t1",
     };
 
     await store.addTicket(ticket);
-    expect(mockPipeline.set).toHaveBeenCalledWith(
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("redis.call('EXISTS', KEYS[1])"),
+      3,
+      MATCHMAKING_RESET_LOCK_KEY,
       `${MATCHMAKING_TICKET_PREFIX}u1`,
+      MATCHMAKING_QUEUE_ZSET,
       JSON.stringify(ticket),
-      "EX",
-      300,
-    );
-    expect(mockPipeline.zadd).toHaveBeenCalledWith(
-      MATCHMAKING_QUEUE_ZSET,
-      1200,
+      "300",
+      "1200",
       "u1",
     );
-    expect(mockPipeline.exec).toHaveBeenCalled();
+    expect(mockRedis.exists).not.toHaveBeenCalled();
+    expect(mockClient.pipeline).not.toHaveBeenCalled();
   });
 
-  it("throws and removes sorted-set member when SET command fails and ZADD succeeds", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([[null, 1]]),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [new Error("SET failed"), null],
-      [null, 1],
-    ]);
+  it("propagates Redis Lua errors from addTicket without separate rollback calls", async () => {
+    mockClient.eval.mockRejectedValueOnce(new Error("WRONGTYPE"));
 
     const ticket: MatchmakingTicket = {
       userId: "u1",
@@ -124,98 +118,8 @@ describe("MatchmakingQueueStore", () => {
       joinedAt: 1000,
     };
 
-    await expect(store.addTicket(ticket)).rejects.toThrow("SET failed");
-    expect(cleanupPipeline.zrem).toHaveBeenCalledWith(
-      MATCHMAKING_QUEUE_ZSET,
-      "u1",
-    );
-    expect(cleanupPipeline.del).not.toHaveBeenCalled();
-    expect(cleanupPipeline.exec).toHaveBeenCalled();
-  });
-
-  it("throws and deletes ticket key when SET command succeeds and ZADD fails", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([[null, 1]]),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [null, "OK"],
-      [new Error("ZADD failed"), null],
-    ]);
-
-    const ticket: MatchmakingTicket = {
-      userId: "u1",
-      username: "Alice",
-      elo: 1200,
-      socketId: "s1",
-      joinedAt: 1000,
-    };
-
-    await expect(store.addTicket(ticket)).rejects.toThrow("ZADD failed");
-    expect(cleanupPipeline.del).toHaveBeenCalledWith(
-      `${MATCHMAKING_TICKET_PREFIX}u1`,
-    );
-    expect(cleanupPipeline.zrem).not.toHaveBeenCalled();
-    expect(cleanupPipeline.exec).toHaveBeenCalled();
-  });
-
-  it("throws without compensating cleanup when both SET and ZADD fail", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([]),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [new Error("SET failed"), null],
-      [new Error("ZADD failed"), null],
-    ]);
-
-    const ticket: MatchmakingTicket = {
-      userId: "u1",
-      username: "Alice",
-      elo: 1200,
-      socketId: "s1",
-      joinedAt: 1000,
-    };
-
-    await expect(store.addTicket(ticket)).rejects.toThrow("SET failed");
-    expect(cleanupPipeline.del).not.toHaveBeenCalled();
-    expect(cleanupPipeline.zrem).not.toHaveBeenCalled();
-  });
-
-  it("handles cleanup execution errors gracefully and rethrows original error", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockRejectedValue(new Error("Cleanup pipeline failed")),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [null, "OK"],
-      [new Error("ZADD failed"), null],
-    ]);
-
-    const ticket: MatchmakingTicket = {
-      userId: "u1",
-      username: "Alice",
-      elo: 1200,
-      socketId: "s1",
-      joinedAt: 1000,
-    };
-
-    await expect(store.addTicket(ticket)).rejects.toThrow("ZADD failed");
+    await expect(store.addTicket(ticket)).rejects.toThrow("WRONGTYPE");
+    expect(mockClient.pipeline).not.toHaveBeenCalled();
   });
 
   it("removes a ticket from Redis", async () => {
@@ -558,8 +462,11 @@ describe("MatchmakingQueueStore", () => {
     expect(mockClient.eval).not.toHaveBeenCalled();
   });
 
-  it("rejects addTicket without writing when system reset is in progress", async () => {
-    mockRedis.exists.mockResolvedValueOnce(true);
+    expect(mockClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("rejects addTicket atomically without writing when system reset is in progress", async () => {
+    mockClient.eval.mockResolvedValueOnce(0);
 
     await expect(
       store.addTicket({
@@ -568,48 +475,24 @@ describe("MatchmakingQueueStore", () => {
         elo: 1200,
         socketId: "s1",
         joinedAt: 1000,
+        ticketId: "t-join-a",
       }),
     ).rejects.toThrow("System reset in progress");
 
+    expect(mockRedis.exists).not.toHaveBeenCalled();
     expect(mockClient.pipeline).not.toHaveBeenCalled();
   });
 
-  it("rolls back ticket and zset entry when system reset starts during addTicket", async () => {
-    const rollbackPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([
-        [null, 1],
-        [null, 1],
-      ]),
-    };
-    mockRedis.exists.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(rollbackPipeline);
-
-    await expect(
-      store.addTicket({
-        userId: "u1",
-        username: "Alice",
-        elo: 1200,
-        socketId: "s1",
-        joinedAt: 1000,
-      }),
-    ).rejects.toThrow("System reset in progress");
-
-    expect(rollbackPipeline.del).toHaveBeenCalledWith(
-      `${MATCHMAKING_TICKET_PREFIX}u1`,
-    );
-    expect(rollbackPipeline.zrem).toHaveBeenCalledWith(
-      MATCHMAKING_QUEUE_ZSET,
-      "u1",
-    );
-  });
-
-  it("delegates reset lock acquisition and release to Redis lease helpers", async () => {
+  it("delegates reset lock acquisition, renewal, release, and worker batch tracking to Redis", async () => {
     expect(await store.acquireResetLock("tok-1")).toBe(true);
     expect(mockRedis.acquireLease).toHaveBeenCalledWith(
+      MATCHMAKING_RESET_LOCK_KEY,
+      "tok-1",
+      MATCHMAKING_RESET_LOCK_TTL_SEC,
+    );
+
+    expect(await store.renewResetLock("tok-1")).toBe(true);
+    expect(mockRedis.renewLease).toHaveBeenCalledWith(
       MATCHMAKING_RESET_LOCK_KEY,
       "tok-1",
       MATCHMAKING_RESET_LOCK_TTL_SEC,
@@ -620,5 +503,27 @@ describe("MatchmakingQueueStore", () => {
       MATCHMAKING_RESET_LOCK_KEY,
       "tok-1",
     );
+
+    mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+    expect(await store.tryEnterWorkerBatch("batch-1", 5_000, 30_000)).toBe(
+      true,
+    );
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREMRANGEBYSCORE"),
+      2,
+      MATCHMAKING_RESET_LOCK_KEY,
+      MATCHMAKING_WORKER_BATCHES_ZSET,
+      "5000",
+      "35000",
+      "batch-1",
+      "30000",
+    );
+    expect(await store.hasActiveWorkerBatches(5_000)).toBe(false);
+    await store.leaveWorkerBatch("batch-1");
+    expect(mockClient.zrem).toHaveBeenCalledWith(
+      MATCHMAKING_WORKER_BATCHES_ZSET,
+      "batch-1",
+    );
+    expect(MATCHMAKING_WORKER_BATCH_TTL_MS).toBeGreaterThan(0);
   });
 });

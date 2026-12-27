@@ -63,15 +63,41 @@ function isServiceHealthStatus(value: unknown): value is ServiceHealthStatus {
   return value === "connected" || value === "disconnected";
 }
 
+function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isServiceHealth(value: unknown): value is ServiceHealth {
+  if (!value || typeof value !== "object") return false;
+  const { status, latency } = value as { status?: unknown; latency?: unknown };
+  if (!isServiceHealthStatus(status)) return false;
+  if (latency !== undefined && !isFiniteNonNegativeNumber(latency)) {
+    return false;
+  }
+  return true;
+}
+
 function isHealthCheckResponse(raw: unknown): raw is HealthCheckResponse {
   if (!raw || typeof raw !== "object") return false;
-  const services = (raw as { services?: unknown }).services;
+  const { status, timestamp, uptime, services } = raw as {
+    status?: unknown;
+    timestamp?: unknown;
+    uptime?: unknown;
+    services?: unknown;
+  };
+  if (status !== undefined && typeof status !== "string") return false;
+  if (timestamp !== undefined && typeof timestamp !== "string") return false;
+  if (uptime !== undefined && !isFiniteNonNegativeNumber(uptime)) return false;
   if (!services || typeof services !== "object") return false;
-  const dbStatus = (services as { database?: { status?: unknown } }).database
-    ?.status;
-  const redisStatus = (services as { redis?: { status?: unknown } }).redis
-    ?.status;
-  return isServiceHealthStatus(dbStatus) || isServiceHealthStatus(redisStatus);
+  const { database, redis } = services as {
+    database?: unknown;
+    redis?: unknown;
+  };
+  const presentEntries = [database, redis].filter(
+    (entry) => entry !== undefined,
+  );
+  if (presentEntries.length === 0) return false;
+  return presentEntries.every(isServiceHealth);
 }
 
 /**

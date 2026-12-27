@@ -67,7 +67,10 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private readonly roundRunner: MatchRoundRunner;
   private server?: Server;
   private isDestroyed = false;
+  private hasCompletedInitialSubscribe = false;
   private stopSubscribeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposeSubscriberReadyListener: (() => void) | null = null;
   private readonly onRoomStopMessage = (raw: string): Promise<void> =>
     this.handleRoomStopMessage(raw);
 
@@ -183,14 +186,30 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     this.isDestroyed = false;
+    this.hasCompletedInitialSubscribe = false;
+    this.disposeSubscriberReadyListener?.();
+    this.disposeSubscriberReadyListener =
+      typeof this.redis.onSubscriberReady === "function"
+        ? this.redis.onSubscriberReady(() => {
+            if (this.hasCompletedInitialSubscribe && !this.isDestroyed) {
+              void this.runReconcileWithRetry();
+            }
+          })
+        : null;
     void this.subscribeToRoomStopChannel();
   }
 
   async onModuleDestroy(): Promise<void> {
     this.isDestroyed = true;
+    this.disposeSubscriberReadyListener?.();
+    this.disposeSubscriberReadyListener = null;
     if (this.stopSubscribeRetryTimer) {
       clearTimeout(this.stopSubscribeRetryTimer);
       this.stopSubscribeRetryTimer = null;
+    }
+    if (this.reconcileRetryTimer) {
+      clearTimeout(this.reconcileRetryTimer);
+      this.reconcileRetryTimer = null;
     }
     try {
       await this.redis.unsubscribe(
@@ -219,7 +238,8 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           .catch(() => undefined);
         return;
       }
-      await this.reconcileOwnedMatches();
+      this.hasCompletedInitialSubscribe = true;
+      await this.runReconcileWithRetry();
     } catch (error) {
       this.logger.warn(
         `Failed to subscribe to ${ROOM_STOP_RUNTIME_CHANNEL}; retrying in ${ROOM_STOP_SUBSCRIBE_RETRY_MS}ms: ${
@@ -233,6 +253,25 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         }, ROOM_STOP_SUBSCRIBE_RETRY_MS);
         this.stopSubscribeRetryTimer.unref?.();
       }
+    }
+  }
+
+  private async runReconcileWithRetry(): Promise<void> {
+    if (this.isDestroyed) return;
+    const allSucceeded = await this.reconcileOwnedMatches();
+    if (allSucceeded) {
+      if (this.reconcileRetryTimer) {
+        clearTimeout(this.reconcileRetryTimer);
+        this.reconcileRetryTimer = null;
+      }
+      return;
+    }
+    if (!this.isDestroyed && !this.reconcileRetryTimer) {
+      this.reconcileRetryTimer = setTimeout(() => {
+        this.reconcileRetryTimer = null;
+        void this.runReconcileWithRetry();
+      }, ROOM_STOP_SUBSCRIBE_RETRY_MS);
+      this.reconcileRetryTimer.unref?.();
     }
   }
 
@@ -301,33 +340,46 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async reconcileOwnedMatches(): Promise<void> {
+  private async reconcileOwnedMatches(): Promise<boolean> {
     const ownedIds = this.matchOwnership.getOwnedMatchIds();
-    if (ownedIds.length === 0) return;
+    if (ownedIds.length === 0) return true;
 
+    let finishedMatches: Array<{ id: string; roomId: string }>;
     try {
-      const finishedMatches = await this.prisma.match.findMany({
+      finishedMatches = await this.prisma.match.findMany({
         where: {
           id: { in: ownedIds },
           status: MatchStatus.FINISHED,
         },
         select: { id: true, roomId: true },
       });
-
-      for (const match of finishedMatches) {
-        if (this.roundRunner.isMatchFinishing(match.id)) continue;
-        this.logger.warn(
-          `Reconciling finished match ${match.id} in room ${match.roomId}: stopping local runtime and releasing lease`,
-        );
-        await this.stopRoomRuntime(match.roomId, match.id);
-      }
     } catch (error) {
       this.logger.warn(
         `Failed to reconcile owned matches after ${ROOM_STOP_RUNTIME_CHANNEL} subscribe: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      return false;
     }
+
+    let allSucceeded = true;
+    for (const match of finishedMatches) {
+      if (this.roundRunner.isMatchFinishing(match.id)) continue;
+      this.logger.warn(
+        `Reconciling finished match ${match.id} in room ${match.roomId}: stopping local runtime and releasing lease`,
+      );
+      try {
+        await this.stopRoomRuntime(match.roomId, match.id);
+      } catch (error) {
+        allSucceeded = false;
+        this.logger.error(
+          `Failed to stop reconciled finished match ${match.id} in room ${match.roomId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    return allSucceeded;
   }
 
   /**
@@ -670,15 +722,41 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
    * Unconditional: clears the lobby countdown even if the room is mid-WAITING.
    */
   async stopRoomRuntime(roomId: string, matchId: string | null): Promise<void> {
-    await this.lobbyCountdown.clearCountdown(roomId);
+    let firstError: unknown;
+    let hasError = false;
+    const captureError = (error: unknown) => {
+      if (!hasError) {
+        hasError = true;
+        firstError = error;
+      }
+    };
+
+    try {
+      await this.lobbyCountdown.clearCountdown(roomId);
+    } catch (error) {
+      captureError(error);
+    }
+
     if (matchId) {
       this.roundRunner.cancelMatchLoop(matchId);
       // B2b: release the owner lease + match:active entry so recovery does not
       // adopt a match we intentionally tore down.
-      await this.matchOwnership.release(matchId);
+      try {
+        await this.matchOwnership.release(matchId);
+      } catch (error) {
+        captureError(error);
+      }
       // B4b: stop the command consumer + drop the stream/dedup set.
       this.matchCommand.deregisterMatch(matchId);
-      await this.matchCommand.disposeStream(matchId);
+      try {
+        await this.matchCommand.disposeStream(matchId);
+      } catch (error) {
+        captureError(error);
+      }
+    }
+
+    if (hasError) {
+      throw firstError;
     }
   }
 

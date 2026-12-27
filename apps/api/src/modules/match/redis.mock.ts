@@ -45,5 +45,6 @@ export function createMockRedisService() {
     getClient: vi.fn(() => client),
     subscribe: vi.fn().mockResolvedValue(undefined),
     unsubscribe: vi.fn().mockResolvedValue(undefined),
+    onSubscriberReady: vi.fn(() => () => undefined),
   };
 }

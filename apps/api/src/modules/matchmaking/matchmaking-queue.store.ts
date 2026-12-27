@@ -23,6 +23,18 @@ export const MATCHMAKING_TICKET_SEQ_PREFIX = "matchmaking:ticket-seq:";
 export const MATCHMAKING_TICKET_TTL_SEC = 300; // 5 minutes
 export const MATCHMAKING_RESET_LOCK_KEY = "matchmaking:reset:in-progress";
 export const MATCHMAKING_RESET_LOCK_TTL_SEC = 60;
+export const MATCHMAKING_WORKER_BATCHES_ZSET = "matchmaking:worker:batches";
+export const MATCHMAKING_WORKER_BATCH_TTL_MS = 60_000;
+export const MATCHMAKING_RESET_PAUSED_MESSAGE =
+  "System reset in progress; matchmaking is temporarily paused";
+
+export function isMatchmakingResetError(error: unknown): boolean {
+  return (
+    error instanceof RoomError &&
+    error.code === ErrorCode.INTERNAL_ERROR &&
+    error.message === MATCHMAKING_RESET_PAUSED_MESSAGE
+  );
+}
 
 export function matchmakingTicketSeqKey(userId: string): string {
   return `${MATCHMAKING_TICKET_SEQ_PREFIX}${userId}`;
@@ -121,65 +133,104 @@ export class MatchmakingQueueStore {
     return this.redis.releaseLease(MATCHMAKING_RESET_LOCK_KEY, token);
   }
 
+  async renewResetLock(
+    token: string,
+    ttlSec = MATCHMAKING_RESET_LOCK_TTL_SEC,
+  ): Promise<boolean> {
+    return this.redis.renewLease(MATCHMAKING_RESET_LOCK_KEY, token, ttlSec);
+  }
+
+  async tryEnterWorkerBatch(
+    batchId: string,
+    nowMs = Date.now(),
+    ttlMs = MATCHMAKING_WORKER_BATCH_TTL_MS,
+  ): Promise<boolean> {
+    const client = this.redis.getClient();
+    const luaScript = `
+      if redis.call('EXISTS', KEYS[1]) == 1 then
+        return 0
+      end
+      redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])
+      redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
+      redis.call('PEXPIRE', KEYS[2], ARGV[4])
+      return 1
+    `;
+    const result = (await client.eval(
+      luaScript,
+      2,
+      MATCHMAKING_RESET_LOCK_KEY,
+      MATCHMAKING_WORKER_BATCHES_ZSET,
+      String(nowMs),
+      String(nowMs + ttlMs),
+      batchId,
+      String(ttlMs),
+    )) as number;
+    return Number(result) === 1;
+  }
+
+  async leaveWorkerBatch(batchId: string): Promise<void> {
+    const client = this.redis.getClient();
+    await client.zrem(MATCHMAKING_WORKER_BATCHES_ZSET, batchId);
+  }
+
+  async hasActiveWorkerBatches(nowMs = Date.now()): Promise<boolean> {
+    const client = this.redis.getClient();
+    const luaScript = `
+      redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+      return redis.call('ZCARD', KEYS[1]) > 0 and 1 or 0
+    `;
+    const result = (await client.eval(
+      luaScript,
+      1,
+      MATCHMAKING_WORKER_BATCHES_ZSET,
+      String(nowMs),
+    )) as number;
+    return Number(result) === 1;
+  }
+
   /**
-   * Add or update a player's matchmaking ticket in Redis.
+   * Add or update a player's matchmaking ticket in Redis atomically.
+   * Checks the shared system-reset lock before writing so a ticket and its
+   * sorted-set entry can never be written during reset or left behind by a
+   * failed post-write check.
    */
   async addTicket(ticket: MatchmakingTicket): Promise<void> {
-    if (await this.isResetInProgress()) {
-      throw new RoomError(
-        ErrorCode.INTERNAL_ERROR,
-        "System reset in progress; matchmaking is temporarily paused",
-      );
-    }
-
     const client = this.redis.getClient();
     const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${ticket.userId}`;
     const payload = JSON.stringify(ticket);
+    const luaScript = `
+      if redis.call('EXISTS', KEYS[1]) == 1 then
+        return 0
+      end
+      local zsetType = redis.call('TYPE', KEYS[3]).ok
+      if zsetType ~= 'none' and zsetType ~= 'zset' then
+        return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
+      end
+      local score = tonumber(ARGV[3])
+      if not score then
+        return redis.error_reply('ERR value is not a valid float')
+      end
+      redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+      redis.call('ZADD', KEYS[3], score, ARGV[4])
+      return 1
+    `;
 
-    const pipeline = client.pipeline();
-    pipeline.set(ticketKey, payload, "EX", MATCHMAKING_TICKET_TTL_SEC);
-    pipeline.zadd(MATCHMAKING_QUEUE_ZSET, ticket.elo, ticket.userId);
-    const results = await pipeline.exec();
-    if (results) {
-      const [setResult, zaddResult] = results;
-      const setErr = setResult?.[0];
-      const zaddErr = zaddResult?.[0];
+    const result = (await client.eval(
+      luaScript,
+      3,
+      MATCHMAKING_RESET_LOCK_KEY,
+      ticketKey,
+      MATCHMAKING_QUEUE_ZSET,
+      payload,
+      String(MATCHMAKING_TICKET_TTL_SEC),
+      String(ticket.elo),
+      ticket.userId,
+    )) as number;
 
-      if (setErr || zaddErr) {
-        const cleanupPipeline = client.pipeline();
-        if (!setErr) {
-          cleanupPipeline.del(ticketKey);
-        }
-        if (!zaddErr) {
-          cleanupPipeline.zrem(MATCHMAKING_QUEUE_ZSET, ticket.userId);
-        }
-        try {
-          await cleanupPipeline.exec();
-        } catch (cleanupErr) {
-          this.logger.warn(
-            `Failed compensating cleanup in addTicket for user ${ticket.userId}`,
-            cleanupErr,
-          );
-        }
-        throw setErr ?? zaddErr;
-      }
-    }
-
-    // Re-check the shared reset gate after writing so a join that raced past
-    // the initial check cannot leave an orphaned queue index or surviving
-    // ticket while system reset is sweeping matchmaking keys.
-    if (await this.isResetInProgress()) {
-      try {
-        await this.removeTicket(ticket.userId);
-      } catch (cleanupErr) {
-        this.logger.warn(
-          `Failed rollback in addTicket during system reset for user ${ticket.userId}`,
-          cleanupErr,
-        );
-      }
+    if (Number(result) !== 1) {
       throw new RoomError(
         ErrorCode.INTERNAL_ERROR,
-        "System reset in progress; matchmaking is temporarily paused",
+        MATCHMAKING_RESET_PAUSED_MESSAGE,
       );
     }
   }

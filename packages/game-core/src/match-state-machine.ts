@@ -1074,6 +1074,13 @@ export class MatchStateMachine {
     if (!hand?.includes(cardId)) {
       throw new RoomError(ErrorCode.CARD_NOT_IN_HAND);
     }
+    const activeOffer = this.playerOffers.get(pickedByPlayerId);
+    if (activeOffer?.offerSeqNo === offerSeqNo && activeOffer.picked) {
+      throw new RoomError(
+        ErrorCode.CARD_NOT_IN_HAND,
+        "Card offer has already been picked",
+      );
+    }
     if (serverNow !== undefined) {
       const expiresAt = this.getCardOfferDeadline(pickedByPlayerId, offerSeqNo);
       if (expiresAt !== null && serverNow > expiresAt) {
@@ -1104,7 +1111,6 @@ export class MatchStateMachine {
       this.playerPickedCards.set(pickedByPlayerId, set);
     }
     set.add(cardId);
-    const activeOffer = this.playerOffers.get(pickedByPlayerId);
     if (activeOffer?.offerSeqNo === offerSeqNo) {
       activeOffer.picked = true;
     }

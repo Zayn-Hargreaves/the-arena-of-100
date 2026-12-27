@@ -9,9 +9,10 @@ import {
 } from "vitest";
 import type { Server } from "socket.io";
 import { MatchmakingWorkerService } from "./matchmaking-worker.service";
-import type {
-  MatchmakingQueueStore,
-  MatchmakingTicket,
+import {
+  MATCHMAKING_RESET_PAUSED_MESSAGE,
+  type MatchmakingQueueStore,
+  type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import type { BotService } from "./bot.service";
 import type { RoomService } from "../room/room.service";
@@ -19,14 +20,26 @@ import type { GameLoopService } from "../match/game-loop.service";
 import type { PrismaService } from "../prisma/prisma.service";
 import type { RedisService } from "../redis/redis.service";
 import type { ClusterService } from "../cluster/cluster.service";
-import { MATCHMAKING_CONFIG, RoomStatus, ServerEvent } from "@arena/shared";
+import {
+  ErrorCode,
+  MATCHMAKING_CONFIG,
+  RoomError,
+  RoomStatus,
+  ServerEvent,
+} from "@arena/shared";
 
 describe("MatchmakingWorkerService", () => {
   let worker: MatchmakingWorkerService;
   let mockQueueStore: Mocked<
     Pick<
       MatchmakingQueueStore,
-      "getAllTickets" | "atomicPopTickets" | "addTicket" | "getQueueCount"
+      | "getAllTickets"
+      | "atomicPopTickets"
+      | "addTicket"
+      | "getQueueCount"
+      | "isResetInProgress"
+      | "tryEnterWorkerBatch"
+      | "leaveWorkerBatch"
     >
   >;
   let mockBotService: Mocked<Pick<BotService, "ensureBotUsers">>;
@@ -75,6 +88,8 @@ describe("MatchmakingWorkerService", () => {
       addTicket: vi.fn().mockResolvedValue(true),
       getQueueCount: vi.fn().mockResolvedValue(1),
       isResetInProgress: vi.fn().mockResolvedValue(false),
+      tryEnterWorkerBatch: vi.fn().mockResolvedValue(true),
+      leaveWorkerBatch: vi.fn().mockResolvedValue(undefined),
     };
 
     mockBotService = {
@@ -1438,5 +1453,46 @@ describe("MatchmakingWorkerService", () => {
 
     expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
     expect(mockQueueStore.atomicPopTickets).not.toHaveBeenCalled();
+  });
+
+  it("emits canceled MATCHMAKING_STATUS when reset blocks requeue of popped tickets", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const poppedTickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "User_u1",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+      },
+      {
+        userId: "u2",
+        username: "User_u2",
+        elo: 1200,
+        socketId: "s2",
+        joinedAt: oldTime,
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(poppedTickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(poppedTickets);
+    mockRoomService.createRoomWithMembership.mockRejectedValueOnce(
+      new Error("DB reset in progress"),
+    );
+    mockQueueStore.addTicket.mockRejectedValue(
+      new RoomError(ErrorCode.INTERNAL_ERROR, MATCHMAKING_RESET_PAUSED_MESSAGE),
+    );
+
+    await worker.tick();
+
+    expect(mockQueueStore.tryEnterWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(mockQueueStore.leaveWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({ isQueued: false }),
+    );
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({ isQueued: false }),
+    );
   });
 });

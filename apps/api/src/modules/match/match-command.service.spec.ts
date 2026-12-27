@@ -2771,6 +2771,51 @@ describe("MatchCommandService (B4a)", () => {
       expect(matchService.persistStateMachine).not.toHaveBeenCalled();
     });
 
+    it("DUPLICATE_SUBMISSION + CARD_NOT_IN_HAND when picking a second card from an already-picked offer", async () => {
+      const sm = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      sm.classAssignment(["p1"], "seed-double-pick");
+      const [firstCard, secondCard] = sm.pickOffer(
+        "p1",
+        5,
+        "offer-double-pick",
+        Date.now() + 60_000,
+      );
+      const offerSeqNo = sm.getHeadSeqNo();
+      sm.pickCard("p1", firstCard, offerSeqNo, {
+        eventId: "evt-pick-1",
+        commandId: "cmd-pick-1",
+      });
+      matchService.getStateMachine.mockResolvedValue(sm);
+      const recorder = makeMockServer();
+
+      const outcome = await applyPickAuthoritative(
+        service,
+        pickEnv("evt-pick-2", "cmd-pick-2", offerSeqNo, "p1", secondCard),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_SUBMISSION");
+      expect(recorder.callsByEvent(ServerEvent.CARD_PICKED).length).toBe(0);
+      const errEmits = recorder.callsByEvent(ServerEvent.ERROR);
+      expect(errEmits.length).toBe(1);
+      expect((errEmits[0]?.[1] as { code: string }).code).toBe(
+        ErrorCode.CARD_NOT_IN_HAND,
+      );
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      expect(sm.getPickedCards("p1").has(secondCard)).toBe(false);
+    });
+
     it("rejects late CARD_PICK after offer expiresAt with CARD_OFFER_EXPIRED", async () => {
       const sm = new MatchStateMachine("m1", "r1", [
         {
