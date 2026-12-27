@@ -36,6 +36,7 @@ export interface Room {
   code: string;
   status: RoomStatus;
   hostId: string;
+  hostVersion?: number;
   roomType: RoomType;
   maxPlayers: number;
   currentMatchId: string | null;
@@ -191,6 +192,7 @@ export interface SocketState extends ConnectionState {
     userRole: string;
   }) => Promise<void>;
   refreshAccessToken: () => Promise<string | null>;
+  getAuthGeneration: () => number;
   createRoom: (config: {
     roomType: RoomType;
     timeLimit: number;

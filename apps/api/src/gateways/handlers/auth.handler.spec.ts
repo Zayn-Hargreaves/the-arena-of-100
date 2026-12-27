@@ -537,6 +537,7 @@ describe("AuthHandler", () => {
             type: "PUBLIC",
             status: "WAITING",
             hostId: "u1",
+            hostVersion: 2,
             maxPlayers: 100,
             currentMatchId: null,
             players: [{ userId: "u1", user: { username: "Alice" } }],
@@ -564,6 +565,8 @@ describe("AuthHandler", () => {
         expect.objectContaining({
           roomId: "r1",
           code: "ABC",
+          hostId: "u1",
+          hostVersion: 2,
           roomType: "PUBLIC",
           roomStatus: "WAITING",
           players: expect.arrayContaining([

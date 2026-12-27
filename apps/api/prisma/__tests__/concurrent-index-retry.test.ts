@@ -190,6 +190,7 @@ describe("Phase 3 migration — concurrent-index-retry runbook", () => {
     const migrationPath = resolve(
       __dirname,
       "..",
+      "migrations",
       "20260812120000_phase3_match_player_user_idx",
       "migration.sql",
     );

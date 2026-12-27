@@ -17,8 +17,11 @@ import {
 } from "@arena/shared";
 import {
   RoomCacheStore,
-  roomSnapshotKey,
+  isDisbandedSnapshotBaseline,
   roomPlayersKey,
+  type MissingSnapshotBaseline,
+  type RoomSnapshotInput,
+  type SnapshotBaseline,
 } from "./room-cache.store";
 import { clearPersistedCountdown } from "../match/game-loop.countdown-store";
 import { releaseRoomBotReservations } from "../matchmaking/bot-reservation.store";
@@ -39,7 +42,20 @@ type PendingLeaveTransfer = {
   snapshotInvalidationPending: boolean;
   removedCount: number;
   baselineVersion: number;
+  sharedBaseline: SnapshotBaseline | null;
 };
+
+function baselinesEqual(
+  a: SnapshotBaseline | null,
+  b: SnapshotBaseline | null,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.exists === b.exists &&
+    a.snapshotGen === b.snapshotGen &&
+    a.reconcileGen === b.reconcileGen
+  );
+}
 
 type LockedRoomRow = {
   id: string;
@@ -48,6 +64,8 @@ type LockedRoomRow = {
   type: string;
   hostId: string;
 };
+
+const JOIN_CACHE_INCREMENT_TIMEOUT_MS = 500;
 
 @Injectable()
 export class RoomService {
@@ -59,6 +77,8 @@ export class RoomService {
   >();
   private readonly snapshotBaselineVersions = new Map<string, number>();
   private readonly inFlightLeavesByRoom = new Map<string, number>();
+  private readonly pendingJoinReconciles = new Map<string, number>();
+  private nextJoinReconcileGen = 0;
   private onAutoLeftRooms?: (
     removedRooms: AutoLeftRoomRecord[],
     userId: string,
@@ -134,6 +154,16 @@ export class RoomService {
     // Enforce 1 active room per user atomically: create the new room, add
     // the host, and remove prior active memberships in the same transaction
     // so a failed create rolls back and preserves the host's old room.
+    const autoLeftBaselineVersions = new Map<string, number>();
+    const autoLeftSharedBaselines = new Map<string, SnapshotBaseline | null>();
+    if (!options?.skipAutoLeave) {
+      await this.preloadAutoLeftBaselines(
+        hostId,
+        undefined,
+        autoLeftBaselineVersions,
+        autoLeftSharedBaselines,
+      );
+    }
     const { room, hostMembershipId, removedRooms } =
       await this.prisma.$transaction(async (tx) => {
         if (!options?.skipAutoLeave) {
@@ -161,7 +191,14 @@ export class RoomService {
 
         const removed = options?.skipAutoLeave
           ? []
-          : await this.removeOtherActiveRoomsInTx(tx, hostId, createdRoom.id);
+          : await this.removeOtherActiveRoomsInTx(
+              tx,
+              hostId,
+              createdRoom.id,
+              undefined,
+              undefined,
+              autoLeftBaselineVersions,
+            );
 
         return {
           room: createdRoom,
@@ -171,7 +208,12 @@ export class RoomService {
       });
 
     // Clean up Redis/presence for auto-left rooms only after DB commit.
-    await this.cleanupAutoLeftRooms(removedRooms, hostId);
+    await this.cleanupAutoLeftRooms(
+      removedRooms,
+      hostId,
+      autoLeftBaselineVersions,
+      autoLeftSharedBaselines,
+    );
 
     // Cache room Hash snapshot (including playerCount = 1) in Redis
     await this.cache.setSnapshot(room, 1);
@@ -280,12 +322,26 @@ export class RoomService {
     room: { id: string; code: string },
     userId: string,
   ) {
-    const outcome = await this.prisma.$transaction<{
+    const autoLeftBaselineVersions = new Map<string, number>();
+    const autoLeftSharedBaselines = new Map<string, SnapshotBaseline | null>();
+    // Read Redis snapshot fencing baselines (target room and prior active
+    // rooms) before acquiring DB row locks so slow Redis I/O never stalls
+    // transactions holding FOR UPDATE or user-membership advisory locks.
+    const [joinSnapshotBaseline] = await Promise.all([
+      this.readSnapshotBaselineWithTimeout(room.id),
+      this.preloadAutoLeftBaselines(
+        userId,
+        room.id,
+        autoLeftBaselineVersions,
+        autoLeftSharedBaselines,
+      ),
+    ]);
+    const outcome: {
       didCreate: boolean;
       joinMode: JoinMode;
       observedStatus: RoomStatus;
       removedRooms: AutoLeftRoomRecord[];
-    }>(async (tx) => {
+    } = await this.prisma.$transaction(async (tx) => {
       // Serialize concurrent create/join transitions for the same user so
       // two transactions cannot both observe the same prior active room,
       // race on deleteMany, and leave the user active in two rooms.
@@ -387,6 +443,7 @@ export class RoomService {
         room.id,
         priorActiveRoomIds,
         preLockedRooms,
+        autoLeftBaselineVersions,
       );
 
       await tx.roomPlayer.create({
@@ -410,14 +467,53 @@ export class RoomService {
     // deliberately skip sadd/hincrby to keep cached playerCount
     // consistent with the authoritative DB.
     if (didCreate) {
-      await this.cleanupAutoLeftRooms(removedRooms, userId);
+      if (!joinSnapshotBaseline) {
+        // readSnapshotBaselineWithTimeout failed or timed out because Redis
+        // is slow/unresponsive. Keep the pending marker and defer reconcile so
+        // this join does not stall behind a 5s Redis hgetall;
+        // reconcileRoomPlayerCount reads Redis version/baseline before taking
+        // the room FOR UPDATE lock and bounds the in-lock CAS write.
+        this.markPendingJoinReconcile(room.id);
+        void this.reconcileOrRecordPending(room.id, false);
+      } else if (this.pendingJoinReconciles.has(room.id)) {
+        this.markPendingJoinReconcile(room.id);
+        await this.reconcileOrRecordPending(room.id, false);
+      } else {
+        const triggerPendingReconcile = () => {
+          this.markPendingJoinReconcile(room.id);
+          void this.reconcileRoomPlayerCount(room.id).catch((error) => {
+            this.logger.warn(
+              `Failed to reconcile late join cache increment for room ${room.id}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          });
+        };
+        const incrementState = await this.incrementJoinCacheWithTimeout(
+          room.id,
+          triggerPendingReconcile,
+          joinSnapshotBaseline,
+        );
+        if (incrementState === "timed_out") {
+          this.markPendingJoinReconcile(room.id);
+          this.logger.warn(
+            `Timed out incrementing cached playerCount for room ${room.id} after ${JOIN_CACHE_INCREMENT_TIMEOUT_MS}ms; committing DB join`,
+          );
+        } else if (incrementState !== "incremented") {
+          // Conflict (-1), uninitialized snapshot (NaN), or Redis rejection:
+          // treat the write outcome as indeterminate and reconcile from DB.
+          this.markPendingJoinReconcile(room.id);
+          await this.reconcileOrRecordPending(room.id, false);
+        }
+      }
+      await this.cleanupAutoLeftRooms(
+        removedRooms,
+        userId,
+        autoLeftBaselineVersions,
+        autoLeftSharedBaselines,
+      );
 
       await this.redis.sadd(roomPlayersKey(room.id), userId);
-
-      // Atomically bump the room Hash's `playerCount` field. Safe under
-      // concurrent joins, and ensures that if the Hash key was recreated
-      // due to eviction or expiry, a proper TTL is set to prevent leakage.
-      await this.cache.incrementPlayerCount(room.id);
 
       this.logger.log(`Player ${userId} joined room ${room.code}`);
     } else if (joinMode === "SPECTATOR") {
@@ -454,6 +550,9 @@ export class RoomService {
     let newHostId: string | undefined;
     try {
       const pendingKey = `${roomId}:${userId}`;
+      const baselineVersionBeforeTx = this.getSnapshotBaselineVersion(roomId);
+      const sharedBaselineBeforeTx =
+        await this.readSnapshotBaselineWithTimeout(roomId);
       const removed = await this.prisma.$transaction(async (tx) => {
         return this.removeUserFromSingleActiveRoomInTx(tx, userId, roomId);
       });
@@ -485,12 +584,8 @@ export class RoomService {
       const hasStalePendingBaseline = claimedPending.some(
         (item) =>
           item.redisCleanupPending &&
-          item.baselineVersion !== currentBaselineVersion,
-      );
-      const pendingSnapshotBaselineStale = claimedPending.some(
-        (item) =>
-          item.snapshotInvalidationPending &&
-          item.baselineVersion !== currentBaselineVersion,
+          (item.baselineVersion !== baselineVersionBeforeTx ||
+            !baselinesEqual(item.sharedBaseline, sharedBaselineBeforeTx)),
       );
 
       const effective = removed
@@ -526,7 +621,8 @@ export class RoomService {
           await this.cleanupLeftRoomRedis(roomId, userId, effective.count, {
             skipIfRejoined: !removed,
             reconcilePlayerCount: hasStalePendingBaseline,
-            expectedBaselineVersion: currentBaselineVersion,
+            expectedBaselineVersion: baselineVersionBeforeTx,
+            expectedSharedBaseline: sharedBaselineBeforeTx,
           });
           redisCleanupPending = false;
         } catch (error) {
@@ -539,30 +635,22 @@ export class RoomService {
       }
 
       if (shouldInvalidateSnapshot) {
-        const snapshotRefreshedSincePending =
-          !removed &&
-          (pendingSnapshotBaselineStale ||
-            this.getSnapshotBaselineVersion(roomId) !== currentBaselineVersion);
-        if (snapshotRefreshedSincePending) {
+        try {
+          await this.cache.invalidateSnapshot(roomId);
           snapshotInvalidationPending = false;
-        } else {
-          try {
-            await this.redis.del(roomSnapshotKey(roomId));
-            snapshotInvalidationPending = false;
-          } catch (error) {
-            this.logger.warn(
-              `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            );
-          }
+        } catch (error) {
+          this.logger.warn(
+            `Failed to invalidate snapshot for left room ${roomId} (user ${userId}): ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
         }
       }
 
       const latestBaselineVersion = this.getSnapshotBaselineVersion(roomId);
       const baselineBecameStale =
         hasStalePendingBaseline ||
-        latestBaselineVersion !== currentBaselineVersion;
+        latestBaselineVersion !== baselineVersionBeforeTx;
       const persistedBaselineVersion =
         baselineBecameStale && redisCleanupPending
           ? hasStalePendingBaseline
@@ -571,8 +659,13 @@ export class RoomService {
                   .filter((item) => item.redisCleanupPending)
                   .map((item) => item.baselineVersion),
               )
-            : currentBaselineVersion
+            : baselineVersionBeforeTx
           : latestBaselineVersion;
+      const persistedSharedBaseline =
+        baselineBecameStale ||
+        currentBaselineVersion !== baselineVersionBeforeTx
+          ? null
+          : sharedBaselineBeforeTx;
 
       let ownItem: PendingLeaveTransfer | undefined;
       if (
@@ -589,6 +682,7 @@ export class RoomService {
           snapshotInvalidationPending,
           removedCount: redisCleanupPending ? effective.count : 0,
           baselineVersion: persistedBaselineVersion,
+          sharedBaseline: persistedSharedBaseline,
         };
         const existing = this.pendingLeaveTransfers.get(pendingKey);
         if (existing) {
@@ -622,6 +716,7 @@ export class RoomService {
                 snapshotInvalidationPending,
                 removedCount: redisCleanupPending ? effective.count : 0,
                 baselineVersion: persistedBaselineVersion,
+                sharedBaseline: persistedSharedBaseline,
               };
             } else {
               items.splice(idx, 1);
@@ -662,16 +757,18 @@ export class RoomService {
     `;
   }
 
-  private async findOtherActiveRoomIdsInTx(
-    tx: Prisma.TransactionClient,
+  private async findOtherActiveRoomIds(
+    client: Pick<Prisma.TransactionClient, "roomPlayer">,
     userId: string,
-    excludeRoomId: string,
+    excludeRoomId?: string,
   ): Promise<string[]> {
     const activeRooms =
-      (await tx.roomPlayer.findMany({
+      (await client.roomPlayer.findMany({
         where: {
           userId,
-          roomId: { not: excludeRoomId },
+          ...(excludeRoomId !== undefined
+            ? { roomId: { not: excludeRoomId } }
+            : {}),
           room: {
             status: {
               not: RoomStatus.FINISHED,
@@ -688,6 +785,45 @@ export class RoomService {
     );
   }
 
+  private async findOtherActiveRoomIdsInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    excludeRoomId: string,
+  ): Promise<string[]> {
+    return this.findOtherActiveRoomIds(tx, userId, excludeRoomId);
+  }
+
+  private async preloadAutoLeftBaselines(
+    userId: string,
+    excludeRoomId: string | undefined,
+    baselineVersionsByRoom: Map<string, number>,
+    sharedBaselinesByRoom: Map<string, SnapshotBaseline | null>,
+  ): Promise<void> {
+    const priorRoomIds = await this.findOtherActiveRoomIds(
+      this.prisma,
+      userId,
+      excludeRoomId,
+    );
+    if (priorRoomIds.length === 0) {
+      return;
+    }
+    for (const roomId of priorRoomIds) {
+      baselineVersionsByRoom.set(
+        roomId,
+        this.getSnapshotBaselineVersion(roomId),
+      );
+    }
+    const entries = await Promise.all(
+      priorRoomIds.map(async (roomId) => {
+        const baseline = await this.readSnapshotBaselineWithTimeout(roomId);
+        return [roomId, baseline] as const;
+      }),
+    );
+    for (const [roomId, baseline] of entries) {
+      sharedBaselinesByRoom.set(roomId, baseline);
+    }
+  }
+
   private async removeOtherActiveRoomsInTx(
     tx: Prisma.TransactionClient,
     userId: string,
@@ -697,12 +833,24 @@ export class RoomService {
       string,
       { type: string; status: string; hostId: string }
     >,
+    baselineVersionsByRoom?: Map<string, number>,
   ): Promise<AutoLeftRoomRecord[]> {
     const uniqueRoomIds =
       knownRoomIds ??
       (await this.findOtherActiveRoomIdsInTx(tx, userId, excludeRoomId));
     if (uniqueRoomIds.length === 0) {
       return [];
+    }
+
+    if (baselineVersionsByRoom) {
+      for (const roomId of uniqueRoomIds) {
+        if (!baselineVersionsByRoom.has(roomId)) {
+          baselineVersionsByRoom.set(
+            roomId,
+            this.getSnapshotBaselineVersion(roomId),
+          );
+        }
+      }
     }
 
     return uniqueRoomIds.reduce<Promise<AutoLeftRoomRecord[]>>(
@@ -777,7 +925,10 @@ export class RoomService {
       if (nextHost) {
         await tx.room.update({
           where: { id: roomId },
-          data: { hostId: nextHost.userId },
+          data: {
+            hostId: nextHost.userId,
+            hostVersion: { increment: 1 },
+          },
         });
         metadataChanged = true;
         newHostId = nextHost.userId;
@@ -804,25 +955,44 @@ export class RoomService {
   private async cleanupAutoLeftRooms(
     removedRooms: AutoLeftRoomRecord[],
     userId: string,
+    baselineVersionsByRoom?: ReadonlyMap<string, number>,
+    sharedBaselinesByRoom?: ReadonlyMap<string, SnapshotBaseline | null>,
   ): Promise<void> {
     if (removedRooms.length === 0) return;
 
     await Promise.all(
       removedRooms.map(async ({ roomId, count, metadataChanged }) => {
+        let cleanupFailed = false;
         try {
           await this.cleanupLeftRoomRedis(roomId, userId, count, {
             skipIfRejoined: true,
+            expectedBaselineVersion:
+              baselineVersionsByRoom?.get(roomId) ??
+              this.getSnapshotBaselineVersion(roomId),
+            expectedSharedBaseline: sharedBaselinesByRoom?.get(roomId) ?? null,
           });
-          if (metadataChanged) {
-            await this.redis.del(roomSnapshotKey(roomId));
-          }
-          this.logger.log(`Player ${userId} auto-left room ${roomId}`);
         } catch (error) {
+          cleanupFailed = true;
           this.logger.warn(
             `Failed to clean up Redis state for auto-left room ${roomId} (user ${userId}): ${
               error instanceof Error ? error.message : String(error)
             }`,
           );
+        }
+        if (metadataChanged) {
+          try {
+            await this.cache.invalidateSnapshot(roomId);
+          } catch (error) {
+            cleanupFailed = true;
+            this.logger.warn(
+              `Failed to invalidate snapshot for auto-left room ${roomId} (user ${userId}): ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
+        if (!cleanupFailed) {
+          this.logger.log(`Player ${userId} auto-left room ${roomId}`);
         }
       }),
     );
@@ -852,7 +1022,10 @@ export class RoomService {
   }
 
   private cleanupSnapshotBaselineVersionIfIdle(roomId: string): void {
-    if ((this.inFlightLeavesByRoom.get(roomId) ?? 0) > 0) {
+    if (
+      (this.inFlightLeavesByRoom.get(roomId) ?? 0) > 0 ||
+      this.pendingJoinReconciles.has(roomId)
+    ) {
       return;
     }
     const prefix = `${roomId}:`;
@@ -864,6 +1037,289 @@ export class RoomService {
     this.snapshotBaselineVersions.delete(roomId);
   }
 
+  private async incrementJoinCacheWithTimeout(
+    roomId: string,
+    onLateSettlement: () => void,
+    expectedBaseline?: SnapshotBaseline,
+  ): Promise<"incremented" | "conflict" | "failed" | "timed_out"> {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const incrementPromise = this.cache
+      .incrementPlayerCount(roomId, {
+        throwOnError: true,
+        ...(expectedBaseline ? { expectedBaseline } : {}),
+      })
+      .then(
+        (result) => {
+          if (settled) {
+            onLateSettlement();
+          }
+          if (result === -1 || Number.isNaN(result)) {
+            return "conflict" as const;
+          }
+          return "incremented" as const;
+        },
+        () => {
+          // A rejected Redis promise (e.g. client timeout or dropped reply)
+          // does not prove the Lua script failed to execute; always treat it
+          // as indeterminate and trigger reconcile.
+          if (settled) {
+            onLateSettlement();
+          }
+          return "failed" as const;
+        },
+      );
+
+    const timeoutPromise = new Promise<"timed_out">((resolve) => {
+      timer = setTimeout(() => {
+        resolve("timed_out");
+      }, JOIN_CACHE_INCREMENT_TIMEOUT_MS);
+    });
+
+    try {
+      return await Promise.race([incrementPromise, timeoutPromise]);
+    } finally {
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private markPendingJoinReconcile(roomId: string): void {
+    this.nextJoinReconcileGen += 1;
+    this.pendingJoinReconciles.set(roomId, this.nextJoinReconcileGen);
+  }
+
+  private async readSnapshotBaselineWithTimeout(
+    roomId: string,
+  ): Promise<SnapshotBaseline | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(null);
+      }, JOIN_CACHE_INCREMENT_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([
+        this.cache.readSnapshotBaseline(roomId),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private async withRedisTimeout<T>(
+    operation: Promise<T>,
+    timeoutMs: number,
+    label: string,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Timed out after ${timeoutMs}ms: ${label}`));
+      }, timeoutMs);
+    });
+    // Prevent unhandled rejection if the underlying Redis call fails after timeout.
+    operation.catch(() => undefined);
+    try {
+      return await Promise.race([operation, timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private async reconcileRoomPlayerCount(roomId: string): Promise<void> {
+    const observedJoinReconcileGen = this.pendingJoinReconciles.get(roomId);
+    let skippedRebuildForFinished = false;
+
+    // Read Redis versioning/baseline state before acquiring the room row lock
+    // so slow Redis hgetall calls never hold a PostgreSQL FOR UPDATE lock.
+    const expectedVersion = await this.cache.readCountVersion(roomId);
+    let missingBaseline: MissingSnapshotBaseline | null = null;
+    if (expectedVersion === null) {
+      const roomMeta = await this.prisma.room.findUnique({
+        where: { id: roomId },
+        select: { status: true },
+      });
+      if (roomMeta?.status === RoomStatus.FINISHED) {
+        if (
+          observedJoinReconcileGen !== undefined &&
+          this.pendingJoinReconciles.get(roomId) === observedJoinReconcileGen
+        ) {
+          this.pendingJoinReconciles.delete(roomId);
+        }
+        this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+        return;
+      }
+      missingBaseline = await this.cache.readPendingDeltaForRebuild(roomId);
+      if (missingBaseline === null) {
+        throw new Error(
+          `Failed to rebuild missing snapshot for room ${roomId}: snapshot reappeared`,
+        );
+      }
+      if (isDisbandedSnapshotBaseline(missingBaseline)) {
+        if (
+          observedJoinReconcileGen !== undefined &&
+          this.pendingJoinReconciles.get(roomId) === observedJoinReconcileGen
+        ) {
+          this.pendingJoinReconciles.delete(roomId);
+        }
+        this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+        return;
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      // Acquire the same room row lock held by joinRoom/leaveRoom so a
+      // concurrent join cannot commit a RoomPlayer row between counting
+      // DB membership and running the cache CAS.
+      const lockedRoom = await tx.$queryRaw<RoomSnapshotInput[]>`
+        SELECT id, code, status, "hostId", "currentMatchId", "timeLimit", category
+        FROM "rooms"
+        WHERE id = ${roomId}
+        FOR UPDATE
+      `;
+      if (!lockedRoom[0]) {
+        throw new Error(
+          `Cannot reconcile playerCount for room ${roomId}: room missing`,
+        );
+      }
+
+      if (expectedVersion === null) {
+        // Do not recreate a Redis snapshot for a disbanded/FINISHED room kept
+        // in PostgreSQL for match history.
+        if (lockedRoom[0].status === RoomStatus.FINISHED) {
+          skippedRebuildForFinished = true;
+          return;
+        }
+        const currentCount = await tx.roomPlayer.count({
+          where: { roomId },
+        });
+        const rebuildResult = await this.withRedisTimeout(
+          this.cache.rebuildMissingSnapshot(
+            lockedRoom[0],
+            currentCount,
+            missingBaseline!,
+          ),
+          JOIN_CACHE_INCREMENT_TIMEOUT_MS,
+          `rebuildMissingSnapshot for room ${roomId}`,
+        );
+        if (rebuildResult.status === "disbanded") {
+          skippedRebuildForFinished = true;
+          return;
+        }
+        if (rebuildResult.status !== "rebuilt") {
+          throw new Error(
+            `Failed to rebuild missing snapshot for room ${roomId}: ${rebuildResult.status}`,
+          );
+        }
+        return;
+      }
+      const currentCount = await tx.roomPlayer.count({
+        where: { roomId },
+      });
+      const reconcileResult = await this.withRedisTimeout(
+        this.cache.reconcilePlayerCount(roomId, currentCount, expectedVersion),
+        JOIN_CACHE_INCREMENT_TIMEOUT_MS,
+        `reconcilePlayerCount for room ${roomId}`,
+      );
+      if (reconcileResult.status !== "reconciled") {
+        throw new Error(
+          `Failed to reconcile playerCount for room ${roomId}: ${reconcileResult.status}`,
+        );
+      }
+    });
+    if (!skippedRebuildForFinished) {
+      this.bumpSnapshotBaselineVersion(roomId);
+    }
+    if (
+      observedJoinReconcileGen !== undefined &&
+      this.pendingJoinReconciles.get(roomId) === observedJoinReconcileGen
+    ) {
+      this.pendingJoinReconciles.delete(roomId);
+    }
+    if (skippedRebuildForFinished) {
+      this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+    }
+  }
+
+  private async reconcileOrRecordPending(
+    roomId: string,
+    throwOnError: boolean,
+  ): Promise<void> {
+    try {
+      await this.reconcileRoomPlayerCount(roomId);
+    } catch (error) {
+      this.markPendingJoinReconcile(roomId);
+      if (throwOnError) {
+        throw error;
+      }
+      this.logger.warn(
+        `Failed to reconcile cached playerCount for room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private async applyMembershipRemovalCacheDelta(
+    roomId: string,
+    removedCount: number,
+    expectedBaselineVersion: number,
+    options?: {
+      throwOnError?: boolean;
+      forceReconcile?: boolean;
+      expectedSharedBaseline?: SnapshotBaseline | null;
+    },
+  ): Promise<void> {
+    const throwOnError = Boolean(options?.throwOnError);
+    if (options?.forceReconcile || this.pendingJoinReconciles.has(roomId)) {
+      await this.reconcileOrRecordPending(roomId, throwOnError);
+      return;
+    }
+
+    if (removedCount <= 0) {
+      return;
+    }
+
+    if (
+      this.getSnapshotBaselineVersion(roomId) !== expectedBaselineVersion ||
+      !options?.expectedSharedBaseline
+    ) {
+      await this.reconcileOrRecordPending(roomId, throwOnError);
+      return;
+    }
+
+    try {
+      const result = await this.cache.decrementPlayerCountClamped(
+        roomId,
+        removedCount,
+        {
+          throwOnError: true,
+          expectedBaseline: options.expectedSharedBaseline,
+        },
+      );
+      if (result === -1) {
+        await this.reconcileOrRecordPending(roomId, throwOnError);
+      }
+    } catch (error) {
+      // Redis may have applied the decrement before commandTimeout rejected
+      // the client promise; reconcile from DB on retry instead of replaying
+      // the decrement delta a second time.
+      this.markPendingJoinReconcile(roomId);
+      if (throwOnError) {
+        throw error;
+      }
+    }
+  }
+
   private async cleanupLeftRoomRedis(
     roomId: string,
     userId: string,
@@ -872,6 +1328,7 @@ export class RoomService {
       skipIfRejoined?: boolean;
       reconcilePlayerCount?: boolean;
       expectedBaselineVersion?: number;
+      expectedSharedBaseline?: SnapshotBaseline | null;
     },
   ): Promise<void> {
     let skipMembershipCleanup = false;
@@ -899,41 +1356,17 @@ export class RoomService {
       }
     }
 
-    // Re-check baseline right before applying the delta so a concurrent
-    // updateRoomStatus snapshot rebuild triggers reconcile instead of decrement.
-    const shouldReconcile =
-      options?.reconcilePlayerCount ||
-      (options?.expectedBaselineVersion !== undefined &&
-        this.getSnapshotBaselineVersion(roomId) !==
-          options.expectedBaselineVersion);
-
-    // Reconcile against authoritative DB membership when a snapshot rebuild
-    // (updateRoomStatus) invalidated the pending delta's baseline; otherwise
-    // atomically decrement the room Hash's `playerCount` field (clamped at 0).
-    if (shouldReconcile) {
-      const expectedVersion = await this.cache.readCountVersion(roomId);
-      if (expectedVersion === null) {
-        throw new Error(
-          `Cannot reconcile playerCount for room ${roomId}: snapshot missing`,
-        );
-      }
-      const currentCount = await this.prisma.roomPlayer.count({
-        where: { roomId },
-      });
-      const reconcileResult = await this.cache.reconcilePlayerCount(
-        roomId,
-        currentCount,
-        expectedVersion,
-      );
-      if (reconcileResult.status !== "reconciled") {
-        throw new Error(
-          `Failed to reconcile playerCount for room ${roomId}: ${reconcileResult.status}`,
-        );
-      }
-      this.bumpSnapshotBaselineVersion(roomId);
-    } else if (removedCount > 0) {
-      await this.cache.decrementPlayerCountClamped(roomId, removedCount);
-    }
+    await this.applyMembershipRemovalCacheDelta(
+      roomId,
+      removedCount,
+      options?.expectedBaselineVersion ??
+        this.getSnapshotBaselineVersion(roomId),
+      {
+        throwOnError: true,
+        forceReconcile: Boolean(options?.reconcilePlayerCount),
+        expectedSharedBaseline: options?.expectedSharedBaseline ?? null,
+      },
+    );
   }
 
   // Get room details
@@ -1278,7 +1711,7 @@ export class RoomService {
     // committed. Any rejected cleanup operations are logged individually.
     const cleanupResults = await Promise.allSettled([
       this.redis.del(roomPlayersKey(roomId)),
-      this.redis.del(roomSnapshotKey(roomId)),
+      this.cache.tombstoneSnapshot(roomId),
       ...userIds.map((userId) => this.clearPresence(roomId, userId)),
       // Mirrors the admin kill-switch's Redis cleanup so both teardown
       // paths leave no room:countdown:<id> key or room:countdowns
@@ -1307,22 +1740,31 @@ export class RoomService {
   }
 
   async removePlayer(roomId: string, userId: string) {
+    const baselineVersion = this.getSnapshotBaselineVersion(roomId);
+    const sharedBaseline = await this.readSnapshotBaselineWithTimeout(roomId);
     const result = await this.prisma.roomPlayer.deleteMany({
       where: { roomId, userId },
     });
     await this.redis.srem(roomPlayersKey(roomId), userId);
     await this.clearPresence(roomId, userId);
 
-    // Atomically decrement the room Hash's `playerCount` field (clamped at 0)
-    // so concurrent leave/remove paths don't lose updates.
+    // Atomically decrement or reconcile the room Hash's `playerCount` field so
+    // a concurrent reconcile cannot cause this post-commit delta to double-apply.
     if (result.count > 0) {
-      await this.cache.decrementPlayerCountClamped(roomId, result.count);
+      await this.applyMembershipRemovalCacheDelta(
+        roomId,
+        result.count,
+        baselineVersion,
+        { expectedSharedBaseline: sharedBaseline },
+      );
     }
   }
 
   async removePlayerBatch(roomId: string, userIds: string[]) {
     if (userIds.length === 0) return;
 
+    const baselineVersion = this.getSnapshotBaselineVersion(roomId);
+    const sharedBaseline = await this.readSnapshotBaselineWithTimeout(roomId);
     const result = await this.prisma.roomPlayer.deleteMany({
       where: {
         roomId,
@@ -1338,9 +1780,14 @@ export class RoomService {
       ...presenceKeys.map((key) => this.redis.del(key)),
     ]);
 
-    // Atomic clamped decrement for the batch on the room Hash. See removePlayer above.
+    // Atomic clamped decrement or reconcile for the batch. See removePlayer above.
     if (result.count > 0) {
-      await this.cache.decrementPlayerCountClamped(roomId, result.count);
+      await this.applyMembershipRemovalCacheDelta(
+        roomId,
+        result.count,
+        baselineVersion,
+        { expectedSharedBaseline: sharedBaseline },
+      );
     }
   }
 }

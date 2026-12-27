@@ -1096,6 +1096,7 @@ describe("RoomHandler", () => {
         status: RoomStatus.WAITING,
         currentMatchId: null,
         hostId: "host-C",
+        hostVersion: 2,
         players: [{ userId: "host-C", user: { username: "Charlie" } }],
       });
 
@@ -1135,6 +1136,7 @@ describe("RoomHandler", () => {
         playerId: "host-A",
         reason: "LEFT",
         hostId: "host-C",
+        hostVersion: 2,
       });
     });
 

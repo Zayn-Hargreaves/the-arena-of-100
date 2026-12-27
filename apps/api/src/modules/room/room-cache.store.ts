@@ -18,9 +18,15 @@ export function roomSnapshotKey(roomId: string): string {
   return `room:${roomId}`;
 }
 
+export function roomSnapshotFenceKey(roomId: string): string {
+  return `room:${roomId}:snapshot-fence`;
+}
+
 export function roomPlayersKey(roomId: string): string {
   return `room:${roomId}:players`;
 }
+
+const DISBANDED_SNAPSHOT_FENCE = "disbanded";
 
 const DROP_NON_HASH_LEGACY_KEY = `
 local keyType = redis.call('type', KEYS[1]).ok
@@ -42,9 +48,24 @@ const DECR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
 local existed = redis.call('exists', KEYS[1]) == 1
 local hasSnapshot = existed and redis.call('hexists', KEYS[1], 'id') == 1
 if hasSnapshot then
+  if ARGV[3] ~= nil and ARGV[3] ~= '' then
+    if ARGV[3] ~= '1' then
+      return -1
+    end
+    local curGen = redis.call('hget', KEYS[1], 'snapshotGen') or ''
+    local expectedGen = ARGV[4] or ''
+    local curReconcileGen = tonumber(redis.call('hget', KEYS[1], 'reconcileGen') or '0') or 0
+    local expectedReconcileGen = tonumber(ARGV[5] or '0') or 0
+    if curGen ~= expectedGen or curReconcileGen ~= expectedReconcileGen then
+      return -1
+    end
+  end
   local v = tonumber(redis.call('hget', KEYS[1], 'playerCount') or '0') or 0
   v = v - tonumber(ARGV[1])
-  if v < 0 then v = 0 end
+  if v < 0 then
+    v = 0
+    redis.call('hincrby', KEYS[1], 'clampGen', 1)
+  end
   redis.call('hset', KEYS[1], 'playerCount', tostring(v))
   redis.call('hincrby', KEYS[1], 'countVer', 1)
   if redis.call('ttl', KEYS[1]) < 0 then
@@ -52,6 +73,9 @@ if hasSnapshot then
   end
   return v
 else
+  if not existed and ARGV[6] ~= nil and ARGV[6] ~= '' then
+    redis.call('hset', KEYS[1], 'uninitGen', ARGV[6])
+  end
   redis.call('hincrby', KEYS[1], 'pendingDelta', -tonumber(ARGV[1]))
   redis.call('hincrby', KEYS[1], 'countVer', 1)
   if not existed or redis.call('ttl', KEYS[1]) < 0 then
@@ -66,9 +90,42 @@ end
 // When the Hash was evicted/expired (HEXISTS id == 0), increments
 // `pendingDelta` instead and returns nil so a subsequent syncRoomState can
 // reconcile the DB baseline with pending deltas.
+// When ARGV[3] is provided, enforces baseline fencing (matching `exists`,
+// `snapshotGen`, `reconcileGen`, and optional `clampGen` in ARGV[6]) and
+// returns -1 on conflict so a post-commit increment never double-counts a
+// row already included by a concurrent reconcile/rebuild or leaves a stale
+// offset after a concurrent clamped leave, while allowing concurrent joins
+// (and non-clamped leaves / metadata syncs) to apply directly without
+// conflicting on `countVer`.
 const INCR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
-local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
+local existed = redis.call('exists', KEYS[1]) == 1
+local hasSnapshot = existed and redis.call('hexists', KEYS[1], 'id') == 1
+if ARGV[3] ~= nil and ARGV[3] ~= '' then
+  local expectedExists = ARGV[3] == '1'
+  if hasSnapshot ~= expectedExists then
+    return -1
+  end
+  if hasSnapshot then
+    local curGen = redis.call('hget', KEYS[1], 'snapshotGen') or ''
+    local expectedGen = ARGV[4] or ''
+    local curReconcileGen = tonumber(redis.call('hget', KEYS[1], 'reconcileGen') or '0') or 0
+    local expectedReconcileGen = tonumber(ARGV[5] or '0') or 0
+    if curGen ~= expectedGen or curReconcileGen ~= expectedReconcileGen then
+      return -1
+    end
+    if ARGV[6] ~= nil and ARGV[6] ~= '' then
+      local curClampGen = tonumber(redis.call('hget', KEYS[1], 'clampGen') or '0') or 0
+      local expectedClampGen = tonumber(ARGV[6]) or 0
+      if curClampGen ~= expectedClampGen then
+        return -1
+      end
+    end
+  end
+end
 local field = hasSnapshot and 'playerCount' or 'pendingDelta'
+if not hasSnapshot and not existed and ARGV[2] ~= nil and ARGV[2] ~= '' then
+  redis.call('hset', KEYS[1], 'uninitGen', ARGV[2])
+end
 local v = redis.call('hincrby', KEYS[1], field, 1)
 redis.call('hincrby', KEYS[1], 'countVer', 1)
 local ttl = redis.call('ttl', KEYS[1])
@@ -104,8 +161,10 @@ if not hasSnapshot then
   if count < 0 then count = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(count))
   redis.call('hset', KEYS[1], 'snapshotGen', ARGV[11])
+  redis.call('hset', KEYS[1], 'reconcileGen', '0')
+  redis.call('hset', KEYS[1], 'clampGen', '0')
 end
-redis.call('hdel', KEYS[1], 'pendingDelta')
+redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
 redis.call('hincrby', KEYS[1], 'countVer', 1)
 redis.call('hset', KEYS[1],
   'id', ARGV[1],
@@ -139,15 +198,97 @@ if redis.call('hexists', KEYS[1], 'id') == 1 then
   local count = tonumber(ARGV[1])
   if count < 0 then count = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(count))
-  redis.call('hdel', KEYS[1], 'pendingDelta')
+  redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
   redis.call('hincrby', KEYS[1], 'countVer', 1)
+  redis.call('hincrby', KEYS[1], 'reconcileGen', 1)
   redis.call('expire', KEYS[1], tonumber(ARGV[2]))
   return count
 end
 return nil
 `;
 
-interface RoomSnapshotInput {
+// Atomic Lua script that rebuilds a missing room snapshot Hash (HEXISTS id == 0)
+// from an authoritative DB read when the lifecycle fence (not disbanded and
+// matching ARGV[15]), hash existence, `uninitGen`, `countVer`, and
+// `pendingDelta` still match the pre-read baseline. Returns:
+// - >= 0: rebuilt playerCount (and clears `pendingDelta`/`uninitGen`, resets baseline fields)
+// - -1: snapshot appeared, fence bumped, hash expired/replaced, or delta changed (conflict)
+// - -2: snapshot fence holds a 'disbanded' tombstone
+const REBUILD_MISSING_SNAPSHOT_SCRIPT = `
+local curFence = redis.call('get', KEYS[2]) or '0'
+if curFence == '${DISBANDED_SNAPSHOT_FENCE}' then
+  return -2
+end
+local expectedFence = ARGV[15] or '0'
+if curFence ~= expectedFence then
+  return -1
+end
+if redis.call('hexists', KEYS[1], 'id') == 1 then
+  return -1
+end
+local curExists = redis.call('exists', KEYS[1]) == 1 and '1' or '0'
+local expectedExists = ARGV[12] or '0'
+if curExists ~= expectedExists then
+  return -1
+end
+local curUninitGen = redis.call('hget', KEYS[1], 'uninitGen') or ''
+local expectedUninitGen = ARGV[13] or ''
+if curUninitGen ~= expectedUninitGen then
+  return -1
+end
+local curVer = tonumber(redis.call('hget', KEYS[1], 'countVer') or '0') or 0
+local expectedVer = tonumber(ARGV[14] or '0') or 0
+if curVer ~= expectedVer then
+  return -1
+end
+local delta = tonumber(redis.call('hget', KEYS[1], 'pendingDelta') or '0') or 0
+local consumed = tonumber(ARGV[10] or '0') or 0
+if delta ~= consumed then
+  return -1
+end
+local count = tonumber(ARGV[8])
+if count < 0 then count = 0 end
+redis.call('hset', KEYS[1],
+  'id', ARGV[1],
+  'code', ARGV[2],
+  'status', ARGV[3],
+  'hostId', ARGV[4],
+  'currentMatchId', ARGV[5],
+  'timeLimit', ARGV[6],
+  'category', ARGV[7],
+  'playerCount', tostring(count),
+  'snapshotGen', ARGV[11],
+  'countVer', '0',
+  'reconcileGen', '0',
+  'clampGen', '0'
+)
+redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
+redis.call('expire', KEYS[1], tonumber(ARGV[9]))
+return count
+`;
+
+// Atomically deletes the room snapshot Hash and advances the lifecycle fence
+// (preserving any existing 'disbanded' tombstone) so an in-flight
+// rebuildMissingSnapshot started before invalidation cannot write stale state.
+const INVALIDATE_SNAPSHOT_SCRIPT = `
+redis.call('del', KEYS[1])
+if redis.call('get', KEYS[2]) ~= '${DISBANDED_SNAPSHOT_FENCE}' then
+  redis.call('incr', KEYS[2])
+end
+redis.call('expire', KEYS[2], tonumber(ARGV[1]))
+return 1
+`;
+
+// Atomically deletes the room snapshot Hash and records a 'disbanded'
+// tombstone on the lifecycle fence so late rebuildMissingSnapshot calls can
+// never resurrect a torn-down room snapshot.
+const TOMBSTONE_SNAPSHOT_SCRIPT = `
+redis.call('del', KEYS[1])
+redis.call('set', KEYS[2], '${DISBANDED_SNAPSHOT_FENCE}', 'EX', tonumber(ARGV[1]))
+return 1
+`;
+
+export interface RoomSnapshotInput {
   id: string;
   code: string;
   status: string;
@@ -159,6 +300,27 @@ interface RoomSnapshotInput {
 
 export interface RoomSnapshot extends RoomSnapshotInput {
   playerCount: number;
+}
+
+export interface SnapshotBaseline {
+  exists: boolean;
+  snapshotGen: string;
+  reconcileGen: number;
+  clampGen?: number;
+}
+
+export interface MissingSnapshotBaseline {
+  exists: boolean;
+  uninitGen: string;
+  countVer: number;
+  pendingDelta: number;
+  fence?: string;
+}
+
+export function isDisbandedSnapshotBaseline(
+  baseline: MissingSnapshotBaseline,
+): boolean {
+  return baseline.fence === DISBANDED_SNAPSHOT_FENCE;
 }
 
 function toRoomHashFields(room: RoomSnapshotInput): Record<string, string> {
@@ -188,6 +350,10 @@ export class RoomCacheStore {
     const fields = {
       ...toRoomHashFields(room),
       playerCount: String(playerCount),
+      snapshotGen: randomUUID(),
+      countVer: "0",
+      reconcileGen: "0",
+      clampGen: "0",
     };
     try {
       await this.redis.hset(key, fields, ROOM_CACHE_TTL_SECONDS);
@@ -269,18 +435,38 @@ export class RoomCacheStore {
   }
 
   // Atomically decrements the room Hash's `playerCount` field and clamps
-  // the result at 0. Returns the new (clamped) value, or NaN if the Hash
-  // has no initialized snapshot (delta recorded in `pendingDelta`) or on
-  // Redis error.
+  // the result at 0. Returns the new (clamped) value, NaN if the Hash
+  // has no initialized snapshot (delta recorded in `pendingDelta`), or -1
+  // when `expectedBaseline` no longer matches the Redis snapshot metadata.
+  // On Redis error, returns NaN by default for best-effort callers, or
+  // rethrows when `throwOnError` is true so retryable cleanups keep pending state.
   async decrementPlayerCountClamped(
     roomId: string,
     by: number,
+    options?: {
+      throwOnError?: boolean;
+      expectedBaseline?: SnapshotBaseline;
+    },
   ): Promise<number> {
     try {
+      const args = [
+        String(by),
+        String(ROOM_CACHE_TTL_SECONDS),
+        options?.expectedBaseline
+          ? options.expectedBaseline.exists
+            ? "1"
+            : "0"
+          : "",
+        options?.expectedBaseline?.snapshotGen ?? "",
+        options?.expectedBaseline
+          ? String(options.expectedBaseline.reconcileGen)
+          : "",
+        randomUUID(),
+      ];
       const result = await this.redis.eval(
         DECR_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
-        [String(by), String(ROOM_CACHE_TTL_SECONDS)],
+        args,
       );
       return result === null || result === undefined
         ? Number.NaN
@@ -291,10 +477,40 @@ export class RoomCacheStore {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      if (options?.throwOnError) {
+        throw error;
+      }
       return Number.NaN;
     }
   }
 
+  async readSnapshotBaseline(roomId: string): Promise<SnapshotBaseline | null> {
+    try {
+      const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+      if (!raw || !raw.id) {
+        return { exists: false, snapshotGen: "", reconcileGen: 0 };
+      }
+      const reconcileGen = Number(raw.reconcileGen ?? "0");
+      const clampGen = Number(raw.clampGen ?? "0");
+      return {
+        exists: true,
+        snapshotGen: raw.snapshotGen ?? "",
+        reconcileGen: Number.isFinite(reconcileGen) ? reconcileGen : 0,
+        clampGen: Number.isFinite(clampGen) ? clampGen : 0,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `Failed to read snapshot baseline for room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  // Returns null only when Redis confirms no initialized snapshot exists;
+  // rethrows Redis errors so callers do not confuse a failed read with a
+  // missing snapshot (e.g. skipping reconcile or clearing retry state).
   async readCountVersion(
     roomId: string,
   ): Promise<{ version: number; generation: string } | null> {
@@ -312,7 +528,7 @@ export class RoomCacheStore {
       if (isWrongTypeError(error)) {
         await this.redis.del(roomSnapshotKey(roomId)).catch(() => undefined);
       }
-      return null;
+      throw error;
     }
   }
 
@@ -320,6 +536,102 @@ export class RoomCacheStore {
   // only when a snapshot already exists and both its `snapshotGen` and
   // `countVer` still match `expected`. Distinguishes success from missing
   // snapshot or concurrent modification conflict.
+  async readPendingDeltaForRebuild(
+    roomId: string,
+  ): Promise<MissingSnapshotBaseline | null> {
+    const fence = (await this.redis.get(roomSnapshotFenceKey(roomId))) ?? "0";
+    if (fence === DISBANDED_SNAPSHOT_FENCE) {
+      return {
+        exists: false,
+        uninitGen: "",
+        countVer: 0,
+        pendingDelta: 0,
+        fence,
+      };
+    }
+    const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+    if (!raw || Object.keys(raw).length === 0) {
+      return {
+        exists: false,
+        uninitGen: "",
+        countVer: 0,
+        pendingDelta: 0,
+        fence,
+      };
+    }
+    if (raw.id) {
+      return null;
+    }
+    const delta = Number(raw.pendingDelta);
+    const countVer = Number(raw.countVer ?? "0");
+    return {
+      exists: true,
+      uninitGen: raw.uninitGen ?? "",
+      countVer: Number.isFinite(countVer) ? countVer : 0,
+      pendingDelta: Number.isFinite(delta) ? delta : 0,
+      fence,
+    };
+  }
+
+  async invalidateSnapshot(roomId: string): Promise<void> {
+    await this.redis.eval(
+      INVALIDATE_SNAPSHOT_SCRIPT,
+      [roomSnapshotKey(roomId), roomSnapshotFenceKey(roomId)],
+      [String(ROOM_CACHE_TTL_SECONDS)],
+    );
+  }
+
+  async tombstoneSnapshot(roomId: string): Promise<void> {
+    await this.redis.eval(
+      TOMBSTONE_SNAPSHOT_SCRIPT,
+      [roomSnapshotKey(roomId), roomSnapshotFenceKey(roomId)],
+      [String(ROOM_CACHE_TTL_SECONDS)],
+    );
+  }
+
+  async rebuildMissingSnapshot(
+    room: RoomSnapshotInput,
+    playerCount: number,
+    expected: MissingSnapshotBaseline,
+  ): Promise<
+    | { status: "rebuilt"; count: number }
+    | { status: "conflict" }
+    | { status: "disbanded" }
+  > {
+    const result = await this.redis.eval(
+      REBUILD_MISSING_SNAPSHOT_SCRIPT,
+      [roomSnapshotKey(room.id), roomSnapshotFenceKey(room.id)],
+      [
+        room.id,
+        room.code,
+        room.status,
+        room.hostId,
+        room.currentMatchId ?? "",
+        String(room.timeLimit),
+        room.category,
+        String(playerCount),
+        String(ROOM_CACHE_TTL_SECONDS),
+        String(expected.pendingDelta),
+        randomUUID(),
+        expected.exists ? "1" : "0",
+        expected.uninitGen,
+        String(expected.countVer),
+        expected.fence ?? "0",
+      ],
+    );
+    if (result === null || result === undefined) {
+      return { status: "conflict" };
+    }
+    const numeric = Number(result);
+    if (numeric === -2) {
+      return { status: "disbanded" };
+    }
+    if (numeric === -1) {
+      return { status: "conflict" };
+    }
+    return { status: "rebuilt", count: numeric };
+  }
+
   async reconcilePlayerCount(
     roomId: string,
     playerCount: number,
@@ -328,6 +640,7 @@ export class RoomCacheStore {
     | { status: "reconciled"; count: number }
     | { status: "no_snapshot" }
     | { status: "conflict" }
+    | { status: "error" }
   > {
     try {
       const result = await this.redis.eval(
@@ -354,19 +667,44 @@ export class RoomCacheStore {
           error instanceof Error ? error.message : String(error)
         }`,
       );
-      return { status: "no_snapshot" };
+      return { status: "error" };
     }
   }
 
   // Atomically increments the room Hash's `playerCount` field. If the Hash
   // has no initialized snapshot, records the delta in `pendingDelta` and
-  // returns NaN. Returns the new count (or NaN on Redis error).
-  async incrementPlayerCount(roomId: string): Promise<number> {
+  // returns NaN. Returns -1 when `expectedBaseline` no longer matches the
+  // Redis snapshot metadata. On Redis error, returns NaN by default, or
+  // rethrows when `throwOnError` is true so callers can distinguish Redis
+  // failures from the uninitialized `pendingDelta` path.
+  async incrementPlayerCount(
+    roomId: string,
+    options?: {
+      throwOnError?: boolean;
+      expectedBaseline?: SnapshotBaseline;
+    },
+  ): Promise<number> {
     try {
+      const args = [
+        String(ROOM_CACHE_TTL_SECONDS),
+        randomUUID(),
+        options?.expectedBaseline
+          ? options.expectedBaseline.exists
+            ? "1"
+            : "0"
+          : "",
+        options?.expectedBaseline?.snapshotGen ?? "",
+        options?.expectedBaseline
+          ? String(options.expectedBaseline.reconcileGen)
+          : "",
+        options?.expectedBaseline?.clampGen !== undefined
+          ? String(options.expectedBaseline.clampGen)
+          : "",
+      ];
       const result = await this.redis.eval(
         INCR_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
-        [String(ROOM_CACHE_TTL_SECONDS)],
+        args,
       );
       return result === null || result === undefined
         ? Number.NaN
@@ -377,6 +715,9 @@ export class RoomCacheStore {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      if (options?.throwOnError) {
+        throw error;
+      }
       return Number.NaN;
     }
   }

@@ -8,6 +8,10 @@
 **/coverage
 **/*.tsbuildinfo
 .git
+.gitnexus
+.opencode
+.claude
+infrastructure/terraform
 **/.env
 **/.env.*
 load-test/results
