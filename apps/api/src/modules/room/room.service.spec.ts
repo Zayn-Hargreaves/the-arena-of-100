@@ -3858,7 +3858,8 @@ describe("RoomService", () => {
           players: [{ userId: "u2" }],
         } as any);
         await peerService.leaveRoomWithResult("r-late-inv", "u1");
-        expect(fences.get("room:r-late-inv:snapshot-fence")).toBe("1");
+        // Timeout fence bump incremented 0 -> 1, and peer invalidation bumped 1 -> 2.
+        expect(fences.get("room:r-late-inv:snapshot-fence")).toBe("2");
 
         // Late rebuild with stale fence "0" must be rejected.
         releaseLateRebuild();
@@ -3866,7 +3867,7 @@ describe("RoomService", () => {
         await Promise.resolve();
         expect(snapshots.has("room:r-late-inv")).toBe(false);
 
-        // Fresh rebuild reads fence "1" and writes the new host state.
+        // Fresh rebuild reads fence "2" and writes the new host state.
         await (service as any).reconcileRoomPlayerCount("r-late-inv");
         expect(snapshots.get("room:r-late-inv")).toEqual({
           id: "r-late-inv",
@@ -3876,6 +3877,7 @@ describe("RoomService", () => {
           playerCount: "1",
         });
         expect(events).toEqual([
+          "invalidate",
           "rebuild-timeout",
           "invalidate",
           "late-rebuild-eval",
@@ -3884,6 +3886,215 @@ describe("RoomService", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("blocks late rebuildMissingSnapshot EVAL after timeout even when an older API closes the room with plain DEL and no tombstone", async () => {
+      vi.useFakeTimers();
+      const snapshots = new Map<string, Record<string, string>>();
+      const fences = new Map<string, string>();
+      let releaseLateRebuild!: () => void;
+      const lateRebuildGate = new Promise<void>((resolve) => {
+        releaseLateRebuild = resolve;
+      });
+      const events: string[] = [];
+
+      vi.mocked(redis.get).mockImplementation(async (key: string) => {
+        return fences.get(key) ?? null;
+      });
+      vi.mocked(redis.hgetall).mockImplementation(async (key: string) => {
+        return snapshots.get(key) ?? {};
+      });
+      vi.mocked(redis.eval).mockImplementation(
+        async (script: string, keys: string[], args: string[]) => {
+          const [snapKey, fenceKey] = keys;
+          if (script.includes("redis.call('incr', KEYS[2])")) {
+            events.push("timeout-fence-bump");
+            snapshots.delete(snapKey);
+            const cur = fences.get(fenceKey);
+            if (cur !== "disbanded") {
+              fences.set(fenceKey, String(Number(cur ?? "0") + 1));
+            }
+            return 1;
+          }
+          if (script.includes("curFence == 'disbanded'")) {
+            await lateRebuildGate;
+            events.push("late-rebuild-eval");
+            const curFence = fences.get(fenceKey) ?? "0";
+            if (curFence === "disbanded") {
+              return -2;
+            }
+            const expectedFence = args[14] ?? "0";
+            if (curFence !== expectedFence) {
+              return -1;
+            }
+            snapshots.set(snapKey, {
+              id: args[0],
+              code: args[1],
+              status: args[2],
+              hostId: args[3],
+              playerCount: args[7],
+            });
+            return Number(args[7]);
+          }
+          return 0;
+        },
+      );
+
+      vi.mocked(prisma.room.findUnique).mockResolvedValueOnce({
+        status: RoomStatus.WAITING,
+      } as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+        {
+          id: "r-old-api-close",
+          code: "OLD001",
+          status: RoomStatus.WAITING,
+          hostId: "u1",
+          currentMatchId: null,
+          timeLimit: 15,
+          category: "ALL",
+        },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.count).mockResolvedValueOnce(1);
+
+      try {
+        const caught = (service as any)
+          .reconcileRoomPlayerCount("r-old-api-close")
+          .catch((err: unknown) => {
+            events.push("rebuild-timeout");
+            return err;
+          });
+
+        await vi.advanceTimersByTimeAsync(600);
+        expect(await caught).toBeInstanceOf(Error);
+        expect(fences.get("room:r-old-api-close:snapshot-fence")).toBe("1");
+
+        // Older API node closes the room and runs plain DEL without tombstone.
+        snapshots.delete("room:r-old-api-close");
+        events.push("old-api-del");
+
+        releaseLateRebuild();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(snapshots.has("room:r-old-api-close")).toBe(false);
+        expect(events).toEqual([
+          "timeout-fence-bump",
+          "rebuild-timeout",
+          "old-api-del",
+          "late-rebuild-eval",
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("passes minHostVersion when retrying a failed leaveRoomWithResult host-transfer invalidation so stale gen-2 snapshots are still deleted", async () => {
+      const invalidateSpy = vi.spyOn(
+        (service as any).cache,
+        "invalidateSnapshot",
+      );
+      vi.spyOn(service as any, "cleanupLeftRoomRedis").mockResolvedValue(
+        undefined,
+      );
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r-gen-retry",
+        status: RoomStatus.WAITING,
+        hostId: "u2",
+        players: [{ userId: "u2" }],
+      } as any);
+
+      // Attempt 1 sees snapshotGen="gen-1", commits host transfer (hostVersion -> 1), fails invalidate.
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r-gen-retry",
+        snapshotGen: "gen-1",
+        reconcileGen: "0",
+      });
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce({
+        id: "rp-1",
+      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValueOnce({
+        userId: "u2",
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValueOnce({
+        id: "r-gen-retry",
+        hostId: "u2",
+        hostVersion: 1,
+      } as any);
+      invalidateSpy.mockRejectedValueOnce(new Error("redis blip"));
+
+      await service.leaveRoomWithResult("r-gen-retry", "u1");
+      expect(invalidateSpy).toHaveBeenNthCalledWith(
+        1,
+        "r-gen-retry",
+        undefined,
+      );
+
+      // Attempt 2 retries with removed=null; even though snapshotGen changed to gen-2
+      // (possibly rebuilt before the DB commit), retry must gate on minHostVersion=1.
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        id: "r-gen-retry",
+        snapshotGen: "gen-2",
+        reconcileGen: "0",
+      });
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u2" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+        count: 0,
+      } as any);
+      invalidateSpy.mockResolvedValueOnce(true);
+
+      await service.leaveRoomWithResult("r-gen-retry", "u1");
+      expect(invalidateSpy).toHaveBeenNthCalledWith(2, "r-gen-retry", {
+        minHostVersion: 1,
+      });
+    });
+
+    it("does not skip retry invalidation when only local snapshotBaselineVersion changed without metadata proof", async () => {
+      const invalidateSpy = vi
+        .spyOn((service as any).cache, "invalidateSnapshot")
+        .mockResolvedValueOnce(true);
+      vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r-ver-retry",
+        status: RoomStatus.WAITING,
+        hostId: "u2",
+        players: [{ userId: "u2" }],
+      } as any);
+
+      // Simulate a count-only reconcile bumping snapshotBaselineVersions 2 -> 3
+      // while the pending leave invalidation has no metadata version proof.
+      (service as any).snapshotBaselineVersions.set("r-ver-retry", 3);
+      (service as any).pendingLeaveTransfers.set("r-ver-retry:u1", [
+        {
+          id: Symbol("pending-inv"),
+          metadataChanged: true,
+          redisCleanupPending: false,
+          snapshotInvalidationPending: true,
+          removedCount: 0,
+          baselineVersion: 2,
+          sharedBaseline: null,
+        },
+      ]);
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u2" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValueOnce(null);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValueOnce({
+        count: 0,
+      } as any);
+
+      await service.leaveRoomWithResult("r-ver-retry", "u1");
+      expect(invalidateSpy).toHaveBeenCalledWith("r-ver-retry", undefined);
+      expect((service as any).pendingLeaveTransfers.has("r-ver-retry:u1")).toBe(
+        false,
+      );
     });
 
     it("reads prior active room Redis baselines before entering DB transactions in createRoomWithMembership and joinWaitingRoom", async () => {

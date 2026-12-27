@@ -279,6 +279,16 @@ describe("AuthController", () => {
         controller.refresh(noCookieRequest as never, reply as never),
       ).rejects.toBeInstanceOf(UnauthorizedException);
     });
+
+    it("should reject refresh token cookies containing colons before calling authService", async () => {
+      const craftedRequest = {
+        headers: { cookie: "arena_refresh_token=family:some-token" },
+      };
+      await expect(
+        controller.refresh(craftedRequest as never, reply as never),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(service.refreshAccessToken).not.toHaveBeenCalled();
+    });
   });
 
   describe("logout", () => {
@@ -313,6 +323,29 @@ describe("AuthController", () => {
         controller.logout(request as never, reply as never),
       ).rejects.toThrow("Logout failed");
       expect(service.logout).toHaveBeenCalledWith("refresh-token-456");
+    });
+
+    it("should reject crafted logout refresh token cookies containing colons before calling authService", async () => {
+      for (const crafted of [
+        "family:tail-token",
+        "family:revoked:fam-1",
+        "grace:old-token",
+      ]) {
+        const craftedRequest = {
+          headers: { cookie: `arena_refresh_token=${crafted}` },
+        };
+        await expect(
+          controller.logout(craftedRequest as never, reply as never),
+        ).rejects.toBeInstanceOf(UnauthorizedException);
+      }
+      expect(service.logout).not.toHaveBeenCalled();
+      expect(reply.header).toHaveBeenCalledWith(
+        "Set-Cookie",
+        expect.arrayContaining([
+          expect.stringContaining("arena_access_token="),
+          expect.stringContaining("arena_refresh_token="),
+        ]),
+      );
     });
 
     it("should logout successfully even when refresh token is missing (idempotent)", async () => {

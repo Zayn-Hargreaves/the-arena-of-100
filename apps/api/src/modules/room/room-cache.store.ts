@@ -175,6 +175,9 @@ redis.call('hset', KEYS[1],
   'timeLimit', ARGV[6],
   'category', ARGV[7]
 )
+if ARGV[12] ~= nil and ARGV[12] ~= '' then
+  redis.call('hset', KEYS[1], 'hostVersion', ARGV[12])
+end
 redis.call('expire', KEYS[1], tonumber(ARGV[9]))
 return 1
 `;
@@ -262,6 +265,9 @@ redis.call('hset', KEYS[1],
   'reconcileGen', '0',
   'clampGen', '0'
 )
+if ARGV[16] ~= nil and ARGV[16] ~= '' then
+  redis.call('hset', KEYS[1], 'hostVersion', ARGV[16])
+end
 redis.call('hdel', KEYS[1], 'pendingDelta', 'uninitGen')
 redis.call('expire', KEYS[1], tonumber(ARGV[9]))
 return count
@@ -270,7 +276,29 @@ return count
 // Atomically deletes the room snapshot Hash and advances the lifecycle fence
 // (preserving any existing 'disbanded' tombstone) so an in-flight
 // rebuildMissingSnapshot started before invalidation cannot write stale state.
+// When ARGV[2] (minHostVersion) or ARGV[3] (requiredStatus) is non-empty and
+// a full snapshot exists, preserves the snapshot and fence (returns 0) ONLY
+// when the snapshot positively proves it already reflects that post-commit
+// metadata (status == requiredStatus, or hostVersion >= minHostVersion).
+// Missing/older metadata fails closed: deletes KEYS[1], bumps KEYS[2], and
+// returns 1.
 const INVALIDATE_SNAPSHOT_SCRIPT = `
+local minHostVersionRaw = ARGV[2] or ''
+local requiredStatus = ARGV[3] or ''
+if (minHostVersionRaw ~= '' or requiredStatus ~= '') and redis.call('hexists', KEYS[1], 'id') == 1 then
+  if requiredStatus ~= '' then
+    local curStatus = redis.call('hget', KEYS[1], 'status') or ''
+    if curStatus == requiredStatus then
+      return 0
+    end
+  else
+    local minHostVersion = tonumber(minHostVersionRaw)
+    local curHostVersion = tonumber(redis.call('hget', KEYS[1], 'hostVersion') or '')
+    if minHostVersion ~= nil and curHostVersion ~= nil and curHostVersion >= minHostVersion then
+      return 0
+    end
+  end
+end
 redis.call('del', KEYS[1])
 if redis.call('get', KEYS[2]) ~= '${DISBANDED_SNAPSHOT_FENCE}' then
   redis.call('incr', KEYS[2])
@@ -293,9 +321,15 @@ export interface RoomSnapshotInput {
   code: string;
   status: string;
   hostId: string;
+  hostVersion?: number;
   currentMatchId: string | null;
   timeLimit: number;
   category: string;
+}
+
+export interface InvalidateSnapshotOptions {
+  minHostVersion?: number;
+  requiredStatus?: string;
 }
 
 export interface RoomSnapshot extends RoomSnapshotInput {
@@ -329,6 +363,9 @@ function toRoomHashFields(room: RoomSnapshotInput): Record<string, string> {
     code: room.code,
     status: room.status,
     hostId: room.hostId,
+    ...(room.hostVersion !== undefined
+      ? { hostVersion: String(room.hostVersion) }
+      : {}),
     currentMatchId: room.currentMatchId ?? "",
     timeLimit: String(room.timeLimit),
     category: room.category,
@@ -415,22 +452,26 @@ export class RoomCacheStore {
     room: RoomSnapshotInput & { players: unknown[] },
     consumedDelta = 0,
   ) {
+    const args = [
+      room.id,
+      room.code,
+      room.status,
+      room.hostId,
+      room.currentMatchId ?? "",
+      String(room.timeLimit),
+      room.category,
+      String(room.players.length),
+      String(ROOM_CACHE_TTL_SECONDS),
+      String(consumedDelta),
+      randomUUID(),
+    ];
+    if (room.hostVersion !== undefined) {
+      args.push(String(room.hostVersion));
+    }
     await this.redis.eval(
       SYNC_ROOM_STATE_SCRIPT,
       [roomSnapshotKey(room.id)],
-      [
-        room.id,
-        room.code,
-        room.status,
-        room.hostId,
-        room.currentMatchId ?? "",
-        String(room.timeLimit),
-        room.category,
-        String(room.players.length),
-        String(ROOM_CACHE_TTL_SECONDS),
-        String(consumedDelta),
-        randomUUID(),
-      ],
+      args,
     );
   }
 
@@ -573,12 +614,40 @@ export class RoomCacheStore {
     };
   }
 
-  async invalidateSnapshot(roomId: string): Promise<void> {
-    await this.redis.eval(
+  async invalidateSnapshot(
+    roomId: string,
+    options?: InvalidateSnapshotOptions,
+  ): Promise<boolean> {
+    const hasMinHostVersion =
+      options?.minHostVersion !== undefined &&
+      Number.isFinite(options.minHostVersion);
+    const hasRequiredStatus =
+      typeof options?.requiredStatus === "string" &&
+      options.requiredStatus.length > 0;
+    const args =
+      hasMinHostVersion || hasRequiredStatus
+        ? [
+            String(ROOM_CACHE_TTL_SECONDS),
+            hasMinHostVersion ? String(options!.minHostVersion) : "",
+            hasRequiredStatus ? options!.requiredStatus! : "",
+          ]
+        : [String(ROOM_CACHE_TTL_SECONDS)];
+    const result = await this.redis.eval(
       INVALIDATE_SNAPSHOT_SCRIPT,
       [roomSnapshotKey(roomId), roomSnapshotFenceKey(roomId)],
-      [String(ROOM_CACHE_TTL_SECONDS)],
+      args,
     );
+    const numeric = Number(result);
+    if (
+      result === null ||
+      result === undefined ||
+      (numeric !== 0 && numeric !== 1)
+    ) {
+      throw new Error(
+        `Unexpected invalidateSnapshot Lua reply for room ${roomId}: ${String(result)}`,
+      );
+    }
+    return numeric === 1;
   }
 
   async tombstoneSnapshot(roomId: string): Promise<void> {
@@ -598,26 +667,30 @@ export class RoomCacheStore {
     | { status: "conflict" }
     | { status: "disbanded" }
   > {
+    const args = [
+      room.id,
+      room.code,
+      room.status,
+      room.hostId,
+      room.currentMatchId ?? "",
+      String(room.timeLimit),
+      room.category,
+      String(playerCount),
+      String(ROOM_CACHE_TTL_SECONDS),
+      String(expected.pendingDelta),
+      randomUUID(),
+      expected.exists ? "1" : "0",
+      expected.uninitGen,
+      String(expected.countVer),
+      expected.fence ?? "0",
+    ];
+    if (room.hostVersion !== undefined) {
+      args.push(String(room.hostVersion));
+    }
     const result = await this.redis.eval(
       REBUILD_MISSING_SNAPSHOT_SCRIPT,
       [roomSnapshotKey(room.id), roomSnapshotFenceKey(room.id)],
-      [
-        room.id,
-        room.code,
-        room.status,
-        room.hostId,
-        room.currentMatchId ?? "",
-        String(room.timeLimit),
-        room.category,
-        String(playerCount),
-        String(ROOM_CACHE_TTL_SECONDS),
-        String(expected.pendingDelta),
-        randomUUID(),
-        expected.exists ? "1" : "0",
-        expected.uninitGen,
-        String(expected.countVer),
-        expected.fence ?? "0",
-      ],
+      args,
     );
     if (result === null || result === undefined) {
       return { status: "conflict" };

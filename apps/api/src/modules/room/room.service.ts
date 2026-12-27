@@ -31,6 +31,8 @@ export interface AutoLeftRoomRecord {
   count: number;
   metadataChanged?: boolean;
   newHostId?: string;
+  newHostVersion?: number;
+  newStatus?: RoomStatus;
   membershipId?: string;
 }
 
@@ -40,10 +42,19 @@ type PendingLeaveTransfer = {
   metadataChanged: boolean;
   redisCleanupPending: boolean;
   snapshotInvalidationPending: boolean;
+  snapshotInvalidationMinHostVersion?: number;
+  snapshotInvalidationRequiredStatus?: RoomStatus;
   removedCount: number;
   baselineVersion: number;
   sharedBaseline: SnapshotBaseline | null;
 };
+
+class RedisTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RedisTimeoutError";
+  }
+}
 
 function baselinesEqual(
   a: SnapshotBaseline | null,
@@ -579,6 +590,9 @@ export class RoomService {
       const pendingSnapshotInvalidation = claimedPending.some(
         (item) => item.snapshotInvalidationPending,
       );
+      const pendingSnapshotInvalidationItems = claimedPending.filter(
+        (item) => item.snapshotInvalidationPending,
+      );
 
       const currentBaselineVersion = this.getSnapshotBaselineVersion(roomId);
       const hasStalePendingBaseline = claimedPending.some(
@@ -616,6 +630,74 @@ export class RoomService {
       let redisCleanupPending = shouldCleanupRedis;
       let snapshotInvalidationPending = shouldInvalidateSnapshot;
 
+      // On retry (!removed), only preserve an existing snapshot when Lua can
+      // positively prove it already reflects the post-commit DB metadata
+      // (requiredStatus match, or hostVersion >= minHostVersion). Never skip
+      // invalidation based on local snapshotBaselineVersions (which also bumps
+      // on count-only reconciles) or snapshotGen alone (which may have been
+      // rebuilt before the leave transaction committed).
+      let retryInvalidateOptions:
+        | { minHostVersion?: number; requiredStatus?: string }
+        | undefined;
+      if (!removed && pendingSnapshotInvalidationItems.length > 0) {
+        const allHaveMetadataProof = pendingSnapshotInvalidationItems.every(
+          (item) =>
+            item.snapshotInvalidationRequiredStatus !== undefined ||
+            item.snapshotInvalidationMinHostVersion !== undefined,
+        );
+        if (allHaveMetadataProof) {
+          const requiredStatusItem = pendingSnapshotInvalidationItems.find(
+            (item) => item.snapshotInvalidationRequiredStatus !== undefined,
+          );
+          if (requiredStatusItem?.snapshotInvalidationRequiredStatus) {
+            retryInvalidateOptions = {
+              requiredStatus:
+                requiredStatusItem.snapshotInvalidationRequiredStatus,
+            };
+          } else {
+            retryInvalidateOptions = {
+              minHostVersion: Math.max(
+                ...pendingSnapshotInvalidationItems.map(
+                  (item) => item.snapshotInvalidationMinHostVersion as number,
+                ),
+              ),
+            };
+          }
+        }
+      }
+
+      const persistedInvalidationRequiredStatus =
+        removed && removed.newStatus
+          ? removed.newStatus
+          : pendingSnapshotInvalidationItems.find(
+              (item) => item.snapshotInvalidationRequiredStatus !== undefined,
+            )?.snapshotInvalidationRequiredStatus;
+      const persistedInvalidationMinHostVersion =
+        removed && removed.newHostVersion !== undefined
+          ? removed.newHostVersion
+          : pendingSnapshotInvalidationItems.some(
+                (item) =>
+                  item.snapshotInvalidationMinHostVersion === undefined &&
+                  item.snapshotInvalidationRequiredStatus === undefined,
+              )
+            ? undefined
+            : pendingSnapshotInvalidationItems.some(
+                  (item) =>
+                    item.snapshotInvalidationMinHostVersion !== undefined,
+                )
+              ? Math.max(
+                  ...pendingSnapshotInvalidationItems
+                    .filter(
+                      (item) =>
+                        item.snapshotInvalidationMinHostVersion !== undefined,
+                    )
+                    .map(
+                      (item) =>
+                        item.snapshotInvalidationMinHostVersion as number,
+                    ),
+                )
+              : undefined;
+
       if (shouldCleanupRedis) {
         try {
           await this.cleanupLeftRoomRedis(roomId, userId, effective.count, {
@@ -636,7 +718,10 @@ export class RoomService {
 
       if (shouldInvalidateSnapshot) {
         try {
-          await this.cache.invalidateSnapshot(roomId);
+          await this.cache.invalidateSnapshot(
+            roomId,
+            !removed ? retryInvalidateOptions : undefined,
+          );
           snapshotInvalidationPending = false;
         } catch (error) {
           this.logger.warn(
@@ -680,6 +765,22 @@ export class RoomService {
           metadataChanged: effective.metadataChanged,
           redisCleanupPending,
           snapshotInvalidationPending,
+          ...(snapshotInvalidationPending
+            ? {
+                ...(persistedInvalidationMinHostVersion !== undefined
+                  ? {
+                      snapshotInvalidationMinHostVersion:
+                        persistedInvalidationMinHostVersion,
+                    }
+                  : {}),
+                ...(persistedInvalidationRequiredStatus !== undefined
+                  ? {
+                      snapshotInvalidationRequiredStatus:
+                        persistedInvalidationRequiredStatus,
+                    }
+                  : {}),
+              }
+            : {}),
           removedCount: redisCleanupPending ? effective.count : 0,
           baselineVersion: persistedBaselineVersion,
           sharedBaseline: persistedSharedBaseline,
@@ -714,6 +815,22 @@ export class RoomService {
                 metadataChanged: false,
                 redisCleanupPending,
                 snapshotInvalidationPending,
+                ...(snapshotInvalidationPending
+                  ? {
+                      ...(persistedInvalidationMinHostVersion !== undefined
+                        ? {
+                            snapshotInvalidationMinHostVersion:
+                              persistedInvalidationMinHostVersion,
+                          }
+                        : {}),
+                      ...(persistedInvalidationRequiredStatus !== undefined
+                        ? {
+                            snapshotInvalidationRequiredStatus:
+                              persistedInvalidationRequiredStatus,
+                          }
+                        : {}),
+                    }
+                  : {}),
                 removedCount: redisCleanupPending ? effective.count : 0,
                 baselineVersion: persistedBaselineVersion,
                 sharedBaseline: persistedSharedBaseline,
@@ -912,6 +1029,8 @@ export class RoomService {
 
     let metadataChanged = false;
     let newHostId: string | undefined;
+    let newHostVersion: number | undefined;
+    let newStatus: RoomStatus | undefined;
     if (
       roomMeta.type === "PRIVATE" &&
       roomMeta.status === RoomStatus.WAITING &&
@@ -923,7 +1042,7 @@ export class RoomService {
         select: { userId: true },
       });
       if (nextHost) {
-        await tx.room.update({
+        const updatedRoom = await tx.room.update({
           where: { id: roomId },
           data: {
             hostId: nextHost.userId,
@@ -932,12 +1051,16 @@ export class RoomService {
         });
         metadataChanged = true;
         newHostId = nextHost.userId;
+        if (typeof updatedRoom?.hostVersion === "number") {
+          newHostVersion = updatedRoom.hostVersion;
+        }
       } else {
         await tx.room.update({
           where: { id: roomId },
           data: { status: RoomStatus.FINISHED },
         });
         metadataChanged = true;
+        newStatus = RoomStatus.FINISHED;
       }
     }
 
@@ -949,6 +1072,8 @@ export class RoomService {
         ? { membershipId: existingMembership.id }
         : {}),
       ...(newHostId ? { newHostId } : {}),
+      ...(newHostVersion !== undefined ? { newHostVersion } : {}),
+      ...(newStatus ? { newStatus } : {}),
     };
   }
 
@@ -1121,7 +1246,9 @@ export class RoomService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new Error(`Timed out after ${timeoutMs}ms: ${label}`));
+        reject(
+          new RedisTimeoutError(`Timed out after ${timeoutMs}ms: ${label}`),
+        );
       }, timeoutMs);
     });
     // Prevent unhandled rejection if the underlying Redis call fails after timeout.
@@ -1176,66 +1303,97 @@ export class RoomService {
       }
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      // Acquire the same room row lock held by joinRoom/leaveRoom so a
-      // concurrent join cannot commit a RoomPlayer row between counting
-      // DB membership and running the cache CAS.
-      const lockedRoom = await tx.$queryRaw<RoomSnapshotInput[]>`
-        SELECT id, code, status, "hostId", "currentMatchId", "timeLimit", category
+    let rebuildTimedOut = false;
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        // Acquire the same room row lock held by joinRoom/leaveRoom so a
+        // concurrent join cannot commit a RoomPlayer row between counting
+        // DB membership and running the cache CAS.
+        const lockedRoom = await tx.$queryRaw<RoomSnapshotInput[]>`
+        SELECT id, code, status, "hostId", "hostVersion", "currentMatchId", "timeLimit", category
         FROM "rooms"
         WHERE id = ${roomId}
         FOR UPDATE
       `;
-      if (!lockedRoom[0]) {
-        throw new Error(
-          `Cannot reconcile playerCount for room ${roomId}: room missing`,
-        );
-      }
+        if (!lockedRoom[0]) {
+          throw new Error(
+            `Cannot reconcile playerCount for room ${roomId}: room missing`,
+          );
+        }
 
-      if (expectedVersion === null) {
-        // Do not recreate a Redis snapshot for a disbanded/FINISHED room kept
-        // in PostgreSQL for match history.
-        if (lockedRoom[0].status === RoomStatus.FINISHED) {
-          skippedRebuildForFinished = true;
+        if (expectedVersion === null) {
+          // Do not recreate a Redis snapshot for a disbanded/FINISHED room kept
+          // in PostgreSQL for match history.
+          if (lockedRoom[0].status === RoomStatus.FINISHED) {
+            skippedRebuildForFinished = true;
+            return;
+          }
+          const currentCount = await tx.roomPlayer.count({
+            where: { roomId },
+          });
+          let rebuildResult: Awaited<
+            ReturnType<RoomCacheStore["rebuildMissingSnapshot"]>
+          >;
+          try {
+            rebuildResult = await this.withRedisTimeout(
+              this.cache.rebuildMissingSnapshot(
+                lockedRoom[0],
+                currentCount,
+                missingBaseline!,
+              ),
+              JOIN_CACHE_INCREMENT_TIMEOUT_MS,
+              `rebuildMissingSnapshot for room ${roomId}`,
+            );
+          } catch (error) {
+            if (error instanceof RedisTimeoutError) {
+              rebuildTimedOut = true;
+            }
+            throw error;
+          }
+          if (rebuildResult.status === "disbanded") {
+            skippedRebuildForFinished = true;
+            return;
+          }
+          if (rebuildResult.status !== "rebuilt") {
+            throw new Error(
+              `Failed to rebuild missing snapshot for room ${roomId}: ${rebuildResult.status}`,
+            );
+          }
           return;
         }
         const currentCount = await tx.roomPlayer.count({
           where: { roomId },
         });
-        const rebuildResult = await this.withRedisTimeout(
-          this.cache.rebuildMissingSnapshot(
-            lockedRoom[0],
+        const reconcileResult = await this.withRedisTimeout(
+          this.cache.reconcilePlayerCount(
+            roomId,
             currentCount,
-            missingBaseline!,
+            expectedVersion,
           ),
           JOIN_CACHE_INCREMENT_TIMEOUT_MS,
-          `rebuildMissingSnapshot for room ${roomId}`,
+          `reconcilePlayerCount for room ${roomId}`,
         );
-        if (rebuildResult.status === "disbanded") {
-          skippedRebuildForFinished = true;
-          return;
-        }
-        if (rebuildResult.status !== "rebuilt") {
+        if (reconcileResult.status !== "reconciled") {
           throw new Error(
-            `Failed to rebuild missing snapshot for room ${roomId}: ${rebuildResult.status}`,
+            `Failed to reconcile playerCount for room ${roomId}: ${reconcileResult.status}`,
           );
         }
-        return;
-      }
-      const currentCount = await tx.roomPlayer.count({
-        where: { roomId },
       });
-      const reconcileResult = await this.withRedisTimeout(
-        this.cache.reconcilePlayerCount(roomId, currentCount, expectedVersion),
-        JOIN_CACHE_INCREMENT_TIMEOUT_MS,
-        `reconcilePlayerCount for room ${roomId}`,
-      );
-      if (reconcileResult.status !== "reconciled") {
-        throw new Error(
-          `Failed to reconcile playerCount for room ${roomId}: ${reconcileResult.status}`,
-        );
+    } catch (error) {
+      if (rebuildTimedOut) {
+        // Best-effort fence bump outside the DB transaction so an in-flight
+        // rebuildMissingSnapshot cannot resurrect a room closed by an older
+        // API node that only runs DEL without writing a 'disbanded' tombstone.
+        void this.cache.invalidateSnapshot(roomId).catch((invErr) => {
+          this.logger.warn(
+            `Failed to fence timed-out snapshot rebuild for room ${roomId}: ${
+              invErr instanceof Error ? invErr.message : String(invErr)
+            }`,
+          );
+        });
       }
-    });
+      throw error;
+    }
     if (!skippedRebuildForFinished) {
       this.bumpSnapshotBaselineVersion(roomId);
     }

@@ -13,7 +13,11 @@ import {
   Res,
   UnauthorizedException,
 } from "@nestjs/common";
-import { AuthService, AuthResult } from "./auth.service";
+import {
+  AuthService,
+  AuthResult,
+  isValidRefreshTokenFormat,
+} from "./auth.service";
 import { Public } from "../../common/decorators/public.decorator";
 import { ApiTags, ApiOperation, ApiResponse } from "@nestjs/swagger";
 import { GuestLoginDto, guestLoginSchema } from "./dto/guest-login.dto";
@@ -157,6 +161,9 @@ export class AuthController {
     if (!refreshToken) {
       throw new UnauthorizedException("Refresh token is required");
     }
+    if (!isValidRefreshTokenFormat(refreshToken)) {
+      throw new UnauthorizedException("Invalid refresh token");
+    }
 
     const authResult = await this.authService.refreshAccessToken(refreshToken);
     this.writeAuthCookies(
@@ -192,6 +199,10 @@ export class AuthController {
       // Make logout idempotent - if no refresh token, still clear cookies and return success
       this.clearAuthCookies(reply);
       return;
+    }
+    if (!isValidRefreshTokenFormat(refreshToken)) {
+      this.clearAuthCookies(reply);
+      throw new UnauthorizedException("Invalid refresh token");
     }
 
     await this.authService.logout(refreshToken);

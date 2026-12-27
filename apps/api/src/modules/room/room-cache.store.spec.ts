@@ -639,6 +639,38 @@ describe("RoomCacheStore", () => {
       expect(tombArgs).toEqual([String(ROOM_CACHE_TTL_SECONDS)]);
     });
 
+    it("passes minHostVersion and requiredStatus to invalidateSnapshot, returns false when satisfied, and throws on unexpected Lua replies", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(0);
+      await expect(
+        store.invalidateSnapshot("r1", { minHostVersion: 2 }),
+      ).resolves.toBe(false);
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("minHostVersion"),
+        ["room:r1", "room:r1:snapshot-fence"],
+        [String(ROOM_CACHE_TTL_SECONDS), "2", ""],
+      );
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      await expect(
+        store.invalidateSnapshot("r1", { requiredStatus: "FINISHED" }),
+      ).resolves.toBe(true);
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("requiredStatus"),
+        ["room:r1", "room:r1:snapshot-fence"],
+        [String(ROOM_CACHE_TTL_SECONDS), "", "FINISHED"],
+      );
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+      await expect(store.invalidateSnapshot("r1")).rejects.toThrow(
+        "Unexpected invalidateSnapshot Lua reply",
+      );
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(2);
+      await expect(store.invalidateSnapshot("r1")).rejects.toThrow(
+        "Unexpected invalidateSnapshot Lua reply",
+      );
+    });
+
     it("atomically rebuilds a missing snapshot only when fence, existence, uninitGen, countVer, and pendingDelta all match (without legacy key dropping)", async () => {
       const baseline = {
         exists: true,
@@ -896,6 +928,28 @@ describe("RoomCacheStore (real Redis Lua lifecycle fence)", () => {
     const redisService = {
       get: async (key: string) => activeClient.get(key),
       hgetall: async (key: string) => activeClient.hgetall(key),
+      hset: async (
+        key: string,
+        fields: Record<string, string>,
+        ttl?: number,
+      ) => {
+        createdKeys.add(key);
+        if (Object.keys(fields).length === 0) return;
+        if (ttl) {
+          const results = await activeClient
+            .multi()
+            .hset(key, fields)
+            .expire(key, ttl)
+            .exec();
+          if (results) {
+            for (const [err] of results) {
+              if (err) throw err;
+            }
+          }
+        } else {
+          await activeClient.hset(key, fields);
+        }
+      },
       del: async (key: string) => {
         createdKeys.add(key);
         await activeClient.del(key);
@@ -984,5 +1038,53 @@ describe("RoomCacheStore (real Redis Lua lifecycle fence)", () => {
       ...room,
       playerCount: 4,
     });
+  });
+
+  it("preserves a snapshot only when metadata proves post-commit freshness (hostVersion / status)", async (ctx) => {
+    if (!redisAvailable || !client) {
+      ctx.skip();
+      return;
+    }
+
+    const room = { ...baseRoom, id: "r3", hostVersion: 0 };
+    const store = buildRealRedisStore(client);
+    // Snapshot rebuilt with a new snapshotGen BEFORE the host transfer committed (hostVersion still 0).
+    await store.setSnapshot(room, 2);
+
+    await expect(
+      store.invalidateSnapshot(room.id, { minHostVersion: 1 }),
+    ).resolves.toBe(true);
+    await expect(store.getSnapshot(room.id)).resolves.toBeNull();
+    await expect(client.get(roomSnapshotFenceKey(room.id))).resolves.toBe("1");
+
+    // Snapshot rebuilt AFTER the host transfer committed (hostVersion == 1).
+    await store.setSnapshot({ ...room, hostId: "u2", hostVersion: 1 }, 3);
+
+    await expect(
+      store.invalidateSnapshot(room.id, { minHostVersion: 1 }),
+    ).resolves.toBe(false);
+    await expect(store.getSnapshot(room.id)).resolves.toEqual({
+      ...baseRoom,
+      id: "r3",
+      hostId: "u2",
+      playerCount: 3,
+    });
+    await expect(client.get(roomSnapshotFenceKey(room.id))).resolves.toBe("1");
+
+    // requiredStatus: WAITING does not satisfy FINISHED (deletes and bumps fence).
+    await expect(
+      store.invalidateSnapshot(room.id, { requiredStatus: "FINISHED" }),
+    ).resolves.toBe(true);
+    await expect(client.get(roomSnapshotFenceKey(room.id))).resolves.toBe("2");
+
+    // Snapshot already marked FINISHED is preserved.
+    await store.setSnapshot(
+      { ...room, hostId: "u2", hostVersion: 1, status: "FINISHED" },
+      0,
+    );
+    await expect(
+      store.invalidateSnapshot(room.id, { requiredStatus: "FINISHED" }),
+    ).resolves.toBe(false);
+    await expect(client.get(roomSnapshotFenceKey(room.id))).resolves.toBe("2");
   });
 });
