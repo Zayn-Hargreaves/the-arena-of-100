@@ -10,6 +10,7 @@ import {
   Res,
 } from "@nestjs/common";
 import { ApiBearerAuth } from "@nestjs/swagger";
+import { SkipThrottle } from "@nestjs/throttler";
 import { Role } from "@prisma/client";
 import type { FastifyReply } from "fastify";
 import { RoomStatus } from "@arena/shared";
@@ -104,6 +105,7 @@ export class HealthController {
 
   @Get()
   @Public()
+  @SkipThrottle()
   async check(
     @Res({ passthrough: true }) reply?: FastifyReply,
   ): Promise<HealthCheckResponse> {

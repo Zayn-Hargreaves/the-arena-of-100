@@ -14,6 +14,7 @@ import {
 import { APP_GUARD } from "@nestjs/core";
 import { IS_PUBLIC_KEY } from "../../common/decorators/public.decorator";
 import { ROLES_KEY } from "../../common/decorators/roles.decorator";
+import { THROTTLER_SKIP } from "@nestjs/throttler/dist/throttler.constants";
 import { HealthController } from "./health.controller";
 import { CpuSamplerService } from "./services/cpu-sampler.service";
 import { EventLoopLagService } from "./services/event-loop-lag.service";
@@ -92,6 +93,18 @@ describe("HealthController", () => {
   describe("check", () => {
     beforeEach(() => {
       vi.spyOn(process, "uptime").mockReturnValue(12345);
+    });
+
+    it("is marked @Public and @SkipThrottle so Redis outages never block diagnostics", () => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        HealthController.prototype,
+        "check",
+      );
+      expect(descriptor).toBeDefined();
+      expect(Reflect.getMetadata(IS_PUBLIC_KEY, descriptor?.value)).toBe(true);
+      expect(
+        Reflect.getMetadata(`${THROTTLER_SKIP}default`, descriptor?.value),
+      ).toBe(true);
     });
 
     it("returns ok with all services connected", async () => {

@@ -184,4 +184,56 @@ describe("RedisThrottlerStorage", () => {
     });
     expect(redis.eval).toHaveBeenCalledTimes(1);
   });
+
+  it("degrades to bounded in-memory limiting during Redis errors and resumes Redis after cooldown", async () => {
+    let now = 10_000;
+    const redis = {
+      getClient: vi.fn().mockReturnValue({}),
+      eval: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("OOM command not allowed"))
+        .mockResolvedValueOnce([1, 60_000, 0, 0]),
+    } as unknown as RedisService;
+
+    const storage = new RedisThrottlerStorage(redis, () => now);
+
+    // 1st call fails in Redis -> falls back to local counter (hit 1/2 allowed)
+    expect(await storage.increment("k", 60_000, 2, 10_000, "default")).toEqual({
+      totalHits: 1,
+      timeToExpire: 60,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+
+    // Within cooldown: Redis is skipped, local counter increments (hit 2/2 allowed)
+    now += 1_000;
+    expect(await storage.increment("k", 60_000, 2, 10_000, "default")).toEqual({
+      totalHits: 2,
+      timeToExpire: 59,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+
+    // Hit 3/2 is blocked locally
+    now += 1_000;
+    expect(await storage.increment("k", 60_000, 2, 10_000, "default")).toEqual({
+      totalHits: 3,
+      timeToExpire: 58,
+      isBlocked: true,
+      timeToBlockExpire: 10,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+
+    // After cooldown expires: Redis is probed again and recovers
+    now += 5_000;
+    expect(await storage.increment("k", 60_000, 2, 10_000, "default")).toEqual({
+      totalHits: 1,
+      timeToExpire: 60,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+    expect(redis.eval).toHaveBeenCalledTimes(2);
+  });
 });
