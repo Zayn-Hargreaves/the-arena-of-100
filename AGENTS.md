@@ -80,6 +80,20 @@ pnpm db:studio
 - **@arena/api**: Backend (NestJS + Fastify + Socket.io) - depends on shared and game-core
 - **@arena/web**: Frontend (Next.js) - depends only on shared
 
+## Distributed Architecture Guardrails (Single Source of Truth)
+
+Full matrix & invariants: [System Patterns §4](memory-bank/systemPatterns.md) · Exact enums: [state.ts](packages/shared/src/state.ts) · Pre-push review skill: `.agents/skills/distributed-arch-review/SKILL.md`.
+
+- **Exact Lifecycles**:
+  - `MatchStatus`: `CREATED → TOPIC_VOTING → COUNTDOWN → ROUND_ACTIVE → ROUND_EVALUATING → ROUND_RESULT → FINISHED`.
+  - `RoomStatus`: `WAITING → COUNTDOWN → STARTING → IN_GAME → FINISHED` (never mix `WAITING` into `MatchStatus`; spectators travel on socket `JoinMode`, not `PlayerStatus`).
+- **4-Tier Storage Ownership**: T0 Node memory (ephemeral, bounded + evicted), T1 Redis cache (derived, key builders + read/write generation guard), T2 Redis authoritative (`match:owner`, `match:fence`, `match:state` single-blob CAS + `match:state-revision`, `match:cmd` Streams, `match:tombstone`, `matchmaking:queue:zset`), T3 PostgreSQL (durable, ascending-ID row/advisory locks & bulk SQL).
+- **Single-Writer Rule**: Non-owner nodes MUST forward match mutations via `MatchCommandService` (`makeCommandEnvelope` → `match:cmd:<id>`). Never mutate `MatchStateMachine` directly on non-owners.
+- **`PersistOutcome` Before Side Effects**: Gate broadcasts, timers, and DB follow-ups on `APPLIED`; scope lease renew/release to fence/token; never map unknown Lua replies to CAS miss.
+- **Lua & Redis Hygiene**: Use exported key builders, respect `REDIS_KEY_PREFIX`, use `defineCommand`/`EVALSHA`, isolate blocking `XREADGROUP` readers, retain rollback/retry markers on partial failure.
+- **Timers & Replay**: Arm timers from persisted deadlines (`phaseEndsAt`, `roundResultStartedAt`, `offerExpiresAt`), separate offer timers from phase timers, re-check cancel/phase after `await`, keep live events and snapshot/delta replay fields symmetric.
+- **Pre-Push Self-Review**: Before opening/updating a PR touching Redis, `match/`, `room/`, `matchmaking/`, `game-core`, or `apps/web/src/stores/`, run the `distributed-arch-review` skill checklist.
+
 ## Key Architecture Facts
 
 - **Server-Authoritative**: All timing/validation on server (anti-cheat)
@@ -146,7 +160,7 @@ pnpm db:studio
 
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **the-arena-of-100** (11152 symbols, 24560 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **the-arena-of-100** (12099 symbols, 27926 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 

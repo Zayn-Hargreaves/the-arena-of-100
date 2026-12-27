@@ -23,6 +23,38 @@ reviews:
         Prioritize clean code, testability, and strict TypeScript types.
         Game core logic must not have external dependencies.
 
+        Source of truth:
+        - Lifecycle enums: `packages/shared/src/state.ts`
+          - MatchStatus: CREATED -> TOPIC_VOTING -> COUNTDOWN -> ROUND_ACTIVE -> ROUND_EVALUATING -> ROUND_RESULT -> FINISHED
+          - RoomStatus: WAITING -> COUNTDOWN -> STARTING -> IN_GAME -> FINISHED (never mix WAITING into MatchStatus; spectators use JoinMode)
+        - Storage tiers & distributed invariants: `memory-bank/systemPatterns.md` §4
+
+    - path: "apps/api/src/modules/{match,room,matchmaking,redis,auth,daily}/**/*.ts"
+      instructions: |
+        Enforce Arena of 100 distributed invariants from `memory-bank/systemPatterns.md` §4 & `.agents/skills/distributed-arch-review/references/backend-and-stores.md`:
+        - Single-writer: match mutations must go through `MatchCommandService` (`makeCommandEnvelope` -> Redis Stream `match:cmd:<id>`) on the owner; never mutate `MatchStateMachine` directly on non-owners. Check actor/phase/deadline first.
+        - Gate DB writes, broadcasts, and timers on `PersistOutcome === "APPLIED"`, propagate non-APPLIED so streams do not prematurely `XACK`, and evict mutated T0 SM on `RETRY`/`BLIND`. Natural finish must release ownership; non-terminal handoff must keep stream & `match:active`.
+        - Do NOT suggest mixing incremental HSET writes with `match:state:<id>` single-blob CAS, removing `incrementJoinCacheWithTimeout` from `FOR UPDATE`, removing per-match disconnect serialization, or adding a `localStorage` guestSecret migration shim (all locked decisions).
+        - Redis/Lua: exported key builders, `REDIS_KEY_PREFIX` in SCAN/DEL, no unprefixed keys in Lua `ARGV`, preserve TTL on `INCR`, `defineCommand`/`EVALSHA`, throw on unknown Lua replies, handle `ioredis` `autoResendUnfulfilledCommands`, dedicated `maxRetriesPerRequest: null` blocking `XREADGROUP` readers, log `NOGROUP`/errors.
+        - T1 cache: read+write generation guard (not in-key `countVer` alone), discriminated `OK`/`MISSING`/`ERROR` (never `NaN`/`null` on error), isolate T1 `DEL` from T2 delete `try` blocks.
+        - DB `$transaction`: zero Redis or `this.prisma.*` calls inside `tx`; zero `try/catch` swallowing PG `25P02` aborts; lock user + old + target rooms in ascending ID order; `SELECT 1 FROM pg_advisory_xact_lock(...)`; never pre-claim public `status = 'FINISHED'` before scores/stats commit; `CREATE INDEX CONCURRENTLY` without `BEGIN`/`COMMIT`.
+        - Privacy: never broadcast `isCorrect`, `correctAnswer`, full `CARD_OFFER`, `CLASS_ASSIGNED`, or answer-derived card effects to whole rooms (`.except()` or `player:${userId}`). Mask & server-log `INTERNAL_ERROR`.
+        - Timers: derive from persisted deadlines (`phaseEndsAt`, `roundResultStartedAt`, `offerExpiresAt`), separate offer timers from phase timers, re-check cancel/phase/identity after `await`.
+
+    - path: "apps/api/src/gateways/**/*.ts"
+      instructions: |
+        - Forward mutations via `MatchCommandService` (`makeCommandEnvelope`) — never mutate `MatchStateMachine` directly.
+        - Guard actor/role (no spectators/eliminated), include `roomId` on lifecycle events, guard disconnect ticket cleanup by `socketId`, mask `INTERNAL_ERROR`, and never emit private per-player payloads to whole rooms.
+
+    - path: "apps/web/src/stores/**/*.{ts,tsx}"
+      instructions: |
+        Check event/snapshot replay parity & auth races (`packages/shared/src/state.ts`, `.agents/skills/distributed-arch-review/references/frontend-testing-and-ops.md`):
+        - Guard pushed `SNAPSHOT` against deferred delta requests; reset `lastSeenSeqNo`, `eliminationReason`, pending commands, and refs on `disconnect()` / `matchId` switch; mirror live updaters in `applyEventBatchState`.
+        - Guard fallback snapshots against stale `currentRoundNo` and newer confirmed votes; clear `topicVoting` on phase exit.
+        - Check `authGeneration` on async auth results, clear `heartbeatInterval` before replacing socket, start `waitForAuthAck` after token refresh, key user caches by `userId` (never `username`/`accessToken`).
+        - Keep pending command rollback keyed per `commandId`, cleared on all disconnect/auth-error paths.
+        - Do NOT suggest adding a `localStorage` guestSecret migration shim or removing the 10s client refresh timeout (intentional).
+
   path_filters:
     - "**/*.ts"
     - "**/*.tsx"
