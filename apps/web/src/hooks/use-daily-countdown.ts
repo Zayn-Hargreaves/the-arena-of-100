@@ -37,7 +37,7 @@ export function useDailyCountdown(
   serverNowIso?: string,
   intervalMs = 1000,
 ): UseDailyCountdownResult {
-  const targetMs = useMemo(() => new Date(targetIso).getTime(), [targetIso]);
+  const targetMs = new Date(targetIso).getTime();
 
   const clockOffsetMs = useMemo(() => {
     const serverNowMs = serverNowIso

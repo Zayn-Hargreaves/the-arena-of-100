@@ -406,7 +406,7 @@ export class AuthHandler extends BaseHandler {
           // so reconnect clients learn a real cursor, not 0.
           client.emit(
             ServerEvent.SNAPSHOT,
-            stateMachine.getSnapshot(stateMachine.getHeadSeqNo()),
+            stateMachine.getSnapshot(stateMachine.getHeadSeqNo(), userId),
           );
         }
       }

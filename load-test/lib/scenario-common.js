@@ -17,12 +17,12 @@ import { hostFlow, playerFlow, spectatorFlow } from "./flows.js";
 import * as M from "./metrics.js";
 
 // Runs once. Creates the host account + the shared PRIVATE room over
-// REST and hands the room code / host token to every VU.
+// Socket.io and hands the room code / host token to every VU.
 export function sharedSetup() {
   const host = guestLogin(config.httpBase, `lt_host_${uniq()}`);
   if (!host) throw new Error("setup: host guest-login failed");
 
-  const room = createRoom(config.httpBase, host.token, {
+  const room = createRoom(config.wsBase, host.token, {
     maxPlayers: 100,
     timeLimit: config.roundTimeLimitS,
   });

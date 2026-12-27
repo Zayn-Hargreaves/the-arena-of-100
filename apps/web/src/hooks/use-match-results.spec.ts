@@ -2,7 +2,8 @@
 
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchResult, useMatchResults } from "./use-match-results";
+import { fetchResult, parseMatchResultPayload } from "@/lib/api/match-results";
+import { useMatchResults } from "./use-match-results";
 
 // Build a fetch mock that listens to AbortSignal — jsdom + fake
 // timers don't auto-reject fetch on signal abort, so we wire that
@@ -363,6 +364,22 @@ describe("fetchResult", () => {
     expect(result.wasTimeout).toBe(true);
     expect(result.response).toBeNull();
   });
+
+  it("returns response with data: null without calling json() when response is not ok", async () => {
+    const jsonSpy = vi.fn().mockRejectedValueOnce(new SyntaxError("bad json"));
+    const response = {
+      ok: false,
+      status: 404,
+      json: jsonSpy,
+    } as unknown as Response;
+    makeAbortableFetch(() => Promise.resolve(response));
+
+    const controller = new AbortController();
+    const result = await fetchResult("m1", controller.signal);
+
+    expect(jsonSpy).not.toHaveBeenCalled();
+    expect(result).toEqual({ response, data: null, wasTimeout: false });
+  });
 });
 
 describe("useMatchResults — server rank and placement", () => {
@@ -408,5 +425,61 @@ describe("useMatchResults — server rank and placement", () => {
     expect(result.current.yourPerformance.rank).toBe(2);
     expect(result.current.yourPerformance.score).toBe(100);
     expect(result.current.yourPerformance.eloDelta).toBe(-16);
+  });
+
+  it("queries the dedicated /results endpoint and unwraps the API envelope", async () => {
+    const wrappedPayload = {
+      success: true,
+      data: {
+        winnerId: "p1",
+        status: "FINISHED",
+        players: [{ userId: "p1", score: 200, placement: 1 }],
+      },
+    };
+    const response = {
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValueOnce(wrappedPayload),
+    } as unknown as Response;
+
+    let capturedInput: unknown;
+    makeAbortableFetch((input) => {
+      capturedInput = input;
+      return Promise.resolve(response);
+    });
+
+    const controller = new AbortController();
+    const result = await fetchResult("m1", controller.signal);
+
+    expect(String(capturedInput)).toMatch(/\/api\/v1\/matches\/m1\/results$/);
+    expect(result.data).toEqual(wrappedPayload.data);
+  });
+
+  it("transitions to network_error instead of ready when the payload fails the result contract", async () => {
+    const invalidPayload = { success: false, data: null };
+    const response = {
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValueOnce(invalidPayload),
+    } as unknown as Response;
+
+    makeAbortableFetch(() => Promise.resolve(response));
+
+    const { result } = renderHook(() => useMatchResults("m1", "p1"));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.loadState).toBe("network_error");
+    expect(parseMatchResultPayload({ status: "FINISHED" })).toBeNull();
+    expect(parseMatchResultPayload({ players: "invalid" })).toBeNull();
+    expect(parseMatchResultPayload({ winnerId: 123, players: [] })).toBeNull();
   });
 });

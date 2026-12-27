@@ -1,9 +1,6 @@
 // ============================================================
 // Daily Challenge API client — consumes the three endpoints
-// added by 1a (PR #84). Type definitions live in
-// `@/types/daily` so the web tree doesn't depend on the API
-// tree directly. The mirrors here are intentionally local:
-// promoting them to @arena/shared is Phase 2 scope.
+// added by 1a (PR #84). Wire contracts live in `@arena/shared`.
 //
 // Endpoints (base = NEXT_PUBLIC_API_URL, prefix = /api/v1):
 //   GET  /daily/today
@@ -11,14 +8,18 @@
 //   GET  /daily/leaderboard?dateKey=&limit=
 // ============================================================
 
+import {
+  DAILY_LEADERBOARD_LIMIT_MAX,
+  DAILY_LEADERBOARD_LIMIT_MIN,
+} from "@arena/shared";
 import { apiGetJson, apiSendJson } from "@/lib/api-client";
-import type { DailyTodayResponse } from "@arena/shared";
 import type {
-  DailyLeaderboardQuery,
+  DailyLeaderboardQueryInput,
   DailyLeaderboardResponse,
   DailySubmitInput,
   DailySubmitResponse,
-} from "@/types/daily";
+  DailyTodayResponse,
+} from "@arena/shared";
 
 export async function getDailyToday(
   token?: string,
@@ -38,16 +39,12 @@ export async function submitDaily(
   );
 }
 
-/** Bounds mirror `dailyLeaderboardQuerySchema` on the API side. */
-const LEADERBOARD_LIMIT_MIN = 1;
-const LEADERBOARD_LIMIT_MAX = 100;
-
 /**
  * Builds the leaderboard querystring, omitting empty/undefined
  * values so we never send `dateKey=` (which would fail the
  * YYYY-MM-DD DTO check).
  */
-function buildLeaderboardQuery(query: DailyLeaderboardQuery): string {
+function buildLeaderboardQuery(query: DailyLeaderboardQueryInput): string {
   const search = new URLSearchParams();
 
   const dateKey = query.dateKey?.trim();
@@ -61,8 +58,8 @@ function buildLeaderboardQuery(query: DailyLeaderboardQuery): string {
   if (
     limit !== undefined &&
     Number.isInteger(limit) &&
-    limit >= LEADERBOARD_LIMIT_MIN &&
-    limit <= LEADERBOARD_LIMIT_MAX
+    limit >= DAILY_LEADERBOARD_LIMIT_MIN &&
+    limit <= DAILY_LEADERBOARD_LIMIT_MAX
   ) {
     search.set("limit", String(limit));
   }
@@ -71,7 +68,7 @@ function buildLeaderboardQuery(query: DailyLeaderboardQuery): string {
 }
 
 export async function getDailyLeaderboard(
-  query: DailyLeaderboardQuery = {},
+  query: DailyLeaderboardQueryInput = {},
 ): Promise<DailyLeaderboardResponse> {
   const qs = buildLeaderboardQuery(query);
   const path = qs

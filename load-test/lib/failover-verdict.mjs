@@ -109,7 +109,9 @@ export function dedupeRoundEvents(raw) {
   return canonical.sort((a, b) => {
     if (a.t !== b.t) return a.t - b.t;
     // Stable tiebreak so equal-t canonical entries order deterministically.
-    return a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0;
+    if (a.eventId < b.eventId) return -1;
+    if (a.eventId > b.eventId) return 1;
+    return 0;
   });
 }
 
@@ -180,7 +182,7 @@ export function runOracle(
   let prevRound = null;
   let prevFence = null;
   for (const ev of canonicalEvents) {
-    if (prevRound !== null && !(ev.roundIndex > prevRound)) {
+    if (prevRound !== null && ev.roundIndex <= prevRound) {
       // Not merely "no repeated round" — a 3->2 regression is split-brain too.
       violations.push({
         code: "round_regression",
@@ -272,83 +274,56 @@ const THRESHOLD_RULES = {
   min_unexpected_closes: { min: 1, max: Infinity, integer: true },
 };
 
-// Evaluate a *.failover.json artifact. Returns
-//   { verdict, reasons: [{code, detail}], derived: {...}, oracle: {...} }
-// `reasons` is the list of UNSATISFIED criteria (empty on PASS). A single
-// `invalid_artifact` reason means Step 0 rejected the timeline before any
-// threshold was evaluated.
-export function evaluateFailover(artifact) {
-  const reasons = [];
-  const fail = (code, detail) => reasons.push({ code, detail });
+function isPlainObject(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
 
-  // Validate artifact.thresholds is a plain object and capture the overrides
-  // in a LOCAL. We intentionally do NOT mutate the caller's `artifact` object
-  // — callers may reuse the same artifact for audit, re-evaluation, or for
-  // serializing the raw input alongside our verdict. If the field is missing
-  // or invalid, thresholdOverrides stays undefined and the spread + the
-  // validation loops below fall back to DEFAULT_THRESHOLDS unchanged. The
-  // caller still sees their original `artifact.thresholds` field after
-  // evaluateFailover returns, intact for audit.
-  let thresholdOverrides;
-  if (artifact.thresholds !== undefined) {
-    const isPlainObject =
-      artifact.thresholds !== null &&
-      typeof artifact.thresholds === "object" &&
-      !Array.isArray(artifact.thresholds) &&
-      Object.getPrototypeOf(artifact.thresholds) === Object.prototype;
-    if (isPlainObject) {
-      thresholdOverrides = artifact.thresholds;
+function validateThresholdValue(key, value, fail) {
+  if (!isFiniteNumber(value)) {
+    fail("invalid_artifact", `threshold ${key} is not a finite number`);
+    return;
+  }
+  const rule = THRESHOLD_RULES[key];
+  if (rule.integer && !Number.isInteger(value)) {
+    fail("invalid_artifact", `threshold ${key} must be an integer (got ${value})`);
+    return;
+  }
+  if (value < rule.min) {
+    fail("invalid_artifact", `threshold ${key} must be >= ${rule.min} (got ${value})`);
+  } else if (value > rule.max) {
+    fail("invalid_artifact", `threshold ${key} must be <= ${rule.max} (got ${value})`);
+  }
+}
+
+// Validate artifact.thresholds is a plain object and capture the overrides
+// in a LOCAL. We intentionally do NOT mutate the caller's `artifact` object
+// — callers may reuse the same artifact for audit, re-evaluation, or for
+// serializing the raw input alongside our verdict.
+function resolveThresholds(rawThresholds, fail) {
+  if (rawThresholds === undefined) {
+    return { ...DEFAULT_THRESHOLDS };
+  }
+  if (!isPlainObject(rawThresholds)) {
+    fail("invalid_artifact", "thresholds must be a plain object");
+    return { ...DEFAULT_THRESHOLDS };
+  }
+
+  for (const key of Object.keys(rawThresholds)) {
+    if (key in DEFAULT_THRESHOLDS) {
+      validateThresholdValue(key, rawThresholds[key], fail);
     } else {
-      fail("invalid_artifact", "thresholds must be a plain object");
+      fail("invalid_artifact", `unknown threshold key ${key}`);
     }
   }
+  return { ...DEFAULT_THRESHOLDS, ...rawThresholds };
+}
 
-  const th = { ...DEFAULT_THRESHOLDS, ...(thresholdOverrides || {}) };
-  const ownerBefore = artifact.owner_before || {};
-  const ownerAfter = artifact.owner_after || {};
-
-  // Reject non-finite threshold OVERRIDES up front. A NaN override silently
-  // survives the spread above and would make every bounded comparison
-  // (p95 <= NaN, timeToRecover <= NaN, rate >= NaN) evaluate false — a false
-  // FAIL. Treat it as an invalid artifact instead of comparing against NaN.
-  // Also reject UNKNOWN override keys: the spread brings them into `th` and
-  // no criterion ever reads them, so a typo (`min_unexpectd_closes`) would
-  // otherwise be silently accepted instead of failing the run.
-  if (thresholdOverrides) {
-    for (const key of Object.keys(DEFAULT_THRESHOLDS)) {
-      if (key in thresholdOverrides && !isFiniteNumber(thresholdOverrides[key])) {
-        fail("invalid_artifact", `threshold ${key} is not a finite number`);
-      }
-    }
-    const known = new Set(Object.keys(DEFAULT_THRESHOLDS));
-    for (const key of Object.keys(thresholdOverrides)) {
-      if (!known.has(key)) {
-        fail("invalid_artifact", `unknown threshold key ${key}`);
-      }
-    }
-    // CLI-equivalent value ranges: a negative multiplier, a reconnect rate
-    // above 1, or a non-integer min_unexpected_closes would silently pass the
-    // non-finite check above and reach the runtime comparison, where a rate
-    // > 1 always satisfies the threshold (false PASS) and a non-integer
-    // count could never satisfy `>=` against a real count. Reject them here
-    // so the run reports invalid_artifact instead of fabricating a verdict.
-    for (const [key, rule] of Object.entries(THRESHOLD_RULES)) {
-      if (!(key in thresholdOverrides)) continue;
-      const v = thresholdOverrides[key];
-      if (!isFiniteNumber(v)) continue; // already reported above
-      if (rule.integer && !Number.isInteger(v)) {
-        fail("invalid_artifact", `threshold ${key} must be an integer (got ${v})`);
-        continue;
-      }
-      if (v < rule.min) {
-        fail("invalid_artifact", `threshold ${key} must be >= ${rule.min} (got ${v})`);
-      } else if (v > rule.max) {
-        fail("invalid_artifact", `threshold ${key} must be <= ${rule.max} (got ${v})`);
-      }
-    }
-  }
-
-  // ---- Step 0: timeline sanity (all present, finite, non-zero where req'd) ----
+function validateTimeline(artifact, fail) {
   const tStart = artifact.t_start;
   const tMatch = artifact.t_match_started;
   const tKill = artifact.t_kill;
@@ -372,94 +347,60 @@ export function evaluateFailover(artifact) {
       timelineOk = false;
     }
   }
+  if (!timelineOk) return false;
 
-  if (timelineOk) {
-    // NOTE: deliberately NOT requiring t_owner_flip <= t_recover — a valid
-    // post-failover round event can be observed during the poll gap, before
-    // the periodic poll notices the lease flip.
-    if (!(tStart <= tMatch))
-      fail("invalid_artifact", `t_start(${tStart}) > t_match_started(${tMatch})`);
-    if (!(tMatch <= tKill))
-      fail("invalid_artifact", `t_match_started(${tMatch}) > t_kill(${tKill})`);
-    if (!(tKill < tFlip))
-      fail("invalid_artifact", `t_kill(${tKill}) >= t_owner_flip(${tFlip})`);
-    if (!(tKill < tRecover))
-      fail("invalid_artifact", `t_kill(${tKill}) >= t_recover(${tRecover})`);
+  // NOTE: deliberately NOT requiring t_owner_flip <= t_recover — a valid
+  // post-failover round event can be observed during the poll gap, before
+  // the periodic poll notices the lease flip.
+  if (tStart > tMatch) {
+    fail("invalid_artifact", `t_start(${tStart}) > t_match_started(${tMatch})`);
   }
+  if (tMatch > tKill) {
+    fail("invalid_artifact", `t_match_started(${tMatch}) > t_kill(${tKill})`);
+  }
+  if (tKill >= tFlip) {
+    fail("invalid_artifact", `t_kill(${tKill}) >= t_owner_flip(${tFlip})`);
+  }
+  if (tKill >= tRecover) {
+    fail("invalid_artifact", `t_kill(${tKill}) >= t_recover(${tRecover})`);
+  }
+  return true;
+}
 
-  // ---- Derive recovery from evidence (fence), not the recorded field ----
-  // A non-array round_events (string, object, number) would throw inside
-  // groupValidRoundEvents on `ev.eventId` access — the throw escapes
-  // evaluateFailover with no recorded reason. Validate up front and feed the
-  // helpers an empty array so the rest of the function still produces its
-  // normal {derived, oracle, verdict} shape.
-  const roundEvents = Array.isArray(artifact.round_events)
-    ? artifact.round_events
-    : null;
-  if (roundEvents === null) {
-    fail("invalid_artifact", "round_events must be an array");
+function deriveAndValidateRecovery(artifact, canonical, ownerAfter, timelineOk, fail) {
+  if (!timelineOk || !isFiniteNumber(ownerAfter.fence)) {
+    return { tRecoverDerived: null, timeToRecover: null };
   }
-  const canonical = dedupeRoundEvents(roundEvents || []);
-  let tRecoverDerived = null;
-  let timeToRecover = null;
-  if (timelineOk && isFiniteNumber(ownerAfter.fence)) {
-    const d = deriveRecovery(canonical, tKill, ownerAfter.fence);
-    tRecoverDerived = d.tRecoverDerived;
-    if (tRecoverDerived === null) {
-      fail(
-        "invalid_artifact",
-        "no post-kill round_events entry carrying owner_after.fence",
-      );
-    } else {
-      if (isFiniteNumber(tRecover) && tRecover !== tRecoverDerived) {
-        fail(
-          "invalid_artifact",
-          `recorded t_recover(${tRecover}) != derived(${tRecoverDerived})`,
-        );
-      }
-      timeToRecover = tRecoverDerived - tKill;
-      if (
-        isFiniteNumber(artifact.time_to_recover_ms) &&
-        artifact.time_to_recover_ms !== timeToRecover
-      ) {
-        fail(
-          "invalid_artifact",
-          `recorded time_to_recover_ms(${artifact.time_to_recover_ms}) != recomputed(${timeToRecover})`,
-        );
-      }
-    }
-  }
-
-  // If Step 0 rejected the artifact, stop before threshold evaluation.
-  const invalid = reasons.some((r) => r.code === "invalid_artifact");
-  const derived = {
-    tRecoverDerived,
-    timeToRecoverMs: timeToRecover,
-    dedupedEventCount: canonical.length,
-    canonicalRoundEvents: canonical,
-  };
-  if (invalid) {
-    return { verdict: VERDICT.FAIL, reasons, derived, oracle: null };
-  }
-
-  // ---- Recovery oracle (split-brain) ----
-  const conflicts = detectRoundConflicts(roundEvents || []);
-  const oracle = runOracle(canonical, { tKill, ownerBefore, ownerAfter, conflicts });
-  if (!oracle.passed) {
+  const tKill = artifact.t_kill;
+  const tRecover = artifact.t_recover;
+  const { tRecoverDerived } = deriveRecovery(canonical, tKill, ownerAfter.fence);
+  if (tRecoverDerived === null) {
     fail(
-      "duplicate_round_check",
-      `${oracle.violations.length} violation(s): ${oracle.violations
-        .map((v) => v.code)
-        .join(",")}`,
+      "invalid_artifact",
+      "no post-kill round_events entry carrying owner_after.fence",
+    );
+    return { tRecoverDerived: null, timeToRecover: null };
+  }
+  if (isFiniteNumber(tRecover) && tRecover !== tRecoverDerived) {
+    fail(
+      "invalid_artifact",
+      `recorded t_recover(${tRecover}) != derived(${tRecoverDerived})`,
     );
   }
-
-  // ---- match finished ----
-  if (artifact.match_finished !== true) {
-    fail("match_not_finished", "MATCH_FINISHED not delivered to survivors");
+  const timeToRecover = tRecoverDerived - tKill;
+  if (
+    isFiniteNumber(artifact.time_to_recover_ms) &&
+    artifact.time_to_recover_ms !== timeToRecover
+  ) {
+    fail(
+      "invalid_artifact",
+      `recorded time_to_recover_ms(${artifact.time_to_recover_ms}) != recomputed(${timeToRecover})`,
+    );
   }
+  return { tRecoverDerived, timeToRecover };
+}
 
-  // ---- ownership takeover ----
+function checkOwnershipTakeover(artifact, ownerBefore, ownerAfter, fail) {
   const alive = Array.isArray(artifact.nodes_alive_after)
     ? artifact.nodes_alive_after
     : [];
@@ -472,64 +413,52 @@ export function evaluateFailover(artifact) {
   if (ownerAfter.nodeId === ownerBefore.nodeId) {
     fail("owner_unchanged", `owner_after.nodeId == owner_before.nodeId`);
   }
-  if (!(isFiniteNumber(ownerAfter.fence) && isFiniteNumber(ownerBefore.fence) && ownerAfter.fence > ownerBefore.fence)) {
+  const validFences =
+    isFiniteNumber(ownerAfter.fence) && isFiniteNumber(ownerBefore.fence);
+  if (!validFences || ownerAfter.fence <= ownerBefore.fence) {
     // A takeover MUST mint a strictly higher fence.
     fail(
       "fence_not_higher",
       `owner_after.fence(${ownerAfter.fence}) not > owner_before.fence(${ownerBefore.fence})`,
     );
   }
-  // NOTE: no t_owner_flip > t_kill check here — Step 0 already fails
-  // `invalid_artifact` on `!(tKill < tFlip)` and returns before this point, so
-  // such a check could never execute. The criteria list stays honest.
+}
 
-  // ---- answer latency spike (bounded, not a stall) ----
+function checkAnswerLatency(artifact, th, fail) {
   const p95 = artifact.answer_p95_failover_ms;
   const steady = artifact.steady_state_p95_ms;
-  if (isFiniteNumber(p95) && isFiniteNumber(steady)) {
-    const limit = th.answer_p95_multiplier_max * steady;
-    if (!(p95 <= limit)) {
-      fail(
-        "answer_p95_spike",
-        `answer_p95_failover_ms(${p95}) > ${th.answer_p95_multiplier_max}x steady(${steady})=${limit}`,
-      );
-    }
-  } else {
+  if (!isFiniteNumber(p95) || !isFiniteNumber(steady)) {
     fail("answer_p95_missing", "answer_p95_failover_ms / steady_state_p95_ms not finite");
+    return;
   }
-
-  // ---- recovery time ----
-  if (isFiniteNumber(timeToRecover) && !(timeToRecover <= th.time_to_recover_max_ms)) {
+  const limit = th.answer_p95_multiplier_max * steady;
+  if (p95 > limit) {
     fail(
-      "recovery_too_slow",
-      `time_to_recover_ms(${timeToRecover}) > ${th.time_to_recover_max_ms}`,
+      "answer_p95_spike",
+      `answer_p95_failover_ms(${p95}) > ${th.answer_p95_multiplier_max}x steady(${steady})=${limit}`,
     );
   }
+}
 
-  // ---- reconnect: rate + coverage gate (evaluated last so it can be the
-  //      sole INCONCLUSIVE-making criterion) ----
+function checkReconnect(artifact, th, fail) {
   const rc = computeReconnectRate(artifact.reconnect || {}, th.min_unexpected_closes);
-  let reconnectRateFailed = false;
-  let coverageFailed = false;
-  if (!rc.coverageMet) {
-    coverageFailed = true;
-  }
-  if (rc.effectiveRate === null || !(rc.effectiveRate >= th.reconnect_success_min)) {
-    // effectiveRate null (zero denominator) can't satisfy the min either, but
-    // that case is really a coverage problem — only mark a rate failure when
-    // there WAS a population to measure.
-    if (rc.unexpectedCloses > 0) reconnectRateFailed = true;
-  }
-  if (reconnectRateFailed) {
+  const coverageFailed = !rc.coverageMet;
+  // effectiveRate null (zero denominator) can't satisfy the min either, but
+  // that case is really a coverage problem — only mark a rate failure when
+  // there WAS a population to measure.
+  const rateFailed =
+    rc.unexpectedCloses > 0 &&
+    (rc.effectiveRate === null || rc.effectiveRate < th.reconnect_success_min);
+  if (rateFailed) {
     fail(
       "reconnect_rate",
       `reconnect.rate(${rc.effectiveRate}) < ${th.reconnect_success_min}`,
     );
   }
+  return { rc, coverageFailed };
+}
 
-  derived.reconnect = rc;
-
-  // ---- final verdict ----
+function buildFinalVerdict(reasons, coverageFailed, rc, th, derived, oracle, fail) {
   // INCONCLUSIVE iff the coverage gate is the ONLY unsatisfied criterion.
   if (reasons.length === 0) {
     if (coverageFailed) {
@@ -557,4 +486,90 @@ export function evaluateFailover(artifact) {
     );
   }
   return { verdict: VERDICT.FAIL, reasons, derived, oracle };
+}
+
+// Evaluate a *.failover.json artifact. Returns
+//   { verdict, reasons: [{code, detail}], derived: {...}, oracle: {...} }
+// `reasons` is the list of UNSATISFIED criteria (empty on PASS). A single
+// `invalid_artifact` reason means Step 0 rejected the timeline before any
+// threshold was evaluated.
+export function evaluateFailover(artifact) {
+  const reasons = [];
+  const fail = (code, detail) => reasons.push({ code, detail });
+
+  const th = resolveThresholds(artifact.thresholds, fail);
+  const ownerBefore = artifact.owner_before ?? {};
+  const ownerAfter = artifact.owner_after ?? {};
+
+  // ---- Step 0: timeline sanity & derive recovery from evidence ----
+  const timelineOk = validateTimeline(artifact, fail);
+  const roundEvents = Array.isArray(artifact.round_events)
+    ? artifact.round_events
+    : null;
+  if (roundEvents === null) {
+    fail("invalid_artifact", "round_events must be an array");
+  }
+  const safeRoundEvents = roundEvents ?? [];
+  const canonical = dedupeRoundEvents(safeRoundEvents);
+  const { tRecoverDerived, timeToRecover } = deriveAndValidateRecovery(
+    artifact,
+    canonical,
+    ownerAfter,
+    timelineOk,
+    fail,
+  );
+
+  // If Step 0 rejected the artifact, stop before threshold evaluation.
+  const derived = {
+    tRecoverDerived,
+    timeToRecoverMs: timeToRecover,
+    dedupedEventCount: canonical.length,
+    canonicalRoundEvents: canonical,
+  };
+  if (reasons.some((r) => r.code === "invalid_artifact")) {
+    return { verdict: VERDICT.FAIL, reasons, derived, oracle: null };
+  }
+
+  // ---- Recovery oracle (split-brain) ----
+  const conflicts = detectRoundConflicts(safeRoundEvents);
+  const oracle = runOracle(canonical, {
+    tKill: artifact.t_kill,
+    ownerBefore,
+    ownerAfter,
+    conflicts,
+  });
+  if (!oracle.passed) {
+    fail(
+      "duplicate_round_check",
+      `${oracle.violations.length} violation(s): ${oracle.violations
+        .map((v) => v.code)
+        .join(",")}`,
+    );
+  }
+
+  // ---- match finished ----
+  if (artifact.match_finished !== true) {
+    fail("match_not_finished", "MATCH_FINISHED not delivered to survivors");
+  }
+
+  // ---- ownership takeover ----
+  checkOwnershipTakeover(artifact, ownerBefore, ownerAfter, fail);
+
+  // ---- answer latency spike (bounded, not a stall) ----
+  checkAnswerLatency(artifact, th, fail);
+
+  // ---- recovery time ----
+  if (isFiniteNumber(timeToRecover) && timeToRecover > th.time_to_recover_max_ms) {
+    fail(
+      "recovery_too_slow",
+      `time_to_recover_ms(${timeToRecover}) > ${th.time_to_recover_max_ms}`,
+    );
+  }
+
+  // ---- reconnect: rate + coverage gate (evaluated last so it can be the
+  //      sole INCONCLUSIVE-making criterion) ----
+  const { rc, coverageFailed } = checkReconnect(artifact, th, fail);
+  derived.reconnect = rc;
+
+  return buildFinalVerdict(reasons, coverageFailed, rc, th, derived, oracle, fail);
 }

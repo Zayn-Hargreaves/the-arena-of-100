@@ -3,7 +3,7 @@ import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DailyLeaderboard } from "./daily-leaderboard";
-import type { DailyLeaderboardItem } from "../../types/daily";
+import type { DailyLeaderboardItem } from "@arena/shared";
 
 vi.mock("next-intl", async () => {
   const actual = await vi.importActual<typeof import("next-intl")>("next-intl");

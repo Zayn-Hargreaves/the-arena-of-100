@@ -48,7 +48,7 @@ function parseArgs(argv) {
   for (let i = 2; i < argv.length; i += 2) {
     const k = argv[i];
     const v = argv[i + 1];
-    if (!k || !k.startsWith("--")) continue;
+    if (!k?.startsWith("--")) continue;
     out[k.slice(2)] = v;
   }
   return out;
@@ -78,7 +78,7 @@ const ADMIN_USERNAME = args["admin-username"] || "admin";
 const ADMIN_JWT = process.env.CLUSTER_HEALTH_ADMIN_JWT || null;
 
 function parseDuration(s) {
-  const m = String(s).match(/^(\d+)(ms|s|m|h)$/);
+  const m = /^(\d+)(ms|s|m|h)$/.exec(String(s));
   if (!m) return 4 * 60 * 1000;
   const n = Number.parseInt(m[1], 10);
   const unit = m[2];
@@ -275,9 +275,10 @@ async function pollNode(nodeUrl) {
       parsed && typeof parsed === "object" && parsed.data != null
         ? parsed.data
         : parsed;
-    nodeId = body && body.nodeId;
-    socketCount = body && body.socketCount;
-  } catch (_err) {
+    nodeId = body?.nodeId;
+    socketCount = body?.socketCount;
+  } catch {
+    // Non-JSON responses are counted via pollErrors without aborting the loop.
     pollErrors += 1;
     return null;
   }
@@ -409,14 +410,16 @@ function buildSummary() {
   };
 }
 
-async function main() {
-  const start = Date.now();
+async function runPollingLoop(start) {
   await sampleOnce();
-  while (!stopping && Date.now() - start < DURATION_MS) {
-    await new Promise((r) => setTimeout(r, INTERVAL_MS));
-    if (stopping) break;
-    await sampleOnce();
-  }
+  if (stopping || Date.now() - start >= DURATION_MS) return;
+  await new Promise((r) => setTimeout(r, INTERVAL_MS));
+  if (stopping) return;
+  await runPollingLoop(start);
+}
+
+async function main() {
+  await runPollingLoop(Date.now());
 
   jsonlStream.end();
   await jsonlDone;
@@ -445,7 +448,9 @@ async function main() {
   process.exit(summary.assertion.passed ? 0 : 1);
 }
 
-main().catch((err) => {
+try {
+  await main();
+} catch (err) {
   console.error(`[distribution] fatal: ${err.message}`);
   process.exit(2);
-});
+}

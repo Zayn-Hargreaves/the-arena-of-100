@@ -376,10 +376,8 @@ export class RoomHandler extends BaseHandler {
         // IN_GAME and notify the game loop. RoomService.leaveRoom returns
         // the up-to-date room (it always re-fetches via getRoom at the
         // end), so this is a single round-trip, no extra DB hit.
-        const updatedRoom = await this.roomService.leaveRoom(
-          payload.roomId,
-          userId,
-        );
+        const { room: updatedRoom, newHostId } =
+          await this.roomService.leaveRoomWithResult(payload.roomId, userId);
         await this.leaveStaleRoomMembershipChannels(
           client,
           payload.roomId,
@@ -406,6 +404,7 @@ export class RoomHandler extends BaseHandler {
           payload.roomId,
           userId,
           updatedRoom,
+          newHostId,
         );
       },
       (error) => {

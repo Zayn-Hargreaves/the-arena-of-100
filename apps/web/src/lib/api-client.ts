@@ -29,54 +29,64 @@ function createHeaders(token?: string) {
   };
 }
 
+function asNonEmptyString(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  return raw.trim() || undefined;
+}
+
 function parseArrayMessages(raw: unknown[]): string | undefined {
   if (raw.length === 0) return undefined;
   const parts: string[] = [];
   for (const item of raw) {
-    if (typeof item !== "string" || !item.trim()) return undefined;
-    parts.push(item.trim());
+    const text = asNonEmptyString(item);
+    if (!text) return undefined;
+    parts.push(text);
   }
   return parts.join(", ") || undefined;
 }
 
 function parseMessageValue(raw: unknown): string | undefined {
-  if (typeof raw === "string") {
-    return raw.trim() || undefined;
-  }
   if (Array.isArray(raw)) {
     return parseArrayMessages(raw);
   }
-  return undefined;
+  return asNonEmptyString(raw);
+}
+
+function parseNestedError(error: unknown): string | undefined {
+  const direct = asNonEmptyString(error);
+  if (direct) return direct;
+  if (!error || typeof error !== "object") return undefined;
+
+  const nested = error as { message?: unknown; code?: unknown };
+  return parseMessageValue(nested.message) ?? asNonEmptyString(nested.code);
 }
 
 export function parseErrorPayload(payload: unknown): string | undefined {
-  if (typeof payload === "string") {
-    return payload.trim() || undefined;
-  }
-  if (payload && typeof payload === "object") {
-    const obj = payload as {
-      message?: unknown;
-      error?: unknown;
-      code?: unknown;
-    };
-    const fromMessage = parseMessageValue(obj.message);
-    if (fromMessage) return fromMessage;
-    if (typeof obj.error === "string" && obj.error.trim()) {
-      return obj.error.trim();
-    }
-    if (obj.error && typeof obj.error === "object") {
-      const nested = obj.error as { message?: unknown; code?: unknown };
-      const fromNested = parseMessageValue(nested.message);
-      if (fromNested) return fromNested;
-      if (typeof nested.code === "string" && nested.code.trim()) {
-        return nested.code.trim();
-      }
-    }
-    if (typeof obj.code === "string" && obj.code.trim()) {
-      return obj.code.trim();
-    }
-  }
-  return undefined;
+  const direct = asNonEmptyString(payload);
+  if (direct) return direct;
+  if (!payload || typeof payload !== "object") return undefined;
+
+  const obj = payload as {
+    message?: unknown;
+    error?: unknown;
+    code?: unknown;
+  };
+
+  return (
+    parseMessageValue(obj.message) ??
+    parseNestedError(obj.error) ??
+    asNonEmptyString(obj.code)
+  );
+}
+
+export interface ApiGetOptions {
+  token?: string;
+  signal?: AbortSignal;
+  credentials?: RequestCredentials;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
 }
 
 async function parseError(response: Response) {
@@ -85,9 +95,25 @@ async function parseError(response: Response) {
   try {
     const payload: unknown = await response.json();
     return parseErrorPayload(payload) ?? fallback;
-  } catch {
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
     return fallback;
   }
+}
+
+export function unwrapApiData(raw: unknown): unknown {
+  if (
+    raw &&
+    typeof raw === "object" &&
+    "success" in raw &&
+    (raw as { success?: unknown }).success === true &&
+    "data" in raw
+  ) {
+    return (raw as { data: unknown }).data;
+  }
+  return raw;
 }
 
 /**
@@ -99,26 +125,30 @@ async function parseError(response: Response) {
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   try {
     const raw = (await response.json()) as unknown;
-    if (
-      raw &&
-      typeof raw === "object" &&
-      "success" in raw &&
-      (raw as { success?: unknown }).success === true &&
-      "data" in raw
-    ) {
-      return (raw as { data: T }).data;
-    }
-    return raw as T;
+    return unwrapApiData(raw) as T;
   } catch (e) {
+    if (isAbortError(e)) {
+      throw e;
+    }
     throw new JsonParseError(
       e instanceof Error ? e.message : "Failed to parse response",
     );
   }
 }
 
-export async function apiGetJson<T>(path: string, token?: string): Promise<T> {
+export async function apiGetJson<T>(
+  path: string,
+  tokenOrOptions?: string | ApiGetOptions,
+): Promise<T> {
+  const options =
+    typeof tokenOrOptions === "string" || tokenOrOptions === undefined
+      ? { token: tokenOrOptions }
+      : tokenOrOptions;
+
   const response = await apiFetch(path, {
-    headers: createHeaders(token),
+    headers: createHeaders(options.token),
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.credentials ? { credentials: options.credentials } : {}),
   });
 
   if (!response.ok) {

@@ -605,7 +605,7 @@ describe("AuthHandler", () => {
 
       expect(mockStateMachine.reconnectPlayer).toHaveBeenCalledWith("u1");
       expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
-      expect(mockStateMachine.getSnapshot).toHaveBeenCalledWith(17);
+      expect(mockStateMachine.getSnapshot).toHaveBeenCalledWith(17, "u1");
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
     });
 
@@ -785,7 +785,7 @@ describe("AuthHandler", () => {
         );
         expect(snapshotCalls).toHaveLength(1);
         expect(snapshotCalls[0][1]).toEqual(snapshot);
-        expect(mockSm.getSnapshot).toHaveBeenCalledWith(9);
+        expect(mockSm.getSnapshot).toHaveBeenCalledWith(9, "u1");
       });
 
       it("still works with a single active room (regression)", async () => {

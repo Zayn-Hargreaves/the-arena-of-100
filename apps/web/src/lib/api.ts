@@ -18,32 +18,30 @@ export async function ensureCsrfToken(): Promise<string | null> {
   if (existing) return existing;
   if (typeof window === "undefined") return null;
 
-  if (!csrfTokenPromise) {
-    csrfTokenPromise = (async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      try {
-        const res = await fetch(`${API_URL}/api/v1/auth/csrf-token`, {
-          credentials: "include",
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (res.ok) {
-          const raw = (await res.json()) as {
-            csrfToken?: string;
-            data?: { csrfToken?: string };
-          };
-          return raw.data?.csrfToken || raw.csrfToken || getCsrfToken();
-        }
-      } catch {
-        // ignore fetch failures / timeout aborts
-      } finally {
-        clearTimeout(timer);
-        csrfTokenPromise = null;
+  csrfTokenPromise ??= (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/auth/csrf-token`, {
+        credentials: "include",
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const raw = (await res.json()) as {
+          csrfToken?: string;
+          data?: { csrfToken?: string };
+        };
+        return raw.data?.csrfToken || raw.csrfToken || getCsrfToken();
       }
-      return getCsrfToken();
-    })();
-  }
+    } catch {
+      // ignore fetch failures / timeout aborts
+    } finally {
+      clearTimeout(timer);
+      csrfTokenPromise = null;
+    }
+    return getCsrfToken();
+  })();
 
   return csrfTokenPromise;
 }

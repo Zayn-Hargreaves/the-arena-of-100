@@ -14,7 +14,9 @@
 // ============================================================
 
 import http from "k6/http";
+import ws from "k6/ws";
 import { sleep } from "k6";
+import { ClientEvent, ServerEvent, NAMESPACE } from "./protocol.js";
 
 const CSRF_COOKIE = "csrf_token";
 
@@ -73,8 +75,7 @@ export function guestLogin(httpBase, username) {
     return null;
   }
 
-  if (!body || !body.data || !body.data.accessToken || !body.data.user)
-    return null;
+  if (!body?.data?.accessToken || !body.data.user) return null;
 
   // NOTE: never console.log `body` or `res.body` here. The guest-login
   // response carries a long-lived accessToken; logging it would expose
@@ -86,45 +87,110 @@ export function guestLogin(httpBase, username) {
   };
 }
 
-// Create a PRIVATE room over REST as the host. Requires a Bearer token
-// (JwtAuthGuard is global). Returns { roomId, code } or null.
-export function createRoom(httpBase, hostToken, { maxPlayers, timeLimit }) {
-  const csrfToken = fetchCsrfToken(httpBase);
-  if (!csrfToken) {
+// Create a PRIVATE room over Socket.io as the host.
+// Uses k6/ws (synchronous) so it works cleanly inside k6 setup().
+// Returns { roomId, code } or null.
+export function createRoom(
+  wsBase,
+  hostToken,
+  { maxPlayers, timeLimit, timeoutMs = 10000 },
+) {
+  const url = `${wsBase}/socket.io/?EIO=4&transport=websocket`;
+  const sioConnectPrefix = `40${NAMESPACE}`;
+  const sioEventPrefix = `42${NAMESPACE},`;
+
+  let result = null;
+  let createSent = false;
+
+  const res = ws.connect(url, {}, (socket) => {
+    socket.setTimeout(() => {
+      socket.close();
+    }, timeoutMs);
+
+    socket.on("message", (msg) => {
+      if (typeof msg !== "string") return;
+
+      // Engine.IO OPEN -> connect to the Socket.IO game namespace
+      if (msg.startsWith("0")) {
+        socket.send(`${sioConnectPrefix},`);
+        return;
+      }
+
+      // Engine.IO PING -> PONG
+      if (msg === "2") {
+        socket.send("3");
+        return;
+      }
+
+      // Socket.IO CONNECT ack -> authenticate
+      if (
+        msg === sioConnectPrefix ||
+        msg.startsWith(`${sioConnectPrefix},`) ||
+        msg.startsWith(`${sioConnectPrefix}{`)
+      ) {
+        socket.send(
+          `42${NAMESPACE},${JSON.stringify([
+            ClientEvent.AUTHENTICATE,
+            { token: hostToken },
+          ])}`,
+        );
+        return;
+      }
+
+      // Socket.IO EVENT
+      if (msg.startsWith(sioEventPrefix)) {
+        const bracketIdx = msg.indexOf("[", sioEventPrefix.length);
+        if (bracketIdx === -1) return;
+
+        let packet;
+        try {
+          packet = JSON.parse(msg.slice(bracketIdx));
+        } catch (_e) {
+          return;
+        }
+        if (!Array.isArray(packet)) return;
+
+        const [event, payload] = packet;
+        if (event === ServerEvent.AUTHENTICATED && !createSent) {
+          createSent = true;
+          socket.send(
+            `42${NAMESPACE},${JSON.stringify([
+              ClientEvent.CREATE_ROOM,
+              {
+                roomType: "PRIVATE",
+                maxPlayers,
+                timeLimit,
+              },
+            ])}`,
+          );
+          return;
+        }
+
+        if (event === ServerEvent.ROOM_CREATED) {
+          if (payload?.roomId && payload.code) {
+            result = { roomId: payload.roomId, code: payload.code };
+          }
+          socket.close();
+          return;
+        }
+
+        if (event === ServerEvent.ERROR) {
+          console.log(`createRoom socket error: ${JSON.stringify(payload)}`);
+          socket.close();
+        }
+      }
+    });
+
+    socket.on("error", (e) => {
+      console.log(`createRoom ws error: ${e.error()}`);
+    });
+  });
+
+  if (!res || res.status !== 101) {
     return null;
   }
 
-  const res = http.post(
-    `${httpBase}/rooms`,
-    JSON.stringify({
-      roomType: "PRIVATE",
-      maxPlayers,
-      timeLimit,
-    }),
-    {
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${hostToken}`,
-        "x-csrf-token": csrfToken,
-      },
-      cookies: { [CSRF_COOKIE]: csrfToken },
-      tags: { name: "rooms/create" },
-    },
-  );
-
-  if (res.status !== 200 && res.status !== 201) {
-    return null;
-  }
-
-  let body;
-  try {
-    body = res.json();
-  } catch (_e) {
-    return null;
-  }
-  if (!body || !body.data || !body.data.id || !body.data.code) return null;
-
-  return { roomId: body.data.id, code: body.data.code };
+  return result;
 }
 
 export function verifyRoomExists(httpBase, roomCode) {
@@ -157,10 +223,7 @@ export function waitForRoomInGame(
     if (res.status === 200) {
       try {
         const body = res.json();
-        const status =
-          (body && body.data && body.data.status) ||
-          (body && body.status) ||
-          null;
+        const status = body?.data?.status || body?.status || null;
         if (status === "IN_GAME") return true;
       } catch (_e) {
         /* retry */

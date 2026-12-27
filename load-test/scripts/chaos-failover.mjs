@@ -46,6 +46,7 @@ import http from "node:http";
 import https from "node:https";
 import nodeCrypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import {
   evaluateFailover,
   VERDICT,
@@ -55,13 +56,10 @@ import {
 import { validateCliThresholds } from "../lib/chaos-failover-cli.mjs";
 
 const execFileP = promisify(execFile);
-const apiNodeModules = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../apps/api/node_modules",
+const requireFromApi = createRequire(
+  new URL("../../apps/api/package.json", import.meta.url),
 );
-const { default: Redis } = await import(
-  path.join(apiNodeModules, "ioredis/built/index.js")
-);
+const Redis = requireFromApi("ioredis");
 
 // ---- args + single clock ----
 
@@ -73,7 +71,7 @@ function parseArgs(argv) {
   const out = {};
   for (let i = 2; i < argv.length; i++) {
     const tok = argv[i];
-    if (!tok || !tok.startsWith("--")) continue;
+    if (!tok?.startsWith("--")) continue;
     const body = tok.slice(2);
     const eq = body.indexOf("=");
     if (eq >= 0) {
@@ -306,15 +304,10 @@ async function clusterHealth(nodeUrl) {
 const redis = new Redis(REDIS_URL, { lazyConnect: false, maxRetriesPerRequest: 2 });
 redis.on("error", (e) => console.error(`[chaos] redis error: ${e.message}`));
 
-async function scanStateKeys() {
-  let cursor = "0";
-  const keys = [];
-  do {
-    const [next, batch] = await redis.scan(cursor, "MATCH", "match:state:*", "COUNT", 200);
-    cursor = next;
-    keys.push(...batch);
-  } while (cursor !== "0");
-  return keys;
+async function scanStateKeys(cursor = "0", keys = []) {
+  const [next, batch] = await redis.scan(cursor, "MATCH", "match:state:*", "COUNT", 200);
+  keys.push(...batch);
+  return next === "0" ? keys : scanStateKeys(next, keys);
 }
 
 const ROUND_STATES = new Set(["ROUND_ACTIVE", "ROUND_EVALUATING", "ROUND_RESULT"]);
@@ -334,7 +327,7 @@ async function readMatchSnapshot(matchId) {
       const st = parsed.state || {};
       state = { status: st.status, currentRoundNo: st.currentRoundNo };
     } catch (_e) {
-      state = null;
+      /* malformed JSON in match:state — treat snapshot as unavailable */
     }
   }
   let owner = null;
@@ -388,19 +381,19 @@ async function dockerPs() {
 // VERIFY by probing that container's port for its self-reported nodeId.
 async function resolveNodeContainers() {
   const ps = await dockerPs();
-  const out = [];
-  for (const url of NODES) {
-    const port = new URL(url).port;
-    const match = ps.find((c) => c.ports.includes(`:${port}->`));
-    const health = await clusterHealth(url);
-    out.push({
-      url,
-      port,
-      container: match ? match.name : null,
-      nodeId: health ? health.nodeId : null,
-    });
-  }
-  return out;
+  return Promise.all(
+    NODES.map(async (url) => {
+      const port = new URL(url).port;
+      const match = ps.find((c) => c.ports.includes(`:${port}->`));
+      const health = await clusterHealth(url);
+      return {
+        url,
+        port,
+        container: match ? match.name : null,
+        nodeId: health ? health.nodeId : null,
+      };
+    }),
+  );
 }
 
 async function dockerKill(container, mode) {
@@ -439,6 +432,407 @@ process.on("SIGINT", () => {
 
 // ---- main orchestration ----
 
+async function pollUntil(deadline, intervalMs, shouldStop, step) {
+  let lastValue;
+  while (Date.now() < deadline && !shouldStop()) {
+    const res = await step();
+    lastValue = res.value;
+    if (res.done || Date.now() >= deadline || shouldStop()) {
+      return lastValue;
+    }
+    await sleep(intervalMs);
+  }
+  return lastValue;
+}
+
+function spawnSamplers(topo, base) {
+  const samplerDir = path.dirname(fileURLToPath(import.meta.url));
+  for (const n of topo) {
+    if (!n.nodeId) continue;
+    spawnChild("node", [
+      path.join(samplerDir, "sample-monitoring.mjs"),
+      "--scenario", "failover",
+      "--duration", "20m",
+      "--api-url", n.url,
+      "--redis-url", REDIS_URL,
+      "--out-dir", OUT_DIR,
+      "--out-name", `${base}.node-${n.nodeId}`,
+    ]);
+  }
+}
+
+function spawnK6(k6SummaryPath) {
+  log(`spawning k6 ${SCENARIO} (RECONNECT=1, API_URL=${API_LB})`);
+  const k6 = spawnChild(
+    "k6",
+    ["run", "-e", `API_URL=${API_LB}`, `--summary-export=${k6SummaryPath}`, SCENARIO],
+    { env: { ...process.env, RECONNECT: "1" } },
+  );
+  let k6Done = false;
+  let k6Exit = null;
+  let k6SpawnError = null;
+  let resolveDone;
+  const donePromise = new Promise((r) => {
+    resolveDone = r;
+  });
+
+  k6.on("exit", (code) => {
+    k6Done = true;
+    k6Exit = code;
+    log(`k6 exited code=${code}`);
+    resolveDone();
+  });
+  // k6 failing to spawn (e.g. k6 not installed) must not hang the wait loop for
+  // the full K6_WAIT_MS: mark it done and remember the reason so step 7 aborts.
+  k6.on("error", (e) => {
+    k6Done = true;
+    k6Exit = k6Exit ?? -1;
+    k6SpawnError = e.message;
+    log(`k6 spawn error: ${e.message}`);
+    resolveDone();
+  });
+  k6.stdout.on("data", (d) => process.stdout.write(`[k6] ${d}`));
+  k6.stderr.on("data", (d) => process.stderr.write(`[k6] ${d}`));
+
+  return {
+    isDone: () => k6Done,
+    getExit: () => k6Exit,
+    getSpawnError: () => k6SpawnError,
+    waitUntilDone: (waitMs) => Promise.race([donePromise, sleep(waitMs)]),
+  };
+}
+
+async function findLiveMatch(k6Ctrl, recordRound) {
+  log(`waiting for a live match (IN_GAME)`);
+  const findDeadline = Date.now() + 3 * 60 * 1000;
+  let found = null;
+
+  await pollUntil(
+    findDeadline,
+    POLL_MS,
+    () => Boolean(found) || k6Ctrl.isDone(),
+    async () => {
+      const keys = await scanStateKeys();
+      for (const key of keys) {
+        const id = key.replace(/^match:state:/, "");
+        const { state: st, owner } = await readMatchSnapshot(id);
+        if (st && ROUND_STATES.has(st.status)) {
+          const tMatchStarted = T();
+          recordRound(id, st.currentRoundNo, owner);
+          log(`live match ${id} @ round ${st.currentRoundNo}, owner=${owner?.nodeId}:${owner?.fence}`);
+          found = { matchId: id, tMatchStarted, ownerBefore: owner };
+          return { done: true, value: found };
+        }
+      }
+      return { done: false, value: null };
+    },
+  );
+
+  if (!found) fatal("no live IN_GAME match observed within the window");
+  return found;
+}
+
+async function waitForKillRound(matchId, k6Ctrl, recordRound) {
+  // Poll the round index until we reach the kill round, on this phase's OWN
+  // deadline (NOT the match-find deadline, which 3a already partly consumed).
+  log(`polling rounds until round >= ${KILL_AT_ROUND} to kill the owner`);
+  const killRoundDeadline = Date.now() + KILL_ROUND_TIMEOUT_MS;
+  let reachedKillRound = false;
+  let aborted = null;
+
+  await pollUntil(
+    killRoundDeadline,
+    POLL_MS,
+    () => reachedKillRound || Boolean(aborted) || k6Ctrl.isDone(),
+    async () => {
+      const { state: st, owner } = await readMatchSnapshot(matchId);
+      if (st) recordRound(matchId, st.currentRoundNo, owner);
+      if (st?.status === "FINISHED") {
+        aborted = `match ${matchId} FINISHED before reaching kill round ${KILL_AT_ROUND}`;
+        return { done: true };
+      }
+      if (st && st.currentRoundNo >= KILL_AT_ROUND) {
+        reachedKillRound = true;
+        return { done: true };
+      }
+      return { done: false };
+    },
+  );
+
+  if (!reachedKillRound && !aborted) {
+    aborted = k6Ctrl.isDone()
+      ? `k6 ended before reaching kill round ${KILL_AT_ROUND}`
+      : `kill round ${KILL_AT_ROUND} not reached within ${KILL_ROUND_TIMEOUT_MS}ms`;
+  }
+  return aborted;
+}
+
+async function killOwnerNode(matchId, topo, initialOwner) {
+  const ownerBefore = (await readOwner(matchId)) || initialOwner;
+  if (!ownerBefore) fatal(`no match:owner for ${matchId} at kill time`);
+
+  const ownerNode = topo.find((n) => n.nodeId === ownerBefore.nodeId);
+  if (!ownerNode?.container) {
+    return {
+      ownerBefore,
+      tKill: null,
+      killedContainer: null,
+      aborted: `cannot resolve container for owner nodeId=${ownerBefore.nodeId}`,
+    };
+  }
+
+  // VERIFY the resolved container still reports the owner nodeId, THEN kill.
+  const verify = await clusterHealth(ownerNode.url);
+  if (verify?.nodeId !== ownerBefore.nodeId) {
+    return {
+      ownerBefore,
+      tKill: null,
+      killedContainer: null,
+      aborted: `container ${ownerNode.container} reports nodeId=${verify?.nodeId}, expected ${ownerBefore.nodeId} — aborting (bystander safety)`,
+    };
+  }
+
+  log(`killing owner container ${ownerNode.container} (nodeId=${ownerBefore.nodeId}, mode=${KILL_MODE})`);
+  try {
+    await dockerKill(ownerNode.container, KILL_MODE);
+    return {
+      ownerBefore,
+      tKill: T(),
+      killedContainer: ownerNode.container,
+      aborted: null,
+    };
+  } catch (e) {
+    return {
+      ownerBefore,
+      tKill: null,
+      killedContainer: null,
+      aborted: `docker ${KILL_MODE} ${ownerNode.container} failed: ${e.message}`,
+    };
+  }
+}
+
+async function probeAliveSurvivors(topo, killedContainer, currentAborted) {
+  const targets = topo.filter(
+    (n) => killedContainer == null || n.container !== killedContainer,
+  );
+  const probes = await Promise.all(
+    targets.map(async (n) => ({ url: n.url, health: await clusterHealth(n.url) })),
+  );
+  const aliveAfter = [];
+  let aborted = currentAborted;
+  for (const { url, health } of probes) {
+    if (health?.nodeId) {
+      aliveAfter.push(health.nodeId);
+    } else if (!aborted) {
+      aborted = `cannot confirm survivor ${url} liveness post-kill (auth or transport failure)`;
+      log(`ABORT (harness error, not a FAIL): ${aborted}`);
+    }
+  }
+  return { aliveAfter, aborted };
+}
+
+function didStateCleanupFinish(roundEvents, tKill, ownerAfter) {
+  return roundEvents.some(
+    (e) => e.t > tKill && ownerAfter && e.fence === ownerAfter.fence,
+  );
+}
+
+async function measureRecoveryAndFinish(
+  matchId,
+  tKill,
+  ownerBefore,
+  roundEvents,
+  recordRound,
+) {
+  let ownerAfter = null;
+  let tOwnerFlip = null;
+  let matchFinished = false;
+  let stateGone = false;
+
+  // Phase A — RECOVER_TIMEOUT_MS bounds ONLY owner recovery + new-fence progress.
+  const recoverDeadline = Date.now() + RECOVER_TIMEOUT_MS;
+  let lastOwnerPoll = 0;
+  await pollUntil(
+    recoverDeadline,
+    POLL_MS,
+    () => matchFinished || stateGone,
+    async () => {
+      const { state: st, owner } = await readMatchSnapshot(matchId);
+      if (st) recordRound(matchId, st.currentRoundNo, owner);
+
+      if (Date.now() - lastOwnerPoll >= OWNER_POLL_MS) {
+        lastOwnerPoll = Date.now();
+        if (
+          owner &&
+          ownerAfter == null &&
+          owner.fence > ownerBefore.fence &&
+          owner.nodeId !== ownerBefore.nodeId
+        ) {
+          ownerAfter = owner;
+          tOwnerFlip = T();
+          log(`owner flip observed: ${owner.nodeId}:${owner.fence}`);
+        }
+      }
+
+      if (st?.status === "FINISHED") {
+        matchFinished = true;
+        return { done: true };
+      }
+      if (!st) {
+        if (didStateCleanupFinish(roundEvents, tKill, ownerAfter)) {
+          stateGone = true;
+          matchFinished = true;
+          return { done: true };
+        }
+        return { done: false };
+      }
+      return { done: false };
+    },
+  );
+
+  // Phase B — match COMPLETION is not bounded by the recovery window.
+  if (!matchFinished && !stateGone) {
+    const finishDeadline = Date.now() + MATCH_FINISH_TIMEOUT_MS;
+    await pollUntil(
+      finishDeadline,
+      POLL_MS,
+      () => matchFinished || stateGone,
+      async () => {
+        const { state: st, owner } = await readMatchSnapshot(matchId);
+        if (st) recordRound(matchId, st.currentRoundNo, owner);
+        if (st?.status === "FINISHED") {
+          matchFinished = true;
+          return { done: true };
+        }
+        if (!st) {
+          stateGone = true;
+          matchFinished = didStateCleanupFinish(roundEvents, tKill, ownerAfter);
+          return { done: true };
+        }
+        return { done: false };
+      },
+    );
+  }
+
+  return { ownerAfter, tOwnerFlip, matchFinished };
+}
+
+function readK6Summary(k6SummaryPath) {
+  let reconnect = { successes: 0, unexpected_closes: 0, rate: 1.0, p95_ms: 0 };
+  let answerP95 = null;
+  if (!fs.existsSync(k6SummaryPath)) return { reconnect, answerP95 };
+
+  try {
+    const sum = JSON.parse(fs.readFileSync(k6SummaryPath, "utf8"));
+    const m = sum.metrics || {};
+    const succ = m.reconnect_success?.values || {};
+    const rm = m.reconnect_ms?.values || {};
+    const al = m.answer_result_latency_ms?.values || {};
+    const closes = m.ws_unexpected_disconnect?.values?.count ?? 0;
+    const passes = succ.passes ?? null;
+    const fails = succ.fails ?? null;
+    const successes = passes != null ? passes : Math.round((succ.rate ?? 0) * closes);
+    const unexpected = passes != null && fails != null ? passes + fails : closes;
+    reconnect = {
+      successes,
+      unexpected_closes: unexpected,
+      rate: unexpected > 0 ? successes / unexpected : 1.0,
+      p95_ms: rm["p(95)"] ?? 0,
+    };
+    answerP95 = al["p(95)"] ?? null;
+  } catch (e) {
+    log(`could not parse k6 summary: ${e.message}`);
+  }
+  return { reconnect, answerP95 };
+}
+
+function verdictExitCode(verdict) {
+  if (verdict === VERDICT.PASS) return 0;
+  if (verdict === VERDICT.INCONCLUSIVE) return 3;
+  return 1;
+}
+
+async function waitForK6Exit(k6Ctrl, currentAborted) {
+  log(`waiting for k6 to finish for the summary export (<= ${K6_WAIT_MS}ms)`);
+  await k6Ctrl.waitUntilDone(K6_WAIT_MS);
+  killChildren();
+  if (k6Ctrl.getSpawnError() && !currentAborted) {
+    const reason = `k6 failed to spawn (${k6Ctrl.getSpawnError()}) — no reconnect/answer data`;
+    log(`ABORT (harness error, not a FAIL): ${reason}`);
+    return reason;
+  }
+  if (!k6Ctrl.isDone() && !currentAborted) {
+    const reason = `k6 did not finish before deadline (${K6_WAIT_MS}ms) — summary incomplete`;
+    log(`ABORT (harness error, not a FAIL): ${reason}`);
+    return reason;
+  }
+  return currentAborted;
+}
+
+function assembleArtifact({
+  matchId,
+  tMatchStarted,
+  tKill,
+  tOwnerFlip,
+  ownerBefore,
+  ownerAfter,
+  aliveAfter,
+  roundEvents,
+  matchFinished,
+  answerP95,
+  reconnect,
+  killedContainer,
+  k6Exit,
+  aborted,
+}) {
+  const canonicalEvents = dedupeRoundEvents(roundEvents);
+  const recovery =
+    ownerAfter != null && tKill != null
+      ? deriveRecovery(canonicalEvents, tKill, ownerAfter.fence)
+      : { tRecoverDerived: null };
+  const tRecoverDerived = recovery.tRecoverDerived;
+
+  return {
+    t_start: 0,
+    t_match_started: tMatchStarted ?? 0,
+    t_kill: tKill ?? 0,
+    t_owner_flip: tOwnerFlip ?? 0,
+    t_recover: tRecoverDerived ?? 0,
+    time_to_recover_ms:
+      tRecoverDerived != null && tKill != null ? tRecoverDerived - tKill : 0,
+    owner_before: ownerBefore || { nodeId: null, fence: null },
+    owner_after: ownerAfter || { nodeId: null, fence: null },
+    nodes_alive_after: aliveAfter,
+    rounds_before: canonicalEvents.filter((e) => tKill != null && e.t <= tKill).length,
+    rounds_after: canonicalEvents.filter((e) => tKill != null && e.t > tKill).length,
+    round_events: roundEvents,
+    duplicate_round_check: { passed: null, deduped_event_count: null, violations: [] },
+    match_finished: matchFinished,
+    answer_p95_failover_ms: answerP95,
+    steady_state_p95_ms: STEADY_P95,
+    reconnect: {
+      successes: reconnect.successes,
+      unexpected_closes: reconnect.unexpected_closes,
+      rate: reconnect.rate,
+      p95_ms: reconnect.p95_ms,
+    },
+    thresholds: {
+      answer_p95_multiplier_max: ANSWER_P95_MULT,
+      time_to_recover_max_ms: RECOVER_MAX_MS,
+      reconnect_success_min: RECONNECT_MIN,
+      min_unexpected_closes: MIN_CLOSES,
+    },
+    _meta: {
+      matchId,
+      killedContainer,
+      killMode: KILL_MODE,
+      authFailures,
+      k6Exit,
+      aborted,
+    },
+  };
+}
+
 async function main() {
   if (usingDevJwtSecret) {
     log(
@@ -461,353 +855,90 @@ async function main() {
   }
 
   // 1. Spawn per-node + redis samplers (best-effort; failures are non-fatal).
-  const samplerDir = path.dirname(fileURLToPath(import.meta.url));
-  for (const n of topo) {
-    if (!n.nodeId) continue;
-    spawnChild("node", [
-      path.join(samplerDir, "sample-monitoring.mjs"),
-      "--scenario", "failover",
-      "--duration", "20m",
-      "--api-url", n.url,
-      "--redis-url", REDIS_URL,
-      "--out-dir", OUT_DIR,
-      "--out-name", `${base}.node-${n.nodeId}`,
-    ]);
-  }
+  spawnSamplers(topo, base);
 
-  // 2. Spawn k6 with RECONNECT on, pointed at the LB. --summary-export gives us
-  //    reconnect + answer p95 after the run.
+  // 2. Spawn k6 with RECONNECT on, pointed at the LB.
   const k6SummaryPath = path.join(OUT_DIR, `${base}.k6-summary.json`);
-  log(`spawning k6 ${SCENARIO} (RECONNECT=1, API_URL=${API_LB})`);
-  const k6 = spawnChild(
-    "k6",
-    ["run", "-e", `API_URL=${API_LB}`, `--summary-export=${k6SummaryPath}`, SCENARIO],
-    { env: { ...process.env, RECONNECT: "1" } },
-  );
-  let k6Done = false;
-  let k6Exit = null;
-  let k6SpawnError = null;
-  k6.on("exit", (code) => {
-    k6Done = true;
-    k6Exit = code;
-    log(`k6 exited code=${code}`);
-  });
-  // k6 failing to spawn (e.g. k6 not installed) must not hang the wait loop for
-  // the full K6_WAIT_MS: mark it done and remember the reason so step 7 aborts.
-  k6.on("error", (e) => {
-    k6Done = true;
-    k6Exit = k6Exit ?? -1;
-    k6SpawnError = e.message;
-    log(`k6 spawn error: ${e.message}`);
-  });
-  k6.stdout.on("data", (d) => process.stdout.write(`[k6] ${d}`));
-  k6.stderr.on("data", (d) => process.stderr.write(`[k6] ${d}`));
+  const k6Ctrl = spawnK6(k6SummaryPath);
 
   // 3. Timeline state.
   const roundEvents = []; // {t, eventId, roundIndex, fence}
   const seenRound = new Set();
-  let matchId = null;
-  let tMatchStarted = null;
-  let ownerBefore = null;
-  let tKill = null;
-  let ownerAfter = null;
-  let tOwnerFlip = null;
-  let killedContainer = null;
-  let matchFinished = false;
-  let aborted = null; // harness-error reason (not a FAIL verdict)
-
-  function recordRound(roundNo, owner) {
+  function recordRound(id, roundNo, owner) {
     if (roundNo == null || seenRound.has(roundNo)) return;
-    // A round event is evidence ONLY with the fence that emitted it — a
-    // null-fence entry is missing evidence the verdict would drop anyway. Do
-    // NOT mark the round seen yet: a later poll that observes ownership can
-    // still record this round once a valid fence is available.
     if (!owner || !Number.isFinite(owner.fence)) return;
     seenRound.add(roundNo);
     roundEvents.push({
       t: T(),
-      eventId: `${matchId}:r${roundNo}`,
+      eventId: `${id}:r${roundNo}`,
       roundIndex: roundNo,
       fence: owner.fence,
     });
   }
 
-  // 3a. Find a live IN_GAME match.
-  log(`waiting for a live match (IN_GAME)`);
-  const findDeadline = Date.now() + 3 * 60 * 1000;
-  while (!matchId && Date.now() < findDeadline && !k6Done) {
-    const keys = await scanStateKeys();
-    for (const key of keys) {
-      const id = key.replace(/^match:state:/, "");
-      const { state: st, owner } = await readMatchSnapshot(id);
-      if (st && ROUND_STATES.has(st.status)) {
-        matchId = id;
-        tMatchStarted = T();
-        ownerBefore = owner;
-        recordRound(st.currentRoundNo, owner);
-        log(`live match ${id} @ round ${st.currentRoundNo}, owner=${owner?.nodeId}:${owner?.fence}`);
-        break;
-      }
-    }
-    if (!matchId) await sleep(POLL_MS);
-  }
-  if (!matchId) fatal("no live IN_GAME match observed within the window");
+  // 3a + 3b. Find live match and wait for kill round.
+  const { matchId, tMatchStarted, ownerBefore: initialOwner } = await findLiveMatch(
+    k6Ctrl,
+    recordRound,
+  );
+  let ownerBefore = initialOwner;
+  let tKill = null;
+  let killedContainer = null;
+  let aborted = await waitForKillRound(matchId, k6Ctrl, recordRound);
 
-  // 3b. Poll the round index until we reach the kill round, on this phase's OWN
-  // deadline (NOT the match-find deadline, which 3a already partly consumed).
-  // Reaching KILL_AT_ROUND is the only outcome that lets us kill; the match
-  // finishing first, or the deadline expiring, is an INCONCLUSIVE run — never a
-  // kill at the wrong round.
-  log(`polling rounds until round >= ${KILL_AT_ROUND} to kill the owner`);
-  const killRoundDeadline = Date.now() + KILL_ROUND_TIMEOUT_MS;
-  let reachedKillRound = false;
-  while (Date.now() < killRoundDeadline && !k6Done) {
-    const { state: st, owner } = await readMatchSnapshot(matchId);
-    if (st) recordRound(st.currentRoundNo, owner);
-    if (st && st.status === "FINISHED") {
-      aborted = `match ${matchId} FINISHED before reaching kill round ${KILL_AT_ROUND}`;
-      break;
-    }
-    if (st && st.currentRoundNo >= KILL_AT_ROUND) {
-      reachedKillRound = true;
-      break;
-    }
-    await sleep(POLL_MS);
-  }
-  if (!reachedKillRound && !aborted) {
-    aborted = k6Done
-      ? `k6 ended before reaching kill round ${KILL_AT_ROUND}`
-      : `kill round ${KILL_AT_ROUND} not reached within ${KILL_ROUND_TIMEOUT_MS}ms`;
-  }
-
-  // 4 + 5. Resolve, verify, and kill the owner — ONLY if 3b reached the kill
-  // round. Any abort above skips the kill entirely (tKill stays null).
+  // 4 + 5. Resolve, verify, and kill the owner.
   if (!aborted) {
-    ownerBefore = (await readOwner(matchId)) || ownerBefore;
-    if (!ownerBefore) fatal(`no match:owner for ${matchId} at kill time`);
-
-    // Cross-check /health/cluster.ownedMatches and resolve the container.
-    const ownerNode = topo.find((n) => n.nodeId === ownerBefore.nodeId);
-    if (!ownerNode || !ownerNode.container) {
-      aborted = `cannot resolve container for owner nodeId=${ownerBefore.nodeId}`;
-    } else {
-      // VERIFY the resolved container still reports the owner nodeId, THEN kill.
-      const verify = await clusterHealth(ownerNode.url);
-      if (!verify || verify.nodeId !== ownerBefore.nodeId) {
-        aborted = `container ${ownerNode.container} reports nodeId=${verify?.nodeId}, expected ${ownerBefore.nodeId} — aborting (bystander safety)`;
-      } else {
-        log(`killing owner container ${ownerNode.container} (nodeId=${ownerBefore.nodeId}, mode=${KILL_MODE})`);
-        // A rejected docker kill (daemon down, container already gone, docker
-        // not on PATH) must become an INCONCLUSIVE abort, not an uncaught
-        // rejection that escapes to main().catch with no artifact. tKill /
-        // killedContainer are assigned ONLY after the kill actually succeeds.
-        try {
-          await dockerKill(ownerNode.container, KILL_MODE);
-          tKill = T();
-          killedContainer = ownerNode.container;
-        } catch (e) {
-          aborted = `docker ${KILL_MODE} ${ownerNode.container} failed: ${e.message}`;
-        }
-      }
-    }
+    ({ ownerBefore, tKill, killedContainer, aborted } = await killOwnerNode(
+      matchId,
+      topo,
+      ownerBefore,
+    ));
   }
-
   if (aborted) {
     log(`ABORT (harness error, not a FAIL): ${aborted}`);
   }
 
-  // 6. Measure recovery. First establish which nodes are alive AFTER the kill by
-  // RE-PROBING them now, not by trusting nodeIds captured during startup
-  // topology discovery — a node whose startup health failed, or that has since
-  // gone unreachable, must not be silently counted alive or dead. Any survivor
-  // we cannot resolve (transport error or ADMIN auth failure, which
-  // clusterHealth() counts) makes the run INCONCLUSIVE: we cannot establish
-  // liveness, so we stop short of the owner_not_alive verdict rather than record
-  // the failure only in _meta.
-  const aliveAfter = [];
-  for (const n of topo) {
-    if (killedContainer != null && n.container === killedContainer) continue; // the node we just killed
-    const health = await clusterHealth(n.url);
-    if (health && health.nodeId) {
-      aliveAfter.push(health.nodeId);
-    } else if (!aborted) {
-      aborted = `cannot confirm survivor ${n.url} liveness post-kill (auth or transport failure)`;
-      log(`ABORT (harness error, not a FAIL): ${aborted}`);
-    }
-  }
+  // 6. Measure recovery.
+  const probeRes = await probeAliveSurvivors(topo, killedContainer, aborted);
+  const aliveAfter = probeRes.aliveAfter;
+  aborted = probeRes.aborted;
 
+  let ownerAfter = null;
+  let tOwnerFlip = null;
+  let matchFinished = false;
   if (tKill != null) {
-    // Phase A — RECOVER_TIMEOUT_MS bounds ONLY owner recovery + new-fence
-    // progress: within this window we expect the lease to flip to a new
-    // (nodeId, higher fence) and post-kill rounds to advance.
-    const recoverDeadline = Date.now() + RECOVER_TIMEOUT_MS;
-    let lastOwnerPoll = 0;
-    while (Date.now() < recoverDeadline) {
-      const { state: st, owner } = await readMatchSnapshot(matchId);
-      if (st) recordRound(st.currentRoundNo, owner);
-
-      // Periodic owner poll: t_owner_flip = first time the lease moved to a
-      // new (nodeId, higher fence) AFTER the kill. This may LAG the first
-      // new-fence round event (poll gap) — recorded as separate evidence.
-      if (Date.now() - lastOwnerPoll >= OWNER_POLL_MS) {
-        lastOwnerPoll = Date.now();
-        if (owner && ownerAfter == null && owner.fence > ownerBefore.fence && owner.nodeId !== ownerBefore.nodeId) {
-          ownerAfter = owner;
-          tOwnerFlip = T();
-          log(`owner flip observed: ${owner.nodeId}:${owner.fence}`);
-        }
-      }
-
-      if (st && st.status === "FINISHED") {
-        matchFinished = true;
-        break;
-      }
-      if (!st) {
-        // state key gone: match ended + cleaned. Treat as finished if we saw
-        // a post-kill new-fence round event.
-        matchFinished = roundEvents.some(
-          (e) => e.t > tKill && ownerAfter && e.fence === ownerAfter.fence,
-        );
-        break;
-      }
-      await sleep(POLL_MS);
-    }
-
-    // Phase B — match COMPLETION is not bounded by the recovery window: a
-    // healthy match can run far longer than RECOVER_TIMEOUT_MS. If it hasn't
-    // reached a terminal state yet, keep polling for FINISHED / cleanup on a
-    // longer, run-aligned deadline so a slow-but-correct match isn't recorded
-    // as unfinished. Owner-flip detection stays in Phase A only.
-    if (!matchFinished) {
-      const finishDeadline = Date.now() + MATCH_FINISH_TIMEOUT_MS;
-      while (Date.now() < finishDeadline) {
-        const { state: st, owner } = await readMatchSnapshot(matchId);
-        if (st) recordRound(st.currentRoundNo, owner);
-        if (st && st.status === "FINISHED") {
-          matchFinished = true;
-          break;
-        }
-        if (!st) {
-          matchFinished = roundEvents.some(
-            (e) => e.t > tKill && ownerAfter && e.fence === ownerAfter.fence,
-          );
-          break;
-        }
-        await sleep(POLL_MS);
-      }
-    }
+    ({ ownerAfter, tOwnerFlip, matchFinished } = await measureRecoveryAndFinish(
+      matchId,
+      tKill,
+      ownerBefore,
+      roundEvents,
+      recordRound,
+    ));
   }
 
   // 7. Wait for k6 to finish, then read the summary for reconnect + answer p95.
-  // The deadline MUST cover the whole scenario (K6_WAIT_MS defaults well above
-  // the 6m HOLD); if k6 outlives it we have no complete summary, so the run is
-  // INCONCLUSIVE rather than silently reporting partial reconnect data.
-  log(`waiting for k6 to finish for the summary export (<= ${K6_WAIT_MS}ms)`);
-  const k6Deadline = Date.now() + K6_WAIT_MS;
-  while (!k6Done && Date.now() < k6Deadline) await sleep(1000);
-  killChildren();
-  if (k6SpawnError && !aborted) {
-    aborted = `k6 failed to spawn (${k6SpawnError}) — no reconnect/answer data`;
-    log(`ABORT (harness error, not a FAIL): ${aborted}`);
-  } else if (!k6Done && !aborted) {
-    aborted = `k6 did not finish before deadline (${K6_WAIT_MS}ms) — summary incomplete`;
-    log(`ABORT (harness error, not a FAIL): ${aborted}`);
-  }
+  aborted = await waitForK6Exit(k6Ctrl, aborted);
+  const { reconnect, answerP95 } = readK6Summary(k6SummaryPath);
 
-  let reconnect = { successes: 0, unexpected_closes: 0, rate: 1.0, p95_ms: 0 };
-  let answerP95 = null;
-  if (fs.existsSync(k6SummaryPath)) {
-    try {
-      const sum = JSON.parse(fs.readFileSync(k6SummaryPath, "utf8"));
-      const m = sum.metrics || {};
-      const succ = m.reconnect_success?.values || {};
-      const rm = m.reconnect_ms?.values || {};
-      const al = m.answer_result_latency_ms?.values || {};
-      const closes = m.ws_unexpected_disconnect?.values?.count ?? 0;
-      // reconnect_success Rate: passes = successes, fails = failures; k6 gives
-      // rate + counts. Derive successes from rate*(passes+fails) when present.
-      const passes = succ.passes ?? null;
-      const fails = succ.fails ?? null;
-      const successes = passes != null ? passes : Math.round((succ.rate ?? 0) * closes);
-      const unexpected = passes != null && fails != null ? passes + fails : closes;
-      reconnect = {
-        successes,
-        unexpected_closes: unexpected,
-        rate: unexpected > 0 ? successes / unexpected : 1.0,
-        p95_ms: rm["p(95)"] ?? 0,
-      };
-      answerP95 = al["p(95)"] ?? null;
-    } catch (e) {
-      log(`could not parse k6 summary: ${e.message}`);
-    }
-  }
-
-  // 8. Assemble the artifact (single-clock timestamps throughout). Derive
-  // recovery with the SAME canonical helpers the oracle uses (dedupe by eventId,
-  // then first post-kill event carrying owner_after.fence) so the recorded
-  // t_recover / time_to_recover_ms are byte-identical to what evaluateFailover
-  // recomputes — no parallel find() that could disagree and trip invalid_artifact.
-  const canonicalEvents = dedupeRoundEvents(roundEvents);
-  const recovery =
-    ownerAfter != null && tKill != null
-      ? deriveRecovery(canonicalEvents, tKill, ownerAfter.fence)
-      : { tRecoverDerived: null };
-  const tRecoverDerived = recovery.tRecoverDerived;
-
-  const artifact = {
-    t_start: 0,
-    t_match_started: tMatchStarted ?? 0,
-    t_kill: tKill ?? 0,
-    t_owner_flip: tOwnerFlip ?? 0,
-    t_recover: tRecoverDerived ?? 0,
-    time_to_recover_ms:
-      tRecoverDerived != null && tKill != null ? tRecoverDerived - tKill : 0,
-    owner_before: ownerBefore || { nodeId: null, fence: null },
-    owner_after: ownerAfter || { nodeId: null, fence: null },
-    nodes_alive_after: aliveAfter,
-    rounds_before: canonicalEvents.filter((e) => tKill != null && e.t <= tKill).length,
-    rounds_after: canonicalEvents.filter((e) => tKill != null && e.t > tKill).length,
-    round_events: roundEvents,
-    duplicate_round_check: { passed: null, deduped_event_count: null, violations: [] },
-    match_finished: matchFinished,
-    // Preserve missing-data signals. Defaulting to 0 makes the oracle treat a
-    // missing p95 as a finite measurement (0 <= limit) and SKIP the
-    // answer_p95_missing code path — a misconfigured run would look like a
-    // healthy one. Carry null through so failover-verdict.mjs can emit
-    // answer_p95_missing.
-    answer_p95_failover_ms: answerP95,
-    steady_state_p95_ms: STEADY_P95, // validated finite > 0 at startup
-    reconnect: {
-      successes: reconnect.successes,
-      unexpected_closes: reconnect.unexpected_closes,
-      rate: reconnect.rate,
-      p95_ms: reconnect.p95_ms,
-    },
-    // All validated finite > 0 at startup, so the oracle never sees NaN.
-    thresholds: {
-      answer_p95_multiplier_max: ANSWER_P95_MULT,
-      time_to_recover_max_ms: RECOVER_MAX_MS,
-      reconnect_success_min: RECONNECT_MIN,
-      min_unexpected_closes: MIN_CLOSES,
-    },
-    // Harness metadata (not read by the verdict).
-    _meta: {
-      matchId,
-      killedContainer,
-      killMode: KILL_MODE,
-      authFailures,
-      k6Exit,
-      aborted,
-    },
-  };
+  // 8. Assemble the artifact (single-clock timestamps throughout).
+  const artifact = assembleArtifact({
+    matchId,
+    tMatchStarted,
+    tKill,
+    tOwnerFlip,
+    ownerBefore,
+    ownerAfter,
+    aliveAfter,
+    roundEvents,
+    matchFinished,
+    answerP95,
+    reconnect,
+    killedContainer,
+    k6Exit: k6Ctrl.getExit(),
+    aborted,
+  });
 
   // 9. Run the pure verdict + fill duplicate_round_check from the oracle.
-  // The placeholder is explicitly UNAVAILABLE (not `passed: true` and not a
-  // raw roundEvents.length): when the oracle is null (the `invalid_artifact`
-  // early-return) we leave the placeholder as-is so consumers see a
-  // consistent "check unavailable" signal alongside the invalid oracle,
-  // instead of a fake PASS-suggestion with a count that was never validated
-  // by the oracle.
   const result = evaluateFailover(artifact);
   if (result.oracle) {
     artifact.duplicate_round_check = {
@@ -825,22 +956,18 @@ async function main() {
   );
 
   log(`VERDICT: ${artifact.verdict}`);
-  if (result.reasons.length) {
-    for (const r of result.reasons) log(`  - ${r.code}: ${r.detail}`);
-  }
+  for (const r of result.reasons) log(`  - ${r.code}: ${r.detail}`);
   if (aborted) log(`  (harness aborted: ${aborted})`);
   log(`wrote ${artifactPath}`);
 
   await redis.quit();
-  // PASS -> 0; INCONCLUSIVE (including a harness abort, which forces the
-  // verdict to INCONCLUSIVE above) -> 3; only a real FAIL verdict -> 1.
-  process.exit(
-    artifact.verdict === VERDICT.PASS ? 0 : artifact.verdict === VERDICT.INCONCLUSIVE ? 3 : 1,
-  );
+  process.exit(verdictExitCode(artifact.verdict));
 }
 
-main().catch((err) => {
+try {
+  await main();
+} catch (err) {
   killChildren();
   console.error(`[chaos] fatal: ${err.stack || err.message}`);
   process.exit(2);
-});
+}

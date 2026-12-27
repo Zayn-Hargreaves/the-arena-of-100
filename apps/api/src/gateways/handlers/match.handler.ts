@@ -214,7 +214,7 @@ export class MatchHandler extends BaseHandler {
           // Pass `head` (not the client's cursor) so the snapshot's
           // lastEventSeqNo reflects the real log head — that is how the
           // client learns which cursor to send on its next reconnect.
-          const snapshot = stateMachine.getSnapshot(head);
+          const snapshot = stateMachine.getSnapshot(head, userId);
           client.emit(ServerEvent.SNAPSHOT, snapshot);
           this.logger.log(
             `Snapshot sent to ${userId} for match ${payload.matchId}`,

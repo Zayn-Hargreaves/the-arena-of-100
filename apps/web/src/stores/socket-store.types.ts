@@ -14,7 +14,6 @@ import type { Socket } from "socket.io-client";
 
 export interface AuthResponse {
   accessToken: string;
-  guestSecret?: string;
   user: {
     id: string;
     username: string;

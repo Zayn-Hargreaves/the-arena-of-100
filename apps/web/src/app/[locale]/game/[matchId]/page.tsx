@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, use, useMemo, useCallback } from "react";
+import React, { useState, useEffect, use } from "react";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import {
@@ -21,6 +21,7 @@ import {
   GameSidebarPanel,
 } from "@/components/game";
 
+import { useShallow } from "zustand/react/shallow";
 import { useSocketStore } from "@/stores/socket-store";
 import { hasSecondChancePermission } from "@/stores/socket-store.helpers";
 import { useRouter } from "@/i18n/routing";
@@ -33,8 +34,10 @@ import {
   GAME_CONFIG,
   ANSWER_CODES,
   type AnswerCode,
+  type CardEffectEvent,
   type CardId,
 } from "@arena/shared";
+import type { CardState } from "@/stores/socket-store.types";
 
 interface TimedEffectLike {
   cardId?: CardId;
@@ -49,18 +52,26 @@ interface TimedEffectLike {
   };
 }
 
+function getSourceSeqNo(
+  effect: TimedEffectLike | null | undefined,
+): string | number | null {
+  if (!effect) return null;
+  if (effect.sourceSeqNo !== undefined) {
+    return effect.sourceSeqNo;
+  }
+  if (effect.cardId !== undefined || effect.offerSeqNo !== undefined) {
+    return `${effect.cardId}-${effect.offerSeqNo}`;
+  }
+  return effect.effect?.kind ?? "active";
+}
+
 function useTimedEffectFlag(
   effect: TimedEffectLike | null | undefined,
   fallbackDuration: number | undefined,
   currentRoundNo: number,
 ): boolean {
   const [active, setActive] = useState(false);
-  const sourceSeqNo = effect
-    ? (effect.sourceSeqNo ??
-      (effect.cardId !== undefined || effect.offerSeqNo !== undefined
-        ? `${effect.cardId}-${effect.offerSeqNo}`
-        : (effect.effect?.kind ?? "active")))
-    : null;
+  const sourceSeqNo = getSourceSeqNo(effect);
   const expiresAtServer = effect?.expiresAtServer;
   const remainingMs = effect?.remainingMs;
   const hasEffect = Boolean(effect);
@@ -95,6 +106,427 @@ function useTimedEffectFlag(
   return active;
 }
 
+function isTargetedByEffect(effect: CardEffectEvent, userId: string): boolean {
+  return (
+    Boolean(effect.targetPlayerIds?.includes(userId)) ||
+    (effect.playedByPlayerId === userId && effect.targetPlayerIds?.length === 0)
+  );
+}
+
+function getTimerDeltaSeconds(effect: CardEffectEvent): number {
+  if (effect.effect.kind === "TIMER_MODIFY") {
+    return Math.round((effect.effect.deltaMs ?? 0) / 1000);
+  }
+  if (effect.effect.kind === "QUESTION_REPLAY") {
+    const extraMs = (effect.effect as { extraMs?: number }).extraMs ?? 0;
+    return Math.round(extraMs / 1000);
+  }
+  return 0;
+}
+
+function getMyRoundEffects(
+  roundEffects: CardEffectEvent[] | undefined,
+  isObserving: boolean,
+  userId: string | null,
+): CardEffectEvent[] {
+  if (isObserving || !userId || !roundEffects || roundEffects.length === 0) {
+    return [];
+  }
+  return roundEffects.filter((eff) => isTargetedByEffect(eff, userId));
+}
+
+function isTimerDeltaEffect(effect: CardEffectEvent): boolean {
+  return (
+    effect.effect.kind === "TIMER_MODIFY" ||
+    effect.effect.kind === "QUESTION_REPLAY"
+  );
+}
+
+function getTimeDelta(
+  myRoundEffects: CardEffectEvent[],
+  activeEffect: CardEffectEvent | null,
+  currentRoundNo: number,
+  isTargetOfActiveEffect: boolean,
+): { deltaSeconds: number; key: number } | null {
+  const isSameRoundActive =
+    isTargetOfActiveEffect &&
+    activeEffect !== null &&
+    isTimerDeltaEffect(activeEffect) &&
+    (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo;
+
+  let latestEffect: CardEffectEvent | null = isSameRoundActive
+    ? activeEffect
+    : null;
+
+  if (!latestEffect) {
+    for (let i = myRoundEffects.length - 1; i >= 0; i -= 1) {
+      const eff = myRoundEffects[i];
+      if (
+        eff &&
+        isTimerDeltaEffect(eff) &&
+        (eff.targetRoundNo ?? eff.roundNo) === currentRoundNo
+      ) {
+        latestEffect = eff;
+        break;
+      }
+    }
+  }
+
+  if (!latestEffect) return null;
+  const deltaSeconds = getTimerDeltaSeconds(latestEffect);
+  if (deltaSeconds === 0) return null;
+
+  return {
+    deltaSeconds,
+    key: latestEffect.serverTimestamp,
+  };
+}
+
+function getTimeOffsetSeconds(
+  roundEndTime: number | null | undefined,
+  myRoundEffects: CardEffectEvent[],
+): number {
+  if (roundEndTime) return 0;
+  const timerEff = myRoundEffects.find(isTimerDeltaEffect);
+  return timerEff ? getTimerDeltaSeconds(timerEff) : 0;
+}
+
+function findRoundOrActiveEffect(
+  myRoundEffects: CardEffectEvent[],
+  activeEffect: CardEffectEvent | null,
+  kind: CardEffectEvent["effect"]["kind"],
+  currentRoundNo: number,
+  matchesActive: boolean,
+): CardEffectEvent | null {
+  const fromRound = myRoundEffects.find((e) => e.effect.kind === kind);
+  if (fromRound) return fromRound;
+  if (
+    matchesActive &&
+    activeEffect?.effect.kind === kind &&
+    (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
+  ) {
+    return activeEffect;
+  }
+  return null;
+}
+
+function findSelfPlayedEffect(
+  myRoundEffects: CardEffectEvent[],
+  activeEffect: CardEffectEvent | null,
+  kind: CardEffectEvent["effect"]["kind"],
+  userId: string | null,
+  currentRoundNo: number,
+): CardEffectEvent | null {
+  if (!userId) return null;
+  const fromRound = myRoundEffects.find(
+    (e) => e.playedByPlayerId === userId && e.effect.kind === kind,
+  );
+  if (fromRound) return fromRound;
+  if (
+    activeEffect?.playedByPlayerId === userId &&
+    activeEffect.effect.kind === kind &&
+    (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
+  ) {
+    return activeEffect;
+  }
+  return null;
+}
+
+function getDisabledOptionCodes(
+  disabledOptionEff: CardEffectEvent | null,
+): AnswerCode[] {
+  if (
+    disabledOptionEff?.effect.kind !== "OPTION_DISABLE" ||
+    !disabledOptionEff.effect.indexes
+  ) {
+    return [];
+  }
+  return disabledOptionEff.effect.indexes
+    .map((idx: number) => ANSWER_CODES[idx])
+    .filter((code: AnswerCode | undefined): code is AnswerCode =>
+      Boolean(code),
+    );
+}
+
+function getEffectDurationMs(
+  effect: CardEffectEvent | null,
+): number | undefined {
+  if (!effect) return undefined;
+  const inner = effect.effect as { durationMs?: number; delayMs?: number };
+  return inner.durationMs ?? inner.delayMs;
+}
+
+function useRoundEffectFlag(
+  myRoundEffects: CardEffectEvent[],
+  kind: CardEffectEvent["effect"]["kind"],
+  currentRoundNo: number,
+): boolean {
+  const effect = myRoundEffects.find((e) => e.effect.kind === kind) ?? null;
+  return useTimedEffectFlag(
+    effect,
+    getEffectDurationMs(effect),
+    currentRoundNo,
+  );
+}
+
+function useGameCardEffects({
+  cardState,
+  userId,
+  isObserving,
+  currentRoundNo,
+  roundEndTime,
+}: {
+  cardState: Readonly<CardState>;
+  userId: string | null;
+  isObserving: boolean;
+  currentRoundNo: number;
+  roundEndTime: number | null | undefined;
+}) {
+  const myRoundEffects = getMyRoundEffects(
+    cardState.activeRoundEffects,
+    isObserving,
+    userId,
+  );
+  const activeEffect = cardState.lastResolvedEffect;
+  const isTargetOfActiveEffect = Boolean(
+    !isObserving &&
+    activeEffect &&
+    userId &&
+    isTargetedByEffect(activeEffect, userId),
+  );
+
+  const timeOffsetSeconds = getTimeOffsetSeconds(roundEndTime, myRoundEffects);
+  const timeDelta = getTimeDelta(
+    myRoundEffects,
+    activeEffect,
+    currentRoundNo,
+    isTargetOfActiveEffect,
+  );
+
+  const isOptionLocked = useRoundEffectFlag(
+    myRoundEffects,
+    "OPTION_LOCK",
+    currentRoundNo,
+  );
+  const isFoggy = useRoundEffectFlag(
+    myRoundEffects,
+    "VISUAL_OVERLAY",
+    currentRoundNo,
+  );
+  const isDelayRender = useRoundEffectFlag(
+    myRoundEffects,
+    "DELAY_RENDER",
+    currentRoundNo,
+  );
+  const isSemanticFlipped = useRoundEffectFlag(
+    myRoundEffects,
+    "SEMANTIC_FLIP",
+    currentRoundNo,
+  );
+
+  const fakeEff = findRoundOrActiveEffect(
+    myRoundEffects,
+    activeEffect,
+    "OPTION_FAKE",
+    currentRoundNo,
+    isTargetOfActiveEffect,
+  );
+  const activeFake = useTimedEffectFlag(
+    fakeEff,
+    getEffectDurationMs(fakeEff),
+    currentRoundNo,
+  );
+
+  const hintEff = findRoundOrActiveEffect(
+    myRoundEffects,
+    activeEffect,
+    "HINT_REVEAL",
+    currentRoundNo,
+    isTargetOfActiveEffect,
+  );
+  const hintPartial =
+    hintEff?.effect.kind === "HINT_REVEAL" ? hintEff.effect.partial : null;
+
+  const disabledOptionEff = findRoundOrActiveEffect(
+    myRoundEffects,
+    activeEffect,
+    "OPTION_DISABLE",
+    currentRoundNo,
+    Boolean(userId && activeEffect?.playedByPlayerId === userId),
+  );
+  const disabledOptionCodes = getDisabledOptionCodes(disabledOptionEff);
+
+  const fakeFlaggedIndexes =
+    activeFake && fakeEff?.effect.kind === "OPTION_FAKE"
+      ? (fakeEff.effect.indexes ?? [])
+      : [];
+
+  const burningEff = findRoundOrActiveEffect(
+    myRoundEffects,
+    activeEffect,
+    "HAND_DESTROY",
+    currentRoundNo,
+    isTargetOfActiveEffect,
+  );
+  const burningCardId =
+    burningEff?.effect.kind === "HAND_DESTROY"
+      ? ((burningEff.effect.destroyedCardIds?.[0] as CardId) ?? null)
+      : null;
+
+  const hasShield = Boolean(
+    findSelfPlayedEffect(
+      myRoundEffects,
+      activeEffect,
+      "SHIELD",
+      userId,
+      currentRoundNo,
+    ),
+  );
+
+  const scoreMultiplierEff = findSelfPlayedEffect(
+    myRoundEffects,
+    activeEffect,
+    "SCORE_MULT",
+    userId,
+    currentRoundNo,
+  );
+  const scoreMultiplier =
+    scoreMultiplierEff?.effect.kind === "SCORE_MULT"
+      ? scoreMultiplierEff.effect.factor
+      : null;
+
+  return {
+    timeDelta,
+    timeOffsetSeconds,
+    isOptionLocked,
+    isFoggy,
+    isDelayRender,
+    isSemanticFlipped,
+    hintPartial,
+    disabledOptionCodes,
+    fakeFlaggedIndexes,
+    burningCardId,
+    hasShield,
+    scoreMultiplier,
+  };
+}
+
+interface GameOverlaysProps {
+  isEliminated: boolean;
+  isSpectatingAfterElimination: boolean;
+  eliminationReason: ReturnType<
+    typeof useSocketStore.getState
+  >["eliminationReason"];
+  onSpectate: () => void;
+  onOpenLeaveModal: () => void;
+  showTopicVoting: boolean;
+  currentOffer: CardState["currentOffer"];
+  showCardOffer: boolean;
+  onPickOfferedCard: (cardId: CardId, offerSeqNo: number) => void;
+  onDismissCardOffer: () => void;
+  pickingTarget: { cardId: CardId; offerSeqNo: number } | null;
+  players: NonNullable<
+    ReturnType<typeof useSocketStore.getState>["match"]
+  >["players"];
+  userId: string | null;
+  onPlayTargetCard: (
+    cardId: CardId,
+    offerSeqNo: number,
+    targetPlayerId?: string,
+  ) => void;
+  onCancelTargetPick: () => void;
+  lastResolvedEffect: CardState["lastResolvedEffect"];
+  onClearResolvedCardEffect: () => void;
+  isMatchFinished: boolean;
+  showLeaveModal: boolean;
+  onLeaveModalOpenChange: (open: boolean) => void;
+  onConfirmLeave: () => void;
+}
+
+function GameOverlays({
+  isEliminated,
+  isSpectatingAfterElimination,
+  eliminationReason,
+  onSpectate,
+  onOpenLeaveModal,
+  showTopicVoting,
+  currentOffer,
+  showCardOffer,
+  onPickOfferedCard,
+  onDismissCardOffer,
+  pickingTarget,
+  players,
+  userId,
+  onPlayTargetCard,
+  onCancelTargetPick,
+  lastResolvedEffect,
+  onClearResolvedCardEffect,
+  isMatchFinished,
+  showLeaveModal,
+  onLeaveModalOpenChange,
+  onConfirmLeave,
+}: Readonly<GameOverlaysProps>) {
+  return (
+    <>
+      {isEliminated && !isSpectatingAfterElimination && (
+        <EliminatedOverlay
+          reason={eliminationReason}
+          onSpectate={onSpectate}
+          onLeave={onOpenLeaveModal}
+        />
+      )}
+
+      {showTopicVoting && <TopicVotingOverlay />}
+
+      {showCardOffer && currentOffer && (
+        <CardOfferOverlay
+          roundNo={currentOffer.roundNo}
+          offeredCardIds={currentOffer.offeredCardIds}
+          offerSeqNo={currentOffer.offerSeqNo}
+          expiresAt={currentOffer.expiresAt}
+          onPickCard={onPickOfferedCard}
+          onDismiss={onDismissCardOffer}
+        />
+      )}
+
+      {pickingTarget && (
+        <CardTargetPicker
+          cardId={pickingTarget.cardId}
+          offerSeqNo={pickingTarget.offerSeqNo}
+          targets={players
+            .filter((p) => p.id !== userId && p.status === "ACTIVE")
+            .map((p) => ({ playerId: p.id, name: p.name }))}
+          onPick={(targetPlayerId) =>
+            onPlayTargetCard(
+              pickingTarget.cardId,
+              pickingTarget.offerSeqNo,
+              targetPlayerId,
+            )
+          }
+          onCancel={onCancelTargetPick}
+        />
+      )}
+
+      {lastResolvedEffect && (
+        <CardAnimation
+          event={lastResolvedEffect}
+          userId={userId}
+          players={players}
+          onComplete={onClearResolvedCardEffect}
+        />
+      )}
+
+      {isMatchFinished && <MatchFinishedOverlay />}
+
+      <LeaveMatchModal
+        open={showLeaveModal}
+        onOpenChange={onLeaveModalOpenChange}
+        onConfirm={onConfirmLeave}
+      />
+    </>
+  );
+}
+
 interface GamePageProps {
   params: Promise<{ matchId: string; locale?: string }>;
 }
@@ -124,7 +556,29 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     playCard,
     dismissCardOffer,
     clearResolvedCardEffect,
-  } = useSocketStore();
+  } = useSocketStore(
+    useShallow((state) => ({
+      match: state.match,
+      submitAnswer: state.submitAnswer,
+      userId: state.userId,
+      lastAnswerResult: state.lastAnswerResult,
+      pendingAnswer: state.pendingAnswer,
+      remainingCount: state.remainingCount,
+      leaveRoom: state.leaveRoom,
+      isEliminated: state.isEliminated,
+      eliminationReason: state.eliminationReason,
+      roomTerminated: state.roomTerminated,
+      roomTerminationMessage: state.roomTerminationMessage,
+      room: state.room,
+      requestSnapshot: state.requestSnapshot,
+      topicVoting: state.topicVoting,
+      cardState: state.cardState,
+      pickCard: state.pickCard,
+      playCard: state.playCard,
+      dismissCardOffer: state.dismissCardOffer,
+      clearResolvedCardEffect: state.clearResolvedCardEffect,
+    })),
+  );
 
   const [pickingTarget, setPickingTarget] = useState<{
     cardId: CardId;
@@ -142,31 +596,12 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
   const [isSpectatingAfterElimination, setIsSpectatingAfterElimination] =
     useState(false);
 
-  // Active temporary card visual effects targeting the local player (active players only)
-  const roundEffects = cardState.activeRoundEffects;
-  const myRoundEffects = useMemo(() => {
-    if (isObserving || !userId || !roundEffects || roundEffects.length === 0)
-      return [];
-    return roundEffects.filter(
-      (eff) =>
-        eff.targetPlayerIds?.includes(userId) ||
-        (eff.playedByPlayerId === userId && eff.targetPlayerIds?.length === 0),
-    );
-  }, [isObserving, roundEffects, userId]);
-
-  const activeEffect = cardState.lastResolvedEffect;
   const currentRoundNo = match?.currentRoundNo ?? 0;
 
-  const hasSecondChance = useMemo(
-    () => hasSecondChancePermission(cardState, userId, currentRoundNo),
-    [cardState, userId, currentRoundNo],
-  );
-
-  const handleSubmitAnswer = useCallback(
-    (mId: string, rNo: number, ans: string) => {
-      return submitAnswer(mId, rNo, ans);
-    },
-    [submitAnswer],
+  const hasSecondChance = hasSecondChancePermission(
+    cardState,
+    userId,
+    currentRoundNo,
   );
 
   const {
@@ -188,7 +623,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     lastAnswerResult,
     isSpectator: isObserving,
     hasSecondChance,
-    submitAnswer: handleSubmitAnswer,
+    submitAnswer,
   });
 
   useGamePageLifecycle({
@@ -209,295 +644,101 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
   // user.
 
   const maxPlayers = room?.maxPlayers ?? GAME_CONFIG.MAX_PLAYERS;
+  const players = match?.players?.length
+    ? match.players
+    : (room?.players ?? []);
   const livePlayerCount =
     remainingCount ??
     match?.players?.filter((p) => p.status !== "ELIMINATED").length ??
     0;
 
-  const isTargetOfActiveEffect = Boolean(
-    !isObserving &&
-    activeEffect &&
-    userId &&
-    (activeEffect.targetPlayerIds?.includes(userId) ||
-      (activeEffect.playedByPlayerId === userId &&
-        activeEffect.targetPlayerIds?.length === 0)),
-  );
-
-  const [timeDelta, setTimeDelta] = useState<{
-    deltaSeconds: number;
-    key: number;
-  } | null>(null);
-
-  // Compute a single offset from myRoundEffects
-  const timeOffsetSeconds = useMemo(() => {
-    // If server provides roundEndTime, server has authoritative timing
-    // so we maintain server-authoritative time calculation
-    if (match?.roundEndTime) return 0;
-
-    const timerEff = myRoundEffects.find(
-      (e) =>
-        e.effect.kind === "TIMER_MODIFY" || e.effect.kind === "QUESTION_REPLAY",
-    );
-    if (timerEff) {
-      const deltaMs =
-        timerEff.effect.kind === "TIMER_MODIFY"
-          ? (timerEff.effect.deltaMs ?? 0)
-          : ((timerEff.effect as { extraMs?: number }).extraMs ?? 0);
-      return Math.round(deltaMs / 1000);
-    }
-    return 0;
-  }, [match?.roundEndTime, myRoundEffects]);
-
-  // Trigger time delta animation when activeEffect lands during round
-  React.useEffect(() => {
-    if (!activeEffect || !userId) return;
-    const isTarget =
-      activeEffect.targetPlayerIds?.includes(userId) ||
-      (activeEffect.playedByPlayerId === userId &&
-        activeEffect.targetPlayerIds?.length === 0);
-
-    if (
-      isTarget &&
-      (activeEffect.effect.kind === "TIMER_MODIFY" ||
-        activeEffect.effect.kind === "QUESTION_REPLAY") &&
-      (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
-    ) {
-      const deltaMs =
-        activeEffect.effect.kind === "TIMER_MODIFY"
-          ? (activeEffect.effect.deltaMs ?? 0)
-          : ((activeEffect.effect as { extraMs?: number }).extraMs ?? 0);
-      const deltaSec = Math.round(deltaMs / 1000);
-      if (deltaSec !== 0) {
-        setTimeDelta({ deltaSeconds: deltaSec, key: Date.now() });
-      }
-    }
-  }, [activeEffect, userId, currentRoundNo]);
+  const {
+    timeDelta,
+    timeOffsetSeconds,
+    isOptionLocked,
+    isFoggy,
+    isDelayRender,
+    isSemanticFlipped,
+    hintPartial,
+    disabledOptionCodes,
+    fakeFlaggedIndexes,
+    burningCardId,
+    hasShield,
+    scoreMultiplier,
+  } = useGameCardEffects({
+    cardState,
+    userId,
+    isObserving,
+    currentRoundNo,
+    roundEndTime: match?.roundEndTime,
+  });
 
   const displayTimeLeft = Math.max(0, timeLeft + timeOffsetSeconds);
+  const hasAnswered =
+    activePendingAnswer !== null || activeAnswerResult !== null;
+  const isAnswerDisabled =
+    roundCompleted ||
+    (!isObserving && !hasSecondChance && hasAnswered) ||
+    !match?.id ||
+    currentRoundNo <= 0;
 
-  // 1. OPTION_LOCK: auto-unlocks after remaining server time or durationMs
-  const lockEff = useMemo(
-    () => myRoundEffects.find((e) => e.effect.kind === "OPTION_LOCK") ?? null,
-    [myRoundEffects],
+  const showTopicVoting = Boolean(
+    match?.id && topicVoting?.matchId === match.id && !topicVoting?.isFinished,
   );
-  const isOptionLocked = useTimedEffectFlag(
-    lockEff,
-    lockEff?.effect.kind === "OPTION_LOCK"
-      ? lockEff.effect.durationMs
-      : undefined,
-    currentRoundNo,
+  const showCardOffer = Boolean(
+    cardState.currentOffer &&
+    match?.id &&
+    cardState.currentOffer.matchId === match.id &&
+    !isObserving,
   );
+  const showSpectatorBanner =
+    isSpectator || (isEliminated && isSpectatingAfterElimination);
 
-  // 2. VISUAL_OVERLAY (Brain Fog): auto-clears after remaining server time or durationMs
-  const fogEff = useMemo(
-    () =>
-      myRoundEffects.find((e) => e.effect.kind === "VISUAL_OVERLAY") ?? null,
-    [myRoundEffects],
-  );
-  const isFoggy = useTimedEffectFlag(
-    fogEff,
-    fogEff?.effect.kind === "VISUAL_OVERLAY"
-      ? fogEff.effect.durationMs
-      : undefined,
-    currentRoundNo,
-  );
+  const handlePickHandCard = (cardId: CardId) => {
+    const offerSeqNo = cardState.offerSeqNoByCardId[cardId];
+    if (!offerSeqNo || offerSeqNo <= 0) return;
+    setPickingTarget({ cardId, offerSeqNo });
+  };
 
-  // 3. DELAY_RENDER: reveals after remaining server time or delayMs
-  const delayEff = useMemo(
-    () => myRoundEffects.find((e) => e.effect.kind === "DELAY_RENDER") ?? null,
-    [myRoundEffects],
-  );
-  const isDelayRender = useTimedEffectFlag(
-    delayEff,
-    delayEff?.effect.kind === "DELAY_RENDER"
-      ? delayEff.effect.delayMs
-      : undefined,
-    currentRoundNo,
-  );
-
-  // 4. SEMANTIC_FLIP: resets after remaining server time or durationMs
-  const flipEff = useMemo(
-    () => myRoundEffects.find((e) => e.effect.kind === "SEMANTIC_FLIP") ?? null,
-    [myRoundEffects],
-  );
-  const isSemanticFlipped = useTimedEffectFlag(
-    flipEff,
-    flipEff?.effect.kind === "SEMANTIC_FLIP"
-      ? flipEff.effect.durationMs
-      : undefined,
-    currentRoundNo,
-  );
-
-  // 5. OPTION_FAKE: auto-clears after remaining server time or durationMs
-  const fakeEff = useMemo(
-    () =>
-      (myRoundEffects.find((e) => e.effect.kind === "OPTION_FAKE") ||
-        (isTargetOfActiveEffect &&
-        activeEffect?.effect.kind === "OPTION_FAKE" &&
-        (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
-          ? activeEffect
-          : null)) ??
-      null,
-    [myRoundEffects, isTargetOfActiveEffect, activeEffect, currentRoundNo],
-  );
-  const activeFake = useTimedEffectFlag(
-    fakeEff,
-    fakeEff?.effect.kind === "OPTION_FAKE"
-      ? fakeEff.effect.durationMs
-      : undefined,
-    currentRoundNo,
-  );
-
-  const hintPartial = useMemo(() => {
-    const eff =
-      (myRoundEffects.find((e) => e.effect.kind === "HINT_REVEAL") ||
-        (isTargetOfActiveEffect &&
-        activeEffect?.effect.kind === "HINT_REVEAL" &&
-        (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
-          ? activeEffect
-          : null)) ??
-      null;
-    return eff?.effect.kind === "HINT_REVEAL" ? eff.effect.partial : null;
-  }, [myRoundEffects, isTargetOfActiveEffect, activeEffect, currentRoundNo]);
-
-  const disabledOptionCodes = useMemo(() => {
-    const eff =
-      (myRoundEffects.find((e) => e.effect.kind === "OPTION_DISABLE") ||
-        (userId &&
-        activeEffect?.playedByPlayerId === userId &&
-        activeEffect?.effect.kind === "OPTION_DISABLE" &&
-        (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
-          ? activeEffect
-          : null)) ??
-      null;
-    if (eff && eff.effect.kind === "OPTION_DISABLE" && eff.effect.indexes) {
-      return eff.effect.indexes
-        .map((idx: number) => ANSWER_CODES[idx])
-        .filter((code: AnswerCode | undefined): code is AnswerCode =>
-          Boolean(code),
-        );
+  const handleConfirmLeave = () => {
+    const currentRoomId = useSocketStore.getState().room?.id;
+    if (currentRoomId) {
+      leaveRoom(currentRoomId);
     }
-    return [];
-  }, [myRoundEffects, userId, activeEffect, currentRoundNo]);
-
-  const fakeFlaggedIndexes = useMemo(() => {
-    if (!activeFake || !fakeEff || fakeEff.effect.kind !== "OPTION_FAKE") {
-      return [];
-    }
-    return fakeEff.effect.indexes ?? [];
-  }, [activeFake, fakeEff]);
-
-  const burningCardId = useMemo(() => {
-    const eff =
-      (myRoundEffects.find((e) => e.effect.kind === "HAND_DESTROY") ||
-        (isTargetOfActiveEffect &&
-        activeEffect?.effect.kind === "HAND_DESTROY" &&
-        (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
-          ? activeEffect
-          : null)) ??
-      null;
-    return eff?.effect.kind === "HAND_DESTROY"
-      ? ((eff.effect.destroyedCardIds?.[0] as CardId) ?? null)
-      : null;
-  }, [myRoundEffects, isTargetOfActiveEffect, activeEffect, currentRoundNo]);
-
-  const hasShield = Boolean(
-    userId &&
-    (myRoundEffects.some(
-      (e) => e.playedByPlayerId === userId && e.effect.kind === "SHIELD",
-    ) ||
-      (activeEffect?.playedByPlayerId === userId &&
-        activeEffect?.effect.kind === "SHIELD" &&
-        (activeEffect.targetRoundNo ?? activeEffect.roundNo) ===
-          currentRoundNo)),
-  );
-
-  const scoreMultiplier = useMemo(() => {
-    const eff =
-      (myRoundEffects.find(
-        (e) => e.playedByPlayerId === userId && e.effect.kind === "SCORE_MULT",
-      ) ||
-        (userId &&
-        activeEffect?.playedByPlayerId === userId &&
-        activeEffect?.effect.kind === "SCORE_MULT" &&
-        (activeEffect.targetRoundNo ?? activeEffect.roundNo) === currentRoundNo
-          ? activeEffect
-          : null)) ??
-      null;
-    return eff?.effect.kind === "SCORE_MULT" ? eff.effect.factor : null;
-  }, [myRoundEffects, userId, activeEffect, currentRoundNo]);
+    router.push("/room/create");
+  };
 
   return (
     <AppShellLayout>
-      {isEliminated && !isSpectatingAfterElimination && (
-        <EliminatedOverlay
-          reason={eliminationReason}
-          onSpectate={() => setIsSpectatingAfterElimination(true)}
-          onLeave={() => setShowLeaveModal(true)}
-        />
-      )}
-
-      {/* Pre-Match Topic Ban Draft Overlay */}
-      {Boolean(
-        match?.id &&
-        topicVoting &&
-        topicVoting.matchId === match.id &&
-        !topicVoting.isFinished,
-      ) && <TopicVotingOverlay />}
-
-      {/* Phase 2: Milestone Card Offer Overlay */}
-      {Boolean(
-        cardState.currentOffer &&
-        match?.id &&
-        cardState.currentOffer.matchId === match.id &&
-        !isObserving,
-      ) && (
-        <CardOfferOverlay
-          roundNo={cardState.currentOffer!.roundNo}
-          offeredCardIds={cardState.currentOffer!.offeredCardIds}
-          offerSeqNo={cardState.currentOffer!.offerSeqNo}
-          expiresAt={cardState.currentOffer!.expiresAt}
-          onPickCard={(cardId, offerSeqNo) => {
-            pickCard(cardId, offerSeqNo);
-          }}
-          onDismiss={dismissCardOffer}
-        />
-      )}
-
-      {/* Phase 2: Card Target Picker Overlay */}
-      {pickingTarget && (
-        <CardTargetPicker
-          cardId={pickingTarget.cardId}
-          offerSeqNo={pickingTarget.offerSeqNo}
-          targets={(match?.players ?? room?.players ?? [])
-            .filter((p) => p.id !== userId && p.status === "ACTIVE")
-            .map((p) => ({ playerId: p.id, name: p.name }))}
-          onPick={(targetPlayerId) => {
-            playCard(
-              pickingTarget.cardId,
-              pickingTarget.offerSeqNo,
-              targetPlayerId,
-            );
-            setPickingTarget(null);
-          }}
-          onCancel={() => setPickingTarget(null)}
-        />
-      )}
-
-      {/* Phase 2: Card Animation Banner */}
-      {cardState.lastResolvedEffect && (
-        <CardAnimation
-          event={cardState.lastResolvedEffect}
-          userId={userId}
-          players={match?.players ?? room?.players ?? []}
-          onComplete={clearResolvedCardEffect}
-        />
-      )}
+      <GameOverlays
+        isEliminated={isEliminated}
+        isSpectatingAfterElimination={isSpectatingAfterElimination}
+        eliminationReason={eliminationReason}
+        onSpectate={() => setIsSpectatingAfterElimination(true)}
+        onOpenLeaveModal={() => setShowLeaveModal(true)}
+        showTopicVoting={showTopicVoting}
+        currentOffer={cardState.currentOffer}
+        showCardOffer={showCardOffer}
+        onPickOfferedCard={pickCard}
+        onDismissCardOffer={dismissCardOffer}
+        pickingTarget={pickingTarget}
+        players={players}
+        userId={userId}
+        onPlayTargetCard={(cardId, offerSeqNo, targetPlayerId) => {
+          playCard(cardId, offerSeqNo, targetPlayerId);
+          setPickingTarget(null);
+        }}
+        onCancelTargetPick={() => setPickingTarget(null)}
+        lastResolvedEffect={cardState.lastResolvedEffect}
+        onClearResolvedCardEffect={clearResolvedCardEffect}
+        isMatchFinished={match?.status === "FINISHED"}
+        showLeaveModal={showLeaveModal}
+        onLeaveModalOpenChange={setShowLeaveModal}
+        onConfirmLeave={handleConfirmLeave}
+      />
 
       {/* Spectator banner: shown for drop-in spectators or eliminated players who chose to spectate */}
-      {(isSpectator || (isEliminated && isSpectatingAfterElimination)) && (
-        <SpectatorBanner isEliminated={isEliminated} />
-      )}
+      {showSpectatorBanner && <SpectatorBanner isEliminated={isEliminated} />}
 
       <div className="max-w-6xl mx-auto w-full space-y-6 pt-2 select-none animate-slide-up">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -527,9 +768,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
               hasCurrentQuestion={hasCurrentQuestion}
               questionText={questionText}
               roundCompleted={roundCompleted}
-              hasAnswered={
-                activePendingAnswer !== null || activeAnswerResult !== null
-              }
+              hasAnswered={hasAnswered}
               isFoggy={isFoggy}
               isDelayRender={isDelayRender}
               isSemanticFlipped={isSemanticFlipped}
@@ -542,15 +781,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
               options={options}
               getTileVariant={getTileVariant}
               onSelect={handleSelectAnswer}
-              disabled={
-                roundCompleted ||
-                (!isObserving &&
-                  !hasSecondChance &&
-                  (activePendingAnswer !== null ||
-                    activeAnswerResult !== null)) ||
-                !match?.id ||
-                (match?.currentRoundNo ?? 0) <= 0
-              }
+              disabled={isAnswerDisabled}
               disabledOptionCodes={disabledOptionCodes}
               isOptionLocked={isOptionLocked}
               fakeFlaggedIndexes={fakeFlaggedIndexes}
@@ -576,14 +807,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
                   hand={cardState.hand}
                   playedCardIds={cardState.playedCardIds}
                   classId={cardState.classId}
-                  onPickCard={(cardId) => {
-                    const offerSeqNo = cardState.offerSeqNoByCardId[cardId];
-                    if (!offerSeqNo || offerSeqNo <= 0) return;
-                    setPickingTarget({
-                      cardId,
-                      offerSeqNo,
-                    });
-                  }}
+                  onPickCard={handlePickHandCard}
                   disabled={roundCompleted || isObserving}
                   burningCardId={burningCardId}
                 />
@@ -594,14 +818,10 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
           {/* Sidebar Panel: Live Feed & Eliminators */}
           <GameSidebarPanel
             timeLeft={displayTimeLeft}
-            hasAnswered={
-              activePendingAnswer !== null || activeAnswerResult !== null
-            }
+            hasAnswered={hasAnswered}
             isCorrect={activeAnswerResult?.isCorrect ?? null}
             isEliminated={isEliminated}
-            players={
-              match?.players?.length ? match.players : (room?.players ?? [])
-            }
+            players={players}
             userId={userId}
             roundCompleted={roundCompleted}
             matchStatus={match?.status}
@@ -609,21 +829,6 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
           />
         </div>
       </div>
-
-      {match?.status === "FINISHED" && <MatchFinishedOverlay />}
-
-      {/* Leave Match Modal */}
-      <LeaveMatchModal
-        open={showLeaveModal}
-        onOpenChange={setShowLeaveModal}
-        onConfirm={() => {
-          const currentRoomId = useSocketStore.getState().room?.id;
-          if (currentRoomId) {
-            leaveRoom(currentRoomId);
-          }
-          router.push("/room/create");
-        }}
-      />
     </AppShellLayout>
   );
 }

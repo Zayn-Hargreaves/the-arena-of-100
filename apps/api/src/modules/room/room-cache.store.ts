@@ -6,6 +6,7 @@
 // methods and is independently unit-testable.
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import { Logger } from "@nestjs/common";
 import { RedisService } from "../redis/redis.service";
 
@@ -45,12 +46,14 @@ if hasSnapshot then
   v = v - tonumber(ARGV[1])
   if v < 0 then v = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(v))
+  redis.call('hincrby', KEYS[1], 'countVer', 1)
   if redis.call('ttl', KEYS[1]) < 0 then
     redis.call('expire', KEYS[1], tonumber(ARGV[2]))
   end
   return v
 else
   redis.call('hincrby', KEYS[1], 'pendingDelta', -tonumber(ARGV[1]))
+  redis.call('hincrby', KEYS[1], 'countVer', 1)
   if not existed or redis.call('ttl', KEYS[1]) < 0 then
     redis.call('expire', KEYS[1], tonumber(ARGV[2]))
   end
@@ -67,6 +70,7 @@ const INCR_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
 local hasSnapshot = redis.call('hexists', KEYS[1], 'id') == 1
 local field = hasSnapshot and 'playerCount' or 'pendingDelta'
 local v = redis.call('hincrby', KEYS[1], field, 1)
+redis.call('hincrby', KEYS[1], 'countVer', 1)
 local ttl = redis.call('ttl', KEYS[1])
 if ttl < 0 then
   redis.call('expire', KEYS[1], tonumber(ARGV[1]))
@@ -99,8 +103,10 @@ if not hasSnapshot then
   local count = tonumber(ARGV[8])
   if count < 0 then count = 0 end
   redis.call('hset', KEYS[1], 'playerCount', tostring(count))
+  redis.call('hset', KEYS[1], 'snapshotGen', ARGV[11])
 end
 redis.call('hdel', KEYS[1], 'pendingDelta')
+redis.call('hincrby', KEYS[1], 'countVer', 1)
 redis.call('hset', KEYS[1],
   'id', ARGV[1],
   'code', ARGV[2],
@@ -112,6 +118,33 @@ redis.call('hset', KEYS[1],
 )
 redis.call('expire', KEYS[1], tonumber(ARGV[9]))
 return 1
+`;
+
+// Atomic Lua script that reconciles `playerCount` to the authoritative DB
+// membership count when the snapshot Hash already exists (HEXISTS id == 1),
+// its `snapshotGen` matches ARGV[4], and its `countVer` matches ARGV[3].
+// Returns:
+// - >= 0: reconciled playerCount (and clears stale `pendingDelta`, bumps `countVer`)
+// - -1: snapshot exists but `snapshotGen` or `countVer` changed concurrently (conflict)
+// - nil: no snapshot exists (HEXISTS id == 0)
+const RECONCILE_PLAYER_COUNT_SCRIPT = `${DROP_NON_HASH_LEGACY_KEY}
+if redis.call('hexists', KEYS[1], 'id') == 1 then
+  local curGen = redis.call('hget', KEYS[1], 'snapshotGen') or ''
+  local expectedGen = ARGV[4] or ''
+  local curVer = tonumber(redis.call('hget', KEYS[1], 'countVer') or '0') or 0
+  local expectedVer = tonumber(ARGV[3] or '0') or 0
+  if curGen ~= expectedGen or curVer ~= expectedVer then
+    return -1
+  end
+  local count = tonumber(ARGV[1])
+  if count < 0 then count = 0 end
+  redis.call('hset', KEYS[1], 'playerCount', tostring(count))
+  redis.call('hdel', KEYS[1], 'pendingDelta')
+  redis.call('hincrby', KEYS[1], 'countVer', 1)
+  redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+  return count
+end
+return nil
 `;
 
 interface RoomSnapshotInput {
@@ -230,6 +263,7 @@ export class RoomCacheStore {
         String(room.players.length),
         String(ROOM_CACHE_TTL_SECONDS),
         String(consumedDelta),
+        randomUUID(),
       ],
     );
   }
@@ -258,6 +292,69 @@ export class RoomCacheStore {
         }`,
       );
       return Number.NaN;
+    }
+  }
+
+  async readCountVersion(
+    roomId: string,
+  ): Promise<{ version: number; generation: string } | null> {
+    try {
+      const raw = await this.redis.hgetall(roomSnapshotKey(roomId));
+      if (!raw || !raw.id) {
+        return null;
+      }
+      const ver = Number(raw.countVer ?? "0");
+      return {
+        version: Number.isFinite(ver) ? ver : 0,
+        generation: raw.snapshotGen ?? "",
+      };
+    } catch (error) {
+      if (isWrongTypeError(error)) {
+        await this.redis.del(roomSnapshotKey(roomId)).catch(() => undefined);
+      }
+      return null;
+    }
+  }
+
+  // Reconciles the cached Hash's `playerCount` to an authoritative DB count
+  // only when a snapshot already exists and both its `snapshotGen` and
+  // `countVer` still match `expected`. Distinguishes success from missing
+  // snapshot or concurrent modification conflict.
+  async reconcilePlayerCount(
+    roomId: string,
+    playerCount: number,
+    expected: { version: number; generation: string },
+  ): Promise<
+    | { status: "reconciled"; count: number }
+    | { status: "no_snapshot" }
+    | { status: "conflict" }
+  > {
+    try {
+      const result = await this.redis.eval(
+        RECONCILE_PLAYER_COUNT_SCRIPT,
+        [roomSnapshotKey(roomId)],
+        [
+          String(playerCount),
+          String(ROOM_CACHE_TTL_SECONDS),
+          String(expected.version),
+          expected.generation,
+        ],
+      );
+      if (result === null || result === undefined) {
+        return { status: "no_snapshot" };
+      }
+      const numeric = Number(result);
+      if (numeric === -1) {
+        return { status: "conflict" };
+      }
+      return { status: "reconciled", count: numeric };
+    } catch (error) {
+      this.logger.error(
+        `Failed to reconcile cached player count for room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return { status: "no_snapshot" };
     }
   }
 

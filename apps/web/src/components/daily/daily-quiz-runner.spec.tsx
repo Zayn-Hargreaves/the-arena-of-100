@@ -3,8 +3,7 @@ import React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DailyQuizRunner } from "./daily-quiz-runner";
-import type { PublicDailyQuestion } from "@arena/shared";
-import type { DailyAnswerInput } from "../../types/daily";
+import type { DailyAnswerInput, PublicDailyQuestion } from "@arena/shared";
 
 vi.mock("next-intl", async () => {
   const actual = await vi.importActual<typeof import("next-intl")>("next-intl");

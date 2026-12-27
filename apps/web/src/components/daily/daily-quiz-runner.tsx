@@ -3,8 +3,7 @@ import { useTranslations } from "next-intl";
 import { MessageCard } from "@/components/ui/message-card";
 import { DailyProgress } from "@/components/daily/daily-progress";
 import { DailyQuestionCard } from "@/components/daily/daily-question-card";
-import type { PublicDailyQuestion } from "@arena/shared";
-import type { DailyAnswerInput } from "@/types/daily";
+import type { DailyAnswerInput, PublicDailyQuestion } from "@arena/shared";
 
 interface DailyQuizRunnerProps {
   questionIndex: number;

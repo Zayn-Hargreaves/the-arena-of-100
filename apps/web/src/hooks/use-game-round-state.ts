@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { GAME_CONFIG, MatchStatus } from "@arena/shared";
 import type {
   LastAnswerResult,
@@ -10,6 +10,8 @@ import {
   determineTileVariant,
   resolveRevealedCorrectAnswer,
 } from "@/lib/game-round-helpers";
+
+const EMPTY_OPTIONS: NonNullable<Match["currentQuestion"]>["options"] = [];
 
 interface UseGameRoundStateOptions {
   matchId: string;
@@ -35,14 +37,10 @@ export function useGameRoundState({
   submitAnswer,
 }: UseGameRoundStateOptions) {
   const roundDuration = GAME_CONFIG.ROUND_DURATION_MS / 1000;
-  const { hasCurrentQuestion, questionText, options } = useMemo(() => {
-    const currentQuestion = match?.currentQuestion;
-    return {
-      hasCurrentQuestion: Boolean(currentQuestion),
-      questionText: currentQuestion?.content ?? "",
-      options: currentQuestion?.options ?? [],
-    };
-  }, [match?.currentQuestion]);
+  const currentQuestion = match?.currentQuestion;
+  const hasCurrentQuestion = Boolean(currentQuestion);
+  const questionText = currentQuestion?.content ?? "";
+  const options = currentQuestion?.options ?? EMPTY_OPTIONS;
 
   const activeRoundNo = match?.currentRoundNo;
   const activePendingAnswer =
@@ -57,12 +55,16 @@ export function useGameRoundState({
       : null;
 
   const [timeLeft, setTimeLeft] = useState(roundDuration);
-  const [selectedAnswer, setSelectedAnswer] = useState<string | null>(null);
-  const [roundCompleted, setRoundCompleted] = useState(false);
-  const [revealedCorrectAnswer, setRevealedCorrectAnswer] = useState<
-    string | null
-  >(null);
+  const [selection, setSelection] = useState<{
+    matchId: string;
+    roundNo: number | undefined;
+    answer: string;
+  } | null>(null);
 
+  const selectedAnswer =
+    selection?.matchId === matchId && selection.roundNo === activeRoundNo
+      ? selection.answer
+      : null;
   const effectiveSelectedAnswer =
     selectedAnswer ??
     activePendingAnswer?.answer ??
@@ -77,144 +79,70 @@ export function useGameRoundState({
     }
   }, []);
 
-  const lastTrackedRoundRef = useRef<number | null>(null);
-  const prevStatusRef = useRef<MatchStatus | null>(null);
-
-  // When round changes to a new active round, reset selectedAnswer, roundCompleted and revealedCorrectAnswer
-  useEffect(() => {
-    const isNowActive = match?.status === MatchStatus.ROUND_ACTIVE;
-    const statusChangedToActive =
-      isNowActive && prevStatusRef.current !== MatchStatus.ROUND_ACTIVE;
-    prevStatusRef.current = match?.status ?? null;
-
-    if (isNowActive) {
-      if (
-        activeRoundNo !== undefined &&
-        (activeRoundNo !== lastTrackedRoundRef.current || statusChangedToActive)
-      ) {
-        lastTrackedRoundRef.current = activeRoundNo;
-        setRoundCompleted(false);
-        setRevealedCorrectAnswer(null);
-        setSelectedAnswer(
-          activePendingAnswer?.answer ??
-            activeAnswerResult?.submittedAnswer ??
-            null,
-        );
-      }
-    }
-  }, [
-    match?.status,
-    activeRoundNo,
-    activePendingAnswer?.answer,
-    activeAnswerResult?.submittedAnswer,
-  ]);
-
-  const calculateTimeLeft = useCallback(
-    () => calculateRemainingSeconds(match?.roundEndTime, roundDuration),
-    [match?.roundEndTime, roundDuration],
-  );
+  const isRoundResultPhase = match?.status === MatchStatus.ROUND_RESULT;
+  const roundCompleted =
+    isRoundResultPhase || match?.status === MatchStatus.FINISHED;
 
   // Countdown timer: runs whenever status is ROUND_ACTIVE
+  const roundEndTime = match?.roundEndTime;
   useEffect(() => {
     if (match?.status !== MatchStatus.ROUND_ACTIVE || roundCompleted) {
       clearCountdownTimer();
       return;
     }
+    const computeTimeLeft = () =>
+      calculateRemainingSeconds(roundEndTime, roundDuration);
     clearCountdownTimer();
-    setTimeLeft(calculateTimeLeft());
+    setTimeLeft(computeTimeLeft());
     intervalRef.current = setInterval(() => {
-      setTimeLeft(calculateTimeLeft());
+      setTimeLeft(computeTimeLeft());
     }, 1000);
     return clearCountdownTimer;
   }, [
-    calculateTimeLeft,
+    roundEndTime,
+    roundDuration,
     match?.status,
     roundCompleted,
     activeRoundNo,
     clearCountdownTimer,
   ]);
 
-  const isRoundResultPhase =
-    match?.status === MatchStatus.ROUND_RESULT && match.roundEndTime === null;
-
-  useEffect(() => {
-    if (!isRoundResultPhase) return;
-
-    clearCountdownTimer();
-    setRoundCompleted(true);
-  }, [isRoundResultPhase, clearCountdownTimer]);
-
-  useEffect(() => {
-    if (!isRoundResultPhase) {
-      setRevealedCorrectAnswer(null);
-      return;
-    }
-
-    setRevealedCorrectAnswer(
-      resolveRevealedCorrectAnswer(
+  const revealedCorrectAnswer = isRoundResultPhase
+    ? resolveRevealedCorrectAnswer(
         activeAnswerResult,
         options,
         effectiveSelectedAnswer,
-      ),
-    );
-  }, [
-    isRoundResultPhase,
-    activeAnswerResult,
-    options,
-    effectiveSelectedAnswer,
-  ]);
+      )
+    : null;
 
-  const handleSelectAnswer = useCallback(
-    (option: string) => {
-      if (
-        roundCompleted ||
-        (!hasSecondChance && (activePendingAnswer || activeAnswerResult)) ||
-        !match?.id ||
-        match.currentRoundNo <= 0 ||
-        isSpectator
-      ) {
-        return;
-      }
-      const prevAnswer = selectedAnswer;
-      setSelectedAnswer(option);
-      const subResult = submitAnswer(match.id, match.currentRoundNo, option);
-      if (subResult === null) {
-        setSelectedAnswer(prevAnswer);
-      }
-    },
-    [
-      roundCompleted,
-      hasSecondChance,
-      activePendingAnswer,
-      activeAnswerResult,
-      selectedAnswer,
-      isSpectator,
-      match?.id,
-      match?.currentRoundNo,
-      submitAnswer,
-    ],
-  );
+  const handleSelectAnswer = (option: string) => {
+    if (
+      roundCompleted ||
+      (!hasSecondChance && (activePendingAnswer || activeAnswerResult)) ||
+      !match?.id ||
+      match.currentRoundNo <= 0 ||
+      isSpectator
+    ) {
+      return;
+    }
+    const prevSelection = selection;
+    setSelection({ matchId, roundNo: activeRoundNo, answer: option });
+    const subResult = submitAnswer(match.id, match.currentRoundNo, option);
+    if (subResult === null) {
+      setSelection(prevSelection);
+    }
+  };
 
-  const getTileVariant = useCallback(
-    (answerCode: string) =>
-      determineTileVariant({
-        answerCode,
-        roundCompleted,
-        hasSecondChance,
-        revealedCorrectAnswer,
-        effectiveSelectedAnswer,
-        activePendingAnswer,
-        activeAnswerResult,
-      }),
-    [
+  const getTileVariant = (answerCode: string) =>
+    determineTileVariant({
+      answerCode,
       roundCompleted,
       hasSecondChance,
       revealedCorrectAnswer,
       effectiveSelectedAnswer,
       activePendingAnswer,
       activeAnswerResult,
-    ],
-  );
+    });
 
   return {
     activeAnswerResult,

@@ -72,12 +72,14 @@ vi.mock("@/components/game", () => ({
     roundNo: number;
     livePlayerCount: number;
     maxPlayers: number;
+    timeDelta?: { deltaSeconds: number; key: number } | null;
   }) => (
     <div
       data-testid="ribbon"
       data-round={p.roundNo}
       data-live={p.livePlayerCount}
       data-max={p.maxPlayers}
+      data-time-delta={JSON.stringify(p.timeDelta ?? null)}
     />
   ),
   QuestionCard: (p: { hasCurrentQuestion: boolean }) => (
@@ -514,6 +516,97 @@ describe("GamePage — derived UI flags", () => {
     expect(ribbon.dataset.round).toBe("3");
     expect(ribbon.dataset.live).toBe("7");
     expect(ribbon.dataset.max).toBe("50");
+  });
+
+  it("derives timeDelta for current round and clears it on next round", async () => {
+    const timerEffect = {
+      matchId: "m1",
+      roundNo: 2,
+      targetRoundNo: 2,
+      cardId: "HT-1",
+      offerSeqNo: 1,
+      playedByPlayerId: "me",
+      targetPlayerIds: [],
+      effect: { kind: "TIMER_MODIFY", deltaMs: 5000 },
+      resolution: "MUTATION",
+      serverTimestamp: 12345,
+      expiresAtServer: null,
+      remainingMs: null,
+    };
+    const params = Promise.resolve({ matchId: "m1", locale: "en" });
+    h.state = baseState({
+      match: matchFixture({ currentRoundNo: 2 }),
+      cardState: {
+        classId: "SUPPORT",
+        hand: [],
+        playedCardIds: [],
+        offerSeqNoByCardId: {},
+        currentOffer: null,
+        lastResolvedEffect: timerEffect,
+        pendingNextRoundEffects: [],
+        activeRoundEffects: [timerEffect],
+      },
+    });
+    const utils = await renderPage("m1", params);
+    expect(screen.getByTestId("ribbon").dataset.timeDelta).toBe(
+      JSON.stringify({ deltaSeconds: 5, key: 12345 }),
+    );
+
+    // Next round starts without activeRoundEffects for round 3: timeDelta clears automatically
+    h.state = baseState({
+      match: matchFixture({ currentRoundNo: 3 }),
+      cardState: {
+        classId: "SUPPORT",
+        hand: [],
+        playedCardIds: [],
+        offerSeqNoByCardId: {},
+        currentOffer: null,
+        lastResolvedEffect: timerEffect,
+        pendingNextRoundEffects: [],
+        activeRoundEffects: [],
+      },
+    });
+    await act(async () => {
+      utils.rerender(
+        <Suspense fallback={<div data-testid="fallback" />}>
+          <GamePage params={params} />
+        </Suspense>,
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("ribbon").dataset.timeDelta).toBe("null");
+  });
+
+  it("ignores previous-round timer effects still present in activeRoundEffects", async () => {
+    const previousRoundTimerEffect = {
+      matchId: "m1",
+      roundNo: 2,
+      targetRoundNo: 2,
+      cardId: "HT-1",
+      offerSeqNo: 1,
+      playedByPlayerId: "me",
+      targetPlayerIds: [],
+      effect: { kind: "TIMER_MODIFY", deltaMs: 5000 },
+      resolution: "MUTATION",
+      serverTimestamp: 12345,
+      expiresAtServer: null,
+      remainingMs: null,
+    };
+    h.state = baseState({
+      match: matchFixture({ currentRoundNo: 3 }),
+      cardState: {
+        classId: "SUPPORT",
+        hand: [],
+        playedCardIds: [],
+        offerSeqNoByCardId: {},
+        currentOffer: null,
+        lastResolvedEffect: null,
+        pendingNextRoundEffects: [],
+        activeRoundEffects: [previousRoundTimerEffect],
+      },
+    });
+    await renderPage("m1");
+    expect(screen.getByTestId("ribbon").dataset.timeDelta).toBe("null");
   });
 });
 

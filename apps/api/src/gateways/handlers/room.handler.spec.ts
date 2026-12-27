@@ -33,6 +33,7 @@ describe("RoomHandler", () => {
       createRoomWithMembership: vi.fn(),
       joinRoom: vi.fn(),
       leaveRoom: vi.fn(),
+      leaveRoomWithResult: vi.fn(),
     } as unknown as RoomService;
     presenceService = {
       isPresent: vi.fn().mockResolvedValue(false),
@@ -708,15 +709,17 @@ describe("RoomHandler", () => {
       // just notify the lobby and let handleRoomPlayerLeft decide
       // whether to cancel the countdown. The new C1 path
       // (handleMatchPlayerLeft) must NOT be taken.
-      vi.mocked(roomService.leaveRoom).mockResolvedValue({
-        id: "r1",
-        currentMatchId: null,
-        status: RoomStatus.WAITING,
+      vi.mocked(roomService.leaveRoomWithResult).mockResolvedValue({
+        room: {
+          id: "r1",
+          currentMatchId: null,
+          status: RoomStatus.WAITING,
+        },
       } as any);
 
       await handler.handleLeaveRoom(client, server, { roomId: "r1" });
 
-      expect(roomService.leaveRoom).toHaveBeenCalledWith("r1", "u1");
+      expect(roomService.leaveRoomWithResult).toHaveBeenCalledWith("r1", "u1");
       expect(client.leave).toHaveBeenCalledWith("room:r1");
       expect(server.to).toHaveBeenCalledWith("room:r1");
       const serverEmit = (server.to as any).mock.results[0].value.emit;
@@ -733,16 +736,40 @@ describe("RoomHandler", () => {
       expect(gameLoopService.handleMatchPlayerLeft).not.toHaveBeenCalled();
     });
 
+    it("propagates newHostId in PLAYER_LEFT when host manually leaves a PRIVATE WAITING room", async () => {
+      vi.mocked(roomService.leaveRoomWithResult).mockResolvedValue({
+        room: {
+          id: "r1",
+          currentMatchId: null,
+          status: RoomStatus.WAITING,
+          hostId: "u2",
+        },
+        newHostId: "u2",
+      } as any);
+
+      await handler.handleLeaveRoom(client, server, { roomId: "r1" });
+
+      const serverEmit = (server.to as any).mock.results[0].value.emit;
+      expect(serverEmit).toHaveBeenCalledWith(ServerEvent.PLAYER_LEFT, {
+        roomId: "r1",
+        playerId: "u1",
+        reason: "LEFT",
+        hostId: "u2",
+      });
+    });
+
     it("C1 fix: notifies the game loop when leaving an IN_GAME room", async () => {
       // C1 fix: a player leaving an IN_GAME room must have their
       // match state machine updated to DISCONNECTED, otherwise the
       // SUBMIT_ANSWER gate (which checks `status === ACTIVE`) keeps
       // accepting their answers from a socket that no longer
       // belongs to the ROOM channel. This is a cheating vector.
-      vi.mocked(roomService.leaveRoom).mockResolvedValue({
-        id: "r1",
-        currentMatchId: "m1",
-        status: RoomStatus.IN_GAME,
+      vi.mocked(roomService.leaveRoomWithResult).mockResolvedValue({
+        room: {
+          id: "r1",
+          currentMatchId: "m1",
+          status: RoomStatus.IN_GAME,
+        },
       } as any);
       // Add the new method to the mock so the handler can call it.
       (
@@ -753,7 +780,7 @@ describe("RoomHandler", () => {
 
       await handler.handleLeaveRoom(client, server, { roomId: "r1" });
 
-      expect(roomService.leaveRoom).toHaveBeenCalledWith("r1", "u1");
+      expect(roomService.leaveRoomWithResult).toHaveBeenCalledWith("r1", "u1");
       expect(client.leave).toHaveBeenCalledWith("room:r1");
       // The new C1 path is taken: game loop is notified.
       expect(
@@ -776,10 +803,12 @@ describe("RoomHandler", () => {
       // has a currentMatchId (the match ended moments ago). Marking
       // the player DISCONNECTED is harmless but consistent with the
       // IN_GAME path.
-      vi.mocked(roomService.leaveRoom).mockResolvedValue({
-        id: "r1",
-        currentMatchId: "m1",
-        status: RoomStatus.FINISHED,
+      vi.mocked(roomService.leaveRoomWithResult).mockResolvedValue({
+        room: {
+          id: "r1",
+          currentMatchId: "m1",
+          status: RoomStatus.FINISHED,
+        },
       } as any);
       (
         gameLoopService as unknown as {
@@ -803,10 +832,12 @@ describe("RoomHandler", () => {
       // (e.g. the match was rolled back). The C1 path requires
       // BOTH a currentMatchId AND an IN_GAME/FINISHED status. If
       // either is missing we fall through to the lobby path.
-      vi.mocked(roomService.leaveRoom).mockResolvedValue({
-        id: "r1",
-        currentMatchId: null,
-        status: RoomStatus.IN_GAME,
+      vi.mocked(roomService.leaveRoomWithResult).mockResolvedValue({
+        room: {
+          id: "r1",
+          currentMatchId: null,
+          status: RoomStatus.IN_GAME,
+        },
       } as any);
       (
         gameLoopService as unknown as {
@@ -833,7 +864,9 @@ describe("RoomHandler", () => {
     });
 
     it("emits error on failure", async () => {
-      vi.mocked(roomService.leaveRoom).mockRejectedValue(new Error("fail"));
+      vi.mocked(roomService.leaveRoomWithResult).mockRejectedValue(
+        new Error("fail"),
+      );
       await handler.handleLeaveRoom(client, server, { roomId: "r1" });
       expect(client.emit).toHaveBeenCalledWith(
         ServerEvent.ERROR,
@@ -845,7 +878,7 @@ describe("RoomHandler", () => {
     });
 
     it("emits specific error on RoomError during leaveRoom", async () => {
-      vi.mocked(roomService.leaveRoom).mockRejectedValue(
+      vi.mocked(roomService.leaveRoomWithResult).mockRejectedValue(
         new RoomError(ErrorCode.ROOM_NOT_FOUND),
       );
       await handler.handleLeaveRoom(client, server, { roomId: "r1" });

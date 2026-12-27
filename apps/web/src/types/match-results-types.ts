@@ -16,7 +16,12 @@ export interface MatchResultApiResponse {
     eloBefore?: number | null;
     eloAfter?: number | null;
     eloDelta?: number | null;
-    user?: { id?: string; username?: string; avatar?: string; elo?: number };
+    user?: {
+      id?: string;
+      username?: string;
+      avatar?: string | null;
+      elo?: number;
+    } | null;
   }>;
 }
 

@@ -24,6 +24,7 @@ export default function LocalNotFound() {
           {/* Floating Sparkle Star Left */}
           <div className="absolute top-[10%] left-[10%] animate-pulse">
             <svg
+              aria-hidden="true"
               className="w-16 h-16 text-candy-mint"
               viewBox="0 0 24 24"
               fill="currentColor"
@@ -34,6 +35,7 @@ export default function LocalNotFound() {
           {/* Floating Sparkle Star Right */}
           <div className="absolute bottom-[15%] right-[10%] animate-pulse delay-500">
             <svg
+              aria-hidden="true"
               className="w-20 h-20 text-candy-pink"
               viewBox="0 0 24 24"
               fill="currentColor"
@@ -44,6 +46,7 @@ export default function LocalNotFound() {
           {/* Retro Target Circle Right */}
           <div className="absolute top-[15%] right-[12%]">
             <svg
+              aria-hidden="true"
               className="w-16 h-16 text-candy-mint animate-spin"
               style={{ animationDuration: "12s" }}
               viewBox="0 0 24 24"
@@ -61,6 +64,7 @@ export default function LocalNotFound() {
           {/* Logo & Bouncing Crown SVG */}
           <div className="relative mb-2 flex flex-col items-center">
             <svg
+              aria-hidden="true"
               className="w-16 h-16 select-none block animate-bounce text-candy-yellow"
               viewBox="0 0 24 24"
               fill="currentColor"
@@ -81,6 +85,7 @@ export default function LocalNotFound() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b-4 border-candy-ink pb-4">
               <div className="bg-candy-red text-white font-black text-sm px-4 py-2 border-4 border-candy-ink rounded-full inline-block uppercase tracking-wide transform -rotate-2">
                 <svg
+                  aria-hidden="true"
                   className="w-4 h-4 inline-block"
                   viewBox="0 0 24 24"
                   fill="none"
@@ -100,6 +105,7 @@ export default function LocalNotFound() {
                 {/* SVG Timer */}
                 <div className="bg-candy-yellow text-candy-ink font-black px-3 py-1 border-3 border-candy-ink rounded-lg flex items-center gap-1.5 animate-pulse">
                   <svg
+                    aria-hidden="true"
                     className="w-4 h-4"
                     viewBox="0 0 24 24"
                     fill="none"
@@ -143,6 +149,7 @@ export default function LocalNotFound() {
                 {t("optionA")}
                 <div className="absolute right-3 top-3.5 opacity-0 group-hover:opacity-100 transition-opacity">
                   <svg
+                    aria-hidden="true"
                     className="w-6 h-6 text-candy-red"
                     viewBox="0 0 24 24"
                     fill="none"
@@ -160,6 +167,7 @@ export default function LocalNotFound() {
                 {t("optionB")}
                 <div className="absolute right-3 top-3.5 opacity-0 group-hover:opacity-100 transition-opacity">
                   <svg
+                    aria-hidden="true"
                     className="w-6 h-6 text-candy-red"
                     viewBox="0 0 24 24"
                     fill="none"
@@ -177,6 +185,7 @@ export default function LocalNotFound() {
                 {t("optionC")}
                 <div className="absolute right-3 top-3.5 opacity-0 group-hover:opacity-100 transition-opacity">
                   <svg
+                    aria-hidden="true"
                     className="w-6 h-6 text-candy-red"
                     viewBox="0 0 24 24"
                     fill="none"
@@ -197,6 +206,7 @@ export default function LocalNotFound() {
                 {t("optionD")}
                 <div className="absolute right-4 top-3.5 opacity-0 group-hover:opacity-100 transition-all transform group-hover:translate-x-1">
                   <svg
+                    aria-hidden="true"
                     className="w-6 h-6"
                     viewBox="0 0 24 24"
                     fill="none"

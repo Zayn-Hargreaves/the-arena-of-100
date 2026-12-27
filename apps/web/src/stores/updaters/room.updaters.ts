@@ -173,7 +173,7 @@ export function applyRoomCountdownStartedState(
   return {
     room: {
       ...state.room,
-      status: data.roomStatus,
+      status: data.roomStatus as RoomStatus,
       countdownEndsAt: data.countdownEndsAt,
     },
   };

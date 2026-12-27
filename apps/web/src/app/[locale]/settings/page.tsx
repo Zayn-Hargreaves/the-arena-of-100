@@ -75,27 +75,33 @@ export default function SettingsPage() {
   const [callsign, setCallsign] = useState("");
 
   // Sound settings
-  const [sfxEnabled, setSfxEnabled] = useState(defaultSettings.sfxEnabled);
-  const [sfxVolume, setSfxVolume] = useState(defaultSettings.sfxVolume);
-  const [bgmEnabled, setBgmEnabled] = useState(defaultSettings.bgmEnabled);
-  const [bgmVolume, setBgmVolume] = useState(defaultSettings.bgmVolume);
+  const [sfxEnabled, setSfxEnabled] = useState<boolean>(
+    defaultSettings.sfxEnabled,
+  );
+  const [sfxVolume, setSfxVolume] = useState<number>(defaultSettings.sfxVolume);
+  const [bgmEnabled, setBgmEnabled] = useState<boolean>(
+    defaultSettings.bgmEnabled,
+  );
+  const [bgmVolume, setBgmVolume] = useState<number>(defaultSettings.bgmVolume);
 
   // Graphics & Visuals
-  const [confettiEnabled, setConfettiEnabled] = useState(
+  const [confettiEnabled, setConfettiEnabled] = useState<boolean>(
     defaultSettings.confettiEnabled,
   );
-  const [reduceMotion, setReduceMotion] = useState(
+  const [reduceMotion, setReduceMotion] = useState<boolean>(
     defaultSettings.reduceMotion,
   );
-  const [hapticsEnabled, setHapticsEnabled] = useState(
+  const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(
     defaultSettings.hapticsEnabled,
   );
 
   // Controls
-  const [quickAnswers, setQuickAnswers] = useState(
+  const [quickAnswers, setQuickAnswers] = useState<boolean>(
     defaultSettings.quickAnswers,
   );
-  const [autoFocus, setAutoFocus] = useState(defaultSettings.autoFocus);
+  const [autoFocus, setAutoFocus] = useState<boolean>(
+    defaultSettings.autoFocus,
+  );
 
   // Avatar submission state
   const [submittingSeed, setSubmittingSeed] = useState<AvatarSeed | null>(null);
@@ -119,9 +125,7 @@ export default function SettingsPage() {
           setCallsign(savedCallsign);
           initializedCallsignRef.current = true;
         } else if (profileQuery.data?.user.username) {
-          setCallsign((prev) =>
-            prev ? prev : profileQuery.data.user.username,
-          );
+          setCallsign((prev) => prev || profileQuery.data.user.username);
           initializedCallsignRef.current = true;
         }
       }
@@ -214,7 +218,7 @@ export default function SettingsPage() {
     autoFocus,
   ]);
 
-  const handleSaveCallsign = (e?: React.FormEvent) => {
+  const handleSaveCallsign = (e?: React.SubmitEvent<HTMLFormElement>) => {
     if (e) e.preventDefault();
     const trimmed = callsign.trim();
     if (!trimmed) return;
@@ -288,13 +292,16 @@ export default function SettingsPage() {
     }
   };
 
+  const testingBgmRef = useRef(testingBgm);
+  testingBgmRef.current = testingBgm;
+
   useEffect(() => {
     return () => {
-      if (testingBgm) {
+      if (testingBgmRef.current) {
         stopBgm();
       }
     };
-  }, [testingBgm]);
+  }, []);
 
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false);

@@ -45,7 +45,7 @@ export const RoomCodeCard: React.FC<RoomCodeCardProps> = ({ roomCode }) => {
         textarea.select();
         return document.execCommand("copy");
       } finally {
-        document.body.removeChild(textarea);
+        textarea.remove();
       }
     } catch {
       return false;

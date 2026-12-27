@@ -22,9 +22,9 @@ export function useUpdateAvatar() {
         accessToken,
       );
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["profile"] });
-      queryClient.invalidateQueries({
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["profile"] });
+      await queryClient.invalidateQueries({
         queryKey: ["rankings", "leaderboard"],
       });
     },

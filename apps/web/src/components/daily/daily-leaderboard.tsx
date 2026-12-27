@@ -1,12 +1,15 @@
 "use client";
 
 import React from "react";
-import type { DailyLeaderboardItem } from "@/types/daily";
 import { useLocale, useTranslations } from "next-intl";
 import { MiniGlyph } from "@/components/ui/mini-glyph";
 import { SpriteFrame } from "@/components/ui/sprite-frame";
 import { RankOneCrownGlyph, StreakGlyph, CardsGlyph } from "./daily-glyph";
-import { DAILY_QUESTION_COUNT, isValidAvatarSeed } from "@arena/shared";
+import {
+  DAILY_QUESTION_COUNT,
+  type DailyLeaderboardItem,
+  isValidAvatarSeed,
+} from "@arena/shared";
 import { avatars, findAvatarBySeed } from "@/lib/avatars";
 
 // Phase 3 — tier boundaries for the "cards played this week" cross-show.

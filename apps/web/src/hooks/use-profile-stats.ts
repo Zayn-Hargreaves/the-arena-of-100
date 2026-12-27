@@ -23,15 +23,16 @@ export interface ProfileStatsResponse {
   stats: ProfileStats;
 }
 
-// Use the non-secret username as the cache key separator between users
-// so React Query Devtools + snapshots do not log access tokens. The
-// token is still attached to each request inside queryFn via the
-// socket store (read at request time, not in the cache key).
+// Use the non-secret, immutable userId as the cache key separator between
+// users so React Query Devtools + snapshots do not log access tokens and
+// different guest sessions that share a username cannot collide. The token is
+// still attached to each request inside queryFn via the socket store (read at
+// request time, not in the cache key).
 export function useProfileStats() {
-  const username = useSocketStore((state) => state.username);
+  const userId = useSocketStore((state) => state.userId);
 
   return useQuery({
-    queryKey: ["profile", "stats", username],
+    queryKey: ["profile", "stats", userId],
     queryFn: () => {
       const token = useSocketStore.getState().accessToken;
       return apiGetJson<ProfileStatsResponse>(
@@ -39,7 +40,7 @@ export function useProfileStats() {
         token ?? undefined,
       );
     },
-    enabled: Boolean(username),
+    enabled: Boolean(userId),
     staleTime: 60_000,
   });
 }
@@ -54,10 +55,10 @@ export function useProfileStats() {
 // `@arena/api` (web depends only on shared per the package boundary).
 
 export function useClassStats() {
-  const username = useSocketStore((state) => state.username);
+  const userId = useSocketStore((state) => state.userId);
 
   return useQuery({
-    queryKey: ["profile", "class-stats", username],
+    queryKey: ["profile", "class-stats", userId],
     queryFn: () => {
       const token = useSocketStore.getState().accessToken;
       return apiGetJson<ClassStatsResponse>(
@@ -65,7 +66,7 @@ export function useClassStats() {
         token ?? undefined,
       );
     },
-    enabled: Boolean(username),
+    enabled: Boolean(userId),
     staleTime: 60_000,
   });
 }

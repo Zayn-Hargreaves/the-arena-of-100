@@ -672,7 +672,10 @@ export class MatchStateMachine {
   }
 
   // Get Match Snapshot (for reconnect)
-  getSnapshot(lastEventSeqNo: number): {
+  getSnapshot(
+    lastEventSeqNo: number,
+    playerId?: string,
+  ): {
     matchId: string;
     status: MatchStatus;
     currentRoundNo: number;
@@ -682,14 +685,21 @@ export class MatchStateMachine {
     lastEventSeqNo: number;
     candidateTopics?: string[];
     voteCounts?: Record<string, number>;
+    myVotedTopic?: string | null;
     phaseEndsAt?: number | null;
     bannedTopics?: string[];
     activeTopics?: string[];
   } {
     const candidateTopics = this.state.candidateTopics;
-    const voteCounts =
-      candidateTopics && candidateTopics.length > 0
-        ? tallyTopicVotes(this.state.topicVotes ?? {}, candidateTopics)
+    const hasCandidateTopics = Boolean(
+      candidateTopics && candidateTopics.length > 0,
+    );
+    const voteCounts = hasCandidateTopics
+      ? tallyTopicVotes(this.state.topicVotes ?? {}, candidateTopics!)
+      : undefined;
+    const myVotedTopic =
+      playerId !== undefined && hasCandidateTopics
+        ? (this.state.topicVotes?.[playerId] ?? null)
         : undefined;
 
     return {
@@ -705,6 +715,7 @@ export class MatchStateMachine {
       lastEventSeqNo,
       candidateTopics: candidateTopics ? [...candidateTopics] : undefined,
       voteCounts,
+      ...(myVotedTopic !== undefined ? { myVotedTopic } : {}),
       phaseEndsAt: this.state.phaseEndsAt,
       bannedTopics: this.state.bannedTopics
         ? [...this.state.bannedTopics]

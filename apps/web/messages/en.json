@@ -959,7 +959,8 @@
       "cardNotFound": "Card not found",
       "commandIdConflict": "Conflict on this command",
       "aoeCapExhausted": "AOE cap exhausted",
-      "invalidCommandId": "Invalid command id"
+      "invalidCommandId": "Invalid command id",
+      "offerExpired": "Card selection window expired"
     },
     "byId": {
       "CB-1": {
