@@ -80,7 +80,9 @@ module "alb" {
   security_group_ids = [module.networking.alb_security_group_id]
   enable_https       = var.enable_https
   certificate_arn    = var.certificate_arn
-  health_check_path  = "/api/v1/health"
+  # Use liveness so shared RDS/Redis outages do not trigger ECS task replacement
+  # storms; /api/v1/health remains the dependency readiness/diagnostic endpoint.
+  health_check_path  = "/api/v1/health/live"
   target_port        = 3001
   idle_timeout       = 3600
   tags               = local.tags

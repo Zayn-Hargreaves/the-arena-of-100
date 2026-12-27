@@ -90,6 +90,38 @@ describe("HealthController", () => {
     else process.env.INSTANCE_ID = ORIGINAL_INSTANCE_ID;
   });
 
+  describe("live", () => {
+    beforeEach(() => {
+      vi.spyOn(process, "uptime").mockReturnValue(6789);
+    });
+
+    it("is marked @Public and @SkipThrottle", () => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        HealthController.prototype,
+        "live",
+      );
+      expect(descriptor).toBeDefined();
+      expect(Reflect.getMetadata(IS_PUBLIC_KEY, descriptor?.value)).toBe(true);
+      expect(
+        Reflect.getMetadata(`${THROTTLER_SKIP}default`, descriptor?.value),
+      ).toBe(true);
+    });
+
+    it("returns ok without checking database or redis", () => {
+      const { controller, prisma, redis } = createController();
+
+      const result = controller.live();
+
+      expect(result).toEqual({
+        status: "ok",
+        uptime: 6789,
+        timestamp: expect.any(String),
+      });
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+      expect(redis.getClient).not.toHaveBeenCalled();
+    });
+  });
+
   describe("check", () => {
     beforeEach(() => {
       vi.spyOn(process, "uptime").mockReturnValue(12345);
@@ -485,6 +517,23 @@ describe("HealthController", () => {
         else process.env.INSTANCE_ID = originalInstanceId;
 
         await app.close();
+      });
+
+      it("returns 200 OK from /api/v1/health/live without querying dependencies", async () => {
+        mockPrismaService.$queryRaw.mockRejectedValueOnce(new Error("db down"));
+        mockRedisService.getClient.mockReturnValueOnce({
+          ping: vi.fn().mockRejectedValueOnce(new Error("redis down")),
+        });
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health/live",
+        });
+        expect(res.statusCode).toBe(200);
+        const body = JSON.parse(res.body);
+        expect(body.status).toBe("ok");
+        expect(typeof body.uptime).toBe("number");
+        expect(mockPrismaService.$queryRaw).not.toHaveBeenCalled();
       });
 
       it("returns 401 Unauthorized for anonymous requests", async () => {

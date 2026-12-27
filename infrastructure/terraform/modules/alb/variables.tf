@@ -27,8 +27,9 @@ variable "certificate_arn" {
 }
 
 variable "health_check_path" {
-  type    = string
-  default = "/api/v1/health"
+  description = "Target-group liveness path (drives ECS task replacement; keep decoupled from shared DB/Redis readiness at /api/v1/health)."
+  type        = string
+  default     = "/api/v1/health/live"
 }
 
 variable "target_port" {

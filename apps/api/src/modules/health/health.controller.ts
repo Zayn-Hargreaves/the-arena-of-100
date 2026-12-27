@@ -43,6 +43,12 @@ interface HealthCheckResponse {
   };
 }
 
+interface LivenessResponse {
+  status: "ok";
+  timestamp: string;
+  uptime: number;
+}
+
 interface ClusterHealthResponse {
   // Stable per-instance identity (INSTANCE_ID env or hostname). Also the
   // value written into the Redis owner-lease from Stage B on.
@@ -103,6 +109,21 @@ export class HealthController {
     private readonly matchOwnership: MatchOwnershipService,
   ) {}
 
+  // Liveness probe: confirms the process can handle HTTP without checking
+  // shared DB/Redis dependencies, so orchestrators (Docker/ALB/ECS) do not
+  // replace live replicas during an upstream dependency outage.
+  @Get("live")
+  @Public()
+  @SkipThrottle()
+  live(): LivenessResponse {
+    return {
+      status: "ok",
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+    };
+  }
+
+  // Readiness & dependency diagnostics endpoint (200 healthy / 503 degraded).
   @Get()
   @Public()
   @SkipThrottle()

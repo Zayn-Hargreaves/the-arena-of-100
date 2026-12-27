@@ -113,8 +113,10 @@ EXPOSE 3001
 # only reads its files and talks to Postgres/Redis over the network, so
 # read-only access as a non-root user is sufficient.
 USER node
+# Use liveness (/health/live) so container healthchecks do not mark live
+# replicas unhealthy during shared DB/Redis outages; /health stays readiness.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["node", "-e", "require('http').get('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/v1/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+  CMD ["node", "-e", "require('http').get('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/v1/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
 # tini as PID 1 forwards SIGTERM/SIGINT cleanly and reaps zombie children.
 ENTRYPOINT ["/usr/bin/tini", "--"]
 # main.ts listens on PORT||3001 on 0.0.0.0.
