@@ -1397,4 +1397,36 @@ describe("MatchmakingWorkerService", () => {
       { target: "s2", channel: "room:room_ver" },
     ]);
   });
+
+  it("notifyQueueCanceled emits canceled MATCHMAKING_STATUS to unique valid socketIds", () => {
+    worker.notifyQueueCanceled(["s1", "s1", "", "   ", "s2"]);
+
+    expect(mockServer.to).toHaveBeenCalledTimes(2);
+    expect(mockServer.to).toHaveBeenNthCalledWith(1, "s1");
+    expect(mockServer.to).toHaveBeenNthCalledWith(2, "s2");
+    expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      {
+        isQueued: false,
+        queuedAt: null,
+        elapsedSeconds: 0,
+        estimatedWaitSeconds: Math.floor(
+          MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
+        ),
+        playersInQueue: 0,
+      },
+    );
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      {
+        isQueued: false,
+        queuedAt: null,
+        elapsedSeconds: 0,
+        estimatedWaitSeconds: Math.floor(
+          MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
+        ),
+        playersInQueue: 0,
+      },
+    );
+  });
 });

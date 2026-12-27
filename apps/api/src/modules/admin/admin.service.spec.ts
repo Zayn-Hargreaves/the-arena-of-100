@@ -11,6 +11,7 @@ import { RedisService } from "../redis/redis.service";
 import { RoomService } from "../room/room.service";
 import { MatchService } from "../match/match.service";
 import { GameLoopService } from "../match/game-loop.service";
+import { MatchmakingWorkerService } from "../matchmaking/matchmaking-worker.service";
 import { ErrorCode, RoomError } from "@arena/shared";
 import { Role } from "@prisma/client";
 import type { Question } from "../../prisma-seeds/questions";
@@ -86,6 +87,7 @@ describe("AdminService", () => {
   };
   let redisClient: {
     scan: ReturnType<typeof vi.fn>;
+    mget: ReturnType<typeof vi.fn>;
     del: ReturnType<typeof vi.fn>;
     srem: ReturnType<typeof vi.fn>;
   };
@@ -100,6 +102,9 @@ describe("AdminService", () => {
     stopRoomRuntime: ReturnType<typeof vi.fn>;
     emitRoomTerminated: ReturnType<typeof vi.fn>;
     isMatchFinishing: ReturnType<typeof vi.fn>;
+  };
+  let matchmakingWorkerService: {
+    notifyQueueCanceled: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -168,6 +173,7 @@ describe("AdminService", () => {
 
     redisClient = {
       scan: vi.fn().mockResolvedValue(["0", []]),
+      mget: vi.fn().mockResolvedValue([]),
       del: vi.fn().mockResolvedValue(0),
       srem: vi.fn().mockResolvedValue(0),
     };
@@ -188,6 +194,9 @@ describe("AdminService", () => {
       emitRoomTerminated: vi.fn(),
       isMatchFinishing: vi.fn().mockReturnValue(false),
     };
+    matchmakingWorkerService = {
+      notifyQueueCanceled: vi.fn(),
+    };
 
     service = new AdminService(
       prisma as unknown as PrismaService,
@@ -195,6 +204,7 @@ describe("AdminService", () => {
       roomService as unknown as RoomService,
       matchService as unknown as MatchService,
       gameLoopService as unknown as GameLoopService,
+      matchmakingWorkerService as unknown as MatchmakingWorkerService,
     );
     // Silence logger output during tests
     (service as unknown as ServiceInternals).logger = new Logger(
@@ -273,6 +283,7 @@ describe("AdminService", () => {
           roomService as unknown as RoomService,
           matchService as unknown as MatchService,
           gameLoopService as unknown as GameLoopService,
+          matchmakingWorkerService as unknown as MatchmakingWorkerService,
         );
 
         const result = await fresh.syncQuestions(false, "u-admin");
@@ -728,6 +739,63 @@ describe("AdminService", () => {
           }),
         }),
       );
+    });
+
+    it("notifies affected matchmaking sockets with canceled status when deleting tickets", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []]) // room:*
+        .mockResolvedValueOnce(["0", []]) // match:*
+        .mockResolvedValueOnce(["0", []]) // bot:*
+        .mockResolvedValueOnce(["0", []]) // cache:match:*
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
+        .mockResolvedValueOnce([
+          "0",
+          [
+            "matchmaking:ticket:u1",
+            "matchmaking:ticket:u2",
+            "matchmaking:ticket:bad",
+          ],
+        ]);
+      redisClient.mget.mockResolvedValueOnce([
+        JSON.stringify({ userId: "u1", socketId: "sock-1" }),
+        JSON.stringify({ userId: "u2", socketId: "sock-2" }),
+        "not-json",
+      ]);
+      redisClient.del
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(3)
+        .mockResolvedValueOnce(0);
+
+      await service.resetSystem("u-admin");
+
+      expect(redisClient.mget).toHaveBeenCalledWith(
+        "matchmaking:ticket:u1",
+        "matchmaking:ticket:u2",
+        "matchmaking:ticket:bad",
+      );
+      expect(matchmakingWorkerService.notifyQueueCanceled).toHaveBeenCalledWith(
+        ["sock-1", "sock-2"],
+      );
+    });
+
+    it("still deletes matchmaking tickets when reading ticket socketIds via mget fails", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
+      redisClient.mget.mockRejectedValueOnce(new Error("mget failed"));
+      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+      const result = await service.resetSystem("u-admin");
+
+      expect(result.success).toBe(true);
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+      expect(
+        matchmakingWorkerService.notifyQueueCanceled,
+      ).not.toHaveBeenCalled();
     });
 
     it("returns success message when no Redis keys are present", async () => {

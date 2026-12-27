@@ -14,6 +14,7 @@ import { RedisService } from "../redis/redis.service";
 import { RoomService } from "../room/room.service";
 import { MatchService } from "../match/match.service";
 import { GameLoopService } from "../match/game-loop.service";
+import { MatchmakingWorkerService } from "../matchmaking/matchmaking-worker.service";
 import { getAuditEvents } from "./ops/admin-audit.ops";
 import { syncQuestions } from "./ops/question-sync.ops";
 import { resetSystem } from "./ops/system-reset.ops";
@@ -34,6 +35,7 @@ export class AdminService {
     private readonly roomService: RoomService,
     private readonly matchService: MatchService,
     private readonly gameLoopService: GameLoopService,
+    private readonly matchmakingWorkerService: MatchmakingWorkerService,
   ) {}
 
   syncQuestions(clearExisting: boolean, adminUserId: string) {
@@ -46,7 +48,13 @@ export class AdminService {
 
   resetSystem(adminUserId: string) {
     return resetSystem(
-      { prisma: this.prisma, redis: this.redis, logger: this.logger },
+      {
+        prisma: this.prisma,
+        redis: this.redis,
+        logger: this.logger,
+        notifyMatchmakingCanceled: (socketIds) =>
+          this.matchmakingWorkerService.notifyQueueCanceled(socketIds),
+      },
       adminUserId,
     );
   }

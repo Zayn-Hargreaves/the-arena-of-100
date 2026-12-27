@@ -67,6 +67,42 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     this.server = server;
   }
 
+  /**
+   * Emit an unqueued/canceled `MATCHMAKING_STATUS` payload to affected sockets
+   * (e.g. when an admin system reset purges matchmaking queue/ticket keys).
+   * With the Redis Socket.IO adapter attached, emits reach sockets across nodes.
+   */
+  notifyQueueCanceled(socketIds: readonly string[]): void {
+    if (!this.server || socketIds.length === 0) return;
+
+    const canceledStatus: MatchmakingStatusPayload = {
+      isQueued: false,
+      queuedAt: null,
+      elapsedSeconds: 0,
+      estimatedWaitSeconds: Math.floor(
+        MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
+      ),
+      playersInQueue: 0,
+    };
+
+    const uniqueSocketIds = new Set(
+      socketIds.filter((id) => typeof id === "string" && id.trim().length > 0),
+    );
+    for (const socketId of uniqueSocketIds) {
+      try {
+        this.server
+          .to(socketId)
+          .emit(ServerEvent.MATCHMAKING_STATUS, canceledStatus);
+      } catch (err) {
+        this.logger.warn(
+          `Failed to emit canceled MATCHMAKING_STATUS to socket ${socketId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+  }
+
   onModuleInit() {
     this.timer = setInterval(() => {
       void this.tick();

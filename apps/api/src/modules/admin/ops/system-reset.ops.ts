@@ -12,6 +12,7 @@ export interface SystemResetDeps {
   prisma: PrismaService;
   redis: RedisService;
   logger: Logger;
+  notifyMatchmakingCanceled?: (socketIds: string[]) => void;
 }
 
 /**
@@ -108,6 +109,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       bucket: ScanCounterBucket,
       cursor = "0",
       deletedCount = 0,
+      onBeforeDelete?: (normalizedKeys: string[]) => Promise<string[]>,
     ): Promise<number> => {
       const fullPattern = `${keyPrefix}${pattern}`;
       const [nextCursor, keys] = await client.scan(
@@ -125,17 +127,73 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
               key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key,
             )
           : keys;
+        const socketIdsToNotify = onBeforeDelete
+          ? await onBeforeDelete(normalizedKeys)
+          : [];
         const deleted = await client.del(...normalizedKeys);
         nextDeletedCount += deleted;
         redisKeysDeleted[bucket] += deleted;
         redisKeysDeleted.total += deleted;
+
+        if (socketIdsToNotify.length > 0 && deps.notifyMatchmakingCanceled) {
+          try {
+            deps.notifyMatchmakingCanceled(socketIdsToNotify);
+          } catch (notifyErr) {
+            const msg =
+              notifyErr instanceof Error
+                ? notifyErr.message
+                : String(notifyErr);
+            logger.warn(
+              `Failed to notify canceled matchmaking sockets during resetSystem: ${msg}`,
+            );
+          }
+        }
       }
 
       if (nextCursor !== "0") {
-        return scanAndDelete(pattern, bucket, nextCursor, nextDeletedCount);
+        return scanAndDelete(
+          pattern,
+          bucket,
+          nextCursor,
+          nextDeletedCount,
+          onBeforeDelete,
+        );
       }
 
       return nextDeletedCount;
+    };
+
+    const readTicketSocketIds = async (
+      normalizedKeys: string[],
+    ): Promise<string[]> => {
+      if (!deps.notifyMatchmakingCanceled || normalizedKeys.length === 0) {
+        return [];
+      }
+      try {
+        const rawTickets = await client.mget(...normalizedKeys);
+        const socketIds: string[] = [];
+        for (const raw of rawTickets) {
+          if (!raw) continue;
+          try {
+            const parsed = JSON.parse(raw) as { socketId?: unknown };
+            if (
+              typeof parsed?.socketId === "string" &&
+              parsed.socketId.trim().length > 0
+            ) {
+              socketIds.push(parsed.socketId);
+            }
+          } catch {
+            // Skip malformed ticket payload; key will still be deleted.
+          }
+        }
+        return socketIds;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn(
+          `Failed to read matchmaking ticket socketIds before deletion during resetSystem: ${msg}`,
+        );
+        return [];
+      }
     };
 
     // Scan and delete room, match, bot reservation, match cache, matchmaking
@@ -150,7 +208,13 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       "cacheMatch",
     );
     await scanAndDelete("matchmaking:queue:*", "matchmaking");
-    await scanAndDelete("matchmaking:ticket:*", "matchmaking");
+    await scanAndDelete(
+      "matchmaking:ticket:*",
+      "matchmaking",
+      "0",
+      0,
+      readTicketSocketIds,
+    );
 
     const healthDeleted = await client.del("health:active-room-count");
     redisKeysDeleted.health = healthDeleted;

@@ -9,9 +9,16 @@ import { PrismaModule } from "../prisma/prisma.module";
 import { RedisModule } from "../redis/redis.module";
 import { RoomModule } from "../room/room.module";
 import { MatchModule } from "../match/match.module";
+import { MatchmakingModule } from "../matchmaking/matchmaking.module";
 
 @Module({
-  imports: [PrismaModule, RedisModule, RoomModule, MatchModule],
+  imports: [
+    PrismaModule,
+    RedisModule,
+    RoomModule,
+    MatchModule,
+    MatchmakingModule,
+  ],
   controllers: [AdminController],
   providers: [AdminService],
   exports: [AdminService],
