@@ -47,7 +47,13 @@ function makeActiveRoom(
     createdAt: Date;
     updatedAt: Date;
     players: Array<
-      Partial<{ id: string; roomId: string; userId: string; joinedAt: Date }>
+      Partial<{
+        id: string;
+        roomId: string;
+        userId: string;
+        joinedAt: Date;
+        user: { guestId?: string | null; isBot?: boolean | null };
+      }>
     >;
   }> = {},
 ) {
@@ -59,6 +65,10 @@ function makeActiveRoom(
     roomId: p.roomId || roomId,
     userId: p.userId || `p-${idx}`,
     joinedAt: p.joinedAt || new Date(),
+    user: {
+      guestId: p.user?.guestId ?? null,
+      isBot: p.user?.isBot ?? false,
+    },
   }));
   return {
     id: roomId,
@@ -105,6 +115,9 @@ describe("PresenceService", () => {
       clearPresence: vi.fn().mockResolvedValue(undefined),
       checkPresence: vi.fn().mockResolvedValue(true),
       getActiveRooms: vi.fn().mockResolvedValue([]),
+      getRoom: vi
+        .fn()
+        .mockImplementation(async (id: string) => ({ id, hostId: "host1" })),
       removePlayerBatch: vi.fn().mockResolvedValue(undefined),
       disbandRoom: vi.fn().mockResolvedValue({ safetyNetMatchIds: [] }),
     } as unknown as RoomService;
@@ -202,6 +215,98 @@ describe("PresenceService", () => {
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
       expect(mockServer.to).not.toHaveBeenCalled();
       expect(lobbyCountdownService.handleRoomPlayerLeft).not.toHaveBeenCalled();
+    });
+
+    it("excludes isBot=true players from presence checks even if guestId does not start with bot_", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rBots",
+          hostId: "host1",
+          players: [
+            { userId: "host1", user: { isBot: false } },
+            { userId: "bot-user", user: { isBot: true } },
+          ] as never,
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockResolvedValue(true);
+
+      await (service as any).sweep();
+
+      expect(roomService.checkPresence).toHaveBeenCalledTimes(1);
+      expect(roomService.checkPresence).toHaveBeenCalledWith("rBots", "host1");
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+    });
+
+    it("excludes legacy bots with bot_ guestId prefix even when isBot is false", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rLegacyBots",
+          hostId: "host1",
+          players: [
+            { userId: "host1", user: { isBot: false, guestId: "guest_1" } },
+            { userId: "bot-legacy", user: { isBot: false, guestId: "bot_99" } },
+          ] as never,
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockResolvedValue(true);
+
+      await (service as any).sweep();
+
+      expect(roomService.checkPresence).toHaveBeenCalledTimes(1);
+      expect(roomService.checkPresence).toHaveBeenCalledWith(
+        "rLegacyBots",
+        "host1",
+      );
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+    });
+
+    it("serializes stale in-game player disconnects within the same match", async () => {
+      const order: string[] = [];
+      let releaseFirst!: () => void;
+      const firstDisconnect = new Promise<void>((res) => {
+        releaseFirst = res;
+      });
+
+      const disconnectSpy = vi
+        .spyOn(service as any, "disconnectSingleInGamePlayer")
+        .mockImplementation(async (_matchId: unknown, userId: unknown) => {
+          order.push(`start:${String(userId)}`);
+          if (userId === "p1") {
+            await firstDisconnect;
+          }
+          order.push(`end:${String(userId)}`);
+        });
+
+      const room = makeActiveRoom({
+        id: "r-serial",
+        status: RoomStatus.IN_GAME,
+        currentMatchId: "m-serial",
+      });
+
+      const run = (service as any).handleStaleInGamePlayers(room, ["p1", "p2"]);
+      // Allow microtasks to kick off p1.
+      await Promise.resolve();
+      expect(order).toEqual(["start:p1"]);
+
+      releaseFirst();
+      await run;
+
+      expect(order).toEqual(["start:p1", "end:p1", "start:p2", "end:p2"]);
+      expect(disconnectSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("handles a large list of young rooms without stack overflow", async () => {
+      service.setServer(mockServer as unknown as Server);
+      const youngCreatedAt = new Date();
+      const youngRooms = Array.from({ length: 12_000 }, (_, i) =>
+        makeActiveRoom({ id: `young-${i}`, createdAt: youngCreatedAt }),
+      );
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce(youngRooms);
+
+      await expect((service as any).sweep("tok-1")).resolves.toBeUndefined();
+      expect(roomService.checkPresence).not.toHaveBeenCalled();
     });
 
     it("removes stale non-host players, emits PLAYER_LEFT (STALE), and triggers handleRoomPlayerLeft", async () => {
@@ -307,9 +412,18 @@ describe("PresenceService", () => {
       service.setServer(mockServer as unknown as Server);
 
       // Inject some strikes for rooms
-      (service as any).hostStaleStrikes.set("rInactive1", 1);
-      (service as any).hostStaleStrikes.set("rInactive2", 1);
-      (service as any).hostStaleStrikes.set("rActive", 0);
+      (service as any).hostStaleStrikes.set("rInactive1", {
+        hostId: "host1",
+        strikes: 1,
+      });
+      (service as any).hostStaleStrikes.set("rInactive2", {
+        hostId: "host1",
+        strikes: 1,
+      });
+      (service as any).hostStaleStrikes.set("rActive", {
+        hostId: "host1",
+        strikes: 0,
+      });
 
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
         makeActiveRoom({
@@ -329,7 +443,10 @@ describe("PresenceService", () => {
       expect((service as any).hostStaleStrikes.has("rInactive1")).toBe(false);
       expect((service as any).hostStaleStrikes.has("rInactive2")).toBe(false);
       // Active room's strike should be 1 (incremented from 0) and NOT deleted.
-      expect((service as any).hostStaleStrikes.get("rActive")).toBe(1);
+      expect((service as any).hostStaleStrikes.get("rActive")).toEqual({
+        hostId: "host1",
+        strikes: 1,
+      });
     });
 
     it("gives a stale host in a PRIVATE room one strike on the first sweep and does not disband", async () => {
@@ -354,7 +471,10 @@ describe("PresenceService", () => {
       await (service as any).sweep();
 
       // Should set strike to 1.
-      expect((service as any).hostStaleStrikes.get("rPriv")).toBe(1);
+      expect((service as any).hostStaleStrikes.get("rPriv")).toEqual({
+        hostId: "host1",
+        strikes: 1,
+      });
       // Should NOT disband the room.
       expect(roomService.disbandRoom).not.toHaveBeenCalled();
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
@@ -362,10 +482,46 @@ describe("PresenceService", () => {
       expect(mockServer.to).not.toHaveBeenCalled();
     });
 
+    it("resets host stale strikes when private room host changes before second sweep", async () => {
+      service.setServer(mockServer as unknown as Server);
+      // Prior host1 had 1 stale strike; host then transferred to host2.
+      (service as any).hostStaleStrikes.set("rPriv", {
+        hostId: "host1",
+        strikes: 1,
+      });
+
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPriv",
+          code: "PRIV1",
+          type: "PRIVATE",
+          hostId: "host2",
+          createdAt: new Date(Date.now() - 60_000),
+          players: [{ userId: "host2" }, { userId: "p3" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockImplementation(
+        async (_room, userId) => userId !== "host2",
+      );
+
+      await (service as any).sweep();
+
+      // New host gets a fresh 1st strike instead of inheriting host1's strike.
+      expect((service as any).hostStaleStrikes.get("rPriv")).toEqual({
+        hostId: "host2",
+        strikes: 1,
+      });
+      expect(roomService.disbandRoom).not.toHaveBeenCalled();
+      expect(mockServer.to).not.toHaveBeenCalled();
+    });
+
     it("disbands a PRIVATE room whose host is stale, emitting HOST_STALE events", async () => {
       service.setServer(mockServer as unknown as Server);
       // Outside grace window; one prior strike so this tick disbands.
-      (service as any).hostStaleStrikes.set("rPriv", 1);
+      (service as any).hostStaleStrikes.set("rPriv", {
+        hostId: "host1",
+        strikes: 1,
+      });
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
         makeActiveRoom({
           id: "rPriv",
@@ -382,7 +538,9 @@ describe("PresenceService", () => {
 
       await (service as any).sweep();
 
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPriv");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPriv", {
+        expectedHostId: "host1",
+      });
       expect(gameLoopService.forceFinishMatchForDisband).not.toHaveBeenCalled();
       // Batch removal MUST NOT be called in the host-stale path
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
@@ -416,7 +574,10 @@ describe("PresenceService", () => {
 
     it("force-finishes the active match before disbanding a host-stale IN_GAME private room", async () => {
       service.setServer(mockServer as unknown as Server);
-      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
         makeActiveRoom({
           id: "rPrivMatch",
@@ -439,7 +600,9 @@ describe("PresenceService", () => {
         "m-live",
         "rPrivMatch",
       );
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       const forceOrder = vi.mocked(gameLoopService.forceFinishMatchForDisband)
         .mock.invocationCallOrder[0];
       const disbandOrder = vi.mocked(roomService.disbandRoom).mock
@@ -449,7 +612,10 @@ describe("PresenceService", () => {
 
     it("emits MATCH_FINISHED with finishResult fields when forceFinishMatchForDisband succeeds", async () => {
       service.setServer(mockServer as unknown as Server);
-      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
 
       const mockFinishResult = {
         matchId: "m-live",
@@ -483,7 +649,9 @@ describe("PresenceService", () => {
         "m-live",
         "rPrivMatch",
       );
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
 
       const matchFinished = mockServer.emissions.find(
         (e) => e.event === ServerEvent.MATCH_FINISHED,
@@ -503,7 +671,10 @@ describe("PresenceService", () => {
 
     it("handles Error during forceFinishMatchForDisband and disbands the room anyway", async () => {
       service.setServer(mockServer as unknown as Server);
-      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
 
       const errorSpy = vi.spyOn((service as any).logger, "error");
       vi.mocked(
@@ -528,7 +699,9 @@ describe("PresenceService", () => {
 
       await (service as any).sweep();
 
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining(
           "forceFinishMatchForDisband failed for match m-live during host-stale disband of room PRIV2: Db connection lost",
@@ -538,7 +711,10 @@ describe("PresenceService", () => {
 
     it("handles non-Error rejection during forceFinishMatchForDisband and disbands the room anyway", async () => {
       service.setServer(mockServer as unknown as Server);
-      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
 
       const errorSpy = vi.spyOn((service as any).logger, "error");
       vi.mocked(
@@ -563,7 +739,9 @@ describe("PresenceService", () => {
 
       await (service as any).sweep();
 
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining(
           "forceFinishMatchForDisband failed for match m-live during host-stale disband of room PRIV2: arbitrary-rejection-string",
@@ -579,7 +757,10 @@ describe("PresenceService", () => {
       // controlled deferred promise from the mock; while the deferred is
       // pending, disbandRoom MUST NOT have been called.
       service.setServer(mockServer as unknown as Server);
-      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
         makeActiveRoom({
           id: "rPrivMatch",
@@ -641,13 +822,83 @@ describe("PresenceService", () => {
 
       // After the awaited finish resolves, the sweep must proceed to
       // disband the room.
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       expect(roomService.disbandRoom).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips disband events when host changed before disbandRoom acquired the lock", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rPriv", {
+        hostId: "host1",
+        strikes: 1,
+      });
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPriv",
+          code: "PRIV-RACE",
+          type: "PRIVATE",
+          hostId: "host1",
+          createdAt: new Date(Date.now() - 60_000),
+          players: [{ userId: "host1" }, { userId: "host2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockImplementation(
+        async (_room, userId) => userId !== "host1",
+      );
+      vi.mocked(roomService.disbandRoom).mockResolvedValueOnce({
+        safetyNetMatchIds: [],
+        disbanded: false,
+      });
+
+      await (service as any).sweep();
+
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPriv", {
+        expectedHostId: "host1",
+      });
+      expect(mockServer.emissions).toEqual([]);
+    });
+
+    it("skips force-finishing and disbanding an IN_GAME private room when host already transferred", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
+      vi.mocked(roomService.getRoom).mockResolvedValueOnce({
+        id: "rPrivMatch",
+        hostId: "host2",
+      } as any);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPrivMatch",
+          code: "PRIV-XFER",
+          type: "PRIVATE",
+          hostId: "host1",
+          status: RoomStatus.IN_GAME,
+          currentMatchId: "m-live",
+          createdAt: new Date(Date.now() - 60_000),
+          players: [{ userId: "host1" }, { userId: "host2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockImplementation(
+        async (_room, userId) => userId !== "host1",
+      );
+
+      await (service as any).sweep();
+
+      expect(gameLoopService.forceFinishMatchForDisband).not.toHaveBeenCalled();
+      expect(roomService.disbandRoom).not.toHaveBeenCalled();
+      expect(mockServer.emissions).toEqual([]);
     });
 
     it("still disbands and emits MATCH_FINISHED when forceFinishMatchForDisband throws", async () => {
       service.setServer(mockServer as unknown as Server);
-      (service as any).hostStaleStrikes.set("rPrivMatch", 1);
+      (service as any).hostStaleStrikes.set("rPrivMatch", {
+        hostId: "host1",
+        strikes: 1,
+      });
       vi.mocked(gameLoopService.forceFinishMatchForDisband).mockRejectedValue(
         new Error("boom"),
       );
@@ -680,7 +931,9 @@ describe("PresenceService", () => {
       );
       // Disband is preserved after force-finish failure so the safety-net
       // can still terminalize the match and clear membership.
-      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch");
+      expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
+        expectedHostId: "host1",
+      });
       const matchFinished = mockServer.emissions.find(
         (e) =>
           e.event === ServerEvent.MATCH_FINISHED &&
@@ -960,42 +1213,41 @@ describe("PresenceService", () => {
       );
     });
 
-    it("handles unexpected errors during stale players disconnection sweep in match room (try/catch block)", async () => {
+    it("logs error and continues processing remaining stale players when disconnectSingleInGamePlayer rejects", async () => {
       vi.useFakeTimers();
       service.setServer(mockServer as unknown as Server);
 
-      // Setup room with 1 stale player in IN_GAME status
       vi.mocked(roomService.getActiveRooms).mockResolvedValue([
         makeActiveRoom({
           id: "rMatchErr",
           status: RoomStatus.IN_GAME,
           currentMatchId: "m1",
-          players: [{ userId: "host1" }, { userId: "p2" }],
+          players: [{ userId: "host1" }, { userId: "p2" }, { userId: "p3" }],
         }),
       ]);
       vi.mocked(roomService.checkPresence).mockImplementation(
-        async (_room, userId) => userId !== "p2",
+        async (_room, userId) => userId === "host1",
       );
 
-      // Force Promise.allSettled to throw synchronously to enter catch block in sweep()
-      const originalAllSettled = Promise.allSettled;
-      Promise.allSettled = () => {
-        throw new Error("Simulated allSettled failure");
-      };
+      const disconnectSpy = vi
+        .spyOn(service as any, "disconnectSingleInGamePlayer")
+        .mockImplementationOnce(async () => {
+          throw new Error("Simulated player disconnect failure");
+        })
+        .mockResolvedValueOnce(undefined);
 
       const errorSpy = vi
         .spyOn((service as any).logger, "error")
         .mockImplementation(() => {});
 
-      try {
-        await (service as any).sweep();
-      } finally {
-        Promise.allSettled = originalAllSettled;
-      }
+      await (service as any).sweep();
 
+      expect(disconnectSpy).toHaveBeenCalledTimes(2);
+      expect(disconnectSpy).toHaveBeenNthCalledWith(1, "m1", "p2", 3000);
+      expect(disconnectSpy).toHaveBeenNthCalledWith(2, "m1", "p3", 3000);
       expect(errorSpy).toHaveBeenCalledWith(
         expect.stringContaining(
-          "Unexpected error during stale players disconnection sweep in match room ABC123:",
+          "Failed to mark stale player p2 disconnected in match room ABC123:",
         ),
         expect.any(Error),
       );

@@ -3,7 +3,8 @@ import { useTranslations } from "next-intl";
 import { MiniGlyph } from "@/components/ui/mini-glyph";
 import { DailyStreakBadge } from "@/components/daily/daily-streak-badge";
 import { DailyCountdown } from "@/components/daily/daily-countdown";
-import type { DailySubmitResponse, DailyTodayResponse } from "@/types/daily";
+import type { DailyTodayResponse } from "@arena/shared";
+import type { DailySubmitResponse } from "@/types/daily";
 
 interface DailyHeaderHeroProps {
   data?: DailyTodayResponse;

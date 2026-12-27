@@ -285,6 +285,7 @@ export interface CardOfferEmitContext {
   offeredCardIds: readonly [CardId, CardId, CardId];
   offerSeqNo: number;
   seedUsed: string;
+  expiresAt?: number;
 }
 
 export function emitCardOffer(ctx: CardOfferEmitContext): void {
@@ -297,6 +298,7 @@ export function emitCardOffer(ctx: CardOfferEmitContext): void {
     offeredCardIds,
     offerSeqNo,
     seedUsed,
+    expiresAt,
   } = ctx;
 
   // Emit full payload (including offeredCardIds and seedUsed) to player private channel
@@ -308,14 +310,33 @@ export function emitCardOffer(ctx: CardOfferEmitContext): void {
     offeredCardIds,
     offerSeqNo,
     seedUsed,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
   });
 
   // Emit reduced public payload to room channel (excluding sensitive offeredCardIds and seedUsed)
   const roomChannel = getRoomChannel(roomId);
-  server.to(roomChannel).except(playerChannel).emit(ServerEvent.CARD_OFFER, {
-    matchId,
-    roundNo,
-    playerId,
-    offerSeqNo,
-  });
+  server
+    .to(roomChannel)
+    .except(playerChannel)
+    .emit(ServerEvent.CARD_OFFER, {
+      matchId,
+      roundNo,
+      playerId,
+      offerSeqNo,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    });
+}
+
+export function emitCardPicked(
+  server: Server,
+  roomId: string,
+  payload: {
+    matchId: string;
+    roundNo: number;
+    playerId: string;
+    selectedCardId: CardId;
+    offerSeqNo: number;
+  },
+): void {
+  server.to(getRoomChannel(roomId)).emit(ServerEvent.CARD_PICKED, payload);
 }

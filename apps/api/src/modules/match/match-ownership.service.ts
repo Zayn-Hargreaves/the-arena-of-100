@@ -265,32 +265,54 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     // index entry ATOMICALLY (releaseLeaseAndIndex) — a lease-only release would
     // strand an owner-less matchId in match:active for B3b to adopt. Verify the
     // release (CAS false + a confirming read) before trusting it.
-    let released = false;
-    for (let attempt = 0; attempt < 3 && !released; attempt++) {
-      try {
-        released = await this.redis.releaseLeaseAndIndex(
-          ownerKey(matchId),
-          leaseValue,
-          ACTIVE_SET,
-          matchId,
-        );
-        if (!released) {
-          const cur = await this.redis.get(ownerKey(matchId));
-          released = cur !== leaseValue; // no longer ours ⇒ safely relinquished
-        }
-      } catch (err) {
-        this.logger.warn(
-          `acquireOnLaunch: releaseLeaseAndIndex retry ${attempt + 1} failed for ${matchId}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
+    const released =
+      (await this.tryReleaseLeaseAndIndex(
+        matchId,
+        leaseValue,
+        "acquireOnLaunch: releaseLeaseAndIndex",
+        true,
+      )) ?? false;
     if (!released) {
       // Could not prove relinquishment. Hand off to B3b: ensure match:active so
       // the orphan sweep adopts the match once our un-released lease TTL lapses.
       await this.recoveryHandoff(matchId);
     }
+  }
+
+  private async tryReleaseLeaseAndIndex(
+    matchId: string,
+    leaseValue: string,
+    context: string,
+    verifyOnFalse: boolean,
+    attempt = 0,
+  ): Promise<boolean | undefined> {
+    try {
+      const released = await this.redis.releaseLeaseAndIndex(
+        ownerKey(matchId),
+        leaseValue,
+        ACTIVE_SET,
+        matchId,
+      );
+      if (released || !verifyOnFalse) return released;
+      const cur = await this.redis.get(ownerKey(matchId));
+      if (cur !== leaseValue) return true; // no longer ours ⇒ safely relinquished
+    } catch (err) {
+      this.logger.warn(
+        `${context} retry ${attempt + 1} failed for ${matchId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+    if (attempt + 1 >= 3) {
+      return verifyOnFalse ? false : undefined;
+    }
+    return this.tryReleaseLeaseAndIndex(
+      matchId,
+      leaseValue,
+      context,
+      verifyOnFalse,
+      attempt + 1,
+    );
   }
 
   getOwnedMatchIds(): string[] {
@@ -484,23 +506,12 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     this.owned.delete(matchId); // always drop local ownership
     if (!entry) return;
 
-    let outcome: boolean | undefined;
-    for (let attempt = 0; attempt < 3 && outcome === undefined; attempt++) {
-      try {
-        outcome = await this.redis.releaseLeaseAndIndex(
-          ownerKey(matchId),
-          entry.leaseValue,
-          ACTIVE_SET,
-          matchId,
-        );
-      } catch (err) {
-        this.logger.warn(
-          `release: releaseLeaseAndIndex retry ${attempt + 1} failed for ${matchId}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
+    const outcome = await this.tryReleaseLeaseAndIndex(
+      matchId,
+      entry.leaseValue,
+      "release: releaseLeaseAndIndex",
+      false,
+    );
     if (outcome === undefined) {
       // All attempts threw: lease + index state unknown. The un-renewed lease
       // self-expires within LEASE_TTL_SEC and the entry stays in match:active,
@@ -511,6 +522,46 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     } else if (!outcome) {
       this.logger.warn(
         `release: lease for ${matchId} no longer ours; keeping match:active`,
+      );
+    }
+  }
+
+  /**
+   * Release local ownership and the Redis owner lease WITHOUT removing
+   * `matchId` from `match:active`. Used when handing off a still-running
+   * match for boot recovery / orphan sweep (unlike `release()`, which is
+   * for terminal/aborted matches).
+   */
+  async handoffForRecovery(matchId: string): Promise<void> {
+    const entry = this.owned.get(matchId);
+    this.owned.delete(matchId);
+    if (!entry) return;
+
+    try {
+      await addActiveMatch(this.redis, matchId);
+    } catch (err) {
+      this.logger.warn(
+        `handoffForRecovery: addActiveMatch failed for ${matchId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+
+    try {
+      const released = await this.redis.releaseLease(
+        ownerKey(matchId),
+        entry.leaseValue,
+      );
+      if (!released) {
+        this.logger.warn(
+          `handoffForRecovery: lease for ${matchId} no longer ours`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn(
+        `handoffForRecovery: releaseLease failed for ${matchId} (lease will self-expire): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
       );
     }
   }
@@ -560,27 +611,29 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
       );
       return;
     }
-    for (const matchId of matchIds) {
-      try {
-        const cleanup = await this.redis.removeActiveIfStateAbsent(
-          stateKey(matchId),
-          ACTIVE_SET,
-          matchId,
-        );
-        if (cleanup === "REMOVED") continue; // stale index; nothing to recover
-        if (!this.server) {
-          this.pendingRecovery.push(matchId);
-          continue;
+    await Promise.all(
+      matchIds.map(async (matchId) => {
+        try {
+          const cleanup = await this.redis.removeActiveIfStateAbsent(
+            stateKey(matchId),
+            ACTIVE_SET,
+            matchId,
+          );
+          if (cleanup === "REMOVED") return; // stale index; nothing to recover
+          if (!this.server) {
+            this.pendingRecovery.push(matchId);
+            return;
+          }
+          void this.attemptRecovery(matchId, this.server);
+        } catch (err) {
+          this.logger.error(
+            `recoverOnBoot: recovery scan failed for ${matchId}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
         }
-        void this.attemptRecovery(matchId, this.server);
-      } catch (err) {
-        this.logger.error(
-          `recoverOnBoot: recovery scan failed for ${matchId}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
+      }),
+    );
   }
 
   /** Drain buffered boot recovery once the server is wired. */
@@ -608,10 +661,11 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     const server = this.server;
     try {
       const matchIds = await listActiveMatchIds(this.redis);
-      for (const matchId of matchIds) {
-        if (this.owned.has(matchId)) continue; // we already drive it
-        await this.attemptRecovery(matchId, server);
-      }
+      await Promise.all(
+        matchIds
+          .filter((matchId) => !this.owned.has(matchId))
+          .map((matchId) => this.attemptRecovery(matchId, server)),
+      );
     } catch (err) {
       this.logger.error(
         `orphanSweep failed: ${err instanceof Error ? err.message : String(err)}`,

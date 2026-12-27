@@ -206,21 +206,11 @@ export class DailyService {
     // The token is the server's own record of when this session started, and
     // which version was served. Everything timing-related is derived from it
     // rather than from anything the client reports.
-    const claims = this.verifySessionToken(input.sessionToken);
-
-    if (claims.dateKey !== dateKey) {
-      throw new BadRequestException(
-        "Session token was issued for a different day",
-      );
-    }
-
-    // An anonymous fetch followed by an authenticated submit is fine; a token
-    // minted for a *different* signed-in user is not.
-    if (claims.sub !== "anon" && claims.sub !== userId) {
-      throw new BadRequestException(
-        "Session token was issued for a different user",
-      );
-    }
+    const claims = this.verifySubmitSessionClaims(
+      input.sessionToken,
+      userId,
+      dateKey,
+    );
 
     const set = await this.loadQuestionSetById(dateKey, claims.dailyQuestionId);
 
@@ -316,14 +306,110 @@ export class DailyService {
     // swallowed) so the next submit's drainer can re-attempt the
     // idempotent `userCardVariant.upsert` (guarded by the
     // (userId, cardId, variantKey) unique constraint).
-    let attempt: { completedAt: Date };
+    const attempt = await this.persistDailyAttempt({
+      dateKey,
+      userId,
+      dailyQuestionId: set.id,
+      results,
+      score,
+      correctCount,
+      elapsedMs,
+      streakBefore,
+      streakAfter,
+    });
+
+    // Best-effort post-commit: cosmetic unlock + drain. Each step runs
+    // in its own implicit transaction on `this.prisma` (no `$transaction`
+    // wrapper), and each is fully isolated by try/catch so a Prisma
+    // error in any one step cannot roll back the attempt that was
+    // already committed above.
+    const immediateUnlock = shouldAttemptUnlock
+      ? await this.tryUnlockCardVariantWithPendingFallback(
+          userId,
+          dateKey,
+          streakAfter,
+        )
+      : null;
+
+    // Drain any pending grants for this user regardless of
+    // `shouldAttemptUnlock` — a streak reset zeroes `streakAfter`,
+    // so a user who tripped the unlock once and then missed a day
+    // must still recover the row. The drain runs in its OWN
+    // transaction after the attempt commits, so it cannot roll the
+    // attempt back. The drain's grant (if any) is surfaced as
+    // `unlock` so the response shape's `unlockedVariant` reflects
+    // what was granted THIS submit, not only what was triggered by
+    // the current streak boundary.
+    const drainedUnlock = await this.drainPendingCardVariantUnlocksInTx(
+      this.prisma,
+      userId,
+    );
+    const unlock = immediateUnlock ?? drainedUnlock;
+
+    // Best-effort: a stale leaderboard is acceptable, a failed submit is not.
+    await this.invalidateLeaderboardCache(dateKey);
+
+    return {
+      ...responseShape,
+      completedAt: attempt.completedAt.toISOString(),
+      ...(unlock ? { unlockedVariant: unlock } : {}),
+    };
+  }
+
+  private verifySubmitSessionClaims(
+    sessionToken: string,
+    userId: string,
+    dateKey: string,
+  ): DailySessionClaims {
+    const claims = this.verifySessionToken(sessionToken);
+
+    if (claims.dateKey !== dateKey) {
+      throw new BadRequestException(
+        "Session token was issued for a different day",
+      );
+    }
+
+    // An anonymous fetch followed by an authenticated submit is fine; a token
+    // minted for a *different* signed-in user is not.
+    if (claims.sub !== "anon" && claims.sub !== userId) {
+      throw new BadRequestException(
+        "Session token was issued for a different user",
+      );
+    }
+
+    return claims;
+  }
+
+  private async persistDailyAttempt(params: {
+    dateKey: string;
+    userId: string;
+    dailyQuestionId: string;
+    results: DailySubmitResponse["results"];
+    score: number;
+    correctCount: number;
+    elapsedMs: number | null;
+    streakBefore: number;
+    streakAfter: number;
+  }): Promise<{ completedAt: Date }> {
+    const {
+      dateKey,
+      userId,
+      dailyQuestionId,
+      results,
+      score,
+      correctCount,
+      elapsedMs,
+      streakBefore,
+      streakAfter,
+    } = params;
+
     try {
-      attempt = await this.prisma.$transaction(async (tx) => {
+      return await this.prisma.$transaction(async (tx) => {
         return tx.dailyAttempt.create({
           data: {
             dateKey,
             userId,
-            dailyQuestionId: set.id,
+            dailyQuestionId,
             answers: results.map(({ answer, isCorrect, responseTimeMs }) => ({
               answer,
               isCorrect,
@@ -355,113 +441,83 @@ export class DailyService {
       }
       throw error;
     }
+  }
 
-    // Best-effort post-commit: cosmetic unlock + drain. Each step runs
-    // in its own implicit transaction on `this.prisma` (no `$transaction`
-    // wrapper), and each is fully isolated by try/catch so a Prisma
-    // error in any one step cannot roll back the attempt that was
-    // already committed above.
-    let unlock: {
-      cardId: string;
-      variantKey: UnlockableCardVariantKey;
-    } | null = null;
+  private async tryUnlockCardVariantWithPendingFallback(
+    userId: string,
+    dateKey: string,
+    streakAfter: number,
+  ): Promise<{ cardId: string; variantKey: UnlockableCardVariantKey } | null> {
+    try {
+      return await this.maybeUnlockCardVariantInTx(
+        this.prisma,
+        userId,
+        streakAfter,
+      );
+    } catch (unlockErr) {
+      // Cosmetic-unlock failure must never bubble out of submit and
+      // roll back the attempt that was already committed.
+      //
+      // Durable recovery: write a `pending_card_variant_unlocks` row
+      // in its own transaction. The next submit's drainer picks the
+      // row up and re-attempts the idempotent upsert, so a streak
+      // reset does not strand the row and a process restart does not
+      // lose it. The `@@unique([userId, dateKey, streakAfter])`
+      // constraint on the pending table makes the insert itself
+      // idempotent on a retried submit (P2002 is swallowed so a
+      // replay cannot surface as a 5xx). The `dateKey` slot keeps
+      // each attempt-day's pending row distinct, so a future submit
+      // on a different day that re-crosses the same `streakAfter`
+      // (after the previous grant was processed) can create a fresh
+      // pending row.
+      //
+      // If the pending-row write ALSO fails (a sustained DB outage),
+      // the original best-effort swallow stands: the attempt row is
+      // already committed, the unlock is lost. The error is logged
+      // with full context so operators can investigate.
+      const message =
+        unlockErr instanceof Error ? unlockErr.message : String(unlockErr);
+      this.logger.warn(
+        `Card variant unlock inside submit tx failed (streak=${streakAfter}); persisting pending grant intent: ${message}`,
+      );
+      await this.recordPendingCardVariantUnlock(userId, dateKey, streakAfter);
+      return null;
+    }
+  }
 
-    if (shouldAttemptUnlock) {
-      try {
-        unlock = await this.maybeUnlockCardVariantInTx(
-          this.prisma,
+  private async recordPendingCardVariantUnlock(
+    userId: string,
+    dateKey: string,
+    streakAfter: number,
+  ): Promise<void> {
+    try {
+      await this.prisma.pendingCardVariantUnlock.create({
+        data: {
           userId,
+          dateKey,
           streakAfter,
-        );
-      } catch (unlockErr) {
-        // Cosmetic-unlock failure must never bubble out of submit and
-        // roll back the attempt that was already committed.
-        //
-        // Durable recovery: write a `pending_card_variant_unlocks` row
-        // in its own transaction. The next submit's drainer picks the
-        // row up and re-attempts the idempotent upsert, so a streak
-        // reset does not strand the row and a process restart does not
-        // lose it. The `@@unique([userId, dateKey, streakAfter])`
-        // constraint on the pending table makes the insert itself
-        // idempotent on a retried submit (P2002 is swallowed so a
-        // replay cannot surface as a 5xx). The `dateKey` slot keeps
-        // each attempt-day's pending row distinct, so a future submit
-        // on a different day that re-crosses the same `streakAfter`
-        // (after the previous grant was processed) can create a fresh
-        // pending row.
-        //
-        // If the pending-row write ALSO fails (a sustained DB outage),
-        // the original best-effort swallow stands: the attempt row is
-        // already committed, the unlock is lost. The error is logged
-        // with full context so operators can investigate.
-        const message =
-          unlockErr instanceof Error ? unlockErr.message : String(unlockErr);
-        this.logger.warn(
-          `Card variant unlock inside submit tx failed (streak=${streakAfter}); persisting pending grant intent: ${message}`,
-        );
-        try {
-          await this.prisma.pendingCardVariantUnlock.create({
-            data: {
-              userId,
-              dateKey,
-              streakAfter,
-            },
-          });
-        } catch (pendingErr) {
-          // `@@unique([userId, dateKey, streakAfter])` P2002 on a
-          // replayed submit is a no-op (a pending row already exists
-          // for this streak boundary — the drainer will pick it up).
-          // Anything else is a real failure: log it. The original
-          // cosmetic-unlock row is still lost in this rare path, but
-          // the attempt row IS safe because it committed before this
-          // cosmetic branch ran.
-          if (
-            pendingErr instanceof Prisma.PrismaClientKnownRequestError &&
-            pendingErr.code === "P2002"
-          ) {
-            // expected; silent no-op
-          } else {
-            const pendingMessage =
-              pendingErr instanceof Error
-                ? pendingErr.message
-                : String(pendingErr);
-            this.logger.warn(
-              `Card variant pending-grant write also failed (streak=${streakAfter}); unlock is now lost until the user re-crosses this streak boundary: ${pendingMessage}`,
-            );
-          }
-        }
+        },
+      });
+    } catch (pendingErr) {
+      // `@@unique([userId, dateKey, streakAfter])` P2002 on a
+      // replayed submit is a no-op (a pending row already exists
+      // for this streak boundary — the drainer will pick it up).
+      // Anything else is a real failure: log it. The original
+      // cosmetic-unlock row is still lost in this rare path, but
+      // the attempt row IS safe because it committed before this
+      // cosmetic branch ran.
+      if (
+        pendingErr instanceof Prisma.PrismaClientKnownRequestError &&
+        pendingErr.code === "P2002"
+      ) {
+        return;
       }
+      const pendingMessage =
+        pendingErr instanceof Error ? pendingErr.message : String(pendingErr);
+      this.logger.warn(
+        `Card variant pending-grant write also failed (streak=${streakAfter}); unlock is now lost until the user re-crosses this streak boundary: ${pendingMessage}`,
+      );
     }
-
-    // Drain any pending grants for this user regardless of
-    // `shouldAttemptUnlock` — a streak reset zeroes `streakAfter`,
-    // so a user who tripped the unlock once and then missed a day
-    // must still recover the row. The drain runs in its OWN
-    // transaction after the attempt commits, so it cannot roll the
-    // attempt back. The drain's grant (if any) is surfaced as
-    // `unlock` so the response shape's `unlockedVariant` reflects
-    // what was granted THIS submit, not only what was triggered by
-    // the current streak boundary.
-    const drainedUnlock = await this.drainPendingCardVariantUnlocksInTx(
-      this.prisma,
-      userId,
-    );
-    if (drainedUnlock && !unlock) {
-      unlock = drainedUnlock;
-    }
-
-    const submitOutcome = { attempt, unlock };
-
-    // Best-effort: a stale leaderboard is acceptable, a failed submit is not.
-    await this.invalidateLeaderboardCache(dateKey);
-
-    return {
-      ...responseShape,
-      completedAt: submitOutcome.attempt.completedAt.toISOString(),
-      ...(submitOutcome.unlock
-        ? { unlockedVariant: submitOutcome.unlock }
-        : {}),
-    };
   }
 
   // ---------------------------------------------------------
@@ -539,7 +595,7 @@ export class DailyService {
       where: { id },
     });
 
-    if (!record || record.dateKey !== dateKey) {
+    if (record?.dateKey !== dateKey) {
       throw new BadRequestException(
         "Session token does not match an available daily challenge",
       );
@@ -1026,67 +1082,73 @@ export class DailyService {
     // shape's `unlockedVariant` can surface the drain's effect on
     // this submit. If multiple pending rows exist (the user crossed
     // multiple streak boundaries while the unlock path was broken),
-    // each one is processed in order — but only the first is
-    // surfaced in the response, since `unlockedVariant` is a single
-    // value, not an array.
-    let firstGrant: {
-      cardId: string;
-      variantKey: UnlockableCardVariantKey;
-    } | null = null;
+    // each one is processed sequentially in order — but only the
+    // first is surfaced in the response, since `unlockedVariant` is a
+    // single value, not an array.
+    return pending.reduce<
+      Promise<{ cardId: string; variantKey: UnlockableCardVariantKey } | null>
+    >(async (prevPromise, row) => {
+      const firstGrant = await prevPromise;
+      const grant = await this.drainSinglePendingUnlock(db, userId, row);
+      return firstGrant ?? grant;
+    }, Promise.resolve(null));
+  }
 
-    for (const row of pending) {
-      try {
-        const grant = await db.$transaction(async (tx) => {
-          // Re-read + row-lock the pending row under the
-          // `processedAt IS NULL` guard. Two concurrent submits can
-          // both see this row in the outer
-          // `findMany({ processedAt: null })` and both reach this
-          // transaction; the `FOR UPDATE` row lock serialises them,
-          // so the second transaction blocks here until the first
-          // commits and then sees `processedAt` already set (the
-          // query returns no rows). The second drainer is therefore
-          // a no-op for this row — without the lock both
-          // transactions would race the
-          // `userCardVariant.upsert` and produce duplicate grants
-          // (the `@@unique([userId, cardId, variantKey])` guard
-          // would dedupe the cosmetic row, but two `processedAt`
-          // writes and two drainer round-trips would still both
-          // count). Tagged-template binding escapes the cuid safely;
-          // we never interpolate user input.
-          const locked = await tx.$queryRaw<Array<{ id: string }>>`
-            SELECT id
-            FROM "pending_card_variant_unlocks"
-            WHERE id = ${row.id} AND "processedAt" IS NULL
-            FOR UPDATE
-          `;
-          if (locked.length === 0) {
-            // Already processed by a concurrent drainer that won
-            // the row lock. Skip silently — the drain loop logs the
-            // first grant per submit and any subsequent grants on
-            // the same row are intentionally discarded.
-            return null;
-          }
-          const g = await this.maybeUnlockCardVariantInTx(
-            tx,
-            userId,
-            row.streakAfter,
-          );
-          await tx.pendingCardVariantUnlock.update({
-            where: { id: row.id },
-            data: { processedAt: new Date() },
-          });
-          return g;
-        });
-        if (grant && !firstGrant) firstGrant = grant;
-      } catch (drainErr) {
-        const message =
-          drainErr instanceof Error ? drainErr.message : String(drainErr);
-        this.logger.warn(
-          `Pending card-variant unlock drain failed for pending row id=${row.id} at streak=${row.streakAfter}; will retry on next submit: ${message}`,
+  private async drainSinglePendingUnlock(
+    db: PrismaService,
+    userId: string,
+    row: { id: string; streakAfter: number },
+  ): Promise<{ cardId: string; variantKey: UnlockableCardVariantKey } | null> {
+    try {
+      return await db.$transaction(async (tx) => {
+        // Re-read + row-lock the pending row under the
+        // `processedAt IS NULL` guard. Two concurrent submits can
+        // both see this row in the outer
+        // `findMany({ processedAt: null })` and both reach this
+        // transaction; the `FOR UPDATE` row lock serialises them,
+        // so the second transaction blocks here until the first
+        // commits and then sees `processedAt` already set (the
+        // query returns no rows). The second drainer is therefore
+        // a no-op for this row — without the lock both
+        // transactions would race the
+        // `userCardVariant.upsert` and produce duplicate grants
+        // (the `@@unique([userId, cardId, variantKey])` guard
+        // would dedupe the cosmetic row, but two `processedAt`
+        // writes and two drainer round-trips would still both
+        // count). Tagged-template binding escapes the cuid safely;
+        // we never interpolate user input.
+        const locked = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id
+          FROM "pending_card_variant_unlocks"
+          WHERE id = ${row.id} AND "processedAt" IS NULL
+          FOR UPDATE
+        `;
+        if (locked.length === 0) {
+          // Already processed by a concurrent drainer that won
+          // the row lock. Skip silently — the drain loop logs the
+          // first grant per submit and any subsequent grants on
+          // the same row are intentionally discarded.
+          return null;
+        }
+        const g = await this.maybeUnlockCardVariantInTx(
+          tx,
+          userId,
+          row.streakAfter,
         );
-        // Leave the row unprocessed so a future submit retries it.
-      }
+        await tx.pendingCardVariantUnlock.update({
+          where: { id: row.id },
+          data: { processedAt: new Date() },
+        });
+        return g;
+      });
+    } catch (drainErr) {
+      const message =
+        drainErr instanceof Error ? drainErr.message : String(drainErr);
+      this.logger.warn(
+        `Pending card-variant unlock drain failed for pending row id=${row.id} at streak=${row.streakAfter}; will retry on next submit: ${message}`,
+      );
+      // Leave the row unprocessed so a future submit retries it.
+      return null;
     }
-    return firstGrant;
   }
 }

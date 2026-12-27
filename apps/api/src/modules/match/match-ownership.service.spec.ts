@@ -162,6 +162,22 @@ describe("MatchOwnershipService (B2b)", () => {
       expect(saddCalls).toBeGreaterThan(3);
     });
 
+    it("hands off to match:active when tryReleaseLeaseAndIndex rejects and returns undefined", async () => {
+      let saddCalls = 0;
+      redis.sadd.mockImplementation(async () => {
+        saddCalls++;
+        if (saddCalls <= 3) throw new Error("index write failed");
+        return 1;
+      });
+      redis.releaseLeaseAndIndex.mockRejectedValue(
+        new Error("release script failed"),
+      );
+
+      await expect(service.acquireOnLaunch("m1", "r1")).resolves.toBe(false);
+      expect(service.isOwner("m1")).toBe(false);
+      expect(saddCalls).toBeGreaterThan(3);
+    });
+
     it("treats a thrown acquireMatchLease as a recovery handoff and returns false", async () => {
       redis.acquireMatchLease.mockRejectedValueOnce(
         new Error("truncated Lua payload"),
@@ -237,6 +253,28 @@ describe("MatchOwnershipService (B2b)", () => {
     it("is a no-op for a match this node does not own", async () => {
       await service.release("unknown");
       expect(redis.releaseLeaseAndIndex).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("handoffForRecovery", () => {
+    it("releases only the lease and keeps match:active for recovery", async () => {
+      await service.acquireOnLaunch("m1", "r1");
+      redis.sadd.mockClear();
+
+      await service.handoffForRecovery("m1");
+
+      expect(service.isOwner("m1")).toBe(false);
+      expect(redis.sadd).toHaveBeenCalledWith(ACTIVE_SET, "m1");
+      expect(redis.releaseLease).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "node-a:1",
+      );
+      expect(redis.releaseLeaseAndIndex).not.toHaveBeenCalled();
+    });
+
+    it("is a no-op for a match this node does not own", async () => {
+      await service.handoffForRecovery("unknown");
+      expect(redis.releaseLease).not.toHaveBeenCalled();
     });
   });
 

@@ -167,25 +167,7 @@ export function serializeMatch(
   currentRound: RoundWithAnswer | null,
   eventLog: readonly EventLogEntry[],
 ): string {
-  const roundData = currentRound
-    ? (() => {
-        // L3: destructure correctAnswer out so the spread does not
-        // re-include it. The remaining fields are the safe round shape
-        // (question, timing, status, answers).
-        const { correctAnswer: _omitCorrectAnswer, ...rest } = currentRound;
-        void _omitCorrectAnswer;
-        return {
-          ...rest,
-          startingPlayers:
-            currentRound.startingPlayers === UNAVAILABLE
-              ? UNAVAILABLE_SENTINEL
-              : Array.isArray(currentRound.startingPlayers)
-                ? [...currentRound.startingPlayers]
-                : UNAVAILABLE_SENTINEL,
-          answers: Array.from(currentRound.answers.entries()),
-        };
-      })()
-    : null;
+  const roundData = currentRound ? serializeRound(currentRound) : null;
 
   return JSON.stringify({
     _stateVersion: SERIALIZED_STATE_VERSION,
@@ -196,6 +178,37 @@ export function serializeMatch(
     currentRound: roundData,
     eventLog,
   });
+}
+
+function omitCorrectAnswer<T extends { correctAnswer?: unknown }>(
+  value: T,
+): Omit<T, "correctAnswer"> {
+  const copy: T = { ...value };
+  delete copy.correctAnswer;
+  return copy;
+}
+
+function serializeStartingPlayers(
+  startingPlayers: RoundStartingPlayers | undefined,
+): string[] | typeof UNAVAILABLE_SENTINEL {
+  if (startingPlayers === UNAVAILABLE) {
+    return UNAVAILABLE_SENTINEL;
+  }
+  if (Array.isArray(startingPlayers)) {
+    return [...startingPlayers];
+  }
+  return UNAVAILABLE_SENTINEL;
+}
+
+function serializeRound(currentRound: RoundWithAnswer) {
+  // L3: strip `correctAnswer` so the spread does not re-include it. The
+  // remaining fields are the safe round shape (question, timing, status, answers).
+  const rest = omitCorrectAnswer(currentRound);
+  return {
+    ...rest,
+    startingPlayers: serializeStartingPlayers(currentRound.startingPlayers),
+    answers: Array.from(currentRound.answers.entries()),
+  };
 }
 
 /**
@@ -261,57 +274,71 @@ function parseSerializedMatch(json: string): {
   return { parsed, version };
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isValidQuestionShape(question: unknown): boolean {
+  if (question == null || typeof question !== "object") {
+    return false;
+  }
+  const q = question as Record<string, unknown>;
+  return (
+    typeof q.id === "string" &&
+    typeof q.content === "string" &&
+    Array.isArray(q.options)
+  );
+}
+
+function isValidAnswerEntry(
+  entry: unknown,
+  version: SupportedStateVersion,
+): boolean {
+  if (!Array.isArray(entry) || entry.length !== 2) {
+    return false;
+  }
+  const [playerId, rawAnswer] = entry;
+  if (
+    typeof playerId !== "string" ||
+    rawAnswer == null ||
+    typeof rawAnswer !== "object"
+  ) {
+    return false;
+  }
+
+  const answer = rawAnswer as Record<string, unknown>;
+  const hasValidSubmissionId =
+    typeof answer.submissionId === "string" ||
+    (version === 1 && answer.submissionId === undefined);
+
+  return (
+    typeof answer.playerId === "string" &&
+    playerId === answer.playerId &&
+    typeof answer.answer === "string" &&
+    typeof answer.isCorrect === "boolean" &&
+    isFiniteNumber(answer.responseTimeMs) &&
+    isFiniteNumber(answer.submittedAt) &&
+    hasValidSubmissionId
+  );
+}
+
 function validateCurrentRoundShape(
   round: NonNullable<DeserializedMatch["currentRound"]>,
   version: SupportedStateVersion,
   payloadLength: number,
 ): void {
-  const question = round.question;
-  const validQuestion =
-    question &&
-    typeof question === "object" &&
-    typeof question.id === "string" &&
-    typeof question.content === "string" &&
-    Array.isArray(question.options);
-  const validStatus =
-    typeof round.status === "string" && VALID_ROUND_STATUSES.has(round.status);
+  const validCore =
+    typeof round.roundNo === "number" &&
+    typeof round.status === "string" &&
+    VALID_ROUND_STATUSES.has(round.status) &&
+    (round.correctAnswer === undefined ||
+      typeof round.correctAnswer === "string");
 
-  const validCorrectAnswer =
-    round.correctAnswer === undefined ||
-    typeof round.correctAnswer === "string";
   const validAnswers =
     Array.isArray(round.answers) &&
-    round.answers.every((entry) => {
-      if (!Array.isArray(entry) || entry.length !== 2) return false;
-      const [playerId, answer] = entry;
-      if (
-        typeof playerId !== "string" ||
-        answer == null ||
-        typeof answer !== "object"
-      ) {
-        return false;
-      }
-      return (
-        typeof answer.playerId === "string" &&
-        playerId === answer.playerId &&
-        typeof answer.answer === "string" &&
-        typeof answer.isCorrect === "boolean" &&
-        typeof answer.responseTimeMs === "number" &&
-        Number.isFinite(answer.responseTimeMs) &&
-        typeof answer.submittedAt === "number" &&
-        Number.isFinite(answer.submittedAt) &&
-        (typeof answer.submissionId === "string" ||
-          (version === 1 && answer.submissionId === undefined))
-      );
-    });
+    round.answers.every((entry) => isValidAnswerEntry(entry, version));
 
-  if (
-    !validCorrectAnswer ||
-    !validAnswers ||
-    !validQuestion ||
-    typeof round.roundNo !== "number" ||
-    !validStatus
-  ) {
+  if (!validCore || !isValidQuestionShape(round.question) || !validAnswers) {
     throw invalidMatchData(payloadLength);
   }
 }
@@ -439,8 +466,7 @@ function decodeCurrentRound(
     payloadLength,
   );
 
-  const { answers, correctAnswer: _omitCorrectAnswer, ...rest } = round;
-  void _omitCorrectAnswer;
+  const { answers, ...rest } = omitCorrectAnswer(round);
   const decoded: RoundWithAnswer = {
     ...rest,
     startedAt: resolvedTiming.startedAt,

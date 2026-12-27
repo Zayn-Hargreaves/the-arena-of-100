@@ -19,20 +19,6 @@ export interface StreamEntry {
   readonly data: string;
 }
 
-export interface XPendingSummary {
-  readonly count: number;
-  readonly minId: string | null;
-  readonly maxId: string | null;
-  readonly consumers: ReadonlyArray<{ consumer: string; count: number }>;
-}
-
-export interface XPendingEntry {
-  readonly id: string;
-  readonly consumer: string;
-  readonly idleMs: number;
-  readonly deliveryCount: number;
-}
-
 export const BLOCKING_READER_POOL_MAX = 16;
 
 interface BlockingReaderWaiter {
@@ -69,15 +55,18 @@ export function acquireBlockingReader(
     return Promise.resolve(idle);
   }
   if (refs.inUse.size < BLOCKING_READER_POOL_MAX) {
-    const minted = client.duplicate({ maxRetriesPerRequest: null });
+    const minted = client.duplicate({
+      maxRetriesPerRequest: null,
+      commandTimeout: undefined,
+    });
     // Log-only error listener so a mid-BLOCK socket error on a fresh
     // duplicate does not surface as an unhandled EventEmitter warning. The
     // minted instance is added to inUse exactly once, after the listener is
     // attached, preserving the idle+in-use ≤ MAX invariant.
-    // `maxRetriesPerRequest: null` keeps XREADGROUP BLOCK from being
-    // aborted after the primary client's retry ceiling (default 3); a
-    // blocking read can legitimately wait beyond that ceiling and must
-    // not be torn down by the inherited retry policy.
+    // `maxRetriesPerRequest: null` and `commandTimeout: undefined` keep
+    // XREADGROUP BLOCK (including indefinite BLOCK 0) from being aborted
+    // by the primary client's retry or command-timeout policy; finite
+    // `blockMs` reads are already bounded by `xreadgroup`'s grace ceiling.
     minted.on("error", (err) => {
       logger.warn(
         `blocking reader error (mid-XREADGROUP): ${
@@ -230,14 +219,17 @@ export async function xadd(
 
 /**
  * Read up to `count` new (`>`) entries for this consumer, blocking up to
- * `blockMs`. Cancellable: if `signal` is already aborted the call resolves to
- * `[]` immediately without a blocked read, so ownership loss / shutdown does
- * not leave a read pinning the stream.
+ * `blockMs` (`0` means block indefinitely per Redis `BLOCK 0`). Cancellable:
+ * if `signal` is already aborted the call resolves to `[]` immediately without
+ * a blocked read, so ownership loss / shutdown does not leave a read pinning
+ * the stream.
  *
- * The await is bounded by a grace window slightly longer than `blockMs` so
- * a disconnected Redis command eventually settles. If the grace window
- * elapses without a reply, the reader is discarded (NOT returned to the
- * idle pool) because its underlying socket is presumed broken.
+ * When `blockMs > 0`, the await is bounded by a grace window slightly longer
+ * than `blockMs` (`blockMs + 1000`) so a disconnected Redis command eventually
+ * settles. If the grace window elapses without a reply, the reader is
+ * discarded (NOT returned to the idle pool) because its underlying socket is
+ * presumed broken. When `blockMs <= 0` (indefinite `BLOCK 0`), no grace
+ * timeout is applied because waiting indefinitely without a reply is valid.
  */
 export async function xreadgroup(
   redis: RedisService,
@@ -258,36 +250,50 @@ export async function xreadgroup(
   );
   if (!reader) return [];
   let failed = false;
-  // Grace ceiling: enough headroom over `blockMs` for Redis to flush a
-  // legitimate slow reply (network round-trip, etc.) but short enough to
-  // bound how long a hung socket can pin a pooled reader.
-  const graceMs = blockMs + 1000;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const graceRejection = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(new Error("xreadgroup grace timeout"));
-    }, graceMs);
-  });
+  const readPromise = reader.xreadgroup(
+    "GROUP",
+    group,
+    consumer,
+    "COUNT",
+    count,
+    "BLOCK",
+    blockMs,
+    "STREAMS",
+    stream,
+    ">",
+  ) as Promise<[string, [string, string[]][]][] | null>;
+
+  // Only finite positive `blockMs` gets a grace ceiling (enough headroom over
+  // `blockMs` for Redis to flush a legitimate slow reply while bounding how
+  // long a hung socket can pin a pooled reader). `blockMs <= 0` (`BLOCK 0`)
+  // waits indefinitely by contract, so we must not discard a healthy reader
+  // after an arbitrary 1s silence.
+  const awaitedRead =
+    blockMs > 0
+      ? Promise.race([
+          readPromise,
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => {
+              reject(new Error("xreadgroup grace timeout"));
+            }, blockMs + 1000);
+          }),
+        ])
+      : readPromise;
+
   try {
-    const reply = (await Promise.race([
-      reader.xreadgroup(
-        "GROUP",
-        group,
-        consumer,
-        "COUNT",
-        count,
-        "BLOCK",
-        blockMs,
-        "STREAMS",
-        stream,
-        ">",
-      ),
-      graceRejection,
-    ])) as [string, [string, string[]][]][] | null;
+    const reply = await awaitedRead;
     return parseStreamReply(reply, stream);
-  } catch {
+  } catch (err) {
     failed = true;
     discardBlockingReader(refs, reader);
+    redis
+      .getLogger()
+      .warn(
+        `xreadgroup failed (group=${group}, stream=${stream}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     return [];
   } finally {
     if (timeoutId !== undefined) clearTimeout(timeoutId);
@@ -367,52 +373,6 @@ export async function xautoclaim(
     nextCursor: String(nextCursor),
     claimed: parseEntries(entries),
   };
-}
-
-/** Group-wide pending summary (diagnostics only — NOT a dead-letter guard). */
-export async function xpending(
-  redis: RedisService,
-  stream: string,
-  group: string,
-): Promise<XPendingSummary> {
-  const reply = (await redis.getClient().xpending(stream, group)) as [
-    number,
-    string | null,
-    string | null,
-    [string, string][] | null,
-  ];
-  const [count, minId, maxId, consumers] = reply;
-  return {
-    count: Number(count) || 0,
-    minId: minId ?? null,
-    maxId: maxId ?? null,
-    consumers: (consumers ?? []).map(([consumer, c]) => ({
-      consumer,
-      count: Number(c) || 0,
-    })),
-  };
-}
-
-/** Per-entry pending detail (id, consumer, idle ms, deliveries). */
-export async function xpendingDetail(
-  redis: RedisService,
-  stream: string,
-  group: string,
-  opts: { start?: string; end?: string; count: number; minIdleMs?: number },
-): Promise<XPendingEntry[]> {
-  const args: (string | number)[] = [stream, group];
-  if (opts.minIdleMs !== undefined) args.push("IDLE", opts.minIdleMs);
-  args.push(opts.start ?? "-", opts.end ?? "+", opts.count);
-  const reply = (await (
-    redis.getClient().xpending as (...a: unknown[]) => Promise<unknown>
-  )(...args)) as [string, string, number, number][] | null;
-  if (!Array.isArray(reply)) return [];
-  return reply.map(([id, consumer, idleMs, deliveries]) => ({
-    id: String(id),
-    consumer: String(consumer),
-    idleMs: Number(idleMs) || 0,
-    deliveryCount: Number(deliveries) || 0,
-  }));
 }
 
 /** Explicitly claim specific pending ids for `consumer`. */

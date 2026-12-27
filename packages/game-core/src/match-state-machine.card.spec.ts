@@ -944,3 +944,46 @@ describe("SECOND_CHANCE lifecycle and rehydration", () => {
     );
   });
 });
+
+describe("pickOffer / pickCard — server-authoritative offer deadline", () => {
+  it("records expiresAt, rejects late picks with CARD_OFFER_EXPIRED, and rehydrates deadline", () => {
+    const m = makeMachine();
+    m.classAssignment(["p1", "p2"], "deadline-seed");
+
+    const cards1 = m.pickOffer("p1", 5, "deadline-1", 10_000);
+    const offerSeq1 = m.getHeadSeqNo();
+    const cards2 = m.pickOffer("p2", 5, "deadline-2", 10_000);
+    const offerSeq2 = m.getHeadSeqNo();
+
+    expect(m.getCardOfferDeadline("p1", offerSeq1)).toBe(10_000);
+    expect(m.getPendingCardOffers()).toHaveLength(2);
+
+    // Rehydrate preserves pending offers and deadlines
+    const restored = MatchStateMachine.deserialize(m.serialize());
+    expect(restored.getCardOfferDeadline("p1", offerSeq1)).toBe(10_000);
+    expect(restored.getPendingCardOffers()).toHaveLength(2);
+
+    // Late pick after expiresAt throws CARD_OFFER_EXPIRED
+    expect(() =>
+      restored.pickCard("p1", cards1[0], offerSeq1, undefined, 10_001),
+    ).toThrow(
+      expect.objectContaining({
+        code: ErrorCode.CARD_OFFER_EXPIRED,
+      }),
+    );
+    expect(restored.getPendingCardOffers()).toHaveLength(2);
+
+    // In-time pick at or before expiresAt succeeds and clears pending offer
+    restored.pickCard("p2", cards2[0], offerSeq2, undefined, 10_000);
+    expect(restored.getPendingCardOffers().map((o) => o.playerId)).toEqual([
+      "p1",
+    ]);
+
+    const restoredAfterPick = MatchStateMachine.deserialize(
+      restored.serialize(),
+    );
+    expect(
+      restoredAfterPick.getPendingCardOffers().map((o) => o.playerId),
+    ).toEqual(["p1"]);
+  });
+});

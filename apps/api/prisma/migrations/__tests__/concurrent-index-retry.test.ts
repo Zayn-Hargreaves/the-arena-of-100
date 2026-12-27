@@ -33,15 +33,12 @@ import { resolve } from "node:path";
 type IndexValidity = "VALID" | "INVALID" | "ABSENT";
 
 /**
- * `indexrelid` is `regclass` in the real `pg_index` catalog; the
- * migration's runbook uses `to_regclass('<idx>')` which returns NULL
- * when the index is absent. The simulator mirrors that: absent
- * rows have `indexrelid = null` (NOT a sentinel string) so the
- * recovery function can rely on a real `null` check rather than a
- * magic value.
+ * `indexrelid` is `regclass` in the real `pg_index` catalog. When the
+ * index does not exist, `WHERE indexrelid = to_regclass('<idx>')`
+ * returns 0 rows (`[]`) rather than a row with `indexrelid = NULL`.
  */
 interface PgIndexRow {
-  indexrelid: string | null;
+  indexrelid: string;
   indisvalid: boolean;
 }
 
@@ -59,7 +56,7 @@ interface PgIndexRow {
  */
 function lookupIndex(rows: PgIndexRow[], indexName: string): IndexValidity {
   // Same semantics as `WHERE indexrelid = to_regclass('<idx>')`:
-  // a NULL `indexrelid` is NOT a match, so absent rows are skipped.
+  // 0 matching rows means the index is absent.
   const row = rows.find((r) => r.indexrelid === indexName);
   if (!row) return "ABSENT";
   return row.indisvalid ? "VALID" : "INVALID";
@@ -176,15 +173,8 @@ describe("Phase 3 migration — concurrent-index-retry runbook", () => {
     expect(lookupIndex(recovered, INDEX)).toBe("VALID");
   });
 
-  it("ABSE index row has null indexrelid (mirrors to_regclass NULL semantics)", () => {
-    // Regression guard: a future refactor that uses an empty
-    // string or `""` as the absent sentinel would NOT mirror the
-    // migration's `to_regclass(...)` NULL semantics and could
-    // confuse the simulator's `WHERE indexrelid = '<idx>'` lookup.
-    // This spec pins the simulator's contract.
-    expect(lookupIndex([{ indexrelid: null, indisvalid: false }], INDEX)).toBe(
-      "ABSENT",
-    );
+  it("lookupIndex returns ABSENT when pg_index returns 0 rows", () => {
+    expect(lookupIndex([], INDEX)).toBe("ABSENT");
   });
 
   // ----------------------------------------------------------------

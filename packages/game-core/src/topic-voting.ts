@@ -80,7 +80,9 @@ export function resolveBannedTopics(
 
   // Assign deterministic tie-break score to each topic
   // Note: sort candidate topics alphabetically first so tiebreak rolls are stable
-  const sortedCandidates = [...candidateTopics].sort();
+  const sortedCandidates = [...candidateTopics].sort((a, b) =>
+    a.localeCompare(b),
+  );
   const tieBreakScores = new Map<string, number>();
   for (const topic of sortedCandidates) {
     tieBreakScores.set(topic, rng());

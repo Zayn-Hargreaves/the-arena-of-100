@@ -15,6 +15,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
 import {
+  buildCardResolvedPayload,
   findCanonicalCardEvent,
   emitPlayerCommandError,
   sanitizeCardEffect,
@@ -323,6 +324,58 @@ describe("emitPlayerCommandError", () => {
     expect(warnSpy.mock.calls[0]?.[0] as string).toContain("42");
   });
 
+  it("emits ServerEvent.ERROR with INVALID_PAYLOAD and serializes plain object errors as JSON", () => {
+    const recorder = makeMockServer();
+    emitPlayerCommandError(
+      logger,
+      recorder.server,
+      "p1",
+      ClientEvent.CARD_PLAY,
+      "cmd-obj",
+      { reason: "bad-state", code: 500 },
+    );
+
+    expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0] as string).toContain(
+      '{"reason":"bad-state","code":500}',
+    );
+  });
+
+  it("falls back to '[unserializable]' when an object error cannot be JSON-stringified", () => {
+    const recorder = makeMockServer();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    emitPlayerCommandError(
+      logger,
+      recorder.server,
+      "p1",
+      ClientEvent.CARD_PLAY,
+      "cmd-circ",
+      circular,
+    );
+
+    expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0] as string).toContain("[unserializable]");
+  });
+
+  it("falls back to '[function]' when a function is passed as error", () => {
+    const recorder = makeMockServer();
+    emitPlayerCommandError(
+      logger,
+      recorder.server,
+      "p1",
+      ClientEvent.CARD_PLAY,
+      "cmd-fn",
+      () => undefined,
+    );
+
+    expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0] as string).toContain("[function]");
+  });
+
   it("emits ServerEvent.ERROR with INVALID_PAYLOAD and warns with `error.message` for a plain Error", () => {
     const recorder = makeMockServer();
     emitPlayerCommandError(
@@ -597,5 +650,92 @@ describe("emitCardResolved", () => {
       expect.stringContaining("targetPlayerIds not a string array"),
     );
     expect(recorder.callsByEvent(ServerEvent.CARD_RESOLVED).length).toBe(0);
+  });
+});
+
+describe("buildCardResolvedPayload", () => {
+  it("uses effect.expiresAtRound and MUTATION resolution for SHIELD cards", () => {
+    const payload = buildCardResolvedPayload({
+      seqNo: 12,
+      matchId: "m1",
+      roundNo: 5,
+      cardId: "TN-4",
+      offerSeqNo: 3,
+      playedByPlayerId: "p1",
+      targetPlayerIds: ["p1"],
+      serverTimestamp: 1000,
+      expiresAtServer: null,
+      remainingMs: null,
+      effect: {
+        kind: "SHIELD",
+        expiresAtRound: 6,
+      },
+    });
+
+    expect(payload).toMatchObject({
+      seqNo: 12,
+      matchId: "m1",
+      roundNo: 5,
+      targetRoundNo: 6,
+      resolution: "MUTATION",
+      targetPlayerIds: ["p1"],
+    });
+  });
+
+  it("uses roundNo and MUTATION resolution when expiresAtServer is null", () => {
+    const payload = buildCardResolvedPayload({
+      seqNo: 13,
+      matchId: "m1",
+      roundNo: 5,
+      cardId: "CB-8",
+      offerSeqNo: 4,
+      playedByPlayerId: "bot_1",
+      targetPlayerIds: ["p1", "p2", "p3"],
+      serverTimestamp: 2000,
+      expiresAtServer: null,
+      remainingMs: null,
+      effect: {
+        kind: "DELAY_RENDER",
+        delayMs: 2000,
+        targetCount: 3,
+      },
+    });
+
+    expect(payload).toMatchObject({
+      roundNo: 5,
+      targetRoundNo: 5,
+      resolution: "MUTATION",
+      targetPlayerIds: ["p1", "p2", "p3"],
+    });
+  });
+
+  it("uses TEMPORARY resolution with server expiry metadata for OPTION_LOCK cards", () => {
+    const payload = buildCardResolvedPayload({
+      seqNo: 14,
+      matchId: "m1",
+      roundNo: 5,
+      cardId: "CB-4",
+      offerSeqNo: 5,
+      playedByPlayerId: "p1",
+      targetPlayerIds: ["p2"],
+      serverTimestamp: 1000,
+      expiresAtServer: 3000,
+      remainingMs: 2000,
+      effect: {
+        kind: "OPTION_LOCK",
+        durationMs: 2000,
+      },
+    });
+
+    expect(payload).toMatchObject({
+      seqNo: 14,
+      matchId: "m1",
+      roundNo: 5,
+      targetRoundNo: 5,
+      resolution: "TEMPORARY",
+      expiresAtServer: 3000,
+      remainingMs: 2000,
+      targetPlayerIds: ["p2"],
+    });
   });
 });

@@ -3,6 +3,10 @@ import { Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import Redis from "ioredis";
 import { RedisService } from "./redis.service";
+import {
+  DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+  parseRedisConnectionOptions,
+} from "./redis.core";
 
 vi.mock("ioredis", () => ({
   default: vi.fn(),
@@ -31,6 +35,13 @@ type RedisClientMock = {
   sismember: ReturnType<typeof vi.fn>;
   exists: ReturnType<typeof vi.fn>;
   incr: ReturnType<typeof vi.fn>;
+  hget: ReturnType<typeof vi.fn>;
+  hgetall: ReturnType<typeof vi.fn>;
+  hset: ReturnType<typeof vi.fn>;
+  hsetnx: ReturnType<typeof vi.fn>;
+  hincrby: ReturnType<typeof vi.fn>;
+  hdel: ReturnType<typeof vi.fn>;
+  multi: ReturnType<typeof vi.fn>;
   publish: ReturnType<typeof vi.fn>;
   eval: ReturnType<typeof vi.fn>;
   defineCommand: ReturnType<typeof vi.fn>;
@@ -43,7 +54,6 @@ type RedisClientMock = {
   xdel: ReturnType<typeof vi.fn>;
   xgroup: ReturnType<typeof vi.fn>;
   xautoclaim: ReturnType<typeof vi.fn>;
-  xpending: ReturnType<typeof vi.fn>;
   xclaim: ReturnType<typeof vi.fn>;
 };
 
@@ -98,6 +108,22 @@ describe("RedisService", () => {
       sismember: vi.fn(),
       exists: vi.fn(),
       incr: vi.fn().mockResolvedValue(1),
+      hget: vi.fn(),
+      hgetall: vi.fn().mockResolvedValue({}),
+      hset: vi.fn().mockResolvedValue(1),
+      hsetnx: vi.fn().mockResolvedValue(1),
+      hincrby: vi.fn().mockResolvedValue(1),
+      hdel: vi.fn().mockResolvedValue(1),
+      multi: vi.fn(() => {
+        const chain: any = {};
+        chain.hset = vi.fn(() => chain);
+        chain.expire = vi.fn(() => chain);
+        chain.exec = vi.fn().mockResolvedValue([
+          [null, 1],
+          [null, 1],
+        ]);
+        return chain;
+      }),
       publish: vi.fn().mockResolvedValue(1),
       eval: vi.fn(),
       defineCommand: vi.fn(),
@@ -110,7 +136,6 @@ describe("RedisService", () => {
       xdel: vi.fn().mockResolvedValue(1),
       xgroup: vi.fn().mockResolvedValue("OK"),
       xautoclaim: vi.fn().mockResolvedValue(["0-0", [], []]),
-      xpending: vi.fn().mockResolvedValue([0, null, null, null]),
       xclaim: vi.fn().mockResolvedValue([]),
     };
     vi.mocked(Redis).mockImplementation(() => client as unknown as Redis);
@@ -135,6 +160,7 @@ describe("RedisService", () => {
 
   it("creates the redis client with the default URL and no key prefix when config is missing", () => {
     expect(Redis).toHaveBeenCalledWith("redis://localhost:6379", {
+      commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
@@ -198,6 +224,7 @@ describe("RedisService", () => {
 
     expect(Redis).toHaveBeenLastCalledWith("redis://cache.internal:6380", {
       keyPrefix: "arena:",
+      commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
@@ -225,6 +252,7 @@ describe("RedisService", () => {
       name: "mymaster",
       role: "master",
       keyPrefix: "arena:",
+      commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
@@ -251,6 +279,7 @@ describe("RedisService", () => {
       role: "slave",
       sentinelPassword: "sentinel-pass",
       password: "redis-pass",
+      commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
@@ -851,7 +880,10 @@ describe("RedisService", () => {
         16,
         1000,
       );
-      expect(client.duplicate).toHaveBeenCalled();
+      expect(client.duplicate).toHaveBeenCalledWith({
+        maxRetriesPerRequest: null,
+        commandTimeout: undefined,
+      });
       expect(subscriber.xreadgroup).toHaveBeenCalled();
       expect(client.xreadgroup).not.toHaveBeenCalled();
       expect(entries).toEqual([
@@ -944,6 +976,10 @@ describe("RedisService", () => {
     });
 
     it("xreadgroup NOGROUP on minted reader returns [] and discards the reader (no re-pool)", async () => {
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
       const reader = {
         xreadgroup: vi
           .fn()
@@ -963,6 +999,11 @@ describe("RedisService", () => {
       await expect(
         service.xreadgroup("owners", "node-a", "match:cmd:m1", 16, 1000),
       ).resolves.toEqual([]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "xreadgroup failed (group=owners, stream=match:cmd:m1): NOGROUP",
+        ),
+      );
 
       // Rejected reader is removed from the in-use pool and never re-pooled.
       const inUse = (service as unknown as { blockingReadersInUse: Set<Redis> })
@@ -1133,11 +1174,15 @@ describe("RedisService", () => {
           "node-a",
           "match:cmd:m1",
           16,
-          0,
+          1000,
         );
 
-        // Resolve the microtask queue so the call reaches the await on
-        // reader.xreadgroup; the grace timer is still pending.
+        // At blockMs (1000ms), the +1000ms grace headroom has not elapsed yet,
+        // so the reader remains in-use waiting for a late Redis reply.
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(inUse.has(reader as unknown as Redis)).toBe(true);
+
+        // Crossing blockMs + 1000ms fires the grace timeout and discards the reader.
         await vi.advanceTimersByTimeAsync(1000);
         await expect(poll).resolves.toEqual([]);
 
@@ -1152,6 +1197,56 @@ describe("RedisService", () => {
         resolveBlocked?.(null);
         await Promise.resolve();
         expect(pool).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("xreadgroup does not apply a grace timeout when blockMs is 0 (indefinite BLOCK 0)", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveBlocked: ((value: unknown) => void) | undefined;
+        const blocked = new Promise<unknown>((resolve) => {
+          resolveBlocked = resolve;
+        });
+        const reader = {
+          xreadgroup: vi.fn().mockReturnValueOnce(blocked),
+          quit: vi.fn().mockResolvedValue("OK"),
+          disconnect: vi.fn(),
+          on: vi.fn(),
+        };
+        client.duplicate.mockReturnValueOnce(reader as unknown as Redis);
+
+        const inUse = (
+          service as unknown as { blockingReadersInUse: Set<Redis> }
+        ).blockingReadersInUse;
+        const pool = (service as unknown as { blockingReaderPool: Redis[] })
+          .blockingReaderPool;
+
+        let settled = false;
+        const poll = service
+          .xreadgroup("owners", "node-a", "match:cmd:m1", 16, 0)
+          .then((entries) => {
+            settled = true;
+            return entries;
+          });
+
+        // Advancing well past 1000ms must NOT abort or discard a BLOCK 0 read.
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(settled).toBe(false);
+        expect(inUse.has(reader as unknown as Redis)).toBe(true);
+        expect(reader.disconnect).not.toHaveBeenCalled();
+
+        // When Redis eventually replies, the entries are returned and the
+        // reader is cleanly released back into the idle pool.
+        resolveBlocked?.([
+          ["match:cmd:m1", [["1-0", ["data", '{"ok":true}']]]],
+        ]);
+        await expect(poll).resolves.toEqual([
+          { id: "1-0", data: '{"ok":true}' },
+        ]);
+        expect(inUse.has(reader as unknown as Redis)).toBe(false);
+        expect(pool).toContain(reader as unknown as Redis);
       } finally {
         vi.useRealTimers();
       }
@@ -1204,34 +1299,6 @@ describe("RedisService", () => {
       );
       expect(nextCursor).toBe("0-0");
       expect(claimed).toEqual([{ id: "9-0", data: '{"x":1}' }]);
-    });
-
-    it("xpending returns count + min/max ids + per-consumer counts", async () => {
-      client.xpending.mockResolvedValueOnce([
-        3,
-        "1-0",
-        "3-0",
-        [["node-a", "3"]],
-      ]);
-      await expect(service.xpending("s", "g")).resolves.toEqual({
-        count: 3,
-        minId: "1-0",
-        maxId: "3-0",
-        consumers: [{ consumer: "node-a", count: 3 }],
-      });
-    });
-
-    it("xpendingDetail reports idle ms + deliveries per entry", async () => {
-      client.xpending.mockResolvedValueOnce([["1-0", "node-a", 45000, 2]]);
-      const detail = await service.xpendingDetail("s", "g", {
-        count: 10,
-        minIdleMs: 30000,
-      });
-      expect(detail).toEqual([
-        { id: "1-0", consumer: "node-a", idleMs: 45000, deliveryCount: 2 },
-      ]);
-      const args = client.xpending.mock.calls[0] as unknown[];
-      expect(args).toContain("IDLE");
     });
 
     it("xclaim transfers requested ids and returns the claimed entries", async () => {
@@ -2243,6 +2310,121 @@ describe("RedisService", () => {
 
       expect(chainedSettled).toBe(true);
       expect(rebuildSub.subscribe).toHaveBeenCalledWith("ch-chained");
+    });
+  });
+
+  describe("hash operations", () => {
+    it("hget delegates to client.hget", async () => {
+      client.hget.mockResolvedValueOnce("WAITING");
+
+      await expect(service.hget("room:r1", "status")).resolves.toBe("WAITING");
+      expect(client.hget).toHaveBeenCalledWith("room:r1", "status");
+    });
+
+    it("hgetall delegates to client.hgetall", async () => {
+      client.hgetall.mockResolvedValueOnce({ id: "r1", status: "WAITING" });
+
+      await expect(service.hgetall("room:r1")).resolves.toEqual({
+        id: "r1",
+        status: "WAITING",
+      });
+      expect(client.hgetall).toHaveBeenCalledWith("room:r1");
+    });
+
+    it("hset without ttl calls client.hset directly", async () => {
+      await service.hset("room:r1", { status: "IN_GAME" });
+
+      expect(client.hset).toHaveBeenCalledWith("room:r1", {
+        status: "IN_GAME",
+      });
+      expect(client.multi).not.toHaveBeenCalled();
+    });
+
+    it("hset with ttl executes multi().hset().expire().exec() atomically", async () => {
+      const chain: any = {};
+      chain.hset = vi.fn(() => chain);
+      chain.expire = vi.fn(() => chain);
+      chain.exec = vi.fn().mockResolvedValue([
+        [null, 1],
+        [null, 1],
+      ]);
+      client.multi.mockReturnValueOnce(chain);
+
+      await service.hset("room:r1", { status: "WAITING" }, 3600);
+
+      expect(client.multi).toHaveBeenCalled();
+      expect(chain.hset).toHaveBeenCalledWith("room:r1", { status: "WAITING" });
+      expect(chain.expire).toHaveBeenCalledWith("room:r1", 3600);
+      expect(chain.exec).toHaveBeenCalled();
+    });
+
+    it("hset skips Redis call when fields object is empty", async () => {
+      await service.hset("room:r1", {}, 3600);
+
+      expect(client.hset).not.toHaveBeenCalled();
+      expect(client.multi).not.toHaveBeenCalled();
+    });
+
+    it("hset rethrows pipeline command errors", async () => {
+      const chain: any = {};
+      chain.hset = vi.fn(() => chain);
+      chain.expire = vi.fn(() => chain);
+      chain.exec = vi.fn().mockResolvedValue([
+        [null, 1],
+        [new Error("EXPIRE failed"), null],
+      ]);
+      client.multi.mockReturnValueOnce(chain);
+
+      await expect(
+        service.hset("room:r1", { status: "WAITING" }, 3600),
+      ).rejects.toThrow("EXPIRE failed");
+    });
+
+    it("hsetnx returns true when field was created and false when it already existed", async () => {
+      client.hsetnx.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+      await expect(service.hsetnx("room:r1", "playerCount", "2")).resolves.toBe(
+        true,
+      );
+      await expect(service.hsetnx("room:r1", "playerCount", "2")).resolves.toBe(
+        false,
+      );
+    });
+
+    it("hincrby delegates to client.hincrby", async () => {
+      client.hincrby.mockResolvedValueOnce(4);
+
+      await expect(service.hincrby("room:r1", "playerCount", 1)).resolves.toBe(
+        4,
+      );
+      expect(client.hincrby).toHaveBeenCalledWith("room:r1", "playerCount", 1);
+    });
+
+    it("hdel skips Redis call when no fields are given and delegates otherwise", async () => {
+      await expect(service.hdel("room:r1")).resolves.toBe(0);
+      expect(client.hdel).not.toHaveBeenCalled();
+
+      client.hdel.mockResolvedValueOnce(2);
+      await expect(service.hdel("room:r1", "a", "b")).resolves.toBe(2);
+      expect(client.hdel).toHaveBeenCalledWith("room:r1", "a", "b");
+    });
+
+    it("parseRedisConnectionOptions sets global commandTimeout for standalone and sentinel configs", () => {
+      const standalone = parseRedisConnectionOptions({
+        REDIS_URL: "redis://localhost:6379",
+      });
+      expect(standalone.options.commandTimeout).toBe(
+        DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+      );
+      expect(standalone.options.maxRetriesPerRequest).toBe(3);
+
+      const sentinel = parseRedisConnectionOptions({
+        REDIS_SENTINELS: "127.0.0.1:26379",
+      });
+      expect(sentinel.options.commandTimeout).toBe(
+        DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+      );
+      expect(sentinel.options.maxRetriesPerRequest).toBe(3);
     });
   });
 });

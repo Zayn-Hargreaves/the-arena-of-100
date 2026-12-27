@@ -38,6 +38,13 @@ function isEnvRecord(
   return Object.keys(config).some((k) => k.startsWith("REDIS_"));
 }
 
+function defaultReconnectOnError(err: Error): boolean | 1 | 2 {
+  if (err?.message?.includes("READONLY")) {
+    return 2;
+  }
+  return false;
+}
+
 export class RedisIoAdapter extends IoAdapter {
   private readonly logger = new Logger(RedisIoAdapter.name);
   private adapterConstructor?: ReturnType<typeof createAdapter>;
@@ -81,53 +88,10 @@ export class RedisIoAdapter extends IoAdapter {
       );
     }
 
-    let pubClient: Redis;
-    let effectiveKeyPrefix = keyPrefix;
-
-    const defaultReconnectOnError = (err: Error): boolean | 1 | 2 => {
-      if (err?.message && err.message.includes("READONLY")) {
-        return 2;
-      }
-      return false;
-    };
-
-    if (typeof redisConfigOrUrl === "string") {
-      pubClient = new Redis(redisConfigOrUrl, {
-        maxRetriesPerRequest: null,
-        reconnectOnError: defaultReconnectOnError,
-      });
-    } else if (
-      redisConfigOrUrl &&
-      typeof redisConfigOrUrl === "object" &&
-      !isEnvRecord(redisConfigOrUrl)
-    ) {
-      const userOpts = redisConfigOrUrl as RedisOptions;
-      const opts: RedisOptions = {
-        ...userOpts,
-        reconnectOnError: userOpts.reconnectOnError ?? defaultReconnectOnError,
-        maxRetriesPerRequest: null,
-      };
-      if (!effectiveKeyPrefix && opts.keyPrefix) {
-        effectiveKeyPrefix = opts.keyPrefix;
-      }
-      pubClient = new Redis(opts);
-    } else {
-      const parsed = parseRedisConnectionOptions(
-        (redisConfigOrUrl as Record<string, string | undefined>) ?? process.env,
-      );
-      if (!effectiveKeyPrefix && parsed.options.keyPrefix) {
-        effectiveKeyPrefix = parsed.options.keyPrefix;
-      }
-      const adapterOpts: RedisOptions = {
-        ...parsed.options,
-        maxRetriesPerRequest: null,
-      };
-      if (parsed.mode === "sentinel") {
-        pubClient = new Redis(adapterOpts);
-      } else {
-        pubClient = new Redis(parsed.url!, adapterOpts);
-      }
-    }
+    const { pubClient, effectiveKeyPrefix } = this.createPubClient(
+      redisConfigOrUrl,
+      keyPrefix,
+    );
 
     const subClient = pubClient.duplicate();
     this.pubClient = pubClient;
@@ -172,6 +136,58 @@ export class RedisIoAdapter extends IoAdapter {
     });
 
     this.logger.log("Socket.IO Redis adapter connected");
+  }
+
+  private createPubClient(
+    redisConfigOrUrl?:
+      | string
+      | RedisOptions
+      | Record<string, string | undefined>,
+    keyPrefix?: string,
+  ): { pubClient: Redis; effectiveKeyPrefix?: string } {
+    if (typeof redisConfigOrUrl === "string") {
+      return {
+        pubClient: new Redis(redisConfigOrUrl, {
+          maxRetriesPerRequest: null,
+          reconnectOnError: defaultReconnectOnError,
+        }),
+        effectiveKeyPrefix: keyPrefix,
+      };
+    }
+
+    if (
+      redisConfigOrUrl &&
+      typeof redisConfigOrUrl === "object" &&
+      !isEnvRecord(redisConfigOrUrl)
+    ) {
+      const userOpts = redisConfigOrUrl as RedisOptions;
+      const opts: RedisOptions = {
+        ...userOpts,
+        reconnectOnError: userOpts.reconnectOnError ?? defaultReconnectOnError,
+        maxRetriesPerRequest: null,
+      };
+      return {
+        pubClient: new Redis(opts),
+        effectiveKeyPrefix: keyPrefix || opts.keyPrefix,
+      };
+    }
+
+    const parsed = parseRedisConnectionOptions(
+      (redisConfigOrUrl as Record<string, string | undefined>) ?? process.env,
+    );
+    const adapterOpts: RedisOptions = {
+      ...parsed.options,
+      maxRetriesPerRequest: null,
+    };
+    const pubClient =
+      parsed.mode === "sentinel"
+        ? new Redis(adapterOpts)
+        : new Redis(parsed.url!, adapterOpts);
+
+    return {
+      pubClient,
+      effectiveKeyPrefix: keyPrefix || parsed.options.keyPrefix,
+    };
   }
 
   private waitForReady(name: "pub" | "sub", client: Redis): Promise<void> {

@@ -1,62 +1,31 @@
 // ============================================================
 // Daily Challenge - Leaderboard DTOs
 // GET /daily/leaderboard query + response shape.
+// Wire contracts live in `@arena/shared`; Swagger DTO classes live here.
 // ============================================================
 
-import { z } from "zod";
 import { ApiProperty } from "@nestjs/swagger";
-import { dateKeySchema } from "./daily-question.dto";
+import {
+  DAILY_LEADERBOARD_DEFAULT_LIMIT,
+  DAILY_LEADERBOARD_LIMIT_MAX,
+  DAILY_LEADERBOARD_LIMIT_MIN,
+  dailyLeaderboardItemSchema,
+  dailyLeaderboardQuerySchema,
+  dailyLeaderboardResponseSchema,
+  type DailyLeaderboardItem,
+  type DailyLeaderboardQuery,
+  type DailyLeaderboardResponse,
+} from "@arena/shared";
 
-/**
- * Default page size for the leaderboard.
- *
- * Shared on purpose: `DailyService.invalidateLeaderboardCache` evicts exactly
- * the key produced by this default, so a literal in either place would let the
- * two drift apart and leave a stale entry that nothing ever clears.
- */
-export const DAILY_LEADERBOARD_DEFAULT_LIMIT = 50;
-
-export const dailyLeaderboardQuerySchema = z.object({
-  /** Omitted = today (UTC). Explicit value lets a client browse past days. */
-  dateKey: dateKeySchema.optional(),
-  limit: z.coerce
-    .number()
-    .int()
-    .min(1)
-    .max(100)
-    .default(DAILY_LEADERBOARD_DEFAULT_LIMIT)
-    .describe("Number of top players to return (1-100, default 50)"),
-});
-
-export type DailyLeaderboardQuery = z.infer<typeof dailyLeaderboardQuerySchema>;
-
-export const dailyLeaderboardItemSchema = z.object({
-  rank: z.number().int().positive(),
-  userId: z.string(),
-  username: z.string(),
-  avatar: z.string(),
-  score: z.number().int().nonnegative(),
-  correctCount: z.number().int().nonnegative(),
-  streakAfter: z.number().int().nonnegative(),
-  completedAt: z.string(),
-  // Phase 3 — count of CARD_RESOLVED events the user triggered across
-  // all FINISHED matches in the rolling 7-day window ending today.
-  // Aggregated at query time from MatchPlayer.cardsPlayed.
-  cardsPlayedThisWeek: z.number().int().nonnegative(),
-});
-
-export type DailyLeaderboardItem = z.infer<typeof dailyLeaderboardItemSchema>;
-
-export const dailyLeaderboardResponseSchema = z.object({
-  dateKey: dateKeySchema,
-  generatedAt: z.string(),
-  cached: z.boolean(),
-  items: z.array(dailyLeaderboardItemSchema),
-});
-
-export type DailyLeaderboardResponse = z.infer<
-  typeof dailyLeaderboardResponseSchema
->;
+export {
+  DAILY_LEADERBOARD_DEFAULT_LIMIT,
+  dailyLeaderboardItemSchema,
+  dailyLeaderboardQuerySchema,
+  dailyLeaderboardResponseSchema,
+  type DailyLeaderboardItem,
+  type DailyLeaderboardQuery,
+  type DailyLeaderboardResponse,
+};
 
 export class DailyLeaderboardQueryDto implements DailyLeaderboardQuery {
   @ApiProperty({
@@ -68,10 +37,10 @@ export class DailyLeaderboardQueryDto implements DailyLeaderboardQuery {
 
   @ApiProperty({
     required: false,
-    default: 50,
-    minimum: 1,
-    maximum: 100,
-    description: "Number of top players to return (1-100)",
+    default: DAILY_LEADERBOARD_DEFAULT_LIMIT,
+    minimum: DAILY_LEADERBOARD_LIMIT_MIN,
+    maximum: DAILY_LEADERBOARD_LIMIT_MAX,
+    description: `Number of top players to return (${DAILY_LEADERBOARD_LIMIT_MIN}-${DAILY_LEADERBOARD_LIMIT_MAX})`,
   })
   limit!: number;
 }

@@ -4,7 +4,7 @@
 // ============================================================
 
 import type { RoomTerminationReason } from "./events";
-import type { RoomStatus, RoomType } from "./state";
+import type { RoomStatus, RoomStatusValue, RoomType } from "./state";
 
 // Socket Namespaces
 export enum SocketNamespace {
@@ -78,7 +78,6 @@ export enum ServerEvent {
   CARD_OFFER = "card_offer",
   CARD_PICKED = "card_picked",
   CARD_RESOLVED = "card_resolved",
-  CARD_RESOLVED_BATCH = "card_resolved_batch",
   CLASS_ASSIGNED = "class_assigned",
 
   // Topic Ban Voting (Pre-match draft)
@@ -206,7 +205,7 @@ export interface RoomCreatedPayload {
   code: string;
   hostId: string;
   roomType: RoomType;
-  roomStatus: RoomStatus;
+  roomStatus: RoomStatus | RoomStatusValue;
   maxPlayers: number;
   currentMatchId: string | null;
   players: RoomPlayerSummary[];
@@ -220,7 +219,7 @@ export interface RoomJoinedPayload {
   code: string;
   hostId: string;
   roomType: RoomType;
-  roomStatus: RoomStatus;
+  roomStatus: RoomStatus | RoomStatusValue;
   maxPlayers: number;
   currentMatchId: string | null;
   countdownEndsAt: number | null;
@@ -243,11 +242,13 @@ export interface RoomPlayerLeftPayload {
   roomId: string;
   playerId: string;
   reason: "DISCONNECTED" | "KICKED" | "LEFT" | "STALE" | "HOST_STALE";
+  /** Present when the leaving player was host and ownership transferred. */
+  hostId?: string;
 }
 
 export interface RoomStatusUpdatedPayload {
   roomId: string;
-  roomStatus: RoomStatus;
+  roomStatus: RoomStatus | RoomStatusValue;
   currentMatchId: string | null;
   updatedAt: number;
 }
@@ -262,7 +263,7 @@ export interface RoomCountdownStartedPayload {
 
 export interface RoomCountdownCancelledPayload {
   roomId: string;
-  roomStatus: RoomStatus;
+  roomStatus: RoomStatus | RoomStatusValue;
   reason:
     | "NOT_ENOUGH_PLAYERS"
     | "HOST_CANCELLED"
@@ -290,10 +291,6 @@ export interface RoomTerminatedPayload {
 // Socket Channel Helpers
 export function getRoomChannel(roomId: string): string {
   return `room:${roomId}`;
-}
-
-export function getMatchChannel(matchId: string): string {
-  return `match:${matchId}`;
 }
 
 export function getPlayerChannel(playerId: string): string {

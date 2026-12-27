@@ -48,6 +48,33 @@ export function findCanonicalCardEvent(
   return found;
 }
 
+function formatCommandErrorDetail(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (error == null) {
+    return "null";
+  }
+  if (
+    typeof error === "string" ||
+    typeof error === "number" ||
+    typeof error === "boolean" ||
+    typeof error === "bigint" ||
+    typeof error === "symbol"
+  ) {
+    return String(error);
+  }
+  if (typeof error === "object") {
+    try {
+      const json: string | undefined = JSON.stringify(error);
+      return json ?? "[unserializable]";
+    } catch {
+      return "[unserializable]";
+    }
+  }
+  return "[function]";
+}
+
 export function emitPlayerCommandError(
   logger: Logger,
   server: Server,
@@ -69,12 +96,7 @@ export function emitPlayerCommandError(
     });
     return;
   }
-  const detail =
-    error instanceof Error
-      ? error.message
-      : error == null
-        ? "null"
-        : String(error);
+  const detail = formatCommandErrorDetail(error);
   logger.warn(
     `emitPlayerCommandError: non-RoomError for ${userId} on ${failedEvent}/${commandId}: ${detail}`,
   );
@@ -85,6 +107,10 @@ export function emitPlayerCommandError(
     ...commandPayload,
     ...extraPayload,
   });
+}
+
+function sanitizeUnhandledEffect(effect: never): CardEffect {
+  return effect;
 }
 
 export function sanitizeCardEffect(effect: CardEffect): CardEffect {
@@ -107,13 +133,49 @@ export function sanitizeCardEffect(effect: CardEffect): CardEffect {
     case "SCORE_MULT":
     case "SECOND_CHANCE":
       return effect;
-    default: {
-      /* c8 ignore next 3 */
-      const exhaustive: never = effect;
-      void exhaustive;
-      return effect;
-    }
+    default:
+      /* c8 ignore next */
+      return sanitizeUnhandledEffect(effect);
   }
+}
+
+export interface BuildCardResolvedPayloadInput {
+  seqNo: number;
+  matchId: string;
+  roundNo: number;
+  cardId: string;
+  offerSeqNo: number;
+  playedByPlayerId: string;
+  targetPlayerIds: string[];
+  serverTimestamp: number;
+  expiresAtServer: number | null;
+  remainingMs: number | null;
+  effect: CardEffect;
+}
+
+export function buildCardResolvedPayload(
+  input: BuildCardResolvedPayloadInput,
+): Record<string, unknown> {
+  const targetRoundNo =
+    input.effect.kind === "SHIELD"
+      ? input.effect.expiresAtRound
+      : input.roundNo;
+
+  return {
+    seqNo: input.seqNo,
+    matchId: input.matchId,
+    roundNo: input.roundNo,
+    targetRoundNo,
+    cardId: input.cardId,
+    offerSeqNo: input.offerSeqNo,
+    playedByPlayerId: input.playedByPlayerId,
+    targetPlayerIds: input.targetPlayerIds,
+    resolution: input.expiresAtServer === null ? "MUTATION" : "TEMPORARY",
+    serverTimestamp: input.serverTimestamp,
+    expiresAtServer: input.expiresAtServer,
+    remainingMs: input.remainingMs,
+    effect: input.effect,
+  };
 }
 
 export function emitCardResolved(

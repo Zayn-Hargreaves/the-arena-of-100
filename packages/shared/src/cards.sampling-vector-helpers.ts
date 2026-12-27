@@ -29,6 +29,61 @@ export function canonicalSerialize(value: unknown): string {
   return canonicalSerializeInner(value, new WeakSet<object>());
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function assertPlainObject(value: object): void {
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    return;
+  }
+  const ctor =
+    typeof proto === "object" && proto !== null && "constructor" in proto
+      ? (proto as { constructor?: { name?: string } }).constructor?.name
+      : undefined;
+  throw new TypeError(
+    `canonicalSerialize: ${ctor ?? "class"} instance is not a serializable plain object`,
+  );
+}
+
+function serializeArray(value: unknown[], ancestors: WeakSet<object>): string {
+  const parts = new Array<string>(value.length);
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) {
+      throw new TypeError(
+        `canonicalSerialize: array contains a hole at index ${i}`,
+      );
+    }
+    const v = value[i];
+    const s = canonicalSerializeInner(v, ancestors);
+    if (typeof s !== "string" || s.length === 0) {
+      throw new TypeError(
+        `canonicalSerialize: array element at index ${i} is not a non-empty string (type: ${typeof v})`,
+      );
+    }
+    parts[i] = s;
+  }
+  return "[" + parts.join(",") + "]";
+}
+
+function serializePlainObject(
+  value: Record<string, unknown>,
+  ancestors: WeakSet<object>,
+): string {
+  assertPlainObject(value);
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort(compareCodeUnits);
+  const entries = keys.map((k) => {
+    const s = canonicalSerializeInner(value[k], ancestors);
+    return JSON.stringify(k) + ":" + s;
+  });
+  return "{" + entries.join(",") + "}";
+}
+
 function canonicalSerializeInner(
   value: unknown,
   ancestors: WeakSet<object>,
@@ -44,57 +99,18 @@ function canonicalSerializeInner(
     );
   }
   if (value === null || typeof value !== "object") {
-    return JSON.stringify(value) as string;
+    return JSON.stringify(value);
   }
-  if (ancestors.has(value as object)) {
+  if (ancestors.has(value)) {
     throw new TypeError("canonicalSerialize: cyclic value is not serializable");
   }
-  ancestors.add(value as object);
-  if (Array.isArray(value)) {
-    const parts = new Array<string>(value.length);
-    for (let i = 0; i < value.length; i++) {
-      if (!Object.hasOwn(value, i)) {
-        throw new TypeError(
-          `canonicalSerialize: array contains a hole at index ${i}`,
-        );
-      }
-      const v = value[i];
-      const s = canonicalSerializeInner(v, ancestors);
-      if (typeof s !== "string" || s.length === 0) {
-        throw new TypeError(
-          `canonicalSerialize: array element is not a non-empty string (${String(v)})`,
-        );
-      }
-      parts[i] = s;
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return serializeArray(value, ancestors);
     }
-    ancestors.delete(value as object);
-    return "[" + parts.join(",") + "]";
+    return serializePlainObject(value as Record<string, unknown>, ancestors);
+  } finally {
+    ancestors.delete(value);
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    const ctor =
-      proto && typeof proto === "object" && "constructor" in proto
-        ? (proto as { constructor?: { name?: string } }).constructor?.name
-        : undefined;
-    throw new TypeError(
-      `canonicalSerialize: ${ctor ?? "class"} instance is not a serializable plain object`,
-    );
-  }
-  const keys = Object.keys(value)
-    .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const out =
-    "{" +
-    keys
-      .map((k) => {
-        const s = canonicalSerializeInner(
-          (value as Record<string, unknown>)[k],
-          ancestors,
-        );
-        return JSON.stringify(k) + ":" + s;
-      })
-      .join(",") +
-    "}";
-  ancestors.delete(value as object);
-  return out;
 }

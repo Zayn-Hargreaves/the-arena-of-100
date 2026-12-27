@@ -13,7 +13,7 @@
 // ============================================================
 
 import { Injectable } from "@nestjs/common";
-import os from "os";
+import os from "node:os";
 import type { Namespace, Server } from "socket.io";
 
 @Injectable()

@@ -106,6 +106,7 @@ describe("MatchHandler", () => {
       expect(gameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(
         "r1",
         server,
+        { expectedHostId: "u1" },
       );
     });
 

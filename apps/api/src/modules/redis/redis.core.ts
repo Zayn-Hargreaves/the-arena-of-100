@@ -9,6 +9,8 @@ import { Logger } from "@nestjs/common";
 import Redis, { type RedisOptions } from "ioredis";
 import type { ConfigService } from "@nestjs/config";
 
+export const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 5_000;
+
 export interface ParsedRedisConfig {
   mode: "sentinel" | "standalone";
   url?: string;
@@ -54,13 +56,14 @@ export function parseRedisConnectionOptions(
     ...(keyPrefix ? { keyPrefix } : {}),
     ...(password ? { password } : {}),
     ...(dbNum !== undefined ? { db: dbNum } : {}),
+    commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
     maxRetriesPerRequest: 3,
     retryStrategy(times: number) {
       return Math.min(times * 50, 2000);
     },
     reconnectOnError(err: Error) {
       const targetError = "READONLY";
-      if (err?.message && err.message.includes(targetError)) {
+      if (err?.message?.includes(targetError)) {
         return 2;
       }
       return false;
@@ -100,7 +103,7 @@ export function parseRedisConnectionOptions(
             `Invalid sentinel port in "${item}": port must be a valid numeric value`,
           );
         }
-        port = parseInt(portStr, 10);
+        port = Number.parseInt(portStr, 10);
         if (port < 1 || port > 65535) {
           throw new Error(
             `Invalid sentinel port in "${item}": port must be between 1 and 65535`,
@@ -142,21 +145,6 @@ export function parseRedisConnectionOptions(
     url: redisUrl,
     options: commonOptions,
   };
-}
-
-export interface RedisCoreRefs {
-  client: { current: Redis | null };
-  setClient: (c: Redis) => void;
-}
-
-export function createCoreRefs(initial: Redis): RedisCoreRefs {
-  const ref: RedisCoreRefs = {
-    client: { current: initial },
-    setClient: (c) => {
-      ref.client.current = c;
-    },
-  };
-  return ref;
 }
 
 export function createRedisClient(
@@ -270,6 +258,73 @@ export async function setJSON(
 ): Promise<void> {
   const json = JSON.stringify(value);
   await set(client, key, json, ttl);
+}
+
+// Hash operations (for flat structured objects)
+export async function hget(
+  client: Redis,
+  key: string,
+  field: string,
+): Promise<string | null> {
+  return client.hget(key, field);
+}
+
+export async function hgetall(
+  client: Redis,
+  key: string,
+): Promise<Record<string, string>> {
+  return client.hgetall(key);
+}
+
+export async function hset(
+  client: Redis,
+  key: string,
+  fields: Record<string, string>,
+  ttl?: number,
+): Promise<void> {
+  if (Object.keys(fields).length === 0) return;
+  if (ttl) {
+    const results = await client
+      .multi()
+      .hset(key, fields)
+      .expire(key, ttl)
+      .exec();
+    if (results) {
+      for (const [err] of results) {
+        if (err) throw err;
+      }
+    }
+  } else {
+    await client.hset(key, fields);
+  }
+}
+
+export async function hsetnx(
+  client: Redis,
+  key: string,
+  field: string,
+  value: string,
+): Promise<boolean> {
+  const result = await client.hsetnx(key, field, value);
+  return result === 1;
+}
+
+export async function hincrby(
+  client: Redis,
+  key: string,
+  field: string,
+  increment: number,
+): Promise<number> {
+  return client.hincrby(key, field, increment);
+}
+
+export async function hdel(
+  client: Redis,
+  key: string,
+  ...fields: string[]
+): Promise<number> {
+  if (fields.length === 0) return 0;
+  return client.hdel(key, ...fields);
 }
 
 // Set operations (for player lists, etc.)

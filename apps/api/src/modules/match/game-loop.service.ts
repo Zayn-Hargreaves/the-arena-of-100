@@ -84,6 +84,9 @@ export class GameLoopService {
         this.matchCommand.deregisterMatch(matchId);
         await this.matchCommand.disposeStream(matchId);
       },
+      (matchId) => {
+        this.matchCommand.deregisterMatch(matchId);
+      },
     );
     // B4b: wire the fenced side effects the authoritative answer apply runs
     // after a successful persist (canonical ANSWER_RESULT + early termination).
@@ -172,16 +175,31 @@ export class GameLoopService {
     this.matchOwnership.setServer(server);
   }
 
-  async forceStartRoomMatch(roomId: string, server: Server) {
-    return this.launchRoomMatch(roomId, server, { isAutoStart: false });
+  async forceStartRoomMatch(
+    roomId: string,
+    server: Server,
+    options?: { expectedHostId?: string },
+  ) {
+    return this.launchRoomMatch(roomId, server, {
+      isAutoStart: false,
+      ...(options?.expectedHostId !== undefined
+        ? { expectedHostId: options.expectedHostId }
+        : {}),
+    });
   }
 
   private async launchRoomMatch(
     roomId: string,
     server: Server,
-    options: { isAutoStart: boolean },
+    options: { isAutoStart: boolean; expectedHostId?: string },
   ) {
     const room = await this.roomService.getRoom(roomId);
+    if (
+      options.expectedHostId !== undefined &&
+      room.hostId !== options.expectedHostId
+    ) {
+      throw new RoomError(ErrorCode.NOT_ROOM_HOST);
+    }
     await this.validateRoomForLaunch(room, roomId, server, options.isAutoStart);
 
     let match:
@@ -190,7 +208,7 @@ export class GameLoopService {
     let ownershipAcquired = false;
 
     try {
-      await this.acquireRoomLaunchLock(roomId);
+      await this.acquireRoomLaunchLock(roomId, options.expectedHostId);
 
       emitRoomStatusUpdated(server, {
         roomId,
@@ -269,7 +287,10 @@ export class GameLoopService {
     }
   }
 
-  private async acquireRoomLaunchLock(roomId: string): Promise<void> {
+  private async acquireRoomLaunchLock(
+    roomId: string,
+    expectedHostId?: string,
+  ): Promise<void> {
     // B3 fix: atomic guard against the double-launch race.
     //
     // The previous flow was: re-fetch room (no lock) → check
@@ -312,9 +333,14 @@ export class GameLoopService {
     // observable to concurrent callers.
     await this.prisma.$transaction(async (tx) => {
       const lockedRoom = await tx.$queryRaw<
-        Array<{ id: string; status: string; currentMatchId: string | null }>
+        Array<{
+          id: string;
+          status: string;
+          currentMatchId: string | null;
+          hostId?: string;
+        }>
       >`
-        SELECT id, status, "currentMatchId"
+        SELECT id, status, "currentMatchId", "hostId"
         FROM "rooms"
         WHERE id = ${roomId}
         FOR UPDATE
@@ -326,6 +352,11 @@ export class GameLoopService {
         throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
       }
       const locked = lockedRoom[0];
+      if (expectedHostId !== undefined && locked.hostId !== expectedHostId) {
+        // Host transferred between MatchHandler authorization and lock
+        // acquisition; reject so the former host cannot start the room.
+        throw new RoomError(ErrorCode.NOT_ROOM_HOST);
+      }
       if (
         locked.status !== RoomStatus.WAITING &&
         locked.status !== RoomStatus.COUNTDOWN
@@ -360,6 +391,12 @@ export class GameLoopService {
             ErrorCode.ROOM_NOT_FOUND;
   }
 
+  private isNotRoomHostError(error: unknown): boolean {
+    return error instanceof RoomError
+      ? error.code === ErrorCode.NOT_ROOM_HOST
+      : (error as Record<string, unknown>)?.code === ErrorCode.NOT_ROOM_HOST;
+  }
+
   private async handleLaunchError(
     error: unknown,
     roomId: string,
@@ -379,6 +416,13 @@ export class GameLoopService {
     if (this.isRoomNotFoundError(error)) {
       this.logger.warn(
         `Room ${roomId} not found during launch. Skipping revert/broadcast.`,
+      );
+      throw error;
+    }
+
+    if (this.isNotRoomHostError(error)) {
+      this.logger.warn(
+        `Launch rejected for room ${roomId}: caller is no longer host. Skipping revert/broadcast.`,
       );
       throw error;
     }

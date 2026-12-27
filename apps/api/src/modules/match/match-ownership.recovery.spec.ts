@@ -497,6 +497,30 @@ describe("MatchOwnershipService recovery (B3b)", () => {
       expect((service as any).retries.has("m1")).toBe(false);
     });
 
+    it("lost lease + reacquire returns 'acquired': returns the refreshed owned entry", async () => {
+      (service as any).owned.set("m1", {
+        roomId: "room-1",
+        fence: 5,
+        leaseValue: "node-a:5",
+      });
+      redis.renewLease.mockResolvedValueOnce(false);
+      redis.acquireMatchLease.mockResolvedValueOnce({
+        fence: 6,
+        leaseValue: "node-a:6",
+      });
+
+      const out = await (service as any).reverifyOwnedRecoveryLease(
+        "m1",
+        (service as any).owned.get("m1"),
+        server,
+      );
+      expect(out).toEqual({
+        roomId: "",
+        fence: 6,
+        leaseValue: "node-a:6",
+      });
+    });
+
     it("renewLease throws: schedules retry and returns 'RETRY' (transient — preserve match:active)", async () => {
       (service as any).owned.set("m1", {
         roomId: "room-1",
@@ -551,6 +575,29 @@ describe("MatchOwnershipService recovery (B3b)", () => {
         "m1",
         sm,
         "fallback-room",
+        server,
+      );
+    });
+
+    it("falls back to empty string roomId when both SM and recovery lookup are empty", async () => {
+      const sm = makeSm("");
+      recovery.getRoomIdByMatchId.mockResolvedValueOnce(null);
+
+      await (service as any).resumeRecoveryLoop(
+        "m1",
+        sm,
+        {
+          roomId: "",
+          fence: 5,
+          leaseValue: "node-a:5",
+        },
+        server,
+      );
+
+      expect(recovery.resumeMatchLoop).toHaveBeenCalledWith(
+        "m1",
+        sm,
+        "",
         server,
       );
     });

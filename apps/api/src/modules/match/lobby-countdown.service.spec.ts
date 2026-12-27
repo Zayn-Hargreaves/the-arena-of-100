@@ -718,6 +718,40 @@ describe("LobbyCountdownService", () => {
 
       vi.useRealTimers();
     });
+
+    it("returns existing countdown slot if a concurrent call reserved it during await getRoom", async () => {
+      vi.useFakeTimers();
+      let resolveFirst!: (val: any) => void;
+      const firstRoomPromise = new Promise((res) => {
+        resolveFirst = res;
+      });
+      const waitingRoom = {
+        id: "room-race",
+        type: "PUBLIC",
+        status: RoomStatus.WAITING,
+        currentMatchId: null,
+        players: [{ userId: "p1" }, { userId: "p2" }],
+      } as any;
+
+      vi.mocked(roomService.getRoom)
+        .mockReturnValueOnce(firstRoomPromise as any)
+        .mockResolvedValueOnce(waitingRoom);
+      vi.mocked(roomService.updateRoomStatus).mockResolvedValue({} as any);
+
+      const p1 = service.maybeStartPublicCountdown("room-race", mockServer);
+      const p2 = service.maybeStartPublicCountdown("room-race", mockServer);
+
+      // Wait until p2 finishes reserving the slot before p1 resolves getRoom.
+      const res2 = await p2;
+      resolveFirst(waitingRoom);
+      const res1 = await p1;
+
+      expect(res1?.countdownEndsAt).toBe(res2?.countdownEndsAt);
+      expect(res1?.timer).toBeDefined();
+      expect(roomService.updateRoomStatus).toHaveBeenCalledTimes(1);
+
+      vi.useRealTimers();
+    });
   });
 
   describe("maybeStartPublicCountdown (additional paths)", () => {

@@ -71,6 +71,7 @@ export class MatchHandler extends BaseHandler {
         const match = await this.gameLoopService.forceStartRoomMatch(
           payload.roomId,
           server,
+          { expectedHostId: userId },
         );
 
         this.logger.log(`Match starting: ${match.id}`);
@@ -149,19 +150,13 @@ export class MatchHandler extends BaseHandler {
         );
       },
       (error) => {
-        const rawCode = error instanceof RoomError ? error.code : null;
-        const code = rawCode ?? this.getErrorCode(error);
-        let msg = ERROR_MESSAGE_KEYS[code] ?? this.getErrorMessage(error);
-        if (code === ErrorCode.INTERNAL_ERROR) {
-          this.logger.error("Error submitting answer:", error);
-          msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
-        }
-        client.emit(ServerEvent.ERROR, {
-          code,
-          message: msg,
-          failedEvent: ClientEvent.SUBMIT_ANSWER,
-          submissionId: payload.submissionId,
-        });
+        this.emitCommandError(
+          client,
+          error,
+          "Error submitting answer:",
+          ClientEvent.SUBMIT_ANSWER,
+          { submissionId: payload.submissionId },
+        );
       },
     );
   }
@@ -178,21 +173,12 @@ export class MatchHandler extends BaseHandler {
         // minimal `select: { roomId }` Prisma read. Either way, no
         // Redis deserialize / answer rehydrate runs for an unauthorized
         // client.
-        const roomId = await this.matchService.getRoomIdByMatchId(
-          payload.matchId,
-        );
-        if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
-
         // H6: socket channel membership. Players and drop-in spectators
         // both join `room:${roomId}` via JOIN_ROOM; outsiders are rejected.
-        if (!client.rooms.has(`room:${roomId}`)) {
-          throw new RoomError(ErrorCode.UNAUTHORIZED);
-        }
-
-        const stateMachine = await this.matchService.getStateMachine(
+        const stateMachine = await this.getAuthorizedStateMachine(
+          client,
           payload.matchId,
         );
-        if (!stateMachine) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
 
         // The snapshot is already client-safe: MatchStateMachine.getSnapshot
         // returns only the question (no correctAnswer), so no answer leak
@@ -284,17 +270,10 @@ export class MatchHandler extends BaseHandler {
         assertValidCommandId(payload.commandId);
         assertCardId(payload.cardId);
 
-        const roomId = await this.matchService.getRoomIdByMatchId(
+        const stateMachine = await this.getAuthorizedStateMachine(
+          client,
           payload.matchId,
         );
-        if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
-        if (!client.rooms.has(`room:${roomId}`)) {
-          throw new RoomError(ErrorCode.UNAUTHORIZED);
-        }
-        const stateMachine = await this.matchService.getStateMachine(
-          payload.matchId,
-        );
-        if (!stateMachine) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
 
         const state = stateMachine.getState();
         this.assertActivePlayer(state, userId);
@@ -323,21 +302,13 @@ export class MatchHandler extends BaseHandler {
         );
       },
       (error) => {
-        const code = this.getErrorCode(error);
-        let msg =
-          error instanceof RoomError
-            ? ERROR_MESSAGE_KEYS[error.code]
-            : this.getErrorMessage(error);
-        if (code === ErrorCode.INTERNAL_ERROR) {
-          this.logger.error("Error handling card pick:", error);
-          msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
-        }
-        client.emit(ServerEvent.ERROR, {
-          code,
-          message: msg,
-          failedEvent: ClientEvent.CARD_PICK,
-          commandId: payload.commandId,
-        });
+        this.emitCommandError(
+          client,
+          error,
+          "Error handling card pick:",
+          ClientEvent.CARD_PICK,
+          { commandId: payload.commandId },
+        );
       },
     );
   }
@@ -360,17 +331,10 @@ export class MatchHandler extends BaseHandler {
         assertValidCommandId(payload.commandId);
         assertCardId(payload.cardId);
 
-        const roomId = await this.matchService.getRoomIdByMatchId(
+        const stateMachine = await this.getAuthorizedStateMachine(
+          client,
           payload.matchId,
         );
-        if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
-        if (!client.rooms.has(`room:${roomId}`)) {
-          throw new RoomError(ErrorCode.UNAUTHORIZED);
-        }
-        const stateMachine = await this.matchService.getStateMachine(
-          payload.matchId,
-        );
-        if (!stateMachine) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
 
         const state = stateMachine.getState();
         this.assertActivePlayer(state, userId);
@@ -399,21 +363,13 @@ export class MatchHandler extends BaseHandler {
         );
       },
       (error) => {
-        const code = this.getErrorCode(error);
-        let msg =
-          error instanceof RoomError
-            ? ERROR_MESSAGE_KEYS[error.code]
-            : this.getErrorMessage(error);
-        if (code === ErrorCode.INTERNAL_ERROR) {
-          this.logger.error("Error handling card play:", error);
-          msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
-        }
-        client.emit(ServerEvent.ERROR, {
-          code,
-          message: msg,
-          failedEvent: ClientEvent.CARD_PLAY,
-          commandId: payload.commandId,
-        });
+        this.emitCommandError(
+          client,
+          error,
+          "Error handling card play:",
+          ClientEvent.CARD_PLAY,
+          { commandId: payload.commandId },
+        );
       },
     );
   }
@@ -421,6 +377,39 @@ export class MatchHandler extends BaseHandler {
   // -------------------------------------------------------------------------
   // Internal helpers (sub-task D)
   // -------------------------------------------------------------------------
+
+  private async getAuthorizedStateMachine(client: Socket, matchId: string) {
+    const roomId = await this.matchService.getRoomIdByMatchId(matchId);
+    if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
+    if (!client.rooms.has(`room:${roomId}`)) {
+      throw new RoomError(ErrorCode.UNAUTHORIZED);
+    }
+    const stateMachine = await this.matchService.getStateMachine(matchId);
+    if (!stateMachine) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
+    return stateMachine;
+  }
+
+  private emitCommandError(
+    client: Socket,
+    error: unknown,
+    logLabel: string,
+    failedEvent: ClientEvent,
+    extra: Record<string, unknown> = {},
+  ): void {
+    const code =
+      error instanceof RoomError ? error.code : this.getErrorCode(error);
+    let msg = ERROR_MESSAGE_KEYS[code] ?? this.getErrorMessage(error);
+    if (code === ErrorCode.INTERNAL_ERROR) {
+      this.logger.error(logLabel, error);
+      msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
+    }
+    client.emit(ServerEvent.ERROR, {
+      code,
+      message: msg,
+      failedEvent,
+      ...extra,
+    });
+  }
 
   private assertActivePlayer(
     state: MatchState | null | undefined,
@@ -454,17 +443,10 @@ export class MatchHandler extends BaseHandler {
       async () => {
         const userId = this.requireAuth(client);
 
-        const roomId = await this.matchService.getRoomIdByMatchId(
+        const stateMachine = await this.getAuthorizedStateMachine(
+          client,
           payload.matchId,
         );
-        if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
-        if (!client.rooms.has(`room:${roomId}`)) {
-          throw new RoomError(ErrorCode.UNAUTHORIZED);
-        }
-        const stateMachine = await this.matchService.getStateMachine(
-          payload.matchId,
-        );
-        if (!stateMachine) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
 
         const state = stateMachine.getState();
         this.assertActivePlayer(state, userId);
@@ -487,19 +469,13 @@ export class MatchHandler extends BaseHandler {
         );
       },
       (error) => {
-        const rawCode = error instanceof RoomError ? error.code : null;
-        const code = rawCode ?? this.getErrorCode(error);
-        let msg = ERROR_MESSAGE_KEYS[code] ?? this.getErrorMessage(error);
-        if (code === ErrorCode.INTERNAL_ERROR) {
-          this.logger.error("Error voting ban topic:", error);
-          msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
-        }
-        client.emit(ServerEvent.ERROR, {
-          code,
-          message: msg,
-          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
-          commandId: payload.commandId,
-        });
+        this.emitCommandError(
+          client,
+          error,
+          "Error voting ban topic:",
+          ClientEvent.VOTE_BAN_TOPIC,
+          { commandId: payload.commandId },
+        );
       },
     );
   }

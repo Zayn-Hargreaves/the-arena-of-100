@@ -11,6 +11,7 @@ export enum RoomStatus {
   IN_GAME = "IN_GAME",
   FINISHED = "FINISHED",
 }
+export type RoomStatusValue = `${RoomStatus}`;
 
 // Match States (State Machine Pattern)
 export enum MatchStatus {
@@ -22,6 +23,7 @@ export enum MatchStatus {
   ROUND_RESULT = "ROUND_RESULT",
   FINISHED = "FINISHED",
 }
+export type MatchStatusValue = `${MatchStatus}`;
 
 // Player States in Match
 //
@@ -38,6 +40,7 @@ export enum PlayerStatus {
   DISCONNECTED = "DISCONNECTED",
   WINNER = "WINNER",
 }
+export type PlayerStatusValue = `${PlayerStatus}`;
 
 // Discriminator for public vs private rooms. Aliased here so
 // consumers (frontend socket-store types, validation schemas) can
@@ -141,9 +144,6 @@ export interface MatchSnapshot {
   lastEventSeqNo: number;
 }
 
-import { ErrorCode } from "./error-codes";
-import { RoomError } from "./errors";
-
 // Tie-break Result
 export interface TieBreakResult {
   winnerId: string;
@@ -153,14 +153,4 @@ export interface TieBreakResult {
     totalResponseTimeMs: Map<string, number>;
     earliestCorrectRound: Map<string, number>;
   };
-}
-
-export function asRoomType(value: string): RoomType {
-  if (value === "PUBLIC") return "PUBLIC";
-  if (value === "PRIVATE") return "PRIVATE";
-  throw new RoomError(ErrorCode.INVALID_ROOM_TYPE);
-}
-
-export function asRoomTypeOrDefault(value: string): RoomType {
-  return value === "PRIVATE" ? "PRIVATE" : "PUBLIC";
 }

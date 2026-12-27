@@ -5,6 +5,7 @@ import {
   MatchCommandService,
   OWNER_GROUP,
   CMD_DEAD_LETTER_SET,
+  makeCommandEnvelope,
   type CommandEnvelope,
   type SubmitAnswerBody,
   type CardPickBody,
@@ -122,6 +123,25 @@ describe("submitEnv helper", () => {
     const env = submitEnv({ body: { answer: "Z" } });
     expect(env.body.commandId).toBe("cmd-1");
     expect(env.body.answer).toBe("Z");
+  });
+
+  it("makeCommandEnvelope stamps eventId, schemaVersion, and emittedAt", () => {
+    const env = makeCommandEnvelope({
+      matchId: "m-env",
+      emittedByNodeId: "node-x",
+      body: {
+        type: "vote_ban_topic",
+        userId: "u1",
+        topic: "SCIENCE",
+        clientTs: 123,
+      },
+    });
+    expect(env.eventId).toBeTruthy();
+    expect(env.schemaVersion).toBe(1);
+    expect(env.matchId).toBe("m-env");
+    expect(env.emittedByNodeId).toBe("node-x");
+    expect(typeof env.emittedAt).toBe("number");
+    expect(env.body.type).toBe("vote_ban_topic");
   });
 });
 
@@ -442,6 +462,75 @@ describe("MatchCommandService (B4a)", () => {
     expect(redis.xack).toHaveBeenCalledWith("match:cmd:m1", OWNER_GROUP, "7-0");
   });
 
+  it("claimIdlePage caps XAUTOCLAIM count to remaining sweep budget instead of slicing claimed entries", async () => {
+    const makeBatch = (count: number, prefix: string) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}-${idx + 1}`,
+        data: JSON.stringify(
+          submitEnv({ eventId: `${prefix}-evt-${idx + 1}` }),
+        ),
+      }));
+
+    // Simulate a multi-page sweep where page 1..3 process 128 + 128 + 128 = 384,
+    // page 4 processes 120 (total 504 -> remaining = 512 - 504 = 8 < BATCH=128).
+    // Page 5 must ask XAUTOCLAIM for COUNT=8 (not 128), and stop without
+    // making another XAUTOCLAIM call once remaining reaches 0.
+    redis.xautoclaim
+      .mockResolvedValueOnce({
+        nextCursor: "100-0",
+        claimed: makeBatch(128, "p1"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "200-0",
+        claimed: makeBatch(128, "p2"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "300-0",
+        claimed: makeBatch(128, "p3"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "400-0",
+        claimed: makeBatch(120, "p4"),
+      })
+      .mockResolvedValueOnce({
+        nextCursor: "500-0",
+        claimed: makeBatch(8, "p5"),
+      });
+
+    service.setDispatcher(vi.fn().mockResolvedValue("APPLIED"));
+    const reg = {
+      server,
+      abort: new AbortController(),
+      lastClaimAt: 0,
+    };
+    (service as any).registered.set("m1", reg);
+
+    const processed = await service.pollOnce("m1", server);
+
+    expect(processed).toBe(512);
+    expect(redis.xautoclaim).toHaveBeenCalledTimes(5);
+    expect(redis.xautoclaim).toHaveBeenNthCalledWith(
+      1,
+      "match:cmd:m1",
+      OWNER_GROUP,
+      "node-a",
+      expect.any(Number),
+      "0-0",
+      128,
+    );
+    expect(redis.xautoclaim).toHaveBeenNthCalledWith(
+      5,
+      "match:cmd:m1",
+      OWNER_GROUP,
+      "node-a",
+      expect.any(Number),
+      "400-0",
+      8,
+    );
+    // Not drained because nextCursor was "500-0" when sweep budget hit 512
+    expect(reg.lastClaimAt).toBe(0);
+  });
+
   it("pollOnce does not stamp lastClaimAt if registration was deregistered mid-sweep", async () => {
     const reg = { server, abort: new AbortController(), lastClaimAt: 0 };
     (service as any).registered.set("m-dereg", reg);
@@ -453,6 +542,30 @@ describe("MatchCommandService (B4a)", () => {
 
     await service.pollOnce("m-dereg", server);
     expect(reg.lastClaimAt).toBe(0);
+  });
+
+  it("claimIdlePage stops immediately when signal is aborted or sweep budget is exhausted", async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const resAborted = await (service as any).claimIdlePage(
+      "m1",
+      "match:cmd:m1",
+      server,
+      "0-0",
+      0,
+      aborted.signal,
+    );
+    expect(resAborted).toEqual({ processed: 0, drained: false });
+
+    const resExhausted = await (service as any).claimIdlePage(
+      "m1",
+      "match:cmd:m1",
+      server,
+      "0-0",
+      512,
+    );
+    expect(resExhausted).toEqual({ processed: 512, drained: false });
+    expect(redis.xautoclaim).not.toHaveBeenCalled();
   });
 
   it("pollOnce does not stamp lastClaimAt if the poll signal is independently aborted after the final empty XAUTOCLAIM page", async () => {
@@ -772,6 +885,31 @@ describe("MatchCommandService (B4a)", () => {
       await expect(service.pollOnce("m1", server)).resolves.toBe(0);
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("pollOnce failed"),
+      );
+    });
+
+    it("preserves processed entry count when a later entry in the batch throws", async () => {
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      redis.xreadgroup.mockResolvedValueOnce([
+        { id: "1-0", data: { type: "submit_answer" } },
+        { id: "2-0", data: { type: "submit_answer" } },
+      ]);
+      const processSpy = vi
+        .spyOn(service, "processEntry")
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("boom-entry-2"));
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
+
+      await expect(service.pollOnce("m1", server)).resolves.toBe(1);
+      expect(processSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("boom-entry-2"),
       );
     });
   });
@@ -1323,7 +1461,81 @@ describe("MatchCommandService (B4a)", () => {
           .length,
       ).toBe(0);
 
-      // 5. Duplicate event where payload.playerId matches env.body.userId finds canonical event
+      // 5. Dedup read failure returns RETRY without touching state machine
+      redis.sismember.mockRejectedValueOnce(new Error("redis timeout"));
+      const outcomeDedupErr = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-dedup-err", "p1", "SCIENCE"),
+        OWNER,
+        makeMockServer().server,
+      );
+      expect(outcomeDedupErr).toBe("RETRY");
+
+      // 6. Event-log dedup catches redelivery when applied set misses it (and scans past non-matching events)
+      redis.sismember.mockResolvedValueOnce(false);
+      const smWithTwoVotes = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smWithTwoVotes.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"], 10_000);
+      smWithTwoVotes.voteBanTopic("p1", "SCIENCE", { eventId: "evt-vote-old" });
+      smWithTwoVotes.voteBanTopic("p2", "HISTORY", {
+        eventId: "evt-vote-other",
+      });
+      matchService.getStateMachine.mockResolvedValueOnce(smWithTwoVotes);
+      matchService.getStateMachine.mockResolvedValueOnce(smWithTwoVotes);
+      const recorderLogDedup = makeMockServer();
+      const outcomeLogDedup = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-old", "p1", "SCIENCE"),
+        OWNER,
+        recorderLogDedup.server,
+      );
+      expect(outcomeLogDedup).toBe("DUPLICATE_EVENT");
+      expect(
+        recorderLogDedup.callsByEvent(ServerEvent.TOPIC_VOTING_SUMMARY).length,
+      ).toBe(1);
+
+      // 7. sadd failure after successful persist still returns APPLIED
+      redis.sismember.mockResolvedValueOnce(false);
+      redis.sadd.mockRejectedValueOnce(new Error("sadd failed"));
+      const smSaddFail = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      smSaddFail.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"], 10_000);
+      matchService.getStateMachine.mockResolvedValueOnce(smSaddFail);
+      matchService.persistStateMachine.mockResolvedValueOnce("APPLIED");
+      const recorderSaddFail = makeMockServer();
+      const outcomeSaddFail = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-sadd-fail", "p1", "SCIENCE"),
+        OWNER,
+        recorderSaddFail.server,
+      );
+      expect(outcomeSaddFail).toBe("APPLIED");
+
+      // 8. Duplicate event where payload.playerId matches env.body.userId finds canonical event
       const smPlayerMatch = new MatchStateMachine("m1", "r1", [
         {
           id: "p1",
@@ -2558,6 +2770,50 @@ describe("MatchCommandService (B4a)", () => {
       // No new persistence — recovery only re-broadcasts.
       expect(matchService.persistStateMachine).not.toHaveBeenCalled();
     });
+
+    it("rejects late CARD_PICK after offer expiresAt with CARD_OFFER_EXPIRED", async () => {
+      const sm = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      sm.classAssignment(["p1", "p2"], "seed-expired");
+      const offered = sm.pickOffer("p1", 5, "offer-expired", Date.now() - 100);
+      const offerSeqNo = sm.getHeadSeqNo();
+      matchService.getStateMachine.mockResolvedValue(sm);
+      const recorder = makeMockServer();
+
+      const outcome = await applyPickAuthoritative(
+        service,
+        pickEnv("evt-late", "cmd-late", offerSeqNo, "p1", offered[0]),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_SUBMISSION");
+      const errEmits = recorder.callsByEvent(ServerEvent.ERROR);
+      expect(errEmits.length).toBe(1);
+      expect((errEmits[0]?.[1] as { code: string }).code).toBe(
+        ErrorCode.CARD_OFFER_EXPIRED,
+      );
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      expect(recorder.callsByEvent(ServerEvent.CARD_PICKED).length).toBe(0);
+    });
   });
 
   describe("applyCardPlayAuthoritative — full card play path", () => {
@@ -3208,6 +3464,41 @@ describe("MatchCommandService (B4a)", () => {
 
       expect(outcome).toBe("DUPLICATE_EVENT");
       expect(recorder.callsByEvent(ServerEvent.ERROR).length).toBe(0);
+      expect(
+        recorder.callsByEvent(ServerEvent.CARD_RESOLVED).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("routes validation-phase duplicate recovery through handleDuplicateCardRecovery", async () => {
+      const { sm, offerSeqNo } = pickOfferSmForPlay({ pickedCardId: "CB-1" });
+      sm.playCard(
+        "p1",
+        "CB-1",
+        offerSeqNo,
+        { kind: "TIMER_MODIFY", deltaMs: -1000, targetCount: 1 },
+        ["p2"],
+        1000,
+        { eventId: "evt-val-recover", commandId: "cmd-val-recover" },
+      );
+      const originalGetPlayedCards = sm.getPlayedCards.bind(sm);
+      let callCount = 0;
+      vi.spyOn(sm, "getPlayedCards").mockImplementation((pid) => {
+        callCount++;
+        // First check (pre-validation) misses, second check (inside validateCardPlayInput) hits
+        if (callCount === 1) return new Set();
+        return originalGetPlayedCards(pid);
+      });
+      matchService.getStateMachine.mockResolvedValue(sm);
+      const recorder = makeMockServer();
+
+      const outcome = await applyPlayAuthoritative(
+        service,
+        playEnv("evt-val-recover", "cmd-val-recover", offerSeqNo),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_EVENT");
       expect(
         recorder.callsByEvent(ServerEvent.CARD_RESOLVED).length,
       ).toBeGreaterThan(0);

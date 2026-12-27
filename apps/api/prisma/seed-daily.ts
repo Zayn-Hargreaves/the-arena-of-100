@@ -23,10 +23,7 @@ import { Pool } from "pg";
 import { z } from "zod";
 import { questionSeeds } from "../src/prisma-seeds/questions";
 import { buildSslConfig } from "../src/common/database/ssl-config";
-import {
-  DATE_KEY_PATTERN,
-  isRealUtcDate,
-} from "../src/common/date/calendar-date";
+import { DATE_KEY_PATTERN, isRealUtcDate } from "@arena/shared";
 
 const QUESTIONS_PER_DAY = 5;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -249,12 +246,18 @@ async function main() {
     skipped: 0,
   };
 
-  for (let offset = 0; offset < env.DAILY_SEED_DAYS; offset++) {
+  const days = Array.from({ length: env.DAILY_SEED_DAYS }, (_, offset) => {
     const dateKey = toDateKey(new Date(startMs + offset * MS_PER_DAY));
-    const questions = pickQuestionsForDay(dateKey);
+    return { dateKey, questions: pickQuestionsForDay(dateKey) };
+  });
+
+  // Run sequentially to preserve fail-fast behavior and avoid queueing up to
+  // 365 concurrent queries against the 10-connection pool.
+  await days.reduce<Promise<void>>(async (prev, { dateKey, questions }) => {
+    await prev;
     const outcome = await upsertDay(dateKey, questions);
     counts[outcome]++;
-  }
+  }, Promise.resolve());
 
   console.log(`✅ Created ${counts.created} daily challenge(s)`);
   if (counts.versioned > 0) {

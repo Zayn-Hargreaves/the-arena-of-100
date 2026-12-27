@@ -291,4 +291,48 @@ describe("MatchmakingQueueStore", () => {
     const popped = await store.atomicPopTickets(["u1", "u2"]);
     expect(popped).toEqual([]);
   });
+
+  it("forwards expected ticket snapshots to Lua script when provided", async () => {
+    const expected: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        category: "SCIENCE",
+        joinedAt: 1000,
+        ticketId: "t1",
+      },
+    ];
+    mockClient.eval.mockResolvedValueOnce([JSON.stringify(expected[0])]);
+
+    const popped = await store.atomicPopTickets(["u1"], expected);
+    expect(popped).toEqual(expected);
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ticketsMatch"),
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      "u1",
+      JSON.stringify(expected[0]),
+    );
+  });
+
+  it("returns empty array without invoking Lua when expectedTickets length mismatches userIds", async () => {
+    const popped = await store.atomicPopTickets(
+      ["u1", "u2"],
+      [
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: 1000,
+          ticketId: "t1",
+        },
+      ],
+    );
+    expect(popped).toEqual([]);
+    expect(mockClient.eval).not.toHaveBeenCalled();
+  });
 });

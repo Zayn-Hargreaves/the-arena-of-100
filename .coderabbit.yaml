@@ -23,17 +23,18 @@ reviews:
         Prioritize clean code, testability, and strict TypeScript types.
         Game core logic must not have external dependencies.
 
+  path_filters:
+    - "**/*.ts"
+    - "**/*.tsx"
+    - "**/*.js"
+    - "!**/node_modules/**"
+    - "!**/dist/**"
+
   auto_review:
     enabled: true
     ignore_title_keywords:
       - "WIP"
       - "Draft"
-    patterns:
-      - "**/*.ts"
-      - "**/*.tsx"
-      - "**/*.js"
-      - "!**/node_modules/**"
-      - "!**/dist/**"
 
 chat:
   auto_reply: true

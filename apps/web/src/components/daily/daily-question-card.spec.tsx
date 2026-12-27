@@ -5,9 +5,9 @@ import React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DailyQuestionCard } from "./daily-question-card";
-import type { DailyQuestionPublic } from "../../types/daily";
+import type { PublicDailyQuestion } from "@arena/shared";
 
-const question: DailyQuestionPublic = {
+const question: PublicDailyQuestion = {
   content: "Which planet is closest to the Sun?",
   options: ["Mercury", "Venus", "Earth", "Mars"],
   difficulty: "EASY",
@@ -112,7 +112,7 @@ describe("DailyQuestionCard", () => {
   });
 
   it("supports more than 4 options using numeric fallback and handles MEDIUM/HARD difficulty", () => {
-    const hardQuestion: DailyQuestionPublic = {
+    const hardQuestion: PublicDailyQuestion = {
       content: "Hard question with 5 options?",
       options: ["Opt 1", "Opt 2", "Opt 3", "Opt 4", "Opt 5"],
       difficulty: "HARD",
@@ -135,7 +135,7 @@ describe("DailyQuestionCard", () => {
   });
 
   it("handles MEDIUM difficulty", () => {
-    const mediumQuestion: DailyQuestionPublic = {
+    const mediumQuestion: PublicDailyQuestion = {
       content: "Medium question?",
       options: ["Opt 1", "Opt 2"],
       difficulty: "MEDIUM",

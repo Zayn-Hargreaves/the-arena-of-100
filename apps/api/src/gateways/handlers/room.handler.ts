@@ -4,6 +4,7 @@ import {
   ServerEvent,
   ErrorCode,
   RoomStatus,
+  getRoomChannel,
   type CreateRoomPayload,
   type JoinRoomPayload,
   type LeaveRoomPayload,
@@ -13,15 +14,20 @@ import {
   type RoomPlayerLeftPayload,
   RoomError,
   ERROR_MESSAGE_KEYS,
-  asRoomType,
 } from "@arena/shared";
-import { RoomService } from "../../modules/room/room.service";
+import {
+  type AutoLeftRoomRecord,
+  RoomService,
+} from "../../modules/room/room.service";
+import {
+  ROOM_MEMBERSHIP_CHANNEL_PREFIX,
+  getRoomMembershipChannel,
+  getUserRoomMembershipChannelPrefix,
+} from "../../modules/room/room-channel";
 import { PresenceService } from "../../modules/match/presence.service";
 import { GameLoopService } from "../../modules/match/game-loop.service";
 import { LobbyCountdownService } from "../../modules/match/lobby-countdown.service";
 import { BaseHandler } from "./base.handler";
-
-const asRoomStatus = (value: string): RoomStatus => value as RoomStatus;
 
 @Injectable()
 export class RoomHandler extends BaseHandler {
@@ -36,20 +42,52 @@ export class RoomHandler extends BaseHandler {
     super();
   }
 
+  bindAutoLeftRoomsHook(server: Server): void {
+    this.roomService.setOnAutoLeftRooms((removedRooms, userId) =>
+      this.notifyPriorRoomsLeft(server, userId, removedRooms),
+    );
+  }
+
   async handleCreateRoom(client: Socket, payload: CreateRoomPayload) {
     return this.runSafely(
       client,
       async () => {
         const userId = this.requireAuth(client);
-        const room = await this.roomService.createRoom(
-          userId,
-          payload.roomType,
-          payload.maxPlayers,
-          payload.timeLimit,
-          payload.category,
-        );
+        const useSharedAutoLeaveHook =
+          this.roomService.hasOnAutoLeftRooms?.() ?? false;
+        const priorRoomIds = useSharedAutoLeaveHook
+          ? []
+          : await this.getPriorActiveRoomIds(userId);
+        const { room, hostMembershipId } =
+          await this.roomService.createRoomWithMembership(
+            userId,
+            payload.roomType,
+            payload.maxPlayers,
+            payload.timeLimit,
+            payload.category,
+          );
 
-        client.join(`room:${room.id}`);
+        const membershipChannel = hostMembershipId
+          ? getRoomMembershipChannel(room.id, userId, hostMembershipId)
+          : undefined;
+
+        // Leave any previous room socket channels to maintain 1 active room subscription
+        await this.leaveOtherSocketRooms(client, room.id, membershipChannel);
+
+        if (!useSharedAutoLeaveHook) {
+          await this.notifyPriorRoomsLeft(
+            client.nsp.server,
+            userId,
+            priorRoomIds
+              .filter((id) => id !== room.id)
+              .map((roomId) => ({ roomId })),
+          );
+        }
+
+        if (membershipChannel) {
+          await client.join(membershipChannel);
+        }
+        await client.join(getRoomChannel(room.id));
 
         // Same as handleJoinRoom: the presence sweep only sees the host
         // as online once this key exists. Without it, a host who creates
@@ -58,21 +96,13 @@ export class RoomHandler extends BaseHandler {
         // Best-effort: room + socket channel already exist; a Redis blip
         // must not turn a successful create into ERROR after the fact.
         // Heartbeat + ROOM_SWEEP_GRACE_PERIOD cover a missing key.
-        try {
-          await this.presenceService.updatePresence(room.id, userId);
-        } catch (error) {
-          this.logger.warn(
-            `Presence update failed after room create ${room.id} for host ${userId}; host will rely on heartbeat/sweep grace: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-        }
+        await this.updatePresenceBestEffort(room.id, userId);
 
         client.emit(ServerEvent.ROOM_CREATED, {
           roomId: room.id,
           code: room.code,
           hostId: room.hostId,
-          roomType: asRoomType(room.type),
+          roomType: room.type,
           roomStatus: RoomStatus.WAITING,
           maxPlayers: room.maxPlayers,
           currentMatchId: null,
@@ -109,129 +139,227 @@ export class RoomHandler extends BaseHandler {
   async handleJoinRoom(client: Socket, payload: JoinRoomPayload) {
     return this.runSafely(
       client,
-      async () => {
-        const userId = this.requireAuth(client);
-
-        if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
-
-        const room = await this.roomService.joinRoom(payload.roomCode, userId);
-
-        // Spectators still join the Socket.io room channel so they receive
-        // the same ROUND_STARTED / ROUND_ENDED / MATCH_FINISHED events as
-        // players. We do NOT broadcast a PLAYER_JOINED to other players for
-        // a spectator (it would look like a new participant) and we do NOT
-        // call maybeStartPublicCountdown (spectators never start a match).
-        const isSpectator = room.joinedAs === "SPECTATOR";
-
-        client.join(`room:${room.id}`);
-
-        // The presence sweep (every 5s) only sees a player as online once
-        // this key exists — otherwise a player who joins and is still
-        // waiting for their first heartbeat can be swept as "stale"
-        // seconds after joining. We already accept their socket as online
-        // below (isOnline: true for the joiner), so make that true in
-        // Redis too instead of leaving it to the first heartbeat.
-        await this.presenceService
-          .updatePresence(room.id, userId)
-          .catch((error) => {
-            this.logger.warn(
-              `Presence update failed for user ${userId} in room ${room.id}: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            );
-          });
-
-        if (room.joined && !isSpectator) {
-          client.to(`room:${room.id}`).emit(ServerEvent.PLAYER_JOINED, {
-            roomId: room.id,
-            playerId: userId,
-            playerName: client.data.username,
-            isOnline: true,
-          } satisfies RoomPlayerJoinedPayload);
-        }
-        client.emit(ServerEvent.ROOM_JOINED, {
-          roomId: room.id,
-          code: room.code,
-          hostId: room.hostId,
-          roomType: asRoomType(room.type),
-          roomStatus: asRoomStatus(room.status),
-          maxPlayers: room.maxPlayers,
-          currentMatchId: room.currentMatchId,
-          countdownEndsAt: await this.lobbyCountdownService.getCountdownEnd(
-            room.id,
-          ),
-          joinedAs: room.joinedAs,
-          players: await Promise.all(
-            room.players.map(async (player) => {
-              // RoomService.getRoom() always joins the user relation, so
-              // `player.user` is guaranteed to be present. If it ever isn't, that
-              // is a state-corruption bug — fail fast so the caller gets a
-              // descriptive error and tests surface the regression immediately,
-              // rather than silently emitting an empty playerName that clients
-              // would render as a blank tile in the lobby.
-              if (!player.user) {
-                const message = `RoomPlayer ${player.userId} in room ${room.id} is missing its user relation; cannot resolve username`;
-                this.logger.error(message);
-                throw new Error(message);
-              }
-              return {
-                playerId: player.userId,
-                playerName:
-                  player.userId === userId
-                    ? client.data.username
-                    : player.user.username,
-                // Resolve the authoritative online status from the presence
-                // service. The joining user is online by definition (we just
-                // accepted their socket) so we short-circuit that case. For
-                // other players, a presence lookup failure (e.g. Redis
-                // timeout) must not reject the whole ROOM_JOINED payload —
-                // we degrade to isOnline=false for that one player and log a
-                // warning so the operator can investigate.
-                isOnline:
-                  player.userId === userId
-                    ? true
-                    : await this.presenceService
-                        .isPresent(room.id, player.userId)
-                        .catch((error) => {
-                          this.logger.warn(
-                            `Presence lookup failed for player ${player.userId} in room ${room.id}; defaulting isOnline=false: ${
-                              error instanceof Error
-                                ? error.message
-                                : String(error)
-                            }`,
-                          );
-                          return false;
-                        }),
-              };
-            }),
-          ),
-        } satisfies RoomJoinedPayload);
-
-        if (room.joined && !isSpectator) {
-          await this.lobbyCountdownService.maybeStartPublicCountdown(
-            room.id,
-            client.nsp.server,
-          );
-        }
-
-        this.logger.log(
-          `${isSpectator ? "Spectator" : "Player"} ${userId} joined room ${room.code} via socket (mode=${room.joinedAs})`,
-        );
-      },
-      (error) => {
-        const code = this.getErrorCode(error);
-        let msg =
-          error instanceof RoomError
-            ? /* c8 ignore next */
-              (ERROR_MESSAGE_KEYS[error.code] ?? this.getErrorMessage(error))
-            : this.getErrorMessage(error);
-        if (code === ErrorCode.INTERNAL_ERROR) {
-          this.logger.error("Error joining room:", error);
-          msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
-        }
-        this.emitError(client, code, msg);
-      },
+      () => this.joinRoomInternal(client, payload),
+      (error) => this.handleRoomError(client, error, "Error joining room:"),
     );
+  }
+
+  private async joinRoomInternal(
+    client: Socket,
+    payload: JoinRoomPayload,
+  ): Promise<void> {
+    const userId = this.requireAuth(client);
+
+    if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
+
+    const useSharedAutoLeaveHook =
+      this.roomService.hasOnAutoLeftRooms?.() ?? false;
+    const priorRoomIds = useSharedAutoLeaveHook
+      ? []
+      : await this.getPriorActiveRoomIds(userId);
+    const room = await this.roomService.joinRoom(payload.roomCode, userId);
+
+    // Spectators still join the Socket.io room channel so they receive
+    // the same ROUND_STARTED / ROUND_ENDED / MATCH_FINISHED events as
+    // players. We do NOT broadcast a PLAYER_JOINED to other players for
+    // a spectator (it would look like a new participant) and we do NOT
+    // call maybeStartPublicCountdown (spectators never start a match).
+    const isSpectator = room.joinedAs === "SPECTATOR";
+    const isActiveJoin = room.joined && !isSpectator;
+
+    const membershipId = !isSpectator
+      ? room.players.find((p) => p.userId === userId)?.id
+      : undefined;
+    const membershipChannel = membershipId
+      ? getRoomMembershipChannel(room.id, userId, membershipId)
+      : undefined;
+
+    // Spectators do not transfer active room membership, so keep their
+    // existing socket room subscriptions intact when spectating another room,
+    // while dropping any stale player membership tag for this room.
+    if (!isSpectator) {
+      await this.leaveOtherSocketRooms(client, room.id, membershipChannel);
+    } else {
+      await this.leaveStaleRoomMembershipChannels(client, room.id, userId);
+    }
+
+    if (!useSharedAutoLeaveHook && isActiveJoin) {
+      await this.notifyPriorRoomsLeft(
+        client.nsp.server,
+        userId,
+        priorRoomIds
+          .filter((id) => id !== room.id)
+          .map((roomId) => ({ roomId })),
+      );
+    }
+
+    if (membershipChannel) {
+      await client.join(membershipChannel);
+    }
+    await client.join(getRoomChannel(room.id));
+
+    // The presence sweep (every 5s) only sees a player as online once
+    // this key exists — otherwise a player who joins and is still
+    // waiting for their first heartbeat can be swept as "stale"
+    // seconds after joining. We already accept their socket as online
+    // below (isOnline: true for the joiner), so make that true in
+    // Redis too instead of leaving it to the first heartbeat.
+    await this.updatePresenceBestEffort(room.id, userId);
+
+    if (isActiveJoin) {
+      client.to(`room:${room.id}`).emit(ServerEvent.PLAYER_JOINED, {
+        roomId: room.id,
+        playerId: userId,
+        playerName: client.data.username,
+        isOnline: true,
+      } satisfies RoomPlayerJoinedPayload);
+    }
+    client.emit(ServerEvent.ROOM_JOINED, {
+      roomId: room.id,
+      code: room.code,
+      hostId: room.hostId,
+      roomType: room.type,
+      roomStatus: room.status,
+      maxPlayers: room.maxPlayers,
+      currentMatchId: room.currentMatchId,
+      countdownEndsAt: await this.lobbyCountdownService.getCountdownEnd(
+        room.id,
+      ),
+      joinedAs: room.joinedAs,
+      players: await this.buildRoomJoinedPlayers(room, userId),
+    } satisfies RoomJoinedPayload);
+
+    if (isActiveJoin) {
+      await this.lobbyCountdownService.maybeStartPublicCountdown(
+        room.id,
+        client.nsp.server,
+      );
+    }
+
+    this.logger.log(
+      `${isSpectator ? "Spectator" : "Player"} ${userId} joined room ${room.code} via socket (mode=${room.joinedAs})`,
+    );
+  }
+
+  private async leaveOtherSocketRooms(
+    client: Socket,
+    activeRoomId: string,
+    activeMembershipChannel?: string,
+  ): Promise<void> {
+    const activeRoomChannel = getRoomChannel(activeRoomId);
+    const leaves: Promise<unknown>[] = [];
+    for (const roomName of Array.from(client.rooms ?? [])) {
+      if (roomName === client.id) continue;
+      if (
+        (roomName.startsWith("room:") && roomName !== activeRoomChannel) ||
+        (roomName.startsWith(ROOM_MEMBERSHIP_CHANNEL_PREFIX) &&
+          roomName !== activeMembershipChannel)
+      ) {
+        leaves.push(Promise.resolve(client.leave(roomName)));
+      }
+    }
+    if (leaves.length > 0) {
+      await Promise.all(leaves);
+    }
+  }
+
+  private async leaveStaleRoomMembershipChannels(
+    client: Socket,
+    roomId: string,
+    userId: string,
+    keepChannel?: string,
+  ): Promise<void> {
+    const prefix = getUserRoomMembershipChannelPrefix(roomId, userId);
+    const leaves: Promise<unknown>[] = [];
+    for (const roomName of Array.from(client.rooms ?? [])) {
+      if (roomName.startsWith(prefix) && roomName !== keepChannel) {
+        leaves.push(Promise.resolve(client.leave(roomName)));
+      }
+    }
+    if (leaves.length > 0) {
+      await Promise.all(leaves);
+    }
+  }
+
+  private async updatePresenceBestEffort(
+    roomId: string,
+    userId: string,
+  ): Promise<void> {
+    await this.presenceService.updatePresence(roomId, userId).catch((error) => {
+      this.logger.warn(
+        `Presence update failed for user ${userId} in room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+  }
+
+  private async buildRoomJoinedPlayers(
+    room: Awaited<ReturnType<RoomService["joinRoom"]>>,
+    joiningUserId: string,
+  ): Promise<RoomJoinedPayload["players"]> {
+    return Promise.all(
+      room.players.map(async (player) => {
+        // RoomService.getRoom() always joins the user relation, so
+        // `player.user` is guaranteed to be present. If it ever isn't, that
+        // is a state-corruption bug — fail fast so the caller gets a
+        // descriptive error and tests surface the regression immediately,
+        // rather than silently emitting an empty playerName that clients
+        // would render as a blank tile in the lobby.
+        if (!player.user) {
+          const message = `RoomPlayer ${player.userId} in room ${room.id} is missing its user relation; cannot resolve username`;
+          this.logger.error(message);
+          throw new Error(message);
+        }
+        const isJoiningUser = player.userId === joiningUserId;
+        return {
+          playerId: player.userId,
+          playerName: player.user.username,
+          // Resolve the authoritative online status from the presence
+          // service. The joining user is online by definition (we just
+          // accepted their socket) so we short-circuit that case. For
+          // other players, a presence lookup failure (e.g. Redis
+          // timeout) must not reject the whole ROOM_JOINED payload —
+          // we degrade to isOnline=false for that one player and log a
+          // warning so the operator can investigate.
+          isOnline: isJoiningUser
+            ? true
+            : await this.lookupPlayerOnline(room.id, player.userId),
+        };
+      }),
+    );
+  }
+
+  private async lookupPlayerOnline(
+    roomId: string,
+    userId: string,
+  ): Promise<boolean> {
+    return this.presenceService.isPresent(roomId, userId).catch((error) => {
+      this.logger.warn(
+        `Presence lookup failed for player ${userId} in room ${roomId}; defaulting isOnline=false: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    });
+  }
+
+  private handleRoomError(
+    client: Socket,
+    error: unknown,
+    logMessage: string,
+  ): void {
+    const code = this.getErrorCode(error);
+    let msg =
+      error instanceof RoomError
+        ? /* c8 ignore next */
+          (ERROR_MESSAGE_KEYS[error.code] ?? this.getErrorMessage(error))
+        : this.getErrorMessage(error);
+    if (code === ErrorCode.INTERNAL_ERROR) {
+      this.logger.error(logMessage, error);
+      msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
+    }
+    this.emitError(client, code, msg);
   }
 
   async handleLeaveRoom(
@@ -252,7 +380,12 @@ export class RoomHandler extends BaseHandler {
           payload.roomId,
           userId,
         );
-        client.leave(`room:${payload.roomId}`);
+        await this.leaveStaleRoomMembershipChannels(
+          client,
+          payload.roomId,
+          userId,
+        );
+        void client.leave(getRoomChannel(payload.roomId));
 
         // Two diverging paths:
         //
@@ -268,29 +401,12 @@ export class RoomHandler extends BaseHandler {
         //    PLAYER_LEFT so the other players' lobbies update, and call
         //    handleRoomPlayerLeft which cancels the countdown if the
         //    player drop brought the room under MIN_PLAYERS_TO_START.
-        if (
-          updatedRoom?.currentMatchId &&
-          (updatedRoom.status === RoomStatus.IN_GAME ||
-            updatedRoom.status === RoomStatus.FINISHED)
-        ) {
-          await this.gameLoopService.handleMatchPlayerLeft(
-            updatedRoom.currentMatchId,
-            payload.roomId,
-            userId,
-            server,
-          );
-        } else {
-          server.to(`room:${payload.roomId}`).emit(ServerEvent.PLAYER_LEFT, {
-            roomId: payload.roomId,
-            playerId: userId,
-            reason: "LEFT",
-          } satisfies RoomPlayerLeftPayload);
-
-          await this.lobbyCountdownService.handleRoomPlayerLeft(
-            payload.roomId,
-            server,
-          );
-        }
+        await this.dispatchPlayerLeft(
+          server,
+          payload.roomId,
+          userId,
+          updatedRoom,
+        );
       },
       (error) => {
         const code = this.getErrorCode(error);
@@ -306,5 +422,123 @@ export class RoomHandler extends BaseHandler {
         this.emitError(client, code, msg);
       },
     );
+  }
+
+  private async getPriorActiveRoomIds(userId: string): Promise<string[]> {
+    try {
+      const activeRooms =
+        (await this.roomService.getUserActiveRoomIds(userId)) ?? [];
+      return activeRooms.map((ar) => ar.roomId);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to fetch prior active rooms for user ${userId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return [];
+    }
+  }
+
+  private async notifyPriorRoomsLeft(
+    server: Server,
+    userId: string,
+    removedRooms: ReadonlyArray<
+      Pick<AutoLeftRoomRecord, "roomId" | "newHostId" | "membershipId">
+    >,
+  ): Promise<void> {
+    if (removedRooms.length === 0) return;
+
+    await Promise.all(
+      removedRooms.map(
+        async ({ roomId: prevRoomId, newHostId, membershipId }) => {
+          try {
+            const prevRoom = await this.roomService.getRoom(prevRoomId);
+            // Skip if auto-leave in RoomService failed and the user is still a member.
+            if (prevRoom.players.some((p) => p.userId === userId)) {
+              return;
+            }
+            // Revoke only the exact membership subscription removed by auto-leave
+            // so a concurrent rejoin (new RoomPlayer.id) on any node is untouched.
+            this.revokeUserRoomChannel(
+              server,
+              userId,
+              prevRoomId,
+              membershipId,
+            );
+            const nextHostId = newHostId ? prevRoom.hostId : undefined;
+            await this.dispatchPlayerLeft(
+              server,
+              prevRoomId,
+              userId,
+              prevRoom,
+              nextHostId,
+            );
+          } catch (error) {
+            this.logger.warn(
+              `Failed to dispatch PLAYER_LEFT for auto-left room ${prevRoomId} (user ${userId}): ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        },
+      ),
+    );
+  }
+
+  private revokeUserRoomChannel(
+    server: Server,
+    userId: string,
+    roomId: string,
+    membershipId?: string,
+  ): void {
+    if (!membershipId) {
+      this.logger.warn(
+        `Skipping room channel revocation for user ${userId} in room ${roomId}: missing membershipId`,
+      );
+      return;
+    }
+    if (typeof server?.in !== "function") {
+      return;
+    }
+    const membershipChannel = getRoomMembershipChannel(
+      roomId,
+      userId,
+      membershipId,
+    );
+    const target = server.in(membershipChannel);
+    if (typeof target?.socketsLeave === "function") {
+      target.socketsLeave(getRoomChannel(roomId));
+      target.socketsLeave(membershipChannel);
+    }
+  }
+
+  private async dispatchPlayerLeft(
+    server: Server,
+    roomId: string,
+    userId: string,
+    updatedRoom: Awaited<ReturnType<RoomService["leaveRoom"]>> | null,
+    newHostId?: string,
+  ): Promise<void> {
+    if (
+      updatedRoom?.currentMatchId &&
+      (updatedRoom.status === RoomStatus.IN_GAME ||
+        updatedRoom.status === RoomStatus.FINISHED)
+    ) {
+      await this.gameLoopService.handleMatchPlayerLeft(
+        updatedRoom.currentMatchId,
+        roomId,
+        userId,
+        server,
+      );
+    } else {
+      server.to(`room:${roomId}`).emit(ServerEvent.PLAYER_LEFT, {
+        roomId,
+        playerId: userId,
+        reason: "LEFT",
+        ...(newHostId ? { hostId: newHostId } : {}),
+      } satisfies RoomPlayerLeftPayload);
+
+      await this.lobbyCountdownService.handleRoomPlayerLeft(roomId, server);
+    }
   }
 }
