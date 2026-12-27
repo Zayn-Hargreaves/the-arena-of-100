@@ -11,6 +11,7 @@ import { RedisService } from "../redis/redis.service";
 import { RoomService } from "../room/room.service";
 import { MatchService } from "../match/match.service";
 import { GameLoopService } from "../match/game-loop.service";
+import { MatchmakingService } from "../matchmaking/matchmaking.service";
 import { MatchmakingWorkerService } from "../matchmaking/matchmaking-worker.service";
 import { ErrorCode, RoomError } from "@arena/shared";
 import { Role } from "@prisma/client";
@@ -106,6 +107,10 @@ describe("AdminService", () => {
   let matchmakingWorkerService: {
     notifyQueueCanceled: ReturnType<typeof vi.fn>;
   };
+  let matchmakingService: {
+    beginSystemReset: ReturnType<typeof vi.fn>;
+    endSystemReset: ReturnType<typeof vi.fn>;
+  };
 
   beforeEach(() => {
     prisma = {
@@ -197,6 +202,10 @@ describe("AdminService", () => {
     matchmakingWorkerService = {
       notifyQueueCanceled: vi.fn(),
     };
+    matchmakingService = {
+      beginSystemReset: vi.fn().mockResolvedValue(true),
+      endSystemReset: vi.fn().mockResolvedValue(true),
+    };
 
     service = new AdminService(
       prisma as unknown as PrismaService,
@@ -205,6 +214,7 @@ describe("AdminService", () => {
       matchService as unknown as MatchService,
       gameLoopService as unknown as GameLoopService,
       matchmakingWorkerService as unknown as MatchmakingWorkerService,
+      matchmakingService as unknown as MatchmakingService,
     );
     // Silence logger output during tests
     (service as unknown as ServiceInternals).logger = new Logger(
@@ -284,6 +294,7 @@ describe("AdminService", () => {
           matchService as unknown as MatchService,
           gameLoopService as unknown as GameLoopService,
           matchmakingWorkerService as unknown as MatchmakingWorkerService,
+          matchmakingService as unknown as MatchmakingService,
         );
 
         const result = await fresh.syncQuestions(false, "u-admin");
@@ -796,6 +807,31 @@ describe("AdminService", () => {
       expect(
         matchmakingWorkerService.notifyQueueCanceled,
       ).not.toHaveBeenCalled();
+    });
+
+    it("acquires matchmaking reset lock before DB reset and releases it in finally", async () => {
+      await service.resetSystem("u-admin");
+
+      expect(matchmakingService.beginSystemReset).toHaveBeenCalledWith(
+        expect.any(String),
+      );
+      const token = matchmakingService.beginSystemReset.mock.calls[0][0];
+      expect(matchmakingService.endSystemReset).toHaveBeenCalledWith(token);
+      expect(
+        matchmakingService.beginSystemReset.mock.invocationCallOrder[0],
+      ).toBeLessThan(prisma.$transaction.mock.invocationCallOrder[0]);
+    });
+
+    it("aborts reset without touching DB/Redis or releasing another owner's lock when reset is already active", async () => {
+      matchmakingService.beginSystemReset.mockResolvedValueOnce(false);
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "Another system reset is already in progress",
+      );
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(redisClient.scan).not.toHaveBeenCalled();
+      expect(matchmakingService.endSystemReset).not.toHaveBeenCalled();
     });
 
     it("returns success message when no Redis keys are present", async () => {

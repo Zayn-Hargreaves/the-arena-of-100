@@ -74,6 +74,7 @@ describe("MatchmakingWorkerService", () => {
       ),
       addTicket: vi.fn().mockResolvedValue(true),
       getQueueCount: vi.fn().mockResolvedValue(1),
+      isResetInProgress: vi.fn().mockResolvedValue(false),
     };
 
     mockBotService = {
@@ -1428,5 +1429,14 @@ describe("MatchmakingWorkerService", () => {
         playersInQueue: 0,
       },
     );
+  });
+
+  it("skips queue processing while system reset is in progress", async () => {
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
+
+    await worker.tick();
+
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+    expect(mockQueueStore.atomicPopTickets).not.toHaveBeenCalled();
   });
 });

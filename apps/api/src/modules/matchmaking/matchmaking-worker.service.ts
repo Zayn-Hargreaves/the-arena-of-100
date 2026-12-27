@@ -161,6 +161,8 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       const token = await this.acquireOrRenewLeadership();
       if (!token) return;
 
+      if (await this.queueStore.isResetInProgress()) return;
+
       await this.retryPendingBotCleanups();
       await this.processQueue();
     } catch (err) {
@@ -189,6 +191,13 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     if (!activeToken) {
       this.logger.warn(
         "Lost matchmaking leadership lease during queue processing; halting batch",
+      );
+      return;
+    }
+
+    if (await this.queueStore.isResetInProgress()) {
+      this.logger.warn(
+        "System reset in progress; halting matchmaking batch before popping tickets",
       );
       return;
     }

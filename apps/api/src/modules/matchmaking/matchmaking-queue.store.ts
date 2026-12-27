@@ -3,6 +3,7 @@
 // ============================================================
 
 import { Injectable, Logger } from "@nestjs/common";
+import { ErrorCode, RoomError } from "@arena/shared";
 import { RedisService } from "../redis/redis.service";
 
 export interface MatchmakingTicket {
@@ -20,6 +21,8 @@ export const MATCHMAKING_QUEUE_ZSET = "matchmaking:queue:zset";
 export const MATCHMAKING_TICKET_PREFIX = "matchmaking:ticket:";
 export const MATCHMAKING_TICKET_SEQ_PREFIX = "matchmaking:ticket-seq:";
 export const MATCHMAKING_TICKET_TTL_SEC = 300; // 5 minutes
+export const MATCHMAKING_RESET_LOCK_KEY = "matchmaking:reset:in-progress";
+export const MATCHMAKING_RESET_LOCK_TTL_SEC = 60;
 
 export function matchmakingTicketSeqKey(userId: string): string {
   return `${MATCHMAKING_TICKET_SEQ_PREFIX}${userId}`;
@@ -103,10 +106,32 @@ export class MatchmakingQueueStore {
 
   constructor(private readonly redis: RedisService) {}
 
+  async isResetInProgress(): Promise<boolean> {
+    return this.redis.exists(MATCHMAKING_RESET_LOCK_KEY);
+  }
+
+  async acquireResetLock(
+    token: string,
+    ttlSec = MATCHMAKING_RESET_LOCK_TTL_SEC,
+  ): Promise<boolean> {
+    return this.redis.acquireLease(MATCHMAKING_RESET_LOCK_KEY, token, ttlSec);
+  }
+
+  async releaseResetLock(token: string): Promise<boolean> {
+    return this.redis.releaseLease(MATCHMAKING_RESET_LOCK_KEY, token);
+  }
+
   /**
    * Add or update a player's matchmaking ticket in Redis.
    */
   async addTicket(ticket: MatchmakingTicket): Promise<void> {
+    if (await this.isResetInProgress()) {
+      throw new RoomError(
+        ErrorCode.INTERNAL_ERROR,
+        "System reset in progress; matchmaking is temporarily paused",
+      );
+    }
+
     const client = this.redis.getClient();
     const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${ticket.userId}`;
     const payload = JSON.stringify(ticket);
@@ -138,6 +163,24 @@ export class MatchmakingQueueStore {
         }
         throw setErr ?? zaddErr;
       }
+    }
+
+    // Re-check the shared reset gate after writing so a join that raced past
+    // the initial check cannot leave an orphaned queue index or surviving
+    // ticket while system reset is sweeping matchmaking keys.
+    if (await this.isResetInProgress()) {
+      try {
+        await this.removeTicket(ticket.userId);
+      } catch (cleanupErr) {
+        this.logger.warn(
+          `Failed rollback in addTicket during system reset for user ${ticket.userId}`,
+          cleanupErr,
+        );
+      }
+      throw new RoomError(
+        ErrorCode.INTERNAL_ERROR,
+        "System reset in progress; matchmaking is temporarily paused",
+      );
     }
   }
 

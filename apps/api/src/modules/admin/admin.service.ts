@@ -14,6 +14,7 @@ import { RedisService } from "../redis/redis.service";
 import { RoomService } from "../room/room.service";
 import { MatchService } from "../match/match.service";
 import { GameLoopService } from "../match/game-loop.service";
+import { MatchmakingService } from "../matchmaking/matchmaking.service";
 import { MatchmakingWorkerService } from "../matchmaking/matchmaking-worker.service";
 import { getAuditEvents } from "./ops/admin-audit.ops";
 import { syncQuestions } from "./ops/question-sync.ops";
@@ -36,6 +37,7 @@ export class AdminService {
     private readonly matchService: MatchService,
     private readonly gameLoopService: GameLoopService,
     private readonly matchmakingWorkerService: MatchmakingWorkerService,
+    private readonly matchmakingService: MatchmakingService,
   ) {}
 
   syncQuestions(clearExisting: boolean, adminUserId: string) {
@@ -54,6 +56,7 @@ export class AdminService {
         logger: this.logger,
         notifyMatchmakingCanceled: (socketIds) =>
           this.matchmakingWorkerService.notifyQueueCanceled(socketIds),
+        matchmakingCoordinator: this.matchmakingService,
       },
       adminUserId,
     );

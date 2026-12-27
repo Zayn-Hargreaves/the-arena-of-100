@@ -3,16 +3,23 @@
 // best-effort audited. Extracted verbatim from AdminService.resetSystem.
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import { Logger } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { appendAudit } from "./admin-audit.ops";
+
+export interface MatchmakingResetCoordinator {
+  beginSystemReset(token: string): Promise<boolean>;
+  endSystemReset(token: string): Promise<boolean>;
+}
 
 export interface SystemResetDeps {
   prisma: PrismaService;
   redis: RedisService;
   logger: Logger;
   notifyMatchmakingCanceled?: (socketIds: string[]) => void;
+  matchmakingCoordinator?: MatchmakingResetCoordinator;
 }
 
 /**
@@ -53,8 +60,21 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
   };
   let success = false;
   let errorMessage: string | undefined;
+  const resetToken = randomUUID();
+  let resetLockAcquired = false;
 
   try {
+    // Coordinate with MatchmakingService + worker before touching DB or Redis
+    // so new joins cannot slip between queue and ticket deletion and the
+    // worker pauses until reset finishes.
+    if (deps.matchmakingCoordinator) {
+      resetLockAcquired =
+        await deps.matchmakingCoordinator.beginSystemReset(resetToken);
+      if (!resetLockAcquired) {
+        throw new Error("Another system reset is already in progress");
+      }
+    }
+
     // Delete DB entries in dependent order, atomically.
     // PR 3: each deleteMany now returns `{ count }` so we can capture
     // the exact number of rows wiped per table for the audit row.
@@ -238,6 +258,20 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     const errStack = error instanceof Error ? error.stack : undefined;
     logger.error(`resetSystem failed: ${errorMessage}`, errStack);
   } finally {
+    if (resetLockAcquired && deps.matchmakingCoordinator) {
+      try {
+        await deps.matchmakingCoordinator.endSystemReset(resetToken);
+      } catch (releaseError) {
+        const msg =
+          releaseError instanceof Error
+            ? releaseError.message
+            : String(releaseError);
+        logger.warn(
+          `Failed to release matchmaking reset lock after resetSystem: ${msg}`,
+        );
+      }
+    }
+
     // PR 3: write a follow-up audit row that captures the delete
     // counts AND the success/failure status. Audit rows are
     // intentionally NOT deleted by resetSystem, so the last reset

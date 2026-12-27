@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   MatchmakingQueueStore,
   MATCHMAKING_QUEUE_ZSET,
+  MATCHMAKING_RESET_LOCK_KEY,
+  MATCHMAKING_RESET_LOCK_TTL_SEC,
   MATCHMAKING_TICKET_PREFIX,
   matchmakingTicketSeqKey,
   type MatchmakingTicket,
@@ -67,6 +69,9 @@ describe("MatchmakingQueueStore", () => {
         socketId: "s1",
         joinedAt: 1000,
       }),
+      exists: vi.fn().mockResolvedValue(false),
+      acquireLease: vi.fn().mockResolvedValue(true),
+      releaseLease: vi.fn().mockResolvedValue(true),
     };
 
     store = new MatchmakingQueueStore(mockRedis as unknown as RedisService);
@@ -551,5 +556,69 @@ describe("MatchmakingQueueStore", () => {
       "u1",
     );
     expect(mockClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("rejects addTicket without writing when system reset is in progress", async () => {
+    mockRedis.exists.mockResolvedValueOnce(true);
+
+    await expect(
+      store.addTicket({
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: 1000,
+      }),
+    ).rejects.toThrow("System reset in progress");
+
+    expect(mockClient.pipeline).not.toHaveBeenCalled();
+  });
+
+  it("rolls back ticket and zset entry when system reset starts during addTicket", async () => {
+    const rollbackPipeline = {
+      del: vi.fn().mockReturnThis(),
+      zrem: vi.fn().mockReturnThis(),
+      exec: vi.fn().mockResolvedValue([
+        [null, 1],
+        [null, 1],
+      ]),
+    };
+    mockRedis.exists.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    mockClient.pipeline
+      .mockReturnValueOnce(mockPipeline)
+      .mockReturnValueOnce(rollbackPipeline);
+
+    await expect(
+      store.addTicket({
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: 1000,
+      }),
+    ).rejects.toThrow("System reset in progress");
+
+    expect(rollbackPipeline.del).toHaveBeenCalledWith(
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+    );
+    expect(rollbackPipeline.zrem).toHaveBeenCalledWith(
+      MATCHMAKING_QUEUE_ZSET,
+      "u1",
+    );
+  });
+
+  it("delegates reset lock acquisition and release to Redis lease helpers", async () => {
+    expect(await store.acquireResetLock("tok-1")).toBe(true);
+    expect(mockRedis.acquireLease).toHaveBeenCalledWith(
+      MATCHMAKING_RESET_LOCK_KEY,
+      "tok-1",
+      MATCHMAKING_RESET_LOCK_TTL_SEC,
+    );
+
+    expect(await store.releaseResetLock("tok-1")).toBe(true);
+    expect(mockRedis.releaseLease).toHaveBeenCalledWith(
+      MATCHMAKING_RESET_LOCK_KEY,
+      "tok-1",
+    );
   });
 });
