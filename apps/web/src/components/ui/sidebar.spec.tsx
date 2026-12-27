@@ -41,6 +41,7 @@ vi.mock("@/stores/socket-store", () => ({
   },
 }));
 
+import { DEFAULT_AVATAR_SEED } from "@arena/shared";
 import { Sidebar } from "./sidebar";
 
 const SIDEBAR_TRANSLATIONS: Record<string, string> = {
@@ -321,5 +322,51 @@ describe("Sidebar — mobile", () => {
       screen.queryByRole("dialog", { name: "Mobile navigation menu" }),
     ).not.toBeInTheDocument();
     expect(menuButton).toHaveFocus();
+  });
+
+  it("highlights the active route inside the mobile overlay", async () => {
+    mockUsePathname.mockReturnValue("/rankings");
+    const user = userEvent.setup();
+    render(<Sidebar nickname="Alice" />);
+
+    await user.click(screen.getByRole("button", { name: "Open menu" }));
+    const dialog = screen.getByRole("dialog", {
+      name: "Mobile navigation menu",
+    });
+    const activeLink = within(dialog).getByRole("link", {
+      name: "nav.rankings",
+    });
+    expect(activeLink).toHaveClass("bg-candy-yellow");
+  });
+
+  it("uses a valid avatarSeed prop without reading localStorage", () => {
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    render(<Sidebar nickname="Alice" avatarSeed="dario" />);
+
+    expect(getItemSpy).not.toHaveBeenCalledWith("avatarSeed");
+    expect(screen.getByTestId("sidebar-avatar").innerHTML).toContain("dario");
+    getItemSpy.mockRestore();
+  });
+
+  it("reads a valid avatarSeed from localStorage when prop is omitted", () => {
+    localStorage.setItem("avatarSeed", "tux");
+    render(<Sidebar nickname="Alice" />);
+
+    expect(screen.getByTestId("sidebar-avatar").innerHTML).toContain("tux");
+    localStorage.removeItem("avatarSeed");
+  });
+
+  it("falls back to the default avatar when localStorage.getItem throws", () => {
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+
+    expect(() => render(<Sidebar nickname="Alice" />)).not.toThrow();
+    expect(screen.getByTestId("sidebar-avatar").innerHTML).toContain(
+      DEFAULT_AVATAR_SEED,
+    );
+    getItemSpy.mockRestore();
   });
 });

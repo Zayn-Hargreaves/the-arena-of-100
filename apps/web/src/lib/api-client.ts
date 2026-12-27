@@ -22,6 +22,13 @@ export class JsonParseError extends ApiError {
   }
 }
 
+export class TimeoutError extends ApiError {
+  constructor(message = "Request timed out") {
+    super(message, 0);
+    this.name = "TimeoutError";
+  }
+}
+
 function createHeaders(token?: string) {
   return {
     "Content-Type": "application/json",
@@ -83,6 +90,35 @@ export interface ApiGetOptions {
   token?: string;
   signal?: AbortSignal;
   credentials?: RequestCredentials;
+  timeoutMs?: number;
+}
+
+function buildRequestSignal(
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cancel: () => void; wasTimeout: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cancel: () => {
+      clearTimeout(timeoutId);
+      externalSignal?.removeEventListener("abort", onAbort);
+    },
+    wasTimeout: () => timedOut,
+  };
 }
 
 function isAbortError(error: unknown): boolean {
@@ -145,25 +181,59 @@ export async function apiGetJson<T>(
       ? { token: tokenOrOptions }
       : tokenOrOptions;
 
-  const response = await apiFetch(path, {
-    headers: createHeaders(options.token),
-    ...(options.signal ? { signal: options.signal } : {}),
-    ...(options.credentials ? { credentials: options.credentials } : {}),
-  });
+  const request =
+    options.timeoutMs !== undefined
+      ? buildRequestSignal(options.signal, options.timeoutMs)
+      : null;
+  const effectiveSignal = request ? request.signal : options.signal;
 
-  if (!response.ok) {
-    throw new ApiError(await parseError(response), response.status);
+  try {
+    const response = await apiFetch(path, {
+      headers: createHeaders(options.token),
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+      ...(options.credentials ? { credentials: options.credentials } : {}),
+    });
+
+    if (!response.ok) {
+      let message = `Request failed with status ${response.status}`;
+      try {
+        message = await parseError(response);
+      } catch {
+        // Preserve the HTTP status already received from headers even if
+        // reading the error body is aborted or times out.
+      }
+      throw new ApiError(message, response.status);
+    }
+
+    if (request?.wasTimeout()) {
+      throw new TimeoutError();
+    }
+    if (request?.signal.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    return await parseJsonOrThrow<T>(response);
+  } catch (error) {
+    if (error instanceof ApiError && error.status > 0) {
+      throw error;
+    }
+    if (request?.wasTimeout()) {
+      throw new TimeoutError();
+    }
+    throw error;
+  } finally {
+    request?.cancel();
   }
-
-  return parseJsonOrThrow<T>(response);
 }
 
-export async function apiSendJson<T>(
+export async function apiSend(
   path: string,
   method: "POST" | "PATCH" | "PUT" | "DELETE",
   body: unknown,
   token?: string,
-): Promise<T> {
+): Promise<void> {
   const response = await apiFetch(path, {
     method,
     headers: createHeaders(token),
@@ -173,6 +243,69 @@ export async function apiSendJson<T>(
   if (!response.ok) {
     throw new ApiError(await parseError(response), response.status);
   }
+}
 
-  return parseJsonOrThrow<T>(response);
+export interface ApiSendOptions {
+  token?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export async function apiSendJson<T>(
+  path: string,
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+  body: unknown,
+  tokenOrOptions?: string | ApiSendOptions,
+): Promise<T> {
+  const options =
+    typeof tokenOrOptions === "string" || tokenOrOptions === undefined
+      ? { token: tokenOrOptions }
+      : tokenOrOptions;
+
+  const request =
+    options.timeoutMs !== undefined
+      ? buildRequestSignal(options.signal, options.timeoutMs)
+      : null;
+  const effectiveSignal = request ? request.signal : options.signal;
+
+  try {
+    const response = await apiFetch(path, {
+      method,
+      headers: createHeaders(options.token),
+      body: JSON.stringify(body),
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+    });
+
+    if (!response.ok) {
+      let message = `Request failed with status ${response.status}`;
+      try {
+        message = await parseError(response);
+      } catch {
+        // Preserve the HTTP status already received from headers even if
+        // reading the error body is aborted or times out.
+      }
+      throw new ApiError(message, response.status);
+    }
+
+    if (request?.wasTimeout()) {
+      throw new TimeoutError();
+    }
+    if (request?.signal.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    return await parseJsonOrThrow<T>(response);
+  } catch (error) {
+    if (error instanceof ApiError && error.status > 0) {
+      throw error;
+    }
+    if (request?.wasTimeout()) {
+      throw new TimeoutError();
+    }
+    throw error;
+  } finally {
+    request?.cancel();
+  }
 }

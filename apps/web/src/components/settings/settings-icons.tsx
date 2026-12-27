@@ -302,38 +302,6 @@ export function KeyboardSvg({
 }
 
 /**
- * Palette / Theme Svg
- */
-export function PaletteSvg({
-  className,
-  size = 24,
-  ...props
-}: Readonly<SettingsIconProps>) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width={size}
-      height={size}
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={cn("shrink-0", className)}
-      aria-hidden="true"
-      {...props}
-    >
-      <path
-        d="M12 3C7 3 3 7 3 12C3 16.5 6.5 20 11 20C12.5 20 13.5 19 13.5 17.5C13.5 16.8 13.2 16.2 12.8 15.7C12.4 15.2 12.2 14.6 12.2 14C12.2 12.6 13.4 11.5 14.8 11.5H16.5C19 11.5 21 9.5 21 7C21 4.8 17 3 12 3Z"
-        fill="#FFE45E"
-        stroke="#2B2D42"
-        strokeWidth="2"
-      />
-      <circle cx="7.5" cy="9.5" r="1.5" fill="#FF4370" />
-      <circle cx="11" cy="7" r="1.5" fill="#06D6A0" />
-      <circle cx="15.5" cy="7.5" r="1.5" fill="#70D6FF" />
-    </svg>
-  );
-}
-
-/**
  * Sparkles Candy Svg
  */
 export function SparklesCandySvg({
