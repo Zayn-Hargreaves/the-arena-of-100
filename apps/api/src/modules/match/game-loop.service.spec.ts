@@ -2023,4 +2023,367 @@ describe("GameLoopService", () => {
       expect(matchCommand.disposeStream).toHaveBeenCalledWith("m-err");
     });
   });
+
+  describe("ROOM_STOP_RUNTIME lifecycle edge cases", () => {
+    function buildStopService(opts: {
+      redis?: any;
+      prisma?: any;
+      ownership?: any;
+      matchCommand?: any;
+      countdown?: LobbyCountdownService;
+    }) {
+      const redis = opts.redis ?? (createMockRedisService() as any);
+      const prisma = opts.prisma ?? (createMockPrismaService() as any);
+      const ownership = opts.ownership ?? {
+        ...createMockMatchOwnership(),
+        getOwnedMatchIds: vi.fn().mockReturnValue([]),
+      };
+      const matchCommand = opts.matchCommand ?? createMockMatchCommand();
+      const countdown =
+        opts.countdown ?? new LobbyCountdownService(roomService, redis as any);
+      const svc = new GameLoopService(
+        matchService,
+        questionService,
+        roomService,
+        prisma,
+        countdown,
+        ownership as any,
+        matchCommand as any,
+        redis as any,
+      );
+      return { svc, redis, prisma, ownership, matchCommand, countdown };
+    }
+
+    it("tolerates a redis service without onSubscriberReady", async () => {
+      const redis = createMockRedisService() as any;
+      delete redis.onSubscriberReady;
+      const { svc } = buildStopService({ redis });
+
+      svc.onModuleInit();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(redis.subscribe).toHaveBeenCalledTimes(1);
+      await svc.onModuleDestroy();
+      expect(redis.unsubscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it("disposes a previous subscriber-ready listener when onModuleInit runs twice", async () => {
+      const dispose = vi.fn();
+      const redis = {
+        ...createMockRedisService(),
+        onSubscriberReady: vi.fn(() => dispose),
+      };
+      const { svc } = buildStopService({ redis });
+
+      svc.onModuleInit();
+      svc.onModuleInit();
+      expect(dispose).toHaveBeenCalledTimes(1);
+
+      await new Promise((resolve) => setImmediate(resolve));
+      await svc.onModuleDestroy();
+      expect(dispose).toHaveBeenCalledTimes(2);
+    });
+
+    it("clears a pending subscribe retry timer and logs unsubscribe failures on destroy", async () => {
+      vi.useFakeTimers();
+      try {
+        const redis = createMockRedisService() as any;
+        redis.subscribe.mockRejectedValueOnce(new Error("sub down"));
+        redis.unsubscribe.mockRejectedValueOnce(new Error("unsub boom"));
+        const { svc } = buildStopService({ redis });
+        const warnSpy = vi.spyOn((svc as any).logger, "warn");
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(redis.subscribe).toHaveBeenCalledTimes(1);
+
+        await svc.onModuleDestroy();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("unsub boom"),
+        );
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(redis.subscribe).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("clears a pending reconcile retry timer on destroy and handles non-Error unsubscribe", async () => {
+      vi.useFakeTimers();
+      try {
+        const redis = createMockRedisService() as any;
+        redis.unsubscribe.mockRejectedValueOnce("unsub string");
+        const prisma = {
+          ...createMockPrismaService(),
+          match: { findMany: vi.fn().mockRejectedValue(new Error("db down")) },
+        };
+        const ownership = {
+          ...createMockMatchOwnership(),
+          getOwnedMatchIds: vi.fn().mockReturnValue(["m1"]),
+        };
+        const { svc } = buildStopService({ redis, prisma, ownership });
+        const warnSpy = vi.spyOn((svc as any).logger, "warn");
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(1);
+
+        await svc.onModuleDestroy();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("unsub string"),
+        );
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("unsubscribes and skips reconcile when destroyed while subscribe is in flight, and skips subscribe when already destroyed", async () => {
+      const redis = createMockRedisService() as any;
+      const prisma = {
+        ...createMockPrismaService(),
+        match: { findMany: vi.fn().mockResolvedValue([]) },
+      };
+      const ownership = {
+        ...createMockMatchOwnership(),
+        getOwnedMatchIds: vi.fn().mockReturnValue(["m1"]),
+      };
+      const { svc } = buildStopService({ redis, prisma, ownership });
+
+      // Already-destroyed service must not attempt subscribe.
+      (svc as any).isDestroyed = true;
+      await (svc as any).subscribeToRoomStopChannel();
+      expect(redis.subscribe).not.toHaveBeenCalled();
+      await (svc as any).runReconcileWithRetry();
+      expect(prisma.match.findMany).not.toHaveBeenCalled();
+
+      // In-flight subscribe resolves after destroy -> immediate cleanup unsubscribe.
+      const ownership2 = {
+        ...createMockMatchOwnership(),
+        getOwnedMatchIds: vi.fn().mockReturnValue(["m1"]),
+      };
+      const prisma2 = {
+        ...createMockPrismaService(),
+        match: { findMany: vi.fn().mockResolvedValue([]) },
+      };
+      const { svc: svc2, redis: redis2 } = buildStopService({
+        ownership: ownership2,
+        prisma: prisma2,
+      });
+      let resolveSubscribe!: () => void;
+      redis2.subscribe.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSubscribe = resolve;
+          }),
+      );
+      svc2.onModuleInit();
+      await svc2.onModuleDestroy();
+      expect(redis2.unsubscribe).toHaveBeenCalledTimes(1);
+
+      resolveSubscribe();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(redis2.unsubscribe).toHaveBeenCalledTimes(2);
+      expect(prisma2.match.findMany).not.toHaveBeenCalled();
+    });
+
+    it("logs non-Error subscribe failures and retries", async () => {
+      vi.useFakeTimers();
+      try {
+        const redis = createMockRedisService() as any;
+        redis.subscribe
+          .mockRejectedValueOnce("sub string")
+          .mockResolvedValueOnce(undefined);
+        const { svc } = buildStopService({ redis });
+        const warnSpy = vi.spyOn((svc as any).logger, "warn");
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("sub string"),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(redis.subscribe).toHaveBeenCalledTimes(2);
+        await svc.onModuleDestroy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("clears a scheduled reconcile retry when a subscriber-ready reconcile succeeds", async () => {
+      vi.useFakeTimers();
+      try {
+        let readyListener: (() => void) | undefined;
+        const redis = {
+          ...createMockRedisService(),
+          onSubscriberReady: vi.fn((cb: () => void) => {
+            readyListener = cb;
+            return () => undefined;
+          }),
+        };
+        const prisma = {
+          ...createMockPrismaService(),
+          match: {
+            findMany: vi
+              .fn()
+              .mockRejectedValueOnce(new Error("db hiccup"))
+              .mockResolvedValueOnce([]),
+          },
+        };
+        const ownership = {
+          ...createMockMatchOwnership(),
+          getOwnedMatchIds: vi.fn().mockReturnValue(["m1"]),
+        };
+        const { svc } = buildStopService({ redis, prisma, ownership });
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(1);
+
+        readyListener?.();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(2);
+
+        // Retry timer scheduled by the first failure must have been cleared.
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(2);
+        await svc.onModuleDestroy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("ignores non-object payloads, handles countdown clear failures, and logs stop failures", async () => {
+      const redis = createMockRedisService() as any;
+      const { svc, countdown } = buildStopService({ redis });
+      const warnSpy = vi.spyOn((svc as any).logger, "warn");
+      const errorSpy = vi.spyOn((svc as any).logger, "error");
+      const isFinishingSpy = vi
+        .spyOn((svc as any).roundRunner, "isMatchFinishing")
+        .mockReturnValue(true);
+      vi.spyOn(countdown, "clearCountdown")
+        .mockRejectedValueOnce(new Error("clear boom"))
+        .mockRejectedValueOnce("clear string");
+
+      svc.onModuleInit();
+      await Promise.resolve();
+      const handler = redis.subscribe.mock.calls[0][1] as (
+        raw: string,
+      ) => Promise<void>;
+
+      await handler(JSON.stringify(null));
+
+      const naturalPayload = JSON.stringify({
+        roomId: "r-nat",
+        matchId: "m-nat",
+        terminatedAt: 12345,
+      });
+      await handler(naturalPayload);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("clear boom"),
+      );
+      await handler(naturalPayload);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("clear string"),
+      );
+
+      isFinishingSpy.mockReturnValue(false);
+      const stopSpy = vi
+        .spyOn(svc, "stopRoomRuntime")
+        .mockRejectedValueOnce(new Error("stop boom"))
+        .mockRejectedValueOnce("stop string");
+      await handler(JSON.stringify({ roomId: "r-stop", matchId: "m-stop" }));
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("stop boom"),
+      );
+      await handler(JSON.stringify({ roomId: "r-stop2", matchId: null }));
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("stop string"),
+      );
+      expect(stopSpy).toHaveBeenNthCalledWith(1, "r-stop", "m-stop");
+      expect(stopSpy).toHaveBeenNthCalledWith(2, "r-stop2", null);
+
+      await svc.onModuleDestroy();
+    });
+
+    it("logs non-Error reconciliation query and stop failures", async () => {
+      vi.useFakeTimers();
+      try {
+        const redis = createMockRedisService() as any;
+        const prisma = {
+          ...createMockPrismaService(),
+          match: {
+            findMany: vi
+              .fn()
+              .mockRejectedValueOnce("find string")
+              .mockResolvedValueOnce([{ id: "m1", roomId: "r1" }]),
+          },
+        };
+        const ownership = {
+          ...createMockMatchOwnership(),
+          getOwnedMatchIds: vi.fn().mockReturnValue(["m1"]),
+        };
+        const { svc } = buildStopService({ redis, prisma, ownership });
+        const warnSpy = vi.spyOn((svc as any).logger, "warn");
+        const errorSpy = vi.spyOn((svc as any).logger, "error");
+        vi.spyOn(svc, "stopRoomRuntime").mockRejectedValueOnce(
+          "reconcile stop string",
+        );
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("find string"),
+        );
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining("reconcile stop string"),
+        );
+        await svc.onModuleDestroy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("captures ownership release and stream disposal failures while still running cleanup", async () => {
+      const redis = createMockRedisService() as any;
+      const ownership = createMockMatchOwnership();
+      const matchCommand = createMockMatchCommand();
+      ownership.release.mockRejectedValueOnce(new Error("release boom"));
+      matchCommand.disposeStream.mockRejectedValueOnce(
+        new Error("dispose boom"),
+      );
+      const { svc } = buildStopService({ redis, ownership, matchCommand });
+
+      await expect(svc.stopRoomRuntime("r1", "m1")).rejects.toThrow(
+        "release boom",
+      );
+      expect(matchCommand.deregisterMatch).toHaveBeenCalledWith("m1");
+      expect(matchCommand.disposeStream).toHaveBeenCalledWith("m1");
+
+      // Non-Error dispose failure with an earlier Error from clearCountdown
+      // keeps the first error.
+      const {
+        svc: svc2,
+        redis: redis2,
+        ownership: ownership2,
+        matchCommand: matchCommand2,
+        countdown: countdown2,
+      } = buildStopService({});
+      vi.spyOn(countdown2, "clearCountdown").mockRejectedValueOnce(
+        "countdown string",
+      );
+      matchCommand2.disposeStream.mockRejectedValueOnce("dispose string");
+      await expect(svc2.stopRoomRuntime("r2", "m2")).rejects.toBe(
+        "countdown string",
+      );
+      expect(ownership2.release).toHaveBeenCalledWith("m2");
+      expect(matchCommand2.disposeStream).toHaveBeenCalledWith("m2");
+      expect(redis2.unsubscribe).not.toHaveBeenCalled();
+    });
+  });
 });

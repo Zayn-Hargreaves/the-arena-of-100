@@ -20,6 +20,8 @@ describe("MatchmakingService", () => {
       isResetInProgress: vi.fn().mockResolvedValue(false),
       acquireResetLock: vi.fn().mockResolvedValue(true),
       releaseResetLock: vi.fn().mockResolvedValue(true),
+      renewResetLock: vi.fn().mockResolvedValue(true),
+      hasActiveWorkerBatches: vi.fn().mockResolvedValue(true),
     };
 
     mockPrisma = {
@@ -232,6 +234,12 @@ describe("MatchmakingService", () => {
   it("forwards reset lock coordination helpers to queueStore", async () => {
     expect(await service.beginSystemReset("tok-reset")).toBe(true);
     expect(mockQueueStore.acquireResetLock).toHaveBeenCalledWith("tok-reset");
+
+    expect(await service.renewSystemReset("tok-reset")).toBe(true);
+    expect(mockQueueStore.renewResetLock).toHaveBeenCalledWith("tok-reset");
+
+    expect(await service.hasActiveWorkerBatches()).toBe(true);
+    expect(mockQueueStore.hasActiveWorkerBatches).toHaveBeenCalledTimes(1);
 
     expect(await service.endSystemReset("tok-reset")).toBe(true);
     expect(mockQueueStore.releaseResetLock).toHaveBeenCalledWith("tok-reset");

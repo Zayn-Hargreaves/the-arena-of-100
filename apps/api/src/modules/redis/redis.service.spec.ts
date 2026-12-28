@@ -2335,6 +2335,37 @@ describe("RedisService", () => {
       readyHandlers[0]!();
       expect(listener).toHaveBeenCalledTimes(1);
     });
+
+    it("isolates throwing onSubscriberReady listeners and logs Error and non-Error throws", async () => {
+      const readyHandlers: Array<() => void> = [];
+      subscriber.on.mockImplementation((event: string, cb: () => void) => {
+        if (event === "ready") readyHandlers.push(cb);
+      });
+      const errorSpy = vi.spyOn(
+        (service as unknown as ServiceInternals).logger,
+        "error",
+      );
+      const after = vi.fn();
+      service.onSubscriberReady(() => {
+        throw new Error("listener boom");
+      });
+      service.onSubscriberReady(() => {
+        throw "listener string boom";
+      });
+      service.onSubscriberReady(after);
+
+      await service.subscribe("ch-ready-boom", () => {});
+      expect(readyHandlers).toHaveLength(1);
+      expect(() => readyHandlers[0]!()).not.toThrow();
+      expect(after).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("listener boom"),
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("listener string boom"),
+      );
+      errorSpy.mockRestore();
+    });
   });
 
   describe("hash operations", () => {

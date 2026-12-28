@@ -61,6 +61,8 @@ describe("GameGateway", () => {
     matchHandler = {
       handleStartMatch: vi.fn(),
       handleSubmitAnswer: vi.fn(),
+      handleCardPick: vi.fn(),
+      handleCardPlay: vi.fn(),
       handleRequestSnapshot: vi.fn(),
       handleVoteBanTopic: vi.fn(),
     } as unknown as MatchHandler;
@@ -1020,6 +1022,196 @@ describe("GameGateway", () => {
       await handlerCalled;
 
       expect(mockMatchmakingHandler.handleJoinMatchmaking).toHaveBeenCalled();
+    });
+  });
+
+  describe("match event rate limiting", () => {
+    const submitPayload = {
+      matchId: "m1",
+      roundNo: 1,
+      answer: "A",
+      submissionId: "sub-1",
+      clientTimestamp: 1_000,
+    };
+
+    it("delegates card/snapshot events when under the limit", () => {
+      gateway.handleCardPick(client, {
+        matchId: "m1",
+        commandId: "cmd-pick",
+      });
+      gateway.handleCardPlay(client, {
+        matchId: "m1",
+        commandId: "cmd-play",
+      });
+      gateway.handleVoteBanTopic(client, {
+        matchId: "m1",
+        commandId: "cmd-vote",
+      });
+      gateway.handleRequestSnapshot(client, {
+        matchId: "m1",
+        lastSeenSeqNo: 0,
+      });
+
+      expect(matchHandler.handleCardPick).toHaveBeenCalledWith(
+        client,
+        (gateway as any)._server,
+        { matchId: "m1", commandId: "cmd-pick" },
+      );
+      expect(matchHandler.handleCardPlay).toHaveBeenCalledWith(
+        client,
+        (gateway as any)._server,
+        { matchId: "m1", commandId: "cmd-play" },
+      );
+      expect(matchHandler.handleVoteBanTopic).toHaveBeenCalledWith(
+        client,
+        (gateway as any)._server,
+        { matchId: "m1", commandId: "cmd-vote" },
+      );
+      expect(matchHandler.handleRequestSnapshot).toHaveBeenCalledWith(client, {
+        matchId: "m1",
+        lastSeenSeqNo: 0,
+      });
+    });
+
+    it("rejects SUBMIT_ANSWER after 10 calls in a window, emits RATE_LIMITED, and resets after the window", () => {
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        for (let i = 0; i < 10; i++) {
+          gateway.handleSubmitAnswer(client, {
+            ...submitPayload,
+            submissionId: `sub-${i}`,
+          });
+        }
+        expect(matchHandler.handleSubmitAnswer).toHaveBeenCalledTimes(10);
+
+        vi.mocked(client.emit).mockClear();
+        const rejected = gateway.handleSubmitAnswer(client, {
+          ...submitPayload,
+          submissionId: "sub-over",
+        });
+        expect(rejected).toBeUndefined();
+        expect(matchHandler.handleSubmitAnswer).toHaveBeenCalledTimes(10);
+        expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: expect.any(String),
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          submissionId: "sub-over",
+        });
+
+        // After the 1s window expires the same client is allowed again.
+        nowSpy.mockReturnValue(1_001_001);
+        gateway.handleSubmitAnswer(client, submitPayload);
+        expect(matchHandler.handleSubmitAnswer).toHaveBeenCalledTimes(11);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("rejects CARD_PICK after exceeding the limit with commandId correlation", () => {
+      for (let i = 0; i < 10; i++) {
+        gateway.handleCardPick(client, {
+          matchId: "m1",
+          commandId: `pick-${i}`,
+        });
+      }
+      vi.mocked(client.emit).mockClear();
+
+      gateway.handleCardPick(client, { matchId: "m1", commandId: "pick-over" });
+
+      expect(matchHandler.handleCardPick).toHaveBeenCalledTimes(10);
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: expect.any(String),
+        failedEvent: ClientEvent.CARD_PICK,
+        commandId: "pick-over",
+      });
+    });
+
+    it("rejects CARD_PLAY after exceeding the limit with commandId correlation", () => {
+      for (let i = 0; i < 10; i++) {
+        gateway.handleCardPlay(client, {
+          matchId: "m1",
+          commandId: `play-${i}`,
+        });
+      }
+      vi.mocked(client.emit).mockClear();
+
+      gateway.handleCardPlay(client, { matchId: "m1", commandId: "play-over" });
+
+      expect(matchHandler.handleCardPlay).toHaveBeenCalledTimes(10);
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: expect.any(String),
+        failedEvent: ClientEvent.CARD_PLAY,
+        commandId: "play-over",
+      });
+    });
+
+    it("rejects VOTE_BAN_TOPIC with and without commandId", () => {
+      for (let i = 0; i < 10; i++) {
+        gateway.handleVoteBanTopic(client, {
+          matchId: "m1",
+          category: "GENERAL",
+          commandId: `vote-${i}`,
+        });
+      }
+      vi.mocked(client.emit).mockClear();
+      gateway.handleVoteBanTopic(client, {
+        matchId: "m1",
+        category: "GENERAL",
+        commandId: "vote-over",
+      });
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: expect.any(String),
+        failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        commandId: "vote-over",
+      });
+
+      // A fresh socket with no commandId still rate limits; no commandId key leaks.
+      const clientNoCommandId = {
+        id: "socket-2",
+        emit: vi.fn(),
+      } as unknown as Socket;
+      for (let i = 0; i < 10; i++) {
+        gateway.handleVoteBanTopic(clientNoCommandId, {
+          matchId: "m1",
+          category: "GENERAL",
+        });
+      }
+      vi.mocked(clientNoCommandId.emit).mockClear();
+      gateway.handleVoteBanTopic(clientNoCommandId, {
+        matchId: "m1",
+        category: "GENERAL",
+      });
+      expect(clientNoCommandId.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: expect.any(String),
+        failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+      });
+      expect(matchHandler.handleVoteBanTopic).toHaveBeenCalledTimes(20);
+    });
+
+    it("rejects REQUEST_SNAPSHOT after exceeding the limit", () => {
+      for (let i = 0; i < 10; i++) {
+        gateway.handleRequestSnapshot(client, {
+          matchId: "m1",
+          lastSeenSeqNo: i,
+        });
+      }
+      vi.mocked(client.emit).mockClear();
+
+      gateway.handleRequestSnapshot(client, {
+        matchId: "m1",
+        lastSeenSeqNo: 99,
+      });
+
+      expect(matchHandler.handleRequestSnapshot).toHaveBeenCalledTimes(10);
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: expect.any(String),
+        failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+      });
     });
   });
 });

@@ -1495,4 +1495,179 @@ describe("MatchmakingWorkerService", () => {
       expect.objectContaining({ isQueued: false }),
     );
   });
+
+  it("notifyQueueCanceled returns early when socket list is empty or server is unset", () => {
+    worker.notifyQueueCanceled([]);
+    expect(mockServer.to).not.toHaveBeenCalled();
+
+    (worker as any).server = undefined;
+    worker.notifyQueueCanceled(["s1"]);
+    expect(mockServer.to).not.toHaveBeenCalled();
+  });
+
+  it("notifyQueueCanceled logs emit failures and continues notifying other sockets", () => {
+    const warnSpy = vi.spyOn((worker as any).logger, "warn");
+    const emitted: string[] = [];
+    (mockServer.to as any).mockImplementation((socketId: string) => ({
+      emit: vi.fn(() => {
+        emitted.push(socketId);
+        if (socketId === "s-boom") throw new Error("emit boom");
+        if (socketId === "s-string") throw "emit string";
+      }),
+    }));
+
+    worker.notifyQueueCanceled(["s-boom", "s-string", "s-ok"]);
+
+    expect(emitted).toEqual(["s-boom", "s-string", "s-ok"]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("emit boom"));
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("emit string"),
+    );
+  });
+
+  it("halts queue processing without popping tickets when worker batch entry is blocked by reset", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: oldTime,
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.tryEnterWorkerBatch.mockResolvedValueOnce(false);
+    const warnSpy = vi.spyOn((worker as any).logger, "warn");
+
+    await worker.tick();
+
+    expect(mockQueueStore.tryEnterWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(mockQueueStore.atomicPopTickets).not.toHaveBeenCalled();
+    expect(mockQueueStore.leaveWorkerBatch).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("System reset in progress"),
+    );
+  });
+
+  it("logs and swallows leaveWorkerBatch failures with Error and non-Error reasons", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: oldTime,
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValue(tickets);
+    mockQueueStore.leaveWorkerBatch
+      .mockRejectedValueOnce(new Error("leave boom"))
+      .mockRejectedValueOnce("leave string");
+    const warnSpy = vi.spyOn((worker as any).logger, "warn");
+
+    await worker.tick();
+    await worker.tick();
+
+    expect(mockQueueStore.atomicPopTickets).toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("leave boom"));
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("leave string"),
+    );
+  });
+
+  it("continues rollback when isResetInProgress fails after requeue addTicket failure", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+    mockPrisma.roomPlayer.create.mockRejectedValueOnce(
+      new Error("RoomPlayer create DB error"),
+    );
+    mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
+    mockQueueStore.addTicket.mockRejectedValueOnce(
+      new Error("Redis addTicket error"),
+    );
+    mockQueueStore.isResetInProgress
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("redis timeout"));
+
+    await worker.tick();
+
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.ERROR,
+      expect.objectContaining({ message: "Failed to join matched room" }),
+    );
+    expect(socketEmitters.get("s2")?.emit).not.toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.anything(),
+    );
+  });
+
+  it("notifies canceled status when requeue fails while reset is in progress but error is not reset-shaped", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+    mockPrisma.roomPlayer.create.mockRejectedValueOnce(
+      new Error("RoomPlayer create DB error"),
+    );
+    mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
+    mockQueueStore.addTicket.mockRejectedValueOnce(
+      new Error("generic redis write failure"),
+    );
+    mockQueueStore.isResetInProgress
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    await worker.tick();
+
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({ isQueued: false }),
+    );
+  });
 });

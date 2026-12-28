@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { ErrorCode, RoomError } from "@arena/shared";
 import {
   MatchmakingQueueStore,
   MATCHMAKING_QUEUE_ZSET,
   MATCHMAKING_RESET_LOCK_KEY,
+  MATCHMAKING_RESET_PAUSED_MESSAGE,
+  isMatchmakingResetError,
   MATCHMAKING_RESET_LOCK_TTL_SEC,
   MATCHMAKING_TICKET_PREFIX,
   matchmakingTicketSeqKey,
@@ -525,5 +528,36 @@ describe("MatchmakingQueueStore", () => {
       "batch-1",
     );
     expect(MATCHMAKING_WORKER_BATCH_TTL_MS).toBeGreaterThan(0);
+  });
+
+  it("checks reset-in-progress via the reset lock key", async () => {
+    mockRedis.exists.mockResolvedValueOnce(true);
+    await expect(store.isResetInProgress()).resolves.toBe(true);
+    expect(mockRedis.exists).toHaveBeenCalledWith(MATCHMAKING_RESET_LOCK_KEY);
+  });
+
+  it("recognizes only the exact reset-paused RoomError as a matchmaking reset error", () => {
+    const resetError = new RoomError(
+      ErrorCode.INTERNAL_ERROR,
+      MATCHMAKING_RESET_PAUSED_MESSAGE,
+    );
+    expect(isMatchmakingResetError(resetError)).toBe(true);
+    expect(
+      isMatchmakingResetError(
+        new RoomError(ErrorCode.INTERNAL_ERROR, "different message"),
+      ),
+    ).toBe(false);
+    expect(
+      isMatchmakingResetError(
+        new RoomError(
+          ErrorCode.ROOM_NOT_FOUND,
+          MATCHMAKING_RESET_PAUSED_MESSAGE,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isMatchmakingResetError(new Error(MATCHMAKING_RESET_PAUSED_MESSAGE)),
+    ).toBe(false);
+    expect(isMatchmakingResetError(null)).toBe(false);
   });
 });
