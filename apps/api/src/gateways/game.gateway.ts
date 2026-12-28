@@ -8,7 +8,7 @@ import {
   ConnectedSocket,
   MessageBody,
 } from "@nestjs/websockets";
-import { Logger, UseFilters } from "@nestjs/common";
+import { Logger, OnModuleDestroy, Optional, UseFilters } from "@nestjs/common";
 import { Server, Socket } from "socket.io";
 import {
   // Types
@@ -52,6 +52,11 @@ import { PresenceService } from "../modules/match/presence.service";
 import { GameLoopService } from "../modules/match/game-loop.service";
 import { ClusterService } from "../modules/cluster/cluster.service";
 import { MatchmakingWorkerService } from "../modules/matchmaking/matchmaking-worker.service";
+import { EventLoopLagService } from "../modules/health/services/event-loop-lag.service";
+import {
+  RuntimeMetricsService,
+  resolveGatewayOverloadLagMs,
+} from "../modules/health/services/runtime-metrics.service";
 import { WsValidationPipe } from "../common/pipes/ws-validation.pipe";
 import { WsExceptionFilter } from "../common/filters/ws-exception.filter";
 import { resolveCorsOrigins } from "../common/cors";
@@ -115,6 +120,8 @@ const MATCH_EVENT_RATE_LIMIT_MAX = 10;
   maxHttpBufferSize: 1e5,
   pingInterval: 25_000,
   pingTimeout: 20_000,
+  perMessageDeflate: false,
+  httpCompression: false,
 })
 // WsExceptionFilter must be scoped to this gateway (not registered
 // globally via APP_FILTER) — two global catch-alls would have the
@@ -125,12 +132,17 @@ const MATCH_EVENT_RATE_LIMIT_MAX = 10;
 // WsExceptionFilter, no cross-talk.
 @UseFilters(WsExceptionFilter)
 export class GameGateway
-  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
+  implements
+    OnGatewayInit,
+    OnGatewayConnection,
+    OnGatewayDisconnect,
+    OnModuleDestroy
 {
   @WebSocketServer()
   private readonly _server!: Server;
 
   private readonly logger = new Logger(GameGateway.name);
+  private draining = false;
   private readonly rateLimitBuckets = new WeakMap<
     Socket,
     Map<string, { count: number; resetAt: number }>
@@ -146,7 +158,38 @@ export class GameGateway
     private readonly gameLoopService: GameLoopService,
     private readonly clusterService: ClusterService,
     private readonly matchmakingWorkerService: MatchmakingWorkerService,
+    @Optional() private readonly eventLoopLagService?: EventLoopLagService,
+    @Optional() private readonly runtimeMetrics?: RuntimeMetricsService,
   ) {}
+
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  /**
+   * Enter graceful drain mode: reject new socket connections, room joins/creates,
+   * match starts, and matchmaking joins, then cleanly close connected sockets
+   * (`disconnectSockets(false)`) so clients can reconnect to healthy nodes.
+   * Idempotent across explicit `gracefulShutdown` and Nest `onModuleDestroy()`.
+   */
+  beginDrain(): void {
+    if (this.draining) return;
+    this.draining = true;
+    this.runtimeMetrics?.setDraining(true);
+    this.logger.log(
+      "GameGateway entering drain mode; rejecting new connections and disconnecting sockets",
+    );
+    const server = this._server as
+      | (Server & { disconnectSockets?: (close?: boolean) => void })
+      | undefined;
+    if (server && typeof server.disconnectSockets === "function") {
+      server.disconnectSockets(false);
+    }
+  }
+
+  onModuleDestroy(): void {
+    this.beginDrain();
+  }
 
   afterInit(server: Server) {
     this.presenceService.setServer(server);
@@ -156,6 +199,15 @@ export class GameGateway
     this.roomHandler.bindAutoLeftRoomsHook(server);
 
     server.use((socket: Socket, next: (err?: Error) => void) => {
+      if (this.draining) {
+        const err = new Error("SERVER_SHUTTING_DOWN") as Error & {
+          data?: Record<string, unknown>;
+        };
+        err.data = { code: "SERVICE_UNAVAILABLE" };
+        next(err);
+        return;
+      }
+
       let token = socket.handshake.auth?.token;
 
       if (!token) {
@@ -189,10 +241,22 @@ export class GameGateway
   }
 
   handleConnection(@ConnectedSocket() client: Socket) {
+    if (this.draining) {
+      client.emit(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+      });
+      if (typeof client.disconnect === "function") {
+        client.disconnect(false);
+      }
+      return;
+    }
+    this.runtimeMetrics?.onSocketConnected(client.id);
     this.logger.debug(`Client connected: ${client.id}`);
   }
 
   async handleDisconnect(@ConnectedSocket() client: Socket) {
+    this.runtimeMetrics?.onSocketDisconnected(client.id);
     // L2 fix: handleDisconnect is async (queries active rooms, notifies
     // match). Awaiting here means any error from the handler propagates
     // through Nest's lifecycle instead of being swallowed as an
@@ -208,11 +272,15 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(JoinMatchmakingPayloadPipe) payload: JoinMatchmakingPayload,
   ) {
+    if (this.rejectIfDraining(client, ClientEvent.JOIN_MATCHMAKING)) return;
+    if (this.shouldShedLoad(client, ClientEvent.JOIN_MATCHMAKING)) return;
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchmakingHandler.handleJoinMatchmaking(client, payload);
   }
 
   @SubscribeMessage(ClientEvent.LEAVE_MATCHMAKING)
   handleLeaveMatchmaking(@ConnectedSocket() client: Socket) {
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchmakingHandler.handleLeaveMatchmaking(client);
   }
 
@@ -221,6 +289,7 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(AuthenticatePayloadPipe) payload: AuthenticatePayload,
   ) {
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.authHandler.handleAuthenticate(client, payload);
   }
 
@@ -229,6 +298,9 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(CreateRoomPayloadPipe) payload: CreateRoomPayload,
   ) {
+    if (this.rejectIfDraining(client, ClientEvent.CREATE_ROOM)) return;
+    if (this.shouldShedLoad(client, ClientEvent.CREATE_ROOM)) return;
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.roomHandler.handleCreateRoom(client, payload);
   }
 
@@ -237,6 +309,9 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(JoinRoomPayloadPipe) payload: JoinRoomPayload,
   ) {
+    if (this.rejectIfDraining(client, ClientEvent.JOIN_ROOM)) return;
+    if (this.shouldShedLoad(client, ClientEvent.JOIN_ROOM)) return;
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.roomHandler.handleJoinRoom(client, payload);
   }
 
@@ -245,6 +320,7 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(LeaveRoomPayloadPipe) payload: LeaveRoomPayload,
   ) {
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.roomHandler.handleLeaveRoom(client, this._server, payload);
   }
 
@@ -253,6 +329,8 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(StartMatchPayloadPipe) payload: { roomId: string },
   ) {
+    if (this.rejectIfDraining(client, ClientEvent.START_MATCH)) return;
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchHandler.handleStartMatch(client, this._server, payload);
   }
 
@@ -272,6 +350,7 @@ export class GameGateway
     ) {
       return;
     }
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchHandler.handleSubmitAnswer(client, payload);
   }
 
@@ -291,6 +370,7 @@ export class GameGateway
     ) {
       return;
     }
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchHandler.handleCardPick(client, this._server, payload);
   }
 
@@ -310,6 +390,7 @@ export class GameGateway
     ) {
       return;
     }
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchHandler.handleCardPlay(client, this._server, payload);
   }
 
@@ -329,6 +410,7 @@ export class GameGateway
     ) {
       return;
     }
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchHandler.handleVoteBanTopic(client, this._server, payload);
   }
 
@@ -337,6 +419,7 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(RequestSnapshotPayloadPipe) payload: RequestSnapshotPayload,
   ) {
+    if (this.shouldShedLoad(client, ClientEvent.REQUEST_SNAPSHOT)) return;
     if (
       !this.allowEvent(
         client,
@@ -347,11 +430,13 @@ export class GameGateway
     ) {
       return;
     }
+    this.runtimeMetrics?.recordWsEventHandled();
     return this.matchHandler.handleRequestSnapshot(client, payload);
   }
 
   @SubscribeMessage(ClientEvent.PING)
   handlePing(@ConnectedSocket() client: Socket) {
+    this.runtimeMetrics?.recordWsEventHandled();
     client.emit(ServerEvent.PONG, { timestamp: Date.now() });
   }
 
@@ -360,6 +445,7 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(HeartbeatPayloadPipe) payload: HeartbeatPayload,
   ) {
+    this.runtimeMetrics?.recordWsEventHandled();
     const userId = client.data.userId as string | undefined;
     if (!userId || !payload.roomId) return;
 
@@ -383,6 +469,40 @@ export class GameGateway
     }
   }
 
+  private rejectIfDraining(client: Socket, event: ClientEvent): boolean {
+    if (!this.draining) return false;
+    client.emit(ServerEvent.ERROR, {
+      code: "SERVICE_UNAVAILABLE",
+      message: "SERVER_SHUTTING_DOWN",
+      failedEvent: event,
+    });
+    return true;
+  }
+
+  private shouldShedLoad(client: Socket, event: ClientEvent): boolean {
+    const overloadThresholdMs = resolveGatewayOverloadLagMs();
+    if (overloadThresholdMs <= 0 || !this.eventLoopLagService) {
+      this.runtimeMetrics?.setBackpressureActive(false);
+      return false;
+    }
+
+    const lag = this.eventLoopLagService.getCachedLagSnapshot();
+    const isOverloaded = lag !== null && lag.p99Ms > overloadThresholdMs;
+    this.runtimeMetrics?.setBackpressureActive(isOverloaded);
+
+    if (!isOverloaded) {
+      return false;
+    }
+
+    this.runtimeMetrics?.recordWsEventShed();
+    client.emit(ServerEvent.ERROR, {
+      code: ErrorCode.RATE_LIMITED,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+      failedEvent: event,
+    });
+    return true;
+  }
+
   private allowEvent(
     client: Socket,
     event: ClientEvent,
@@ -402,6 +522,7 @@ export class GameGateway
       return true;
     }
     if (existing.count >= maxPerWindow) {
+      this.runtimeMetrics?.recordWsEventRateLimited();
       client.emit(ServerEvent.ERROR, {
         code: ErrorCode.RATE_LIMITED,
         message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],

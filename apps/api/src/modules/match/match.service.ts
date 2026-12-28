@@ -31,6 +31,7 @@ import {
   type CardEffectEvent,
   type ClassAssignedEvent,
   type PlayerInfo,
+  type AnswerState,
   RoomError,
 } from "@arena/shared";
 
@@ -105,6 +106,8 @@ export const GENERATION_INVALIDATION_TIMEOUT_MS = 2_000;
 const stateKey = (matchId: string): string => `match:state:${matchId}`;
 const revisionKey = (matchId: string): string =>
   `match:state-revision:${matchId}`;
+export const answerHashKey = (matchId: string): string =>
+  `match:answers:${matchId}`;
 export const matchCacheKey = (matchId: string): string =>
   `cache:match:v2:${matchId}`;
 export const matchRoomCacheKey = (matchId: string): string =>
@@ -580,8 +583,18 @@ export class MatchService implements OnModuleDestroy {
     const cached = this.getCachedStateMachine(matchId);
     if (cached) return cached;
 
-    // Try restore from Redis
-    const json = await this.redis.get(`match:state:${matchId}`);
+    // Try restore from Redis (fetch canonical snapshot + uncommitted answer delta in parallel)
+    const [json, rawAnswerHash] = await Promise.all([
+      this.redis.get(stateKey(matchId)),
+      typeof this.redis.hgetall === "function"
+        ? this.redis.hgetall(answerHashKey(matchId)).catch((error) => {
+            this.logger.warn(
+              `getStateMachine: failed to read incremental answers for ${matchId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return {} as Record<string, string>;
+          })
+        : Promise.resolve({} as Record<string, string>),
+    ]);
     if (!json) return undefined;
 
     let restored: MatchStateMachine;
@@ -594,9 +607,12 @@ export class MatchService implements OnModuleDestroy {
         error,
       );
       // Optionally remove corrupted key
-      await this.redis.del(`match:state:${matchId}`);
+      await this.redis.del(stateKey(matchId));
+      await this.redis.del(answerHashKey(matchId));
       return undefined;
     }
+
+    this.applyRecoveredIncrementalAnswers(matchId, restored, rawAnswerHash);
 
     // L3 fix: re-attach the correct answer from the DB. The
     // serialized state in Redis no longer contains correctAnswer
@@ -737,6 +753,7 @@ export class MatchService implements OnModuleDestroy {
           ttlSec: STATE_TTL_SEC,
           expectedRevision,
           nextRevision,
+          answerHashKey: answerHashKey(matchId),
         },
       );
       if (outcome === "APPLIED") {
@@ -762,6 +779,108 @@ export class MatchService implements OnModuleDestroy {
         this.evictStateMachine(matchId);
       }
       throw error;
+    }
+  }
+
+  /**
+   * Persist a single player answer incrementally to the companion hash
+   * `match:answers:${matchId}` without re-serializing or rewriting the full
+   * `match:state:${matchId}` blob. Serialized on the same per-match chain as
+   * `persistStateMachine` so a subsequent phase-boundary snapshot strictly
+   * follows and atomically clears the hash inside the same Lua CAS.
+   */
+  async persistIncrementalAnswer(
+    matchId: string,
+    roundNo: number,
+    playerId: string,
+    answer: AnswerState,
+    secondChanceConsumed: boolean,
+  ): Promise<PersistOutcome> {
+    return this.runPersistExclusive(matchId, () =>
+      this.persistIncrementalAnswerInner(
+        matchId,
+        roundNo,
+        playerId,
+        answer,
+        secondChanceConsumed,
+      ),
+    );
+  }
+
+  private async persistIncrementalAnswerInner(
+    matchId: string,
+    roundNo: number,
+    playerId: string,
+    answer: AnswerState,
+    secondChanceConsumed: boolean,
+  ): Promise<PersistOutcome> {
+    if (!this.stateMachines.has(matchId)) return "BLIND";
+    const snapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
+    if (!snapshot) {
+      this.logger.warn(
+        `persistIncrementalAnswer: no ownership snapshot for ${matchId}; refusing blind write (RETRY)`,
+      );
+      return "RETRY";
+    }
+    try {
+      const outcome = await this.redis.fencedAnswerHset(
+        ownerKey(matchId),
+        fenceKey(matchId),
+        answerHashKey(matchId),
+        {
+          leaseValue: snapshot.leaseValue,
+          expectedFence: snapshot.fence,
+          field: `${roundNo}:${playerId}`,
+          value: JSON.stringify({ answer, secondChanceConsumed }),
+          ttlSec: STATE_TTL_SEC,
+        },
+      );
+      if (outcome !== "APPLIED") {
+        this.logger.warn(
+          `persistIncrementalAnswer: fenced HSET RETRY for ${matchId} (lost ownership / stale fence); broadcast must be skipped`,
+        );
+      }
+      return outcome;
+    } catch (error) {
+      this.evictStateMachine(matchId);
+      throw error;
+    }
+  }
+
+  private applyRecoveredIncrementalAnswers(
+    matchId: string,
+    sm: MatchStateMachine,
+    rawAnswerHash: Record<string, string> | null | undefined,
+  ): void {
+    if (!rawAnswerHash || typeof rawAnswerHash !== "object") return;
+    const roundNo = sm.getCurrentRoundNo();
+    for (const [field, rawValue] of Object.entries(rawAnswerHash)) {
+      const sepIdx = field.indexOf(":");
+      if (sepIdx <= 0) continue;
+      const entryRoundNo = Number(field.slice(0, sepIdx));
+      if (!Number.isInteger(entryRoundNo) || entryRoundNo !== roundNo) {
+        continue;
+      }
+      const playerId = field.slice(sepIdx + 1);
+      if (!playerId) continue;
+      try {
+        const parsed = JSON.parse(rawValue) as {
+          answer?: AnswerState;
+          secondChanceConsumed?: boolean;
+        };
+        if (parsed?.answer && typeof parsed.answer === "object") {
+          sm.applyRecoveredRoundAnswer(
+            entryRoundNo,
+            playerId,
+            parsed.answer,
+            Boolean(parsed.secondChanceConsumed),
+          );
+        }
+      } catch (error) {
+        this.logger.warn(
+          `getStateMachine: ignoring malformed incremental answer ${field} for ${matchId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
 
@@ -1254,7 +1373,11 @@ export class MatchService implements OnModuleDestroy {
           fenceKey(matchId),
           stateKey(matchId),
           revisionKey(matchId),
-          { leaseValue: snapshot.leaseValue, expectedFence: snapshot.fence },
+          {
+            leaseValue: snapshot.leaseValue,
+            expectedFence: snapshot.fence,
+            answerHashKey: answerHashKey(matchId),
+          },
         );
         if (!deleted) {
           shouldClearReadCaches = false;
@@ -1283,6 +1406,7 @@ export class MatchService implements OnModuleDestroy {
         await this.redis.del(stateKey(matchId));
         // B2c: drop the fenced-CAS revision key alongside the state.
         await this.redis.del(revisionKey(matchId));
+        await this.redis.del(answerHashKey(matchId));
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

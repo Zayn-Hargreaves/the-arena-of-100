@@ -22,9 +22,13 @@ export interface EventLoopLagSample {
   p99Ms: number;
 }
 
+const CACHED_LAG_TTL_MS = 500;
+
 @Injectable()
 export class EventLoopLagService implements OnModuleInit, OnModuleDestroy {
   private histogram: IntervalHistogram | null = null;
+  private cachedSnapshot: EventLoopLagSample | null = null;
+  private cachedSnapshotAt = 0;
 
   onModuleInit() {
     this.histogram = monitorEventLoopDelay({ resolution: 10 });
@@ -33,9 +37,44 @@ export class EventLoopLagService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy() {
     this.histogram?.disable();
+    this.cachedSnapshot = null;
+    this.cachedSnapshotAt = 0;
   }
 
   sample(): EventLoopLagSample | null {
+    const result = this.readHistogram();
+    if (!result) return null;
+
+    this.cachedSnapshot = result;
+    this.cachedSnapshotAt = Date.now();
+    this.histogram?.reset();
+    return result;
+  }
+
+  /**
+   * Non-destructive cached read of the event-loop lag histogram. Refreshes at
+   * most once per CACHED_LAG_TTL_MS without resetting the underlying histogram
+   * so hot-path backpressure checks and Prometheus scrapes never zero out
+   * `/health/monitoring` deltas.
+   */
+  getCachedLagSnapshot(): EventLoopLagSample | null {
+    if (!this.histogram) return null;
+
+    const now = Date.now();
+    if (
+      this.cachedSnapshot !== null &&
+      now - this.cachedSnapshotAt < CACHED_LAG_TTL_MS
+    ) {
+      return this.cachedSnapshot;
+    }
+
+    const result = this.readHistogram();
+    this.cachedSnapshot = result;
+    this.cachedSnapshotAt = result ? now : 0;
+    return result;
+  }
+
+  private readHistogram(): EventLoopLagSample | null {
     if (!this.histogram) return null;
 
     // After startup or reset, the histogram has no observations yet —
@@ -44,13 +83,10 @@ export class EventLoopLagService implements OnModuleInit, OnModuleDestroy {
     if (this.histogram.count === 0) return null;
 
     const toMs = (ns: number) => ns / 1e6;
-    const result: EventLoopLagSample = {
+    return {
       maxMs: toMs(this.histogram.max),
       meanMs: toMs(this.histogram.mean),
       p99Ms: toMs(this.histogram.percentile(99)),
     };
-
-    this.histogram.reset();
-    return result;
   }
 }

@@ -304,7 +304,7 @@ export class MatchRoundRunner {
           return;
         }
         this.logger.log(`Topic voting ended for match ${matchId}`);
-        const serialized = sm.serialize();
+        const checkpoint = sm.captureStateCheckpoint();
         const result = sm.resolveTopicVoting();
         sm.transition(MatchStatus.COUNTDOWN);
 
@@ -312,8 +312,7 @@ export class MatchRoundRunner {
           await this.matchService.persistStateMachine(matchId);
         if (persistOutcome !== "APPLIED") {
           this.matchService.evictStateMachine(matchId);
-          const canonical = MatchStateMachine.deserialize(serialized);
-          Object.assign(sm, canonical);
+          sm.restoreStateCheckpoint(checkpoint);
           await this.disposeIfNotOwner(matchId, runtimeGen);
           this.logger.warn(
             `topicVoting callback: persistStateMachine returned ${persistOutcome} for ${matchId}, returning without publishing state`,
@@ -835,7 +834,7 @@ export class MatchRoundRunner {
 
     const state = stateMachine.getState();
     const survivingPlayerIds = state.survivingPlayerIds;
-    const serialized = stateMachine.serialize();
+    const checkpoint = stateMachine.captureStateCheckpoint();
 
     let classAssignmentEvent: {
       assignments: Array<{ playerId: string; classId: ClassId }>;
@@ -887,8 +886,7 @@ export class MatchRoundRunner {
         `triggerMilestoneCardOffers: persistStateMachine returned ${outcome} for ${matchId}, restoring state and skipping broadcasts`,
       );
       this.matchService.evictStateMachine(matchId);
-      const canonical = MatchStateMachine.deserialize(serialized);
-      Object.assign(stateMachine, canonical);
+      stateMachine.restoreStateCheckpoint(checkpoint);
       if (!(await this.ownership.assertOwnership(matchId))) {
         this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
       }
@@ -1013,7 +1011,7 @@ export class MatchRoundRunner {
           );
         if (pendingOffers.length === 0) return;
 
-        const serialized = sm.serialize();
+        const checkpoint = sm.captureStateCheckpoint();
         const autoPicked: Array<{
           playerId: string;
           selectedCardId: CardId;
@@ -1045,8 +1043,7 @@ export class MatchRoundRunner {
             `cardOfferExpiryCallback: persistStateMachine returned ${persistOutcome} for ${matchId}, restoring state`,
           );
           this.matchService.evictStateMachine(matchId);
-          const canonical = MatchStateMachine.deserialize(serialized);
-          Object.assign(sm, canonical);
+          sm.restoreStateCheckpoint(checkpoint);
           if (await this.ownership.assertOwnership(matchId)) {
             await scheduleRetry();
           } else {

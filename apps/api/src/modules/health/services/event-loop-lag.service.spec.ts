@@ -176,4 +176,94 @@ describe("EventLoopLagService", () => {
       expect(second).toBeNull();
     });
   });
+
+  describe("getCachedLagSnapshot()", () => {
+    it("returns null before onModuleInit or when histogram has count === 0", () => {
+      const svc = new EventLoopLagService();
+      expect(svc.getCachedLagSnapshot()).toBeNull();
+
+      (svc as any).histogram = makeHistogramStub({ count: 0 });
+      expect(svc.getCachedLagSnapshot()).toBeNull();
+    });
+
+    it("reads lag metrics without resetting the histogram so sample() keeps full deltas", () => {
+      const svc = new EventLoopLagService();
+      const stub = makeHistogramStub({
+        count: 8,
+        max: 25_000_000,
+        mean: 4_000_000,
+        p99: 20_000_000,
+      });
+      (svc as any).histogram = stub;
+
+      const cached = svc.getCachedLagSnapshot();
+      expect(cached).toEqual({ maxMs: 25, meanMs: 4, p99Ms: 20 });
+      expect(stub.reset).not.toHaveBeenCalled();
+
+      // Admin monitoring sample() still gets the untouched histogram and resets it.
+      const sampled = svc.sample();
+      expect(sampled).toEqual({ maxMs: 25, meanMs: 4, p99Ms: 20 });
+      expect(stub.reset).toHaveBeenCalledTimes(1);
+    });
+
+    it("serves cached snapshot within TTL and refreshes once TTL elapses", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+      const svc = new EventLoopLagService();
+      const stub = makeHistogramStub({
+        count: 10,
+        max: 12_000_000,
+        mean: 2_000_000,
+        p99: 10_000_000,
+      });
+      (svc as any).histogram = stub;
+
+      const first = svc.getCachedLagSnapshot();
+      expect(first).toEqual({ maxMs: 12, meanMs: 2, p99Ms: 10 });
+      expect(stub.percentile).toHaveBeenCalledTimes(1);
+
+      // Mutate stub inside TTL window -> cached value returned, no extra percentile calc.
+      stub.percentile.mockReturnValue(300_000_000);
+      vi.advanceTimersByTime(250);
+      const withinTtl = svc.getCachedLagSnapshot();
+      expect(withinTtl).toEqual({ maxMs: 12, meanMs: 2, p99Ms: 10 });
+      expect(stub.percentile).toHaveBeenCalledTimes(1);
+
+      // Advance past 500ms TTL -> refreshed from histogram without reset().
+      vi.advanceTimersByTime(300);
+      const refreshed = svc.getCachedLagSnapshot();
+      expect(refreshed).toEqual({ maxMs: 12, meanMs: 2, p99Ms: 300 });
+      expect(stub.percentile).toHaveBeenCalledTimes(2);
+      expect(stub.reset).not.toHaveBeenCalled();
+    });
+
+    it("retains the latest sample() snapshot for hot-path reads briefly after reset", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+
+      const svc = new EventLoopLagService();
+      const stub = makeHistogramStub({
+        count: 4,
+        max: 300_000_000,
+        mean: 50_000_000,
+        p99: 280_000_000,
+      });
+      (svc as any).histogram = stub;
+
+      expect(svc.sample()).toEqual({ maxMs: 300, meanMs: 50, p99Ms: 280 });
+      stub.count = 0;
+
+      // Immediately after sample() reset, cached snapshot remains readable within TTL.
+      expect(svc.getCachedLagSnapshot()).toEqual({
+        maxMs: 300,
+        meanMs: 50,
+        p99Ms: 280,
+      });
+
+      // After TTL expires with still 0 observations, snapshot becomes null.
+      vi.advanceTimersByTime(600);
+      expect(svc.getCachedLagSnapshot()).toBeNull();
+    });
+  });
 });

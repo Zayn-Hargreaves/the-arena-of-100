@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useRef, useState, use } from "react";
+import React, { useEffect, useMemo, useRef, useState, use } from "react";
+import dynamic from "next/dynamic";
 import { useShallow } from "zustand/react/shallow";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
@@ -14,8 +15,6 @@ import { RoomCodeCard } from "@/components/atoms/room-code-card";
 import {
   LobbyHeader,
   LobbyPlayerGrid,
-  LeaveRoomModal,
-  LobbyCountdownOverlay,
   LobbyStartControls,
   LobbyProfessorBriefing,
 } from "@/components/lobby";
@@ -23,6 +22,20 @@ import {
   matchesLobbyTermination,
   useLobbyLifecycle,
 } from "@/hooks/use-lobby-lifecycle";
+
+const LeaveRoomModal = dynamic(
+  () =>
+    import("@/components/lobby/leave-room-modal").then((m) => m.LeaveRoomModal),
+  { ssr: false },
+);
+
+const LobbyCountdownOverlay = dynamic(
+  () =>
+    import("@/components/lobby/lobby-countdown-overlay").then(
+      (m) => m.LobbyCountdownOverlay,
+    ),
+  { ssr: false },
+);
 
 interface LobbyPageProps {
   params: Promise<{ roomCode: string }>;
@@ -330,20 +343,30 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
     tStatus,
   );
 
+  const onlineCount = useMemo(
+    () => playersList.filter((p) => p.isOnline).length,
+    [playersList],
+  );
+
   return (
     <AppShellLayout>
-      <LobbyCountdownOverlay
-        secondsRemaining={countdownRemainingSeconds}
-        isStarting={isStarting}
-        isInGame={isInGame}
-      />
+      {(isStarting || isInGame) && (
+        <LobbyCountdownOverlay
+          secondsRemaining={countdownRemainingSeconds}
+          countdownEndsAt={room?.countdownEndsAt}
+          isStarting={isStarting}
+          isInGame={isInGame}
+        />
+      )}
 
-      <LeaveRoomModal
-        open={showLeaveModal}
-        onOpenChange={setShowLeaveModal}
-        onConfirm={handleLeaveRoom}
-        isHost={isHost}
-      />
+      {showLeaveModal && (
+        <LeaveRoomModal
+          open={showLeaveModal}
+          onOpenChange={setShowLeaveModal}
+          onConfirm={handleLeaveRoom}
+          isHost={isHost}
+        />
+      )}
 
       <div className="max-w-6xl mx-auto w-full space-y-6 pt-2 select-none animate-slide-up">
         <LobbyHeader
@@ -500,7 +523,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
               </h2>
               <span className="text-xs font-mono font-bold text-candy-ink/60 bg-white px-2.5 py-1 rounded-xl border-[2px] border-candy-ink shadow-[2px_2px_0_0_#2B2D42]">
                 {tPlayerGrid("online", {
-                  count: playersList.filter((p) => p.isOnline).length,
+                  count: onlineCount,
                 })}
               </span>
             </div>

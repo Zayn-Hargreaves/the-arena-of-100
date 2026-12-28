@@ -297,6 +297,7 @@ export class RedisService implements OnModuleDestroy {
       ttlSec: number;
       expectedRevision: number;
       nextRevision: number;
+      answerHashKey?: string;
     },
   ): Promise<"APPLIED" | "RETRY"> {
     return lease.fencedStateSet(
@@ -309,12 +310,33 @@ export class RedisService implements OnModuleDestroy {
     );
   }
 
+  fencedAnswerHset(
+    ownerKey: string,
+    fenceKey: string,
+    answerHashKey: string,
+    opts: {
+      leaseValue: string;
+      expectedFence: number;
+      field: string;
+      value: string;
+      ttlSec: number;
+    },
+  ): Promise<"APPLIED" | "RETRY"> {
+    return lease.fencedAnswerHset(
+      this,
+      ownerKey,
+      fenceKey,
+      answerHashKey,
+      opts,
+    );
+  }
+
   fencedStateDelete(
     ownerKey: string,
     fenceKey: string,
     stateKey: string,
     revisionKey: string,
-    opts: { leaseValue: string; expectedFence: number },
+    opts: { leaseValue: string; expectedFence: number; answerHashKey?: string },
   ): Promise<boolean> {
     return lease.fencedStateDelete(
       this,

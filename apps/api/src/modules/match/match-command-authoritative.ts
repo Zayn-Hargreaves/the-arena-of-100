@@ -153,6 +153,7 @@ export async function applyAnswerCommand(
     }
   }
 
+  const hadSecondChance = stateMachine.hasSecondChance(env.body.userId);
   let result;
   try {
     result = stateMachine.submitAnswer(
@@ -177,14 +178,22 @@ export async function applyAnswerCommand(
     return "DUPLICATE_SUBMISSION";
   }
 
-  const persisted = await context.matchService.persistStateMachine(env.matchId);
+  const secondChanceConsumed =
+    hadSecondChance && !stateMachine.hasSecondChance(env.body.userId);
+  const roundNo = round?.roundNo ?? stateMachine.getState().currentRoundNo;
+  const persisted = await context.matchService.persistIncrementalAnswer(
+    env.matchId,
+    roundNo,
+    env.body.userId,
+    result,
+    secondChanceConsumed,
+  );
   if (persisted !== "APPLIED") {
     context.matchService.evictStateMachine(env.matchId);
     return "RETRY";
   }
 
   const roomId = stateMachine.getState().roomId;
-  const roundNo = round?.roundNo ?? stateMachine.getState().currentRoundNo;
   context.sideEffects.publishAnswerResult(env, roomId, result, roundNo, server);
   await context.sideEffects.checkEarlyTermination(env.matchId, roomId, server);
   try {

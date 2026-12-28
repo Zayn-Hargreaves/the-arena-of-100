@@ -154,7 +154,14 @@ function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
   void get()
     .refreshAccessToken()
     .then((refreshedToken) => {
-      if (!refreshedToken) return;
+      if (!refreshedToken) {
+        if (get().socket === newSocket) {
+          newSocket.removeAllListeners();
+          newSocket.io?.off?.("reconnect_failed");
+          newSocket.disconnect();
+        }
+        return;
+      }
       if (get().socket === newSocket) {
         newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
         return;
@@ -167,7 +174,12 @@ function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
           .catch(() => undefined);
       }
     })
-    .catch(() => undefined);
+    .catch(() => {
+      if (get().socket !== newSocket) return;
+      newSocket.removeAllListeners();
+      newSocket.io?.off?.("reconnect_failed");
+      newSocket.disconnect();
+    });
 }
 
 function handleFailedEventError(
@@ -429,15 +441,31 @@ export const createConnectionSlice: StateCreator<
             clearCardCommandState();
             set(applySocketDisconnectedState);
             state.socket.removeAllListeners();
+            state.socket.io?.off?.("reconnect_failed");
             state.socket.disconnect();
           }
 
           const newSocket = io(`${API_URL}/game`, {
             transports: ["websocket", "polling"],
             autoConnect: true,
+            reconnection: true,
+            reconnectionDelay: 1000,
+            reconnectionDelayMax: 10_000,
+            randomizationFactor: 0.5,
+            timeout: 20_000,
           });
 
           set({ socket: newSocket });
+
+          newSocket.on("connect_error", (err: Error) => {
+            if (get().socket !== newSocket) return;
+            set({ error: err?.message || "Connection failed" });
+          });
+
+          newSocket.io?.on?.("reconnect_failed", () => {
+            if (get().socket !== newSocket) return;
+            set({ error: "Reconnection failed" });
+          });
 
           let pendingSnapshotRequest: {
             matchId: string;

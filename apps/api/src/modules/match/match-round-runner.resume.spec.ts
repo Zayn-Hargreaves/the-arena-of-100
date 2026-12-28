@@ -424,6 +424,17 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     ];
     (sm as unknown as { pickCard: typeof pickCard }).pickCard = pickCard;
     (sm as unknown as { serialize: () => string }).serialize = () => "{}";
+    (
+      sm as unknown as {
+        captureStateCheckpoint: () => Record<string, unknown>;
+        restoreStateCheckpoint: () => void;
+      }
+    ).captureStateCheckpoint = () => ({});
+    (
+      sm as unknown as {
+        restoreStateCheckpoint: () => void;
+      }
+    ).restoreStateCheckpoint = () => {};
     vi.mocked(matchService.getStateMachine).mockResolvedValue(sm);
 
     await runner.resumeMatchLoop("match-1", sm, "room-1", mockServer);

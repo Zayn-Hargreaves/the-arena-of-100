@@ -82,7 +82,9 @@ describe("MatchService", () => {
       incr: vi.fn().mockResolvedValue(1),
       eval: vi.fn().mockResolvedValue(1),
       fencedStateSet: vi.fn().mockResolvedValue("APPLIED"),
+      fencedAnswerHset: vi.fn().mockResolvedValue("APPLIED"),
       fencedStateDelete: vi.fn().mockResolvedValue(true),
+      hgetall: vi.fn().mockResolvedValue({}),
       setIfGenMatches: vi.fn().mockResolvedValue(true),
     } as unknown as RedisService;
     // B2c: default to "not owned by this node" so persistStateMachine takes the
@@ -1790,14 +1792,15 @@ describe("MatchService", () => {
 
       // Redis cleanup ran only on the winner's path — the winner reaches
       // the post-transaction block which deletes stateKey + revisionKey
-      // + 2 short-lived cache keys (4 calls total). The loser returns early on `count: 0` before
-      // touching Redis, so the total delta is exactly the winner's 4
+      // + answerHashKey + 2 short-lived cache keys (5 calls total). The loser returns early on `count: 0` before
+      // touching Redis, so the total delta is exactly the winner's 5
       // calls (no doubling).
-      expect(redisDelAfter - redisDelBefore).toBe(4);
+      expect(redisDelAfter - redisDelBefore).toBe(5);
       expect(redis.del).toHaveBeenCalledWith("match:state:m_concurrent");
       expect(redis.del).toHaveBeenCalledWith(
         "match:state-revision:m_concurrent",
       );
+      expect(redis.del).toHaveBeenCalledWith("match:answers:m_concurrent");
       expect(redis.del).toHaveBeenCalledWith(matchCacheKey("m_concurrent"));
       expect(redis.del).toHaveBeenCalledWith("cache:match:room:m_concurrent");
 
@@ -3395,7 +3398,11 @@ describe("MatchService", () => {
         "match:fence:m1",
         "match:state:m1",
         "match:state-revision:m1",
-        { leaseValue: "node-a:5", expectedFence: 5 },
+        {
+          leaseValue: "node-a:5",
+          expectedFence: 5,
+          answerHashKey: "match:answers:m1",
+        },
       );
       // The unfenced blind delete must NOT be used on the owned path.
       expect(redis.del).not.toHaveBeenCalledWith("match:state:m1");
@@ -3680,6 +3687,7 @@ describe("MatchService", () => {
       vi.mocked(redis.del)
         .mockResolvedValueOnce(1) // stateKey
         .mockResolvedValueOnce(1) // revisionKey
+        .mockResolvedValueOnce(1) // answerHashKey
         .mockRejectedValueOnce(new Error("cache del boom"));
 
       await (service as any).cleanupMatchRedisState("m-clean-1");
@@ -3692,6 +3700,7 @@ describe("MatchService", () => {
       vi.mocked(redis.del)
         .mockResolvedValueOnce(1) // stateKey
         .mockResolvedValueOnce(1) // revisionKey
+        .mockResolvedValueOnce(1) // answerHashKey
         .mockRejectedValueOnce("non-error-cache-del" as any);
 
       await (service as any).cleanupMatchRedisState("m-clean-2");

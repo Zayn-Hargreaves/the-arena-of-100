@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, use } from "react";
+import React, { useState, useEffect, useMemo, use } from "react";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import {
@@ -555,8 +555,11 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     terminatedRoomId,
     terminatedMatchId,
     room,
+    roomJoinMode,
+    roomMaxPlayers,
+    roomPlayers,
     requestSnapshot,
-    topicVoting,
+    isTopicVotingActive,
     cardState = INITIAL_CARD_STATE,
     pickCard,
     playCard,
@@ -578,8 +581,15 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
       terminatedRoomId: state.terminatedRoomId,
       terminatedMatchId: state.terminatedMatchId,
       room: state.room,
+      roomJoinMode: state.room?.joinMode,
+      roomMaxPlayers: state.room?.maxPlayers,
+      roomPlayers: state.room?.players,
       requestSnapshot: state.requestSnapshot,
-      topicVoting: state.topicVoting,
+      isTopicVotingActive: Boolean(
+        state.match?.id &&
+        state.topicVoting?.matchId === state.match.id &&
+        !state.topicVoting?.isFinished,
+      ),
       cardState: state.cardState,
       pickCard: state.pickCard,
       playCard: state.playCard,
@@ -597,7 +607,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
   // SPECTATOR and is viewing the match read-only. The server enforces
   // the same gate independently (see MatchHandler.handleSubmitAnswer)
   // — this derivation only drives the UI.
-  const isSpectator = room?.joinMode === "SPECTATOR";
+  const isSpectator = roomJoinMode === "SPECTATOR";
   const isObserving = isSpectator || isEliminated;
 
   const [showLeaveModal, setShowLeaveModal] = useState(false);
@@ -606,10 +616,9 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
 
   const currentRoundNo = match?.currentRoundNo ?? 0;
 
-  const hasSecondChance = hasSecondChancePermission(
-    cardState,
-    userId,
-    currentRoundNo,
+  const hasSecondChance = useMemo(
+    () => hasSecondChancePermission(cardState, userId, currentRoundNo),
+    [cardState, userId, currentRoundNo],
   );
 
   const {
@@ -656,14 +665,17 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
   // business logic — and it makes the empty state honest to the
   // user.
 
-  const maxPlayers = room?.maxPlayers ?? GAME_CONFIG.MAX_PLAYERS;
+  const maxPlayers = roomMaxPlayers ?? GAME_CONFIG.MAX_PLAYERS;
   const players = match?.players?.length
     ? match.players
-    : (room?.players ?? EMPTY_PLAYERS);
-  const livePlayerCount =
-    remainingCount ??
-    match?.players?.filter((p) => p.status !== "ELIMINATED").length ??
-    0;
+    : (roomPlayers ?? EMPTY_PLAYERS);
+  const livePlayerCount = useMemo(
+    () =>
+      remainingCount ??
+      match?.players?.filter((p) => p.status !== "ELIMINATED").length ??
+      0,
+    [remainingCount, match?.players],
+  );
 
   const {
     timeDelta,
@@ -694,9 +706,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     !match?.id ||
     currentRoundNo <= 0;
 
-  const showTopicVoting = Boolean(
-    match?.id && topicVoting?.matchId === match.id && !topicVoting?.isFinished,
-  );
+  const showTopicVoting = isTopicVotingActive;
   const showCardOffer = Boolean(
     cardState.currentOffer &&
     match?.id &&

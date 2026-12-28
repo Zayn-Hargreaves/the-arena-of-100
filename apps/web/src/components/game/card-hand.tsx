@@ -20,7 +20,7 @@ export interface CardHandProps {
 // shown-but-greyed. Used in the match UI beside the question
 // card so the player can pick a card at any moment during the
 // answer window.
-export function CardHand({
+export const CardHand = React.memo(function CardHand({
   hand,
   playedCardIds,
   classId,
@@ -30,10 +30,17 @@ export function CardHand({
   className,
 }: Readonly<CardHandProps>) {
   const t = useTranslations("Cards");
-  const playedSet = new Set(playedCardIds);
-  const classFiltered = classId
-    ? hand.filter((c) => getCardDefinition(c).classId === classId)
-    : hand;
+  const playedSet = React.useMemo(
+    () => new Set(playedCardIds),
+    [playedCardIds],
+  );
+  const classFiltered = React.useMemo(
+    () =>
+      classId
+        ? hand.filter((c) => getCardDefinition(c).classId === classId)
+        : hand,
+    [hand, classId],
+  );
   if (classFiltered.length === 0) {
     return (
       <div
@@ -69,4 +76,4 @@ export function CardHand({
       })}
     </div>
   );
-}
+});

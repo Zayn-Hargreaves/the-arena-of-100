@@ -191,6 +191,7 @@ describe("MatchCommandService (B4a)", () => {
     matchService = {
       getStateMachine: vi.fn(),
       persistStateMachine: vi.fn().mockResolvedValue("APPLIED"),
+      persistIncrementalAnswer: vi.fn().mockResolvedValue("APPLIED"),
       evictStateMachine: vi.fn(),
       getRoomIdByMatchId: vi.fn().mockResolvedValue("r1"),
     };
@@ -670,6 +671,7 @@ describe("MatchCommandService (B4a)", () => {
       ({
         getState: () => ({ roomId: "r1", currentRoundNo: 1 }),
         getCurrentRound: () => ({ roundNo: 1, answers }),
+        hasSecondChance: vi.fn().mockReturnValue(false),
         submitAnswer: vi.fn().mockReturnValue({
           submissionId: "sub-1",
           isCorrect: true,
@@ -695,7 +697,14 @@ describe("MatchCommandService (B4a)", () => {
         service.applyAnswerAuthoritative(submitEnv(), owner, server),
       ).resolves.toBe("APPLIED");
 
-      expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
+      expect(matchService.persistIncrementalAnswer).toHaveBeenCalledWith(
+        "m1",
+        1,
+        "p1",
+        expect.objectContaining({ submissionId: "sub-1", isCorrect: true }),
+        false,
+      );
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
       expect(redis.sadd).toHaveBeenCalledWith("match:applied:m1", "evt-1");
       expect(sideEffects.publishAnswerResult).toHaveBeenCalled();
       expect(sideEffects.checkEarlyTermination).toHaveBeenCalledWith(
@@ -707,7 +716,7 @@ describe("MatchCommandService (B4a)", () => {
 
     it("RETRY: a persist non-APPLIED evicts the unpersisted mutation and emits nothing", async () => {
       matchService.getStateMachine.mockResolvedValue(machine());
-      matchService.persistStateMachine.mockResolvedValue("RETRY");
+      matchService.persistIncrementalAnswer.mockResolvedValue("RETRY");
 
       await expect(
         service.applyAnswerAuthoritative(submitEnv(), owner, server),
@@ -1367,6 +1376,7 @@ describe("MatchCommandService (B4a)", () => {
           roundNo: 2,
           answers: new Map<string, unknown>(),
         }),
+        hasSecondChance: vi.fn().mockReturnValue(false),
         submitAnswer: vi.fn().mockReturnValue({
           submissionId: "sub-x",
           isCorrect: true,
@@ -1426,6 +1436,7 @@ describe("MatchCommandService (B4a)", () => {
           roundNo: 1,
           answers: new Map<string, unknown>(),
         }),
+        hasSecondChance: vi.fn().mockReturnValue(false),
         submitAnswer: vi.fn(() => {
           throw new Error("ROUND_NOT_ACTIVE");
         }),

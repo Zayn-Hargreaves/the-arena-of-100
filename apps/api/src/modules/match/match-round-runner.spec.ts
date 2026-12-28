@@ -4290,6 +4290,8 @@ describe("MatchRoundRunner", () => {
           },
         ],
         serialize: () => "{}",
+        captureStateCheckpoint: () => ({}),
+        restoreStateCheckpoint: vi.fn(),
         pickCard: vi.fn(() => {
           throw new Error("pick fail");
         }),

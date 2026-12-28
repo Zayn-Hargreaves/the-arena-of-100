@@ -340,7 +340,7 @@ async function cleanupRoomRedisKeys(
   }
 
   if (matchId) {
-    keysToDelete.push(`match:state:${matchId}`);
+    keysToDelete.push(`match:state:${matchId}`, `match:answers:${matchId}`);
   }
 
   if (keysToDelete.length > 0) {

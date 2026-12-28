@@ -129,6 +129,42 @@ redis.call('SET', KEYS[3], ARGV[3], 'EX', ARGV[4])
 redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[4])
 return 'APPLIED'`;
 
+const FENCED_STATE_SET_WITH_ANSWERS_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner ~= ARGV[1] then
+  return 'RETRY'
+end
+local currentFence = redis.call('GET', KEYS[2])
+if currentFence == false or currentFence ~= ARGV[2] then
+  return 'RETRY'
+end
+local currentRevision = redis.call('GET', KEYS[4])
+if currentRevision == false then
+  if ARGV[5] ~= '0' then return 'RETRY' end
+elseif currentRevision ~= ARGV[5] then
+  return 'RETRY'
+end
+if tonumber(ARGV[6]) ~= tonumber(ARGV[5]) + 1 then
+  return 'RETRY'
+end
+redis.call('SET', KEYS[3], ARGV[3], 'EX', ARGV[4])
+redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[4])
+redis.call('DEL', KEYS[5])
+return 'APPLIED'`;
+
+const FENCED_ANSWER_HSET_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner ~= ARGV[1] then
+  return 'RETRY'
+end
+local currentFence = redis.call('GET', KEYS[2])
+if currentFence == false or currentFence ~= ARGV[2] then
+  return 'RETRY'
+end
+redis.call('HSET', KEYS[3], ARGV[3], ARGV[4])
+redis.call('EXPIRE', KEYS[3], ARGV[5])
+return 'APPLIED'`;
+
 const FENCED_STATE_DELETE_LUA = `
 local currentOwner = redis.call('GET', KEYS[1])
 if currentOwner == false or currentOwner ~= ARGV[1] then
@@ -140,6 +176,20 @@ if currentFence == false or currentFence ~= ARGV[2] then
 end
 redis.call('DEL', KEYS[3])
 redis.call('DEL', KEYS[4])
+return 1`;
+
+const FENCED_STATE_DELETE_WITH_ANSWERS_LUA = `
+local currentOwner = redis.call('GET', KEYS[1])
+if currentOwner == false or currentOwner ~= ARGV[1] then
+  return 0
+end
+local currentFence = redis.call('GET', KEYS[2])
+if currentFence == false or currentFence ~= ARGV[2] then
+  return 0
+end
+redis.call('DEL', KEYS[3])
+redis.call('DEL', KEYS[4])
+redis.call('DEL', KEYS[5])
 return 1`;
 
 const ACQUIRE_MATCH_LEASE_LUA = `
@@ -392,22 +442,26 @@ export async function fencedStateSet(
     ttlSec: number;
     expectedRevision: number;
     nextRevision: number;
+    answerHashKey?: string;
   },
 ): Promise<"APPLIED" | "RETRY"> {
-  const result = await evalLeaseCommand(
-    redis,
-    "fencedStateSet",
-    FENCED_STATE_SET_LUA,
-    [ownerKey, fenceKey, stateKey, revisionKey],
-    [
-      opts.leaseValue,
-      String(opts.expectedFence),
-      opts.blob,
-      String(opts.ttlSec),
-      String(opts.expectedRevision),
-      String(opts.nextRevision),
-    ],
-  );
+  const keys = opts.answerHashKey
+    ? [ownerKey, fenceKey, stateKey, revisionKey, opts.answerHashKey]
+    : [ownerKey, fenceKey, stateKey, revisionKey];
+  const commandName = opts.answerHashKey
+    ? "fencedStateSetWithAnswers"
+    : "fencedStateSet";
+  const lua = opts.answerHashKey
+    ? FENCED_STATE_SET_WITH_ANSWERS_LUA
+    : FENCED_STATE_SET_LUA;
+  const result = await evalLeaseCommand(redis, commandName, lua, keys, [
+    opts.leaseValue,
+    String(opts.expectedFence),
+    opts.blob,
+    String(opts.ttlSec),
+    String(opts.expectedRevision),
+    String(opts.nextRevision),
+  ]);
   // The script returns exactly "APPLIED" or "RETRY". Any other reply is a
   // contract violation (wrong script cached, Redis returned an error object,
   // a partial write) — do NOT silently collapse it to "RETRY" (a CAS miss),
@@ -420,11 +474,50 @@ export async function fencedStateSet(
   );
 }
 
+// Fenced incremental round answer write (companion hash `match:answers:<id>`).
+// Verifies ownerKey == leaseValue and fenceKey == expectedFence before running
+// HSET + EXPIRE without rewriting or re-serializing the full match:state blob.
+// Does NOT touch match:state-revision so full phase snapshots keep advancing
+// revisions sequentially and atomically DEL the answer hash on commit.
+export async function fencedAnswerHset(
+  redis: RedisService,
+  ownerKey: string,
+  fenceKey: string,
+  answerHashKey: string,
+  opts: {
+    leaseValue: string;
+    expectedFence: number;
+    field: string;
+    value: string;
+    ttlSec: number;
+  },
+): Promise<"APPLIED" | "RETRY"> {
+  const result = await evalLeaseCommand(
+    redis,
+    "fencedAnswerHset",
+    FENCED_ANSWER_HSET_LUA,
+    [ownerKey, fenceKey, answerHashKey],
+    [
+      opts.leaseValue,
+      String(opts.expectedFence),
+      opts.field,
+      opts.value,
+      String(opts.ttlSec),
+    ],
+  );
+  return expectLuaOutcomes(
+    result,
+    ["APPLIED", "RETRY"] as const,
+    `fencedAnswerHset: unexpected Lua reply for ${answerHashKey}`,
+  );
+}
+
 // Fenced cleanup of the canonical match:state + revision (B2c). In ONE Lua
 // transaction, verify the caller still owns the match (owner == leaseValue
-// AND fence == expectedFence), then DEL both the state and revision keys.
+// AND fence == expectedFence), then DEL both the state and revision keys
+// (and optional incremental answer hash key).
 // Returns:
-//   - true:  ownership matched; both keys removed.
+//   - true:  ownership matched; keys removed.
 //   - false: ownership already moved on (owner/fence mismatch) → NO-OP, so a
 //            superseded owner's late finish can never delete the state a NEW
 //            owner has since written. Non-owned / admin-force cleanup (no
@@ -435,15 +528,21 @@ export async function fencedStateDelete(
   fenceKey: string,
   stateKey: string,
   revisionKey: string,
-  opts: { leaseValue: string; expectedFence: number },
+  opts: { leaseValue: string; expectedFence: number; answerHashKey?: string },
 ): Promise<boolean> {
-  const result = await evalLeaseCommand(
-    redis,
-    "fencedStateDelete",
-    FENCED_STATE_DELETE_LUA,
-    [ownerKey, fenceKey, stateKey, revisionKey],
-    [opts.leaseValue, String(opts.expectedFence)],
-  );
+  const keys = opts.answerHashKey
+    ? [ownerKey, fenceKey, stateKey, revisionKey, opts.answerHashKey]
+    : [ownerKey, fenceKey, stateKey, revisionKey];
+  const commandName = opts.answerHashKey
+    ? "fencedStateDeleteWithAnswers"
+    : "fencedStateDelete";
+  const lua = opts.answerHashKey
+    ? FENCED_STATE_DELETE_WITH_ANSWERS_LUA
+    : FENCED_STATE_DELETE_LUA;
+  const result = await evalLeaseCommand(redis, commandName, lua, keys, [
+    opts.leaseValue,
+    String(opts.expectedFence),
+  ]);
   return result === 1;
 }
 

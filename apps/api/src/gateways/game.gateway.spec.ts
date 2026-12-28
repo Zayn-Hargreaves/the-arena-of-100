@@ -1,8 +1,10 @@
 import { Socket, Server } from "socket.io";
+import { GATEWAY_OPTIONS } from "@nestjs/websockets/constants";
 import {
   ServerEvent,
   ClientEvent,
   ErrorCode,
+  ERROR_MESSAGE_KEYS,
   ErrorPayload,
   GAME_CONFIG,
   SubmitAnswerPayloadSchema,
@@ -26,6 +28,8 @@ import { PresenceService } from "../modules/match/presence.service";
 import { GameLoopService } from "../modules/match/game-loop.service";
 import { ClusterService } from "../modules/cluster/cluster.service";
 import { MatchmakingWorkerService } from "../modules/matchmaking/matchmaking-worker.service";
+import { EventLoopLagService } from "../modules/health/services/event-loop-lag.service";
+import { RuntimeMetricsService } from "../modules/health/services/runtime-metrics.service";
 import { io as ioClient, Socket as ClientSocket } from "socket.io-client";
 import { Test, TestingModule } from "@nestjs/testing";
 import { INestApplication } from "@nestjs/common";
@@ -1241,6 +1245,309 @@ describe("GameGateway", () => {
         message: expect.any(String),
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
       });
+    });
+  });
+
+  describe("compression, graceful drain, backpressure shedding, and metrics", () => {
+    const ORIGINAL_OVERLOAD = process.env.GATEWAY_OVERLOAD_LAG_MS;
+
+    afterEach(() => {
+      if (ORIGINAL_OVERLOAD === undefined) {
+        delete process.env.GATEWAY_OVERLOAD_LAG_MS;
+      } else {
+        process.env.GATEWAY_OVERLOAD_LAG_MS = ORIGINAL_OVERLOAD;
+      }
+    });
+
+    it("configures @WebSocketGateway with perMessageDeflate=false and httpCompression=false", () => {
+      const options = Reflect.getMetadata(GATEWAY_OPTIONS, GameGateway) as {
+        perMessageDeflate?: boolean;
+        httpCompression?: boolean;
+      };
+      expect(options.perMessageDeflate).toBe(false);
+      expect(options.httpCompression).toBe(false);
+    });
+
+    it("beginDrain() and onModuleDestroy() enter drain mode idempotently and disconnect sockets cleanly", () => {
+      const runtimeMetrics = new RuntimeMetricsService();
+      const disconnectSockets = vi.fn();
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        undefined,
+        runtimeMetrics,
+      );
+      (gw as any)._server = { disconnectSockets };
+
+      expect(gw.isDraining()).toBe(false);
+      gw.beginDrain();
+      gw.onModuleDestroy();
+
+      expect(gw.isDraining()).toBe(true);
+      expect(disconnectSockets).toHaveBeenCalledTimes(1);
+      expect(disconnectSockets).toHaveBeenCalledWith(false);
+      expect(runtimeMetrics.getSnapshot().draining).toBe(true);
+    });
+
+    it("rejects new handshake connections, handleConnection, room joins, and matchmaking during drain", () => {
+      const disconnect = vi.fn();
+      const drainingClient = {
+        id: "drain-sock",
+        emit: vi.fn(),
+        disconnect,
+        data: {},
+        rooms: new Set<string>(),
+      } as unknown as Socket;
+      let middleware:
+        | ((sock: Socket, next: (err?: Error) => void) => void)
+        | undefined;
+      const mockServer = {
+        use: vi.fn((fn) => {
+          middleware = fn;
+        }),
+        disconnectSockets: vi.fn(),
+      } as unknown as Server;
+
+      (gateway as any)._server = mockServer;
+      gateway.afterInit(mockServer);
+      gateway.beginDrain();
+
+      const next = vi.fn();
+      middleware!(drainingClient, next);
+      expect(next).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: "SERVER_SHUTTING_DOWN",
+          data: { code: "SERVICE_UNAVAILABLE" },
+        }),
+      );
+
+      gateway.handleConnection(drainingClient);
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+      });
+      expect(disconnect).toHaveBeenCalledWith(false);
+
+      gateway.handleJoinMatchmaking(drainingClient, { category: "ALL" });
+      expect(matchmakingHandler.handleJoinMatchmaking).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.JOIN_MATCHMAKING,
+      });
+
+      gateway.handleCreateRoom(drainingClient, {
+        roomType: "PUBLIC",
+        maxPlayers: 10,
+      });
+      expect(roomHandler.handleCreateRoom).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.CREATE_ROOM,
+      });
+
+      gateway.handleJoinRoom(drainingClient, { roomCode: "ABC" });
+      expect(roomHandler.handleJoinRoom).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.JOIN_ROOM,
+      });
+
+      gateway.handleStartMatch(drainingClient, { roomId: "r1" });
+      expect(matchHandler.handleStartMatch).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.START_MATCH,
+      });
+    });
+
+    it("sheds non-critical events under event-loop lag while prioritizing critical active gameplay", async () => {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = "250";
+      const lagService = {
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 400,
+          meanMs: 120,
+          p99Ms: 320,
+        }),
+      } as unknown as EventLoopLagService;
+      const runtimeMetrics = new RuntimeMetricsService();
+      const overloadedMatchHandler = {
+        ...matchHandler,
+        handleCardPick: vi.fn(),
+        handleCardPlay: vi.fn(),
+      } as unknown as MatchHandler;
+
+      const overloadedGateway = new GameGateway(
+        authHandler,
+        roomHandler,
+        overloadedMatchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        lagService,
+        runtimeMetrics,
+      );
+      (overloadedGateway as any)._server = {
+        to: vi.fn().mockReturnValue({ emit: vi.fn() }),
+      } as unknown as Server;
+
+      client.data.userId = "u1";
+      (client.rooms as Set<string>).add("room:r1");
+
+      // Non-critical / heavy events are shed with RATE_LIMITED
+      overloadedGateway.handleRequestSnapshot(client, {
+        matchId: "m1",
+        lastSeenSeqNo: 0,
+      });
+      overloadedGateway.handleCreateRoom(client, {
+        roomType: "PUBLIC",
+        maxPlayers: 10,
+      });
+      overloadedGateway.handleJoinRoom(client, { roomCode: "ABC" });
+      overloadedGateway.handleJoinMatchmaking(client, { category: "ALL" });
+
+      expect(
+        overloadedMatchHandler.handleRequestSnapshot,
+      ).not.toHaveBeenCalled();
+      expect(roomHandler.handleCreateRoom).not.toHaveBeenCalled();
+      expect(roomHandler.handleJoinRoom).not.toHaveBeenCalled();
+      expect(matchmakingHandler.handleJoinMatchmaking).not.toHaveBeenCalled();
+
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+      });
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: ClientEvent.JOIN_MATCHMAKING,
+      });
+
+      // Critical active gameplay events are NOT shed
+      overloadedGateway.handleSubmitAnswer(client, {
+        matchId: "m1",
+        roundNo: 1,
+        answer: "A",
+        submissionId: "s1",
+        clientTimestamp: Date.now(),
+      });
+      overloadedGateway.handleCardPick(client, {
+        matchId: "m1",
+        roundNo: 1,
+        cardId: "SHIELD" as never,
+        commandId: "cmd-1",
+      });
+      overloadedGateway.handleCardPlay(client, {
+        matchId: "m1",
+        roundNo: 1,
+        cardId: "SHIELD" as never,
+        commandId: "cmd-2",
+      });
+      await overloadedGateway.handleHeartbeat(client, {
+        roomId: "r1",
+        sentAt: Date.now(),
+      });
+      overloadedGateway.handleAuthenticate(client, { token: "t" });
+
+      expect(overloadedMatchHandler.handleSubmitAnswer).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(overloadedMatchHandler.handleCardPick).toHaveBeenCalledTimes(1);
+      expect(overloadedMatchHandler.handleCardPlay).toHaveBeenCalledTimes(1);
+      expect(presenceService.updatePresence).toHaveBeenCalledWith("r1", "u1");
+      expect(authHandler.handleAuthenticate).toHaveBeenCalledTimes(1);
+
+      expect(runtimeMetrics.getSnapshot()).toEqual({
+        connectedSockets: 0,
+        wsEventsHandled: 5,
+        wsEventsRateLimited: 0,
+        wsEventsShed: 4,
+        backpressureActive: true,
+        draining: false,
+      });
+    });
+
+    it("disables backpressure shedding when GATEWAY_OVERLOAD_LAG_MS=0", () => {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = "0";
+      const lagService = {
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 900,
+          meanMs: 500,
+          p99Ms: 800,
+        }),
+      } as unknown as EventLoopLagService;
+      const runtimeMetrics = new RuntimeMetricsService();
+
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        lagService,
+        runtimeMetrics,
+      );
+
+      gw.handleCreateRoom(client, { roomType: "PUBLIC", maxPlayers: 10 });
+
+      expect(roomHandler.handleCreateRoom).toHaveBeenCalledTimes(1);
+      expect(lagService.getCachedLagSnapshot).not.toHaveBeenCalled();
+      expect(runtimeMetrics.getSnapshot().backpressureActive).toBe(false);
+      expect(runtimeMetrics.getSnapshot().wsEventsShed).toBe(0);
+    });
+
+    it("tracks connected sockets and per-socket rate-limited events in RuntimeMetricsService", async () => {
+      const runtimeMetrics = new RuntimeMetricsService();
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        undefined,
+        runtimeMetrics,
+      );
+
+      gw.handleConnection(client);
+      expect(runtimeMetrics.getSnapshot().connectedSockets).toBe(1);
+
+      for (let i = 0; i < 11; i++) {
+        gw.handleSubmitAnswer(client, {
+          matchId: "m1",
+          roundNo: 1,
+          answer: "A",
+          submissionId: `s-${i}`,
+          clientTimestamp: Date.now(),
+        });
+      }
+
+      expect(runtimeMetrics.getSnapshot().wsEventsHandled).toBe(10);
+      expect(runtimeMetrics.getSnapshot().wsEventsRateLimited).toBe(1);
+
+      await gw.handleDisconnect(client);
+      expect(runtimeMetrics.getSnapshot().connectedSockets).toBe(0);
     });
   });
 });

@@ -92,6 +92,21 @@ export interface CardMoveCheckpoint {
   readonly currentRoundAnswers: Map<string, AnswerState> | null;
 }
 
+// Superset of CardMoveCheckpoint covering match-level phase transitions,
+// topic voting mutations, and class assignments. Avoids full JSON
+// `serialize()` / `deserialize()` round-trips on non-bot rollbacks too.
+export interface StateCheckpoint extends CardMoveCheckpoint {
+  readonly status: MatchStatus;
+  readonly startedAt: number | null;
+  readonly endedAt: number | null;
+  readonly phaseEndsAt: number | null;
+  readonly roundResultStartedAt: number | null;
+  readonly topicVotes: Record<string, string> | undefined;
+  readonly bannedTopics: string[] | undefined;
+  readonly activeTopics: string[] | undefined;
+  readonly playerClasses: Map<string, ClassId>;
+}
+
 // Valid State Transitions
 const VALID_TRANSITIONS: Record<MatchStatus, MatchStatus[]> = {
   [MatchStatus.CREATED]: [MatchStatus.COUNTDOWN, MatchStatus.TOPIC_VOTING],
@@ -398,6 +413,88 @@ export class MatchStateMachine {
     }
   }
 
+  captureStateCheckpoint(): StateCheckpoint {
+    return {
+      ...this.captureCardMoveCheckpoint(),
+      status: this.state.status,
+      startedAt: this.state.startedAt,
+      endedAt: this.state.endedAt,
+      phaseEndsAt: this.state.phaseEndsAt,
+      roundResultStartedAt: this.state.roundResultStartedAt,
+      topicVotes: this.state.topicVotes
+        ? { ...this.state.topicVotes }
+        : undefined,
+      bannedTopics: this.state.bannedTopics
+        ? [...this.state.bannedTopics]
+        : undefined,
+      activeTopics: this.state.activeTopics
+        ? [...this.state.activeTopics]
+        : undefined,
+      playerClasses: new Map(this.playerClasses),
+    };
+  }
+
+  restoreStateCheckpoint(checkpoint: StateCheckpoint): void {
+    this.restoreCardMoveCheckpoint(checkpoint);
+    this.state.status = checkpoint.status;
+    this.state.startedAt = checkpoint.startedAt;
+    this.state.endedAt = checkpoint.endedAt;
+    this.state.phaseEndsAt = checkpoint.phaseEndsAt;
+    this.state.roundResultStartedAt = checkpoint.roundResultStartedAt;
+    this.state.topicVotes = checkpoint.topicVotes
+      ? { ...checkpoint.topicVotes }
+      : undefined;
+    this.state.bannedTopics = checkpoint.bannedTopics
+      ? [...checkpoint.bannedTopics]
+      : undefined;
+    this.state.activeTopics = checkpoint.activeTopics
+      ? [...checkpoint.activeTopics]
+      : undefined;
+    this.playerClasses.clear();
+    for (const [playerId, classId] of checkpoint.playerClasses.entries()) {
+      this.playerClasses.set(playerId, classId);
+    }
+  }
+
+  hasSecondChance(playerId: string): boolean {
+    return this.secondChancePlayers.has(playerId);
+  }
+
+  /**
+   * Merge an uncommitted incremental round answer recovered from Redis
+   * (`match:answers:${matchId}`) onto the deserialized snapshot.
+   * Only applies when the active/recovered round matches `roundNo`.
+   */
+  applyRecoveredRoundAnswer(
+    roundNo: number,
+    playerId: string,
+    answer: AnswerState,
+    secondChanceConsumed: boolean,
+  ): boolean {
+    if (!this.currentRound || this.currentRound.roundNo !== roundNo) {
+      return false;
+    }
+    const existing = this.currentRound.answers.get(playerId);
+    const shouldReplace =
+      !existing ||
+      answer.submittedAt > existing.submittedAt ||
+      (secondChanceConsumed && !existing.isCorrect) ||
+      (answer.submittedAt === existing.submittedAt &&
+        existing.submissionId !== answer.submissionId &&
+        secondChanceConsumed);
+    if (!shouldReplace) {
+      if (secondChanceConsumed) {
+        this.secondChancePlayers.delete(playerId);
+      }
+      return false;
+    }
+    this.currentRound.answers.set(playerId, { ...answer });
+    if (secondChanceConsumed) {
+      this.secondChancePlayers.delete(playerId);
+    }
+    return true;
+  }
+
   // Validate Transition (Guard)
   canTransition(to: MatchStatus): boolean {
     return VALID_TRANSITIONS[this.state.status]?.includes(to) ?? false;
@@ -613,12 +710,6 @@ export class MatchStateMachine {
     };
 
     this.currentRound.answers.set(playerId, answerState);
-
-    this.logEvent("ANSWER_SUBMITTED", {
-      playerId,
-      isCorrect,
-      responseTimeMs,
-    });
 
     return answerState;
   }
