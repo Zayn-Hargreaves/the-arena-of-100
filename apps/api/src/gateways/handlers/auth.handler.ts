@@ -44,6 +44,15 @@ export class AuthHandler extends BaseHandler {
   // the invariant explicit and survives any future change in
   // Socket.io's connect/disconnect timing.
   private readonly connectionGeneration = new Map<string, number>();
+  // Service-wide monotonic sequence for in-flight AUTHENTICATE handoffs so
+  // deferred takeover commit + eviction preserves cross-socket ordering and
+  // avoids ABA reuse when completed entries are removed in `finally`.
+  private nextAuthAttemptSeq = 0;
+  private readonly latestAuthAttempt = new Map<string, number>();
+  private readonly pendingAuthAttempts = new Map<
+    string,
+    Map<number, { client: Socket; socketAuthEpoch: number; evicted: boolean }>
+  >();
 
   constructor(
     private readonly authService: AuthService,
@@ -65,113 +74,216 @@ export class AuthHandler extends BaseHandler {
           return;
         }
 
-        // Capture the old socket ID BEFORE recording the new connection so
-        // the kick logic can still find and evict the stale session.
-        const oldSocketId = this.connectedPlayers.get(decoded.userId);
-
         // If this same socket was previously authenticated as a DIFFERENT
         // user, clean up that user's mapping and room channels synchronously
         // BEFORE any `await`. Otherwise an interleaved AUTHENTICATE on the
-        // same socket or a cross-socket takeover could skip the cleanup or
-        // old-socket eviction when this coroutine exits on epoch mismatch.
+        // same socket or a cross-socket takeover could skip the cleanup when
+        // this coroutine exits on epoch mismatch.
         const previousUserId = client.data.userId as string | undefined;
-
-        // Record the new connection BEFORE kicking the old one so that
-        // oldSocket.disconnect(true) and its async handleDisconnect path
-        // see the new socket as the active session (generation mismatch)
-        // and treat the stale socket as non-active.
-        this.connectedPlayers.set(decoded.userId, client.id);
-        const newGen = (this.connectionGeneration.get(decoded.userId) ?? 0) + 1;
-        this.connectionGeneration.set(decoded.userId, newGen);
         const socketAuthEpoch =
           ((client.data.socketAuthEpoch as number | undefined) ?? 0) + 1;
         client.data.socketAuthEpoch = socketAuthEpoch;
-        client.data.connectionGen = newGen;
-        client.data.userId = decoded.userId;
-        client.data.username = decoded.username;
+        client.data.pendingAuthUserId = decoded.userId;
 
-        // Kick existing connection of this user synchronously BEFORE any
-        // `await` so a concurrent re-auth on this socket or takeover by a
-        // third socket cannot drop the eviction of `oldSocketId`.
-        if (oldSocketId && oldSocketId !== client.id) {
-          this.kickSupersededSocket(client, decoded.userId, oldSocketId);
+        const attemptSeq = ++this.nextAuthAttemptSeq;
+        this.latestAuthAttempt.set(decoded.userId, attemptSeq);
+        let userPendingAttempts = this.pendingAuthAttempts.get(decoded.userId);
+        if (!userPendingAttempts) {
+          userPendingAttempts = new Map();
+          this.pendingAuthAttempts.set(decoded.userId, userPendingAttempts);
         }
+        const attemptEntry = { client, socketAuthEpoch, evicted: false };
+        userPendingAttempts.set(attemptSeq, attemptEntry);
 
-        // Synchronous user-switch cleanup BEFORE any `await`:
-        // 1. Always leave stale `room:*` / `room-sub:*` channels on the
-        //    reused socket and track their leave promises on `client.data`
-        //    so any superseding AUTHENTICATE on this socket also awaits them.
-        // 2. If this socket was still the tracked active session for
-        //    `previousUserId`, clear its tracking entry synchronously and
-        //    start the async match-disconnect notification (which runs to
-        //    completion even if a newer auth epoch supersedes this call).
-        let previousUserDisconnectPromise: Promise<void> | null = null;
-        if (previousUserId && previousUserId !== decoded.userId) {
-          this.enqueuePendingRoomLeaves(
-            client,
-            this.leaveUserRoomChannels(client),
-          );
-          if (this.connectedPlayers.get(previousUserId) === client.id) {
-            this.clearTrackedConnection(previousUserId);
-            previousUserDisconnectPromise = this.notifyTrackedUserDisconnect(
-              previousUserId,
-              client.nsp?.server,
-            );
-          }
-        }
-
-        // B4b (revert): the per-player `player:${userId}` channel is the
-        // submitter-private destination for the owner's canonical
-        // ANSWER_RESULT. Cross-node delivery is handled by the Socket.io
-        // Redis adapter. Leave any other `player:*` channel first
-        // (user-switch on a reused socket), then join the new one.
         const playerChannel = getPlayerChannel(decoded.userId);
-        for (const roomName of Array.from(client.rooms ?? [])) {
-          if (roomName === client.id || roomName === playerChannel) continue;
-          if (roomName.startsWith("player:")) {
-            void client.leave(roomName);
+        try {
+          // Synchronous user-switch cleanup BEFORE any `await`:
+          // 1. Always leave stale `room:*` / `room-sub:*` channels on the
+          //    reused socket and track their leave promises on `client.data`
+          //    so any superseding AUTHENTICATE on this socket also awaits them.
+          // 2. If this socket was still the tracked active session for
+          //    `previousUserId`, clear its tracking entry synchronously, start
+          //    the async match-disconnect notification, and track it on
+          //    `client.data` so overlapping auth attempts on this socket wait
+          //    for it before committing takeover.
+          // 3. Clear `client.data.userId` / `username` / `connectionGen` so
+          //    the socket cannot act as `previousUserId` while cleanup is in
+          //    flight, and disconnecting before commit will not touch either
+          //    `previousUserId` or `decoded.userId`.
+          if (previousUserId && previousUserId !== decoded.userId) {
+            this.enqueuePendingRoomLeaves(
+              client,
+              this.leaveUserRoomChannels(client),
+            );
+            if (this.connectedPlayers.get(previousUserId) === client.id) {
+              this.clearTrackedConnection(previousUserId);
+              this.enqueuePendingUserDisconnect(
+                client,
+                this.notifyTrackedUserDisconnect(
+                  previousUserId,
+                  client.nsp?.server,
+                ),
+              );
+            }
+            delete client.data.userId;
+            delete client.data.username;
+            delete client.data.connectionGen;
           }
-        }
-        await client.join(playerChannel);
-        if (
-          !this.isCurrentSocketAuth(client, decoded.userId, socketAuthEpoch)
-        ) {
-          if (client.data?.userId !== decoded.userId) {
-            void client.leave(playerChannel);
-          }
-          return;
-        }
 
-        const pendingRoomLeaves = client.data.pendingRoomLeaves as
-          | Promise<void>
-          | undefined;
-        if (pendingRoomLeaves) {
-          await pendingRoomLeaves;
-          if (client.data.pendingRoomLeaves === pendingRoomLeaves) {
-            delete client.data.pendingRoomLeaves;
+          // B4b (revert): the per-player `player:${userId}` channel is the
+          // submitter-private destination for the owner's canonical
+          // ANSWER_RESULT. Cross-node delivery is handled by the Socket.io
+          // Redis adapter. Leave any other `player:*` channel first
+          // (user-switch on a reused socket), then join the new one.
+          for (const roomName of Array.from(client.rooms ?? [])) {
+            if (roomName === client.id || roomName === playerChannel) continue;
+            if (roomName.startsWith("player:")) {
+              void client.leave(roomName);
+            }
           }
+          await client.join(playerChannel);
           if (
-            !this.isCurrentSocketAuth(client, decoded.userId, socketAuthEpoch)
+            !this.canCommitPendingAuth(
+              client,
+              decoded.userId,
+              socketAuthEpoch,
+              attemptSeq,
+            )
           ) {
+            this.abortSupersededPendingAuth(
+              client,
+              decoded.userId,
+              socketAuthEpoch,
+              playerChannel,
+              attemptEntry,
+            );
             return;
           }
-        }
 
-        if (previousUserDisconnectPromise) {
-          await previousUserDisconnectPromise;
-          if (
-            !this.isCurrentSocketAuth(client, decoded.userId, socketAuthEpoch)
-          ) {
-            return;
+          const pendingRoomLeaves = client.data.pendingRoomLeaves as
+            | Promise<void>
+            | undefined;
+          if (pendingRoomLeaves) {
+            await pendingRoomLeaves;
+            if (client.data.pendingRoomLeaves === pendingRoomLeaves) {
+              delete client.data.pendingRoomLeaves;
+            }
+            if (
+              !this.canCommitPendingAuth(
+                client,
+                decoded.userId,
+                socketAuthEpoch,
+                attemptSeq,
+              )
+            ) {
+              this.abortSupersededPendingAuth(
+                client,
+                decoded.userId,
+                socketAuthEpoch,
+                playerChannel,
+                attemptEntry,
+              );
+              return;
+            }
+          }
+
+          const pendingUserDisconnects = client.data.pendingUserDisconnects as
+            | Promise<void>
+            | undefined;
+          if (pendingUserDisconnects) {
+            await pendingUserDisconnects;
+            if (client.data.pendingUserDisconnects === pendingUserDisconnects) {
+              delete client.data.pendingUserDisconnects;
+            }
+            if (
+              !this.canCommitPendingAuth(
+                client,
+                decoded.userId,
+                socketAuthEpoch,
+                attemptSeq,
+              )
+            ) {
+              this.abortSupersededPendingAuth(
+                client,
+                decoded.userId,
+                socketAuthEpoch,
+                playerChannel,
+                attemptEntry,
+              );
+              return;
+            }
+          }
+
+          // Commit takeover ONLY after all prerequisite async handoff steps
+          // (player channel join + previous-user cleanup) complete. Evicting
+          // `oldSocketId` before handoff commits would prematurely fire its
+          // disconnect handlers (including MatchmakingHandler.handleDisconnect,
+          // deleting the user's queue ticket and `joinedAt` priority) while
+          // the new session is still unconfirmed or even if it aborts.
+          //
+          // Record the new connection BEFORE kicking the old one so that
+          // oldSocket.disconnect(true) and its async handleDisconnect path
+          // see the new socket as the active session (generation mismatch).
+          const oldSocketId = this.connectedPlayers.get(decoded.userId);
+          this.connectedPlayers.set(decoded.userId, client.id);
+          const newGen =
+            (this.connectionGeneration.get(decoded.userId) ?? 0) + 1;
+          this.connectionGeneration.set(decoded.userId, newGen);
+          client.data.connectionGen = newGen;
+          client.data.userId = decoded.userId;
+          client.data.username = decoded.username;
+
+          const evictedSocketIds = new Set<string>();
+          if (oldSocketId && oldSocketId !== client.id) {
+            evictedSocketIds.add(oldSocketId);
+            this.kickSupersededSocket(client, decoded.userId, oldSocketId);
+          }
+          const pendingForUser = this.pendingAuthAttempts.get(decoded.userId);
+          if (pendingForUser) {
+            for (const [pendingSeq, entry] of pendingForUser.entries()) {
+              if (entry.client.id === client.id) continue;
+              if (evictedSocketIds.has(entry.client.id)) {
+                entry.evicted = true;
+                continue;
+              }
+              // Only evict pending attempts strictly older than this commit so
+              // an already-committed socket completing its own re-auth does
+              // not evict a newer in-flight takeover attempt on another socket.
+              if (pendingSeq >= attemptSeq) continue;
+              if (
+                !entry.evicted &&
+                entry.client.disconnected !== true &&
+                entry.client.data?.socketAuthEpoch === entry.socketAuthEpoch &&
+                entry.client.data?.pendingAuthUserId === decoded.userId
+              ) {
+                entry.evicted = true;
+                evictedSocketIds.add(entry.client.id);
+                this.kickSupersededSocketInstance(entry.client, decoded.userId);
+              }
+            }
+          }
+
+          client.emit(ServerEvent.AUTHENTICATED, {
+            userId: decoded.userId,
+            username: decoded.username,
+          } satisfies AuthenticatedPayload);
+
+          this.logger.log(`Player authenticated: ${decoded.username}`);
+        } finally {
+          const attempts = this.pendingAuthAttempts.get(decoded.userId);
+          if (attempts) {
+            attempts.delete(attemptSeq);
+            if (attempts.size === 0) {
+              this.pendingAuthAttempts.delete(decoded.userId);
+            }
+          }
+          if (this.latestAuthAttempt.get(decoded.userId) === attemptSeq) {
+            this.latestAuthAttempt.delete(decoded.userId);
+          }
+          if (client.data?.socketAuthEpoch === socketAuthEpoch) {
+            delete client.data.pendingAuthUserId;
           }
         }
-
-        client.emit(ServerEvent.AUTHENTICATED, {
-          userId: decoded.userId,
-          username: decoded.username,
-        } satisfies AuthenticatedPayload);
-
-        this.logger.log(`Player authenticated: ${decoded.username}`);
 
         // Reconnection sync: restore room/match state bound to this auth epoch
         await this.syncReconnection(client, decoded.userId, socketAuthEpoch);
@@ -246,12 +358,7 @@ export class AuthHandler extends BaseHandler {
   ) {
     const oldSocket = client.nsp?.sockets.get(oldSocketId);
     if (oldSocket) {
-      this.logger.log(`Kicking old socket: ${oldSocketId} for user: ${userId}`);
-      oldSocket.emit(ServerEvent.ERROR, {
-        code: ErrorCode.UNAUTHORIZED,
-        message: ERROR_MESSAGE_KEYS[ErrorCode.UNAUTHORIZED],
-      });
-      oldSocket.disconnect(true);
+      this.kickSupersededSocketInstance(oldSocket, userId);
     } else {
       // L1 fix: the old socket ID is in our map but Socket.IO has already
       // cleaned it up (e.g. process was OOM-killed and the `disconnect`
@@ -262,6 +369,15 @@ export class AuthHandler extends BaseHandler {
         `Connected-players map had stale entry for user ${userId} (socket ${oldSocketId} no longer in namespace); cleaned up by overwrite`,
       );
     }
+  }
+
+  private kickSupersededSocketInstance(oldSocket: Socket, userId: string) {
+    this.logger.log(`Kicking old socket: ${oldSocket.id} for user: ${userId}`);
+    oldSocket.emit(ServerEvent.ERROR, {
+      code: ErrorCode.UNAUTHORIZED,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.UNAUTHORIZED],
+    });
+    oldSocket.disconnect(true);
   }
 
   private leaveUserRoomChannels(client: Socket): Promise<unknown>[] {
@@ -288,6 +404,88 @@ export class AuthHandler extends BaseHandler {
     client.data.pendingRoomLeaves = existing
       ? Promise.allSettled([existing, batch]).then(() => undefined)
       : batch;
+  }
+
+  private enqueuePendingUserDisconnect(
+    client: Socket,
+    disconnectPromise: Promise<void>,
+  ) {
+    const existing = client.data.pendingUserDisconnects as
+      | Promise<void>
+      | undefined;
+    const settled = Promise.allSettled([disconnectPromise]).then(
+      () => undefined,
+    );
+    client.data.pendingUserDisconnects = existing
+      ? Promise.allSettled([existing, settled]).then(() => undefined)
+      : settled;
+  }
+
+  private canCommitPendingAuth(
+    client: Socket,
+    userId: string,
+    socketAuthEpoch: number,
+    attemptSeq: number,
+  ): boolean {
+    if (
+      client.disconnected === true ||
+      client.data?.socketAuthEpoch !== socketAuthEpoch
+    ) {
+      return false;
+    }
+    // Allow either the latest auth attempt for `userId` OR an already-committed
+    // socket finishing its own same-user re-auth while another socket's newer
+    // takeover attempt is still uncommitted (so the committed socket's client
+    // waiter receives AUTHENTICATED instead of hanging until AUTH_TIMEOUT_MS if
+    // the newer socket aborts or takes too long).
+    return (
+      this.latestAuthAttempt.get(userId) === attemptSeq ||
+      this.connectedPlayers.get(userId) === client.id
+    );
+  }
+
+  private abortSupersededPendingAuth(
+    client: Socket,
+    userId: string,
+    socketAuthEpoch: number,
+    playerChannel: string,
+    attemptEntry: { evicted: boolean },
+  ) {
+    this.leavePlayerChannelIfNotOwned(
+      client,
+      userId,
+      socketAuthEpoch,
+      playerChannel,
+    );
+    // If another socket superseded this uncommitted handoff attempt for the
+    // same user (still connected, still on this epoch, not already evicted,
+    // and NOT the currently committed active socket for `userId`), evict this
+    // intermediate socket so its client does not hang until auth timeout.
+    // Never evict when this socket IS the committed session for `userId` —
+    // that session stays alive until the superseding socket actually commits.
+    if (
+      !attemptEntry.evicted &&
+      client.disconnected !== true &&
+      client.data?.socketAuthEpoch === socketAuthEpoch &&
+      this.connectedPlayers.get(userId) !== client.id
+    ) {
+      attemptEntry.evicted = true;
+      this.kickSupersededSocketInstance(client, userId);
+    }
+  }
+
+  private leavePlayerChannelIfNotOwned(
+    client: Socket,
+    userId: string,
+    socketAuthEpoch: number,
+    playerChannel: string,
+  ) {
+    const newerSameUserAttemptOnSocket =
+      client.data?.pendingAuthUserId === userId &&
+      client.data?.socketAuthEpoch !== socketAuthEpoch;
+    if (client.data?.userId !== userId && !newerSameUserAttemptOnSocket) {
+      void client.leave(playerChannel);
+    }
   }
 
   private async handleTrackedUserSwitchDisconnect(

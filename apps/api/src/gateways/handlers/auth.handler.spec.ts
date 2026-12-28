@@ -1240,9 +1240,10 @@ describe("AuthHandler", () => {
         // B2 arrives before B1 resumes.
         const b2 = handler.handleAuthenticate(client, { token: "token-b" });
 
-        // Alice's tracking entry was already cleared synchronously.
+        // Alice's tracking entry was already cleared synchronously, while
+        // Bob's takeover is deferred until Alice's pending room leaves settle.
         expect((handler as any).connectedPlayers.get("u-a")).toBeUndefined();
-        expect((handler as any).connectedPlayers.get("u-b")).toBe(client.id);
+        expect((handler as any).connectedPlayers.get("u-b")).toBeUndefined();
 
         // B2 must wait for Alice's pending room leave before emitting AUTHENTICATED.
         await Promise.resolve();
@@ -1255,6 +1256,8 @@ describe("AuthHandler", () => {
         resolveRoomLeave();
         resolveFirstJoin();
         await Promise.all([b1, b2]);
+
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(client.id);
 
         expect(client.leave).toHaveBeenCalledWith("room:room-a");
         expect(client.leave).toHaveBeenCalledWith("room-sub:room-a:u-a:rp-a");
@@ -1326,9 +1329,14 @@ describe("AuthHandler", () => {
         mockSockets.set(s1.id, s1);
 
         const auth1 = handler.handleAuthenticate(s1, { token: "t1" });
-        const auth2 = handler.handleAuthenticate(s1, { token: "t1" });
+        // While auth1 is still suspended on join, S0 is NOT prematurely evicted.
+        await Promise.resolve();
+        expect(s0.disconnect).not.toHaveBeenCalled();
 
-        // S0 is kicked immediately before S1 even resolves join.
+        const auth2 = handler.handleAuthenticate(s1, { token: "t1" });
+        // Once auth2 completes its own join and commits handoff (even while
+        // auth1 is still suspended on firstJoinGate), S0 IS evicted.
+        await auth2;
         expect(s0.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
           code: ErrorCode.UNAUTHORIZED,
           message: ERROR_MESSAGE_KEYS[ErrorCode.UNAUTHORIZED],
@@ -1336,8 +1344,10 @@ describe("AuthHandler", () => {
         expect(s0.disconnect).toHaveBeenCalledWith(true);
 
         resolveFirstJoin();
-        await Promise.all([auth1, auth2]);
+        await auth1;
         expect((handler as any).connectedPlayers.get("u-dup")).toBe(s1.id);
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
       });
 
       it("kicks both S0 and intermediate S1 when S2 takes over while S1 is awaiting user-switch cleanup", async () => {
@@ -1397,6 +1407,453 @@ describe("AuthHandler", () => {
         expect(s2.disconnect).not.toHaveBeenCalled();
         expect((handler as any).connectedPlayers.get("u-u")).toBe(s2.id);
         expect((handler as any).connectedPlayers.get("u-a")).toBeUndefined();
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
+      });
+
+      it("does not evict B's active socket (or trigger disconnect cleanup) while S1 awaits A's disconnect cleanup, and preserves S0 if S1 aborts", async () => {
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        const leaveQueueOnDisconnect = vi.fn();
+        const makeSocket = (id: string) => {
+          const sock: any = {
+            id,
+            disconnected: false,
+            emit: vi.fn(),
+            disconnect: vi.fn(() => {
+              sock.disconnected = true;
+              // Simulate GameGateway.handleDisconnect -> MatchmakingHandler.handleDisconnect
+              if (sock.data?.userId) {
+                leaveQueueOnDisconnect(sock.data.userId, sock.id);
+              }
+            }),
+            join: vi.fn(),
+            leave: vi.fn(),
+            rooms: new Set<string>([id]),
+            data: {},
+            nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+          };
+          mockSockets.set(id, sock);
+          return sock as Socket;
+        };
+
+        const s0 = makeSocket("socket-b-old");
+        const s1 = makeSocket("socket-a-switch");
+
+        await handler.handleAuthenticate(s0, { token: "token-b" });
+        await handler.handleAuthenticate(s1, { token: "token-a" });
+
+        let resolveAliceLookup!: (rooms: any[]) => void;
+        const aliceLookupGate = new Promise<any[]>((resolve) => {
+          resolveAliceLookup = resolve;
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a") return aliceLookupGate;
+            return [];
+          },
+        );
+
+        const s1Auth = handler.handleAuthenticate(s1, { token: "token-b" });
+        // Flush microtasks so s1 joins player:u-b and suspends on Alice's cleanup.
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // During A's cleanup wait, B's old socket S0 MUST remain active and
+        // its matchmaking ticket must NOT be deleted prematurely.
+        expect(s0.disconnect).not.toHaveBeenCalled();
+        expect(leaveQueueOnDisconnect).not.toHaveBeenCalled();
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s0.id);
+
+        // Now S1 disconnects before handoff completes.
+        (s1 as any).disconnected = true;
+        await handler.handleDisconnect(s1);
+        resolveAliceLookup([]);
+        await s1Auth;
+
+        // S0 is STILL the live session for B and was never evicted.
+        expect(s0.disconnect).not.toHaveBeenCalled();
+        expect(leaveQueueOnDisconnect).not.toHaveBeenCalled();
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s0.id);
+        expect((handler as any).connectedPlayers.get("u-a")).toBeUndefined();
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
+      });
+
+      it("defers evicting B's old socket until A's cleanup completes even when two B auths overlap on S1", async () => {
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        const makeSocket = (id: string) => {
+          const sock: any = {
+            id,
+            disconnected: false,
+            emit: vi.fn(),
+            disconnect: vi.fn(() => {
+              sock.disconnected = true;
+            }),
+            join: vi.fn(),
+            leave: vi.fn(),
+            rooms: new Set<string>([id]),
+            data: {},
+            nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+          };
+          mockSockets.set(id, sock);
+          return sock as Socket;
+        };
+
+        const s0 = makeSocket("socket-b-old");
+        const s1 = makeSocket("socket-a-switch");
+
+        await handler.handleAuthenticate(s0, { token: "token-b" });
+        await handler.handleAuthenticate(s1, { token: "token-a" });
+
+        let resolveAliceLookup!: (rooms: any[]) => void;
+        const aliceLookupGate = new Promise<any[]>((resolve) => {
+          resolveAliceLookup = resolve;
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a") return aliceLookupGate;
+            return [];
+          },
+        );
+
+        const b1 = handler.handleAuthenticate(s1, { token: "token-b" });
+        const b2 = handler.handleAuthenticate(s1, { token: "token-b" });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Neither b1 nor b2 may evict S0 while Alice's disconnect cleanup is still pending.
+        expect(s0.disconnect).not.toHaveBeenCalled();
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s0.id);
+
+        resolveAliceLookup([]);
+        await Promise.all([b1, b2]);
+
+        expect(s0.disconnect).toHaveBeenCalledTimes(1);
+        expect(s0.disconnect).toHaveBeenCalledWith(true);
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s1.id);
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
+      });
+
+      it("does not evict B's S0 or S1 when S1 switches A->B->C mid-cleanup and S2 takes over B", async () => {
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          if (token === "token-c") {
+            return { userId: "u-c", username: "Carol", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        const makeSocket = (id: string) => {
+          const sock: any = {
+            id,
+            disconnected: false,
+            emit: vi.fn(),
+            disconnect: vi.fn(() => {
+              sock.disconnected = true;
+            }),
+            join: vi.fn(),
+            leave: vi.fn(),
+            rooms: new Set<string>([id]),
+            data: {},
+            nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+          };
+          mockSockets.set(id, sock);
+          return sock as Socket;
+        };
+
+        const s0 = makeSocket("socket-b-old");
+        const s1 = makeSocket("socket-a-to-b-to-c");
+        const s2 = makeSocket("socket-b-new");
+
+        await handler.handleAuthenticate(s0, { token: "token-b" });
+        await handler.handleAuthenticate(s1, { token: "token-a" });
+
+        let resolveAliceLookup!: (rooms: any[]) => void;
+        const aliceLookupGate = new Promise<any[]>((resolve) => {
+          resolveAliceLookup = resolve;
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a") return aliceLookupGate;
+            return [];
+          },
+        );
+
+        const s1AuthB = handler.handleAuthenticate(s1, { token: "token-b" });
+        // Before Alice's cleanup settles, S1 switches to Carol instead.
+        const s1AuthC = handler.handleAuthenticate(s1, { token: "token-c" });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // S0 was NOT kicked by S1's aborted B attempt.
+        expect(s0.disconnect).not.toHaveBeenCalled();
+
+        // S2 takes over B: kicks S0, must NOT kick S1 (which already moved to C).
+        await handler.handleAuthenticate(s2, { token: "token-b" });
+        expect(s0.disconnect).toHaveBeenCalledWith(true);
+        expect(s1.disconnect).not.toHaveBeenCalled();
+
+        resolveAliceLookup([]);
+        await Promise.all([s1AuthB, s1AuthC]);
+
+        expect(s1.disconnect).not.toHaveBeenCalled();
+        expect(s2.disconnect).not.toHaveBeenCalled();
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s2.id);
+        expect((handler as any).connectedPlayers.get("u-c")).toBe(s1.id);
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
+      });
+
+      it("still emits AUTHENTICATED when committed socket S0 finishes re-auth while newer S1 is awaiting Alice's cleanup and then aborts", async () => {
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        let resolveS0ReauthJoin!: () => void;
+        const s0ReauthJoinGate = new Promise<void>((resolve) => {
+          resolveS0ReauthJoin = resolve;
+        });
+        let s0JoinCount = 0;
+
+        const makeSocket = (id: string, suspendSecondJoin = false) => {
+          const sock: any = {
+            id,
+            disconnected: false,
+            emit: vi.fn(),
+            disconnect: vi.fn(() => {
+              sock.disconnected = true;
+            }),
+            join: vi.fn().mockImplementation(async () => {
+              if (suspendSecondJoin) {
+                s0JoinCount += 1;
+                if (s0JoinCount === 2) {
+                  await s0ReauthJoinGate;
+                }
+              }
+            }),
+            leave: vi.fn(),
+            rooms: new Set<string>([id]),
+            data: {},
+            nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+          };
+          mockSockets.set(id, sock);
+          return sock as Socket;
+        };
+
+        const s0 = makeSocket("socket-b-committed", true);
+        const s1 = makeSocket("socket-a-takeover");
+
+        await handler.handleAuthenticate(s0, { token: "token-b" });
+        await handler.handleAuthenticate(s1, { token: "token-a" });
+        vi.mocked(s0.emit).mockClear();
+
+        let resolveAliceLookup!: (rooms: any[]) => void;
+        const aliceLookupGate = new Promise<any[]>((resolve) => {
+          resolveAliceLookup = resolve;
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a") return aliceLookupGate;
+            return [];
+          },
+        );
+
+        // S0 (already committed for Bob) starts re-auth and suspends on join.
+        const s0Reauth = handler.handleAuthenticate(s0, { token: "token-b" });
+        // S1 starts takeover for Bob and suspends on Alice's cleanup.
+        const s1Takeover = handler.handleAuthenticate(s1, { token: "token-b" });
+
+        // S0's join completes while S1 is still awaiting Alice's cleanup.
+        resolveS0ReauthJoin();
+        await s0Reauth;
+
+        // S0 MUST resolve its client auth waiter with AUTHENTICATED (no timeout),
+        // stay connected, and NOT prematurely evict the newer pending S1.
+        expect(s0.emit).toHaveBeenCalledWith(ServerEvent.AUTHENTICATED, {
+          userId: "u-b",
+          username: "Bob",
+        });
+        expect(s0.disconnect).not.toHaveBeenCalled();
+        expect(s1.disconnect).not.toHaveBeenCalled();
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s0.id);
+
+        // S1 disconnects before committing takeover.
+        (s1 as any).disconnected = true;
+        resolveAliceLookup([]);
+        await s1Takeover;
+
+        expect(s0.disconnect).not.toHaveBeenCalled();
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s0.id);
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
+      });
+
+      it("still lets newer S1 take over and evict S0 after S0 completed its own re-auth during S1's cleanup wait", async () => {
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        let resolveS0ReauthJoin!: () => void;
+        const s0ReauthJoinGate = new Promise<void>((resolve) => {
+          resolveS0ReauthJoin = resolve;
+        });
+        let s0JoinCount = 0;
+
+        const makeSocket = (id: string, suspendSecondJoin = false) => {
+          const sock: any = {
+            id,
+            disconnected: false,
+            emit: vi.fn(),
+            disconnect: vi.fn(() => {
+              sock.disconnected = true;
+            }),
+            join: vi.fn().mockImplementation(async () => {
+              if (suspendSecondJoin) {
+                s0JoinCount += 1;
+                if (s0JoinCount === 2) {
+                  await s0ReauthJoinGate;
+                }
+              }
+            }),
+            leave: vi.fn(),
+            rooms: new Set<string>([id]),
+            data: {},
+            nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+          };
+          mockSockets.set(id, sock);
+          return sock as Socket;
+        };
+
+        const s0 = makeSocket("socket-b-committed", true);
+        const s1 = makeSocket("socket-a-takeover");
+
+        await handler.handleAuthenticate(s0, { token: "token-b" });
+        await handler.handleAuthenticate(s1, { token: "token-a" });
+        vi.mocked(s0.emit).mockClear();
+        vi.mocked(s1.emit).mockClear();
+
+        let resolveAliceLookup!: (rooms: any[]) => void;
+        const aliceLookupGate = new Promise<any[]>((resolve) => {
+          resolveAliceLookup = resolve;
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a") return aliceLookupGate;
+            return [];
+          },
+        );
+
+        const s0Reauth = handler.handleAuthenticate(s0, { token: "token-b" });
+        const s1Takeover = handler.handleAuthenticate(s1, { token: "token-b" });
+
+        // S0 completes re-auth first while S1 is awaiting Alice's cleanup.
+        resolveS0ReauthJoin();
+        await s0Reauth;
+        expect(s0.emit).toHaveBeenCalledWith(ServerEvent.AUTHENTICATED, {
+          userId: "u-b",
+          username: "Bob",
+        });
+
+        // Now S1 completes Alice's cleanup and commits takeover.
+        resolveAliceLookup([]);
+        await s1Takeover;
+
+        expect(s0.disconnect).toHaveBeenCalledTimes(1);
+        expect(s0.disconnect).toHaveBeenCalledWith(true);
+        expect(s1.emit).toHaveBeenCalledWith(ServerEvent.AUTHENTICATED, {
+          userId: "u-b",
+          username: "Bob",
+        });
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s1.id);
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
+      });
+
+      it("does not double-evict S0 or emit AUTHENTICATED if S1 commits before S0's re-auth join resolves", async () => {
+        vi.mocked(authService.verifyToken).mockReturnValue({
+          userId: "u-b",
+          username: "Bob",
+          role: "GUEST" as any,
+        });
+
+        let resolveS0ReauthJoin!: () => void;
+        const s0ReauthJoinGate = new Promise<void>((resolve) => {
+          resolveS0ReauthJoin = resolve;
+        });
+        let s0JoinCount = 0;
+
+        // Deliberately leave `disconnected: false` in s0.disconnect mock to verify
+        // the `entry.evicted` guard prevents double eviction even without mutation.
+        const s0: any = {
+          id: "socket-b-old",
+          disconnected: false,
+          emit: vi.fn(),
+          disconnect: vi.fn(),
+          join: vi.fn().mockImplementation(async () => {
+            s0JoinCount += 1;
+            if (s0JoinCount === 2) {
+              await s0ReauthJoinGate;
+            }
+          }),
+          leave: vi.fn(),
+          rooms: new Set<string>(["socket-b-old"]),
+          data: {},
+          nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+        };
+        const s1: any = {
+          id: "socket-b-new",
+          disconnected: false,
+          emit: vi.fn(),
+          disconnect: vi.fn(),
+          join: vi.fn(),
+          leave: vi.fn(),
+          rooms: new Set<string>(["socket-b-new"]),
+          data: {},
+          nsp: { sockets: mockSockets, server: { to: vi.fn() } },
+        };
+        mockSockets.set(s0.id, s0);
+        mockSockets.set(s1.id, s1);
+
+        await handler.handleAuthenticate(s0, { token: "token-b" });
+        vi.mocked(s0.emit).mockClear();
+
+        const s0Reauth = handler.handleAuthenticate(s0, { token: "token-b" });
+        await handler.handleAuthenticate(s1, { token: "token-b" });
+
+        expect(s0.disconnect).toHaveBeenCalledTimes(1);
+
+        resolveS0ReauthJoin();
+        await s0Reauth;
+
+        expect(s0.disconnect).toHaveBeenCalledTimes(1);
+        expect(s0.emit).not.toHaveBeenCalledWith(
+          ServerEvent.AUTHENTICATED,
+          expect.anything(),
+        );
+        expect((handler as any).connectedPlayers.get("u-b")).toBe(s1.id);
+        expect((handler as any).pendingAuthAttempts.size).toBe(0);
+        expect((handler as any).latestAuthAttempt.size).toBe(0);
       });
     });
   });
