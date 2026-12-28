@@ -70,9 +70,15 @@ export function CardTargetPicker({
 
   const [searchQuery, setSearchQuery] = React.useState("");
   const dialogRef = React.useRef<HTMLDialogElement>(null);
+  const cancelButtonRef = React.useRef<HTMLButtonElement>(null);
   const previousActiveElement = React.useRef<HTMLElement | null>(null);
   const onCancelRef = React.useRef(onCancel);
   onCancelRef.current = onCancel;
+
+  React.useEffect(() => {
+    if (shouldBypassDialog || targets.length > 0) return;
+    cancelButtonRef.current?.focus();
+  }, [shouldBypassDialog, targets.length]);
 
   React.useEffect(() => {
     if (shouldBypassDialog) return;
@@ -300,6 +306,7 @@ export function CardTargetPicker({
             </span>
           )}
           <button
+            ref={cancelButtonRef}
             type="button"
             onClick={onCancel}
             className="rounded-xl border-2 border-candy-ink bg-white hover:bg-candy-cloud px-4 py-1.5 text-xs font-bold text-candy-ink shadow-[2px_2px_0_0_#2B2D42] transition-colors"

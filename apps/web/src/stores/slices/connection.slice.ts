@@ -34,6 +34,7 @@ import {
   type SocketState,
 } from "../socket-store.types";
 import { debugLog, waitForAuthAck } from "../socket-store.helpers";
+import { AuthSupersededError } from "./auth.slice";
 import {
   applyAnswerResultState,
   applyAuthenticatedState,
@@ -148,6 +149,25 @@ function handleFailedEventError(data: ErrorPayload, set: SliceSet): void {
   }
 }
 
+function applySocketDisconnectedState(
+  state: SocketState,
+): Partial<SocketState> {
+  return {
+    isConnected: false,
+    isAuthenticated: false,
+    pendingAnswer: null,
+    heartbeatInterval: null,
+    matchmaking: {
+      ...state.matchmaking,
+      isQueued: false,
+      queuedAt: null,
+      elapsedSeconds: 0,
+      estimatedWaitSeconds: 0,
+      playersInQueue: 0,
+    },
+  };
+}
+
 function handleSocketError(
   data: ErrorPayload,
   newSocket: Socket,
@@ -166,6 +186,7 @@ function handleSocketError(
       const { heartbeatInterval: hb } = get();
       if (hb) clearInterval(hb);
       clearTopicVoteState();
+      clearCardCommandState();
       set((state) => applyUnauthorizedErrorState(data.message, state));
     }
     newSocket.disconnect();
@@ -281,6 +302,10 @@ export const createConnectionSlice: StateCreator<
             clearInterval(state.heartbeatInterval);
           }
           if (state.socket) {
+            // Mirror the disconnect listener cleanup before removeAllListeners()
+            // suppresses it when replacing an unauthenticated live socket.
+            clearTopicVoteState();
+            set(applySocketDisconnectedState);
             state.socket.removeAllListeners();
             state.socket.disconnect();
           }
@@ -296,6 +321,7 @@ export const createConnectionSlice: StateCreator<
             matchId: string;
             lastSeenSeqNo: number;
           } | null = null;
+          let ignoringStaleAuthRestore = false;
 
           let isInitialConnect = true;
           newSocket.on("connect", () => {
@@ -319,21 +345,9 @@ export const createConnectionSlice: StateCreator<
             }
             // Do not assume pending topic votes were rejected on disconnect;
             // server-confirmed myVotedTopic arrives in SNAPSHOT on reconnect.
+            ignoringStaleAuthRestore = false;
             clearTopicVoteState();
-            set((state) => ({
-              isConnected: false,
-              isAuthenticated: false,
-              pendingAnswer: null,
-              heartbeatInterval: null,
-              matchmaking: {
-                ...state.matchmaking,
-                isQueued: false,
-                queuedAt: null,
-                elapsedSeconds: 0,
-                estimatedWaitSeconds: 0,
-                playersInQueue: 0,
-              },
-            }));
+            set(applySocketDisconnectedState);
             debugLog("🔌 Disconnected from game server");
           });
 
@@ -341,11 +355,15 @@ export const createConnectionSlice: StateCreator<
             if (get().socket !== newSocket) return;
             const currentUserId = get().userId;
             if (currentUserId && data?.userId !== currentUserId) {
+              if (!get().isAuthenticated) {
+                ignoringStaleAuthRestore = true;
+              }
               debugLog(
                 `⚠️ Ignoring stale AUTHENTICATED event for user ${data?.userId} (current user: ${currentUserId})`,
               );
               return;
             }
+            ignoringStaleAuthRestore = false;
             set(applyAuthenticatedState(data));
             if (!get().heartbeatInterval) {
               startHeartbeatInterval(newSocket, get, set);
@@ -369,6 +387,12 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.ROOM_JOINED, (data: RoomJoinedPayload) => {
             if (get().socket !== newSocket) return;
+            if (ignoringStaleAuthRestore) {
+              debugLog(
+                `⚠️ Ignoring stale ROOM_JOINED event for room ${data.code} after stale AUTHENTICATED`,
+              );
+              return;
+            }
             set(applyRoomJoinedState(data));
             debugLog("🏠 Room joined", {
               code: data.code,
@@ -548,6 +572,12 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.SNAPSHOT, (data: SnapshotPayload) => {
             if (get().socket !== newSocket) return;
+            if (ignoringStaleAuthRestore) {
+              debugLog(
+                `⚠️ Ignoring stale SNAPSHOT event for match ${data.matchId} after stale AUTHENTICATED`,
+              );
+              return;
+            }
 
             const hasPendingVote = hasPendingTopicVoteCommands(data.matchId);
             if (data.myVotedTopic !== undefined) {
@@ -654,8 +684,9 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.ROOM_TERMINATED,
             (data: RoomTerminatedPayload) => {
               if (get().socket !== newSocket) return;
+              if (ignoringStaleAuthRestore) return;
               const currentRoomId = get().room?.id;
-              if (currentRoomId && currentRoomId !== data.roomId) return;
+              if (!currentRoomId || currentRoomId !== data.roomId) return;
               clearCardCommandState();
               set(applyRoomTerminatedState(data));
               console.warn("🛑 Room terminated by server:", data);
@@ -684,8 +715,9 @@ export const createConnectionSlice: StateCreator<
             effectiveToken = get().accessToken;
             if (!effectiveToken) {
               // A newer auth flow (e.g. authenticate() awaiting login) has not
-              // produced a token yet; leave this socket untouched for it.
-              return;
+              // produced a token yet; leave this socket untouched for it, and
+              // signal supersession so callers do not continue into authenticate().
+              throw new AuthSupersededError();
             }
           }
 
@@ -723,13 +755,16 @@ export const createConnectionSlice: StateCreator<
             try {
               await authPromise;
             } catch (error) {
-              if (
-                get().socket !== newSocket ||
-                connectGeneration !== generation
-              ) {
+              if (connectGeneration !== generation) {
                 return;
               }
               if (get().getAuthGeneration() !== authGenAtEmit) {
+                if (get().socket !== newSocket) {
+                  if (get().socket === null) {
+                    throw error;
+                  }
+                  return;
+                }
                 if (get().isAuthenticated) {
                   startHeartbeatInterval(newSocket, get, set);
                   return;
@@ -740,6 +775,15 @@ export const createConnectionSlice: StateCreator<
                 }
                 effectiveToken = nextToken;
                 continue;
+              }
+              if (get().socket !== newSocket) {
+                // handleSocketError already cleared socket to null for
+                // INVALID_TOKEN / UNAUTHORIZED on this attempt; still surface
+                // the rejection to callers like updateAuth().
+                if (get().socket === null) {
+                  throw error;
+                }
+                return;
               }
               const message =
                 error instanceof Error

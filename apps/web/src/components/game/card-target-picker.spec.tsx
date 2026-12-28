@@ -149,4 +149,36 @@ describe("CardTargetPicker", () => {
     await Promise.resolve();
     expect(onPick).toHaveBeenCalledTimes(2);
   });
+
+  it("moves focus to the footer cancel button when targets become empty while search input has focus", () => {
+    const onPick = vi.fn();
+    const onCancel = vi.fn();
+    const { rerender } = render(
+      <CardTargetPicker
+        cardId="CB-1"
+        offerSeqNo={4}
+        targets={TARGETS}
+        onPick={onPick}
+        onCancel={onCancel}
+      />,
+    );
+
+    const searchInput = screen.getByLabelText("picker.searchLabel");
+    searchInput.focus();
+    expect(document.activeElement).toBe(searchInput);
+
+    rerender(
+      <CardTargetPicker
+        cardId="CB-1"
+        offerSeqNo={4}
+        targets={[]}
+        onPick={onPick}
+        onCancel={onCancel}
+      />,
+    );
+
+    const cancelButtons = screen.getAllByRole("button", { name: "cancel" });
+    const footerCancelButton = cancelButtons.at(-1);
+    expect(document.activeElement).toBe(footerCancelButton);
+  });
 });

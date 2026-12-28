@@ -59,7 +59,7 @@ describe("auth.slice", () => {
     const slice = createAuthSlice(set as never, get as never, {} as never);
     state = { ...state, ...slice };
 
-    return { socket, getState: get };
+    return { socket, getState: get, setState: set };
   }
 
   it("authenticates guest via HttpOnly cookie without sending guestSecret in body", async () => {
@@ -436,6 +436,114 @@ describe("auth.slice", () => {
     await expect(secondUpdate).resolves.toBeUndefined();
     expect(getState().accessToken).toBe("user-jwt");
     expect(getState().userId).toBe("user-2");
+    expect(getState().isAuthenticated).toBe(true);
+  });
+
+  it("clears previous user room, match, and matchmaking state when authenticate switches user", async () => {
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        accessToken: "bob-jwt",
+        user: {
+          id: "bob",
+          username: "Bob",
+          role: "GUEST",
+        },
+      }),
+    });
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+    const { getState, setState } = setupAuthStore();
+    setState({
+      userId: "alice",
+      username: "Alice",
+      accessToken: "alice-jwt",
+      isAuthenticated: true,
+      room: {
+        id: "room-alice",
+        code: "ALICE1",
+      } as unknown as SocketState["room"],
+      match: { id: "match-alice" } as unknown as SocketState["match"],
+      lastSeenSeqNo: 12,
+      matchmaking: {
+        isQueued: true,
+        queuedAt: 1000,
+        elapsedSeconds: 4,
+        estimatedWaitSeconds: 15,
+        playersInQueue: 6,
+        matchedRoomCode: "ALICE1",
+        matchedRoomId: "room-alice",
+        matchedMatchId: "match-alice",
+      },
+    });
+
+    await getState().authenticate("Bob");
+
+    expect(getState().userId).toBe("bob");
+    expect(getState().room).toBeNull();
+    expect(getState().match).toBeNull();
+    expect(getState().lastSeenSeqNo).toBe(0);
+    expect(getState().matchmaking).toEqual({
+      isQueued: false,
+      queuedAt: null,
+      elapsedSeconds: 0,
+      estimatedWaitSeconds: 0,
+      playersInQueue: 0,
+      matchedRoomCode: null,
+      matchedRoomId: null,
+      matchedMatchId: null,
+    });
+  });
+
+  it("resets isAuthenticated to false before ACK and rejects with AuthSupersededError if superseded before ACK resolves", async () => {
+    let resolveGuestAck!: () => void;
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        accessToken: "bob-jwt",
+        user: {
+          id: "bob",
+          username: "Bob",
+          role: "GUEST",
+        },
+      }),
+    });
+    waitForAuthAckMock
+      .mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          resolveGuestAck = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const { socket, getState, setState } = setupAuthStore();
+    setState({
+      userId: "alice",
+      username: "Alice",
+      accessToken: "alice-jwt",
+      isAuthenticated: true,
+    });
+
+    const guestAuthPromise = getState().authenticate("Bob");
+    await vi.waitFor(() => expect(waitForAuthAckMock).toHaveBeenCalledTimes(1));
+
+    // Must drop isAuthenticated while awaiting Bob's ACK.
+    expect(getState().isAuthenticated).toBe(false);
+    expect(getState().userId).toBe("bob");
+
+    // Another session supersedes before Bob's ACK resolves.
+    const adminUpdatePromise = getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    resolveGuestAck();
+
+    await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    await expect(adminUpdatePromise).resolves.toBeUndefined();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(getState().userId).toBe("admin-1");
     expect(getState().isAuthenticated).toBe(true);
   });
 });

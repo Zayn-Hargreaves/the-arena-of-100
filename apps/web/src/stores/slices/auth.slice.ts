@@ -1,7 +1,14 @@
 import type { StateCreator } from "zustand";
 import { ClientEvent } from "@arena/shared";
 import { loginAsGuest, refreshAuthToken } from "@/lib/api/auth";
-import type { SocketState } from "../socket-store.types";
+import {
+  createInitialCardState,
+  type SocketState,
+} from "../socket-store.types";
+import {
+  clearCardCommandState,
+  clearTopicVoteState,
+} from "../socket-store.state-maps";
 import {
   emitIfConnected,
   requireSocket,
@@ -31,6 +38,33 @@ export interface AuthSlice {
   }) => Promise<void>;
   refreshAccessToken: () => Promise<string | null>;
   getAuthGeneration: () => number;
+}
+
+function buildUserSwitchResetState(): Partial<SocketState> {
+  return {
+    room: null,
+    match: null,
+    cardState: createInitialCardState(),
+    topicVoting: null,
+    remainingCount: null,
+    lastAnswerResult: null,
+    pendingAnswer: null,
+    isEliminated: false,
+    eliminationReason: null,
+    roomTerminated: false,
+    roomTerminationMessage: null,
+    lastSeenSeqNo: 0,
+    matchmaking: {
+      isQueued: false,
+      queuedAt: null,
+      elapsedSeconds: 0,
+      estimatedWaitSeconds: 0,
+      playersInQueue: 0,
+      matchedRoomCode: null,
+      matchedRoomId: null,
+      matchedMatchId: null,
+    },
+  };
 }
 
 function getStoredAvatarSeed(): string | undefined {
@@ -127,12 +161,19 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     }): Promise<void> => {
       const generation = ++authGeneration;
       inFlightRefresh = null;
+      const isUserSwitch =
+        get().userId !== null && get().userId !== auth.userId;
+      if (isUserSwitch) {
+        clearCardCommandState();
+        clearTopicVoteState();
+      }
       set({
         accessToken: auth.accessToken,
         userId: auth.userId,
         username: auth.username,
         userRole: auth.userRole,
         isAuthenticated: false,
+        ...(isUserSwitch ? buildUserSwitchResetState() : {}),
       });
 
       const socket = get().socket;
@@ -190,11 +231,19 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         }
         persistGuestIdentity(data.user.id, data.user.username);
 
+        const isUserSwitch =
+          get().userId !== null && get().userId !== data.user.id;
+        if (isUserSwitch) {
+          clearCardCommandState();
+          clearTopicVoteState();
+        }
         set({
           accessToken: data.accessToken,
           userId: data.user.id,
           username: data.user.username,
           userRole: data.user.role,
+          isAuthenticated: false,
+          ...(isUserSwitch ? buildUserSwitchResetState() : {}),
         });
         token = data.accessToken;
         userId = data.user.id;
@@ -222,7 +271,16 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
 
       try {
         await ack;
+        if (generation !== authGeneration) {
+          throw new AuthSupersededError();
+        }
+        if (get().socket === socket) {
+          set({ isAuthenticated: true });
+        }
       } catch (err) {
+        if (err instanceof AuthSupersededError) {
+          throw err;
+        }
         if (generation !== authGeneration) {
           throw new AuthSupersededError();
         }
