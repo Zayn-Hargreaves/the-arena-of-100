@@ -618,14 +618,26 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.MATCHMAKING_MATCHED,
             (data: MatchmakingMatchedPayload) => {
               if (get().socket !== newSocket) return;
-              if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+              if (isStaleUserRestore()) {
                 debugLog(
-                  `⚠️ Ignoring stale/terminated MATCHMAKING_MATCHED for room ${data.roomCode}`,
+                  `⚠️ Ignoring stale MATCHMAKING_MATCHED for room ${data.roomCode}`,
                 );
                 return;
               }
-              if (isTerminatedRoom(data.roomId)) {
+              if (
+                isTerminatedRoom(data.roomId) ||
+                isTerminatedMatch(data.matchId)
+              ) {
                 rememberTerminatedMatchIfNoRoom(data.matchId);
+                set((state) => ({
+                  matchmaking: {
+                    ...state.matchmaking,
+                    isQueued: false,
+                    queuedAt: null,
+                    elapsedSeconds: 0,
+                    estimatedWaitSeconds: 0,
+                  },
+                }));
                 debugLog(
                   `⚠️ Ignoring MATCHMAKING_MATCHED for terminated room ${data.roomCode}`,
                 );
