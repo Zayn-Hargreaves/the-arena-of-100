@@ -43,10 +43,32 @@ export function useLobbyLifecycle(roomCode: string) {
   // rapid sequence of presence ticks (or React 18 strict-mode
   // double-invoke in dev) cannot double-emit.
   const joinInFlightRef = useRef(false);
+  const roomTerminatedRef = useRef(roomTerminated);
+  roomTerminatedRef.current = roomTerminated;
+  // Scope termination suppression to the specific roomCode that was actually
+  // joined or failed due to termination so navigating client-side from a
+  // terminated room A to a new room B still emits joinRoom(B) even if A's
+  // `roomTerminated` flag has not been cleared yet.
+  const observedRoomCodeRef = useRef<string | null>(
+    room?.code === roomCode ? roomCode : null,
+  );
+  const terminatedRoomCodeRef = useRef<string | null>(null);
+
+  if (room?.code === roomCode) {
+    observedRoomCodeRef.current = roomCode;
+  }
+  if (roomTerminated && observedRoomCodeRef.current === roomCode) {
+    terminatedRoomCodeRef.current = roomCode;
+  } else if (!roomTerminated && terminatedRoomCodeRef.current === roomCode) {
+    terminatedRoomCodeRef.current = null;
+  }
+
+  const isCurrentRoomTerminated =
+    roomTerminated && terminatedRoomCodeRef.current === roomCode;
 
   // Auto-join when the socket is ready and we are not already in the room.
   useEffect(() => {
-    if (!isConnected || roomTerminated || room?.code === roomCode) {
+    if (!isConnected || isCurrentRoomTerminated || room?.code === roomCode) {
       return;
     }
 
@@ -71,6 +93,13 @@ export function useLobbyLifecycle(roomCode: string) {
       try {
         await joinRoom(roomCode);
       } catch (error) {
+        const latestRoomTerminated =
+          typeof useSocketStore.getState === "function"
+            ? useSocketStore.getState().roomTerminated
+            : roomTerminatedRef.current;
+        if (latestRoomTerminated) {
+          terminatedRoomCodeRef.current = roomCode;
+        }
         if (!cancelled) {
           setJoinError(
             error instanceof Error ? error.message : "lobby.unknownError",
@@ -92,7 +121,7 @@ export function useLobbyLifecycle(roomCode: string) {
     return () => {
       cancelled = true;
     };
-  }, [isConnected, roomTerminated, roomCode, room, joinRoom]);
+  }, [isConnected, isCurrentRoomTerminated, roomCode, room, joinRoom]);
 
   // Drive the countdown display from the server-authoritative
   // `countdownEndsAt` timestamp.
@@ -147,6 +176,7 @@ export function useLobbyLifecycle(roomCode: string) {
     userId,
     username,
     isConnected,
+    isRoomTerminated: isCurrentRoomTerminated,
     isHost,
     isPrivateRoom,
     roomStatus,

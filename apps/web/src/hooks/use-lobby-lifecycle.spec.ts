@@ -43,14 +43,19 @@ const store: StoreSnapshot = {
 };
 
 vi.mock("@/stores/socket-store", () => ({
-  useSocketStore: () => ({
-    isConnected: store.isConnected,
-    roomTerminated: store.roomTerminated,
-    userId: store.userId,
-    username: store.username,
-    room: store.room,
-    joinRoom: store.joinRoom,
-  }),
+  useSocketStore: Object.assign(
+    () => ({
+      isConnected: store.isConnected,
+      roomTerminated: store.roomTerminated,
+      userId: store.userId,
+      username: store.username,
+      room: store.room,
+      joinRoom: store.joinRoom,
+    }),
+    {
+      getState: () => store,
+    },
+  ),
 }));
 
 import { useLobbyLifecycle } from "./use-lobby-lifecycle";
@@ -199,11 +204,12 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
       players: [],
     };
 
-    const { rerender } = renderHook(
+    const { result, rerender } = renderHook(
       ({ code }: { code: string }) => useLobbyLifecycle(code),
       { initialProps: { code: "ABC" } },
     );
     expect(store.joinRoom).not.toHaveBeenCalled();
+    expect(result.current.isRoomTerminated).toBe(false);
 
     // Server emits ROOM_TERMINATED -> store clears room to null and sets
     // roomTerminated = true while LobbyPage waits 1500ms before redirecting.
@@ -214,5 +220,61 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     rerender({ code: "ABC" });
 
     expect(store.joinRoom).not.toHaveBeenCalled();
+    expect(result.current.isRoomTerminated).toBe(true);
+
+    // Navigating client-side to a different room B while room A's
+    // `roomTerminated` flag is still true must NOT block joining B.
+    rerender({ code: "DEF" });
+
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(store.joinRoom).toHaveBeenCalledWith("DEF");
+  });
+
+  it("still joins a new room B on fresh mount even if stale roomTerminated from room A is true", () => {
+    store.joinRoom = vi.fn().mockResolvedValue(undefined);
+    store.room = null;
+    store.roomTerminated = true;
+
+    const { result } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "NEWROOM" } },
+    );
+
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(store.joinRoom).toHaveBeenCalledWith("NEWROOM");
+  });
+
+  it("marks current room terminated when initial joinRoom rejects due to termination, without blocking navigation to B", async () => {
+    store.joinRoom = vi.fn().mockImplementation(async (code: string) => {
+      if (code === "DEAD") {
+        store.roomTerminated = true;
+        throw new Error("Room terminated before join ACK");
+      }
+    });
+    store.room = null;
+    store.roomTerminated = false;
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "DEAD" } },
+    );
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(store.joinRoom).toHaveBeenCalledWith("DEAD");
+
+    await act(async () => {
+      await flushPromises();
+    });
+    rerender({ code: "DEAD" });
+
+    expect(result.current.isRoomTerminated).toBe(true);
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+
+    // Switching client-side to room B emits joinRoom(B) without reloading.
+    rerender({ code: "ALIVE" });
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(store.joinRoom).toHaveBeenCalledTimes(2);
+    expect(store.joinRoom).toHaveBeenNthCalledWith(2, "ALIVE");
   });
 });

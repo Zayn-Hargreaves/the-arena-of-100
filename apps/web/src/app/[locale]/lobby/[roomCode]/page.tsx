@@ -78,14 +78,8 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const { roomCode } = use(params);
   const router = useRouter();
   const { toast } = useToast();
-  const {
-    match,
-    leaveRoom,
-    startMatch,
-    roomTerminated,
-    roomTerminationMessage,
-    room,
-  } = useSocketStore();
+  const { match, leaveRoom, startMatch, roomTerminationMessage, room } =
+    useSocketStore();
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const t = useTranslations("lobby.page");
   const tStatus = useTranslations("lobby.status");
@@ -96,6 +90,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const {
     userId,
     isConnected,
+    isRoomTerminated,
     isHost,
     isPrivateRoom,
     roomStatus,
@@ -187,8 +182,29 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   // React strict-mode double-invoke and any future re-renders.
   const terminationNotifiedRef = useRef(false);
   const terminationRedirectRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (terminationRedirectRef.current !== null) {
+        window.clearTimeout(terminationRedirectRef.current);
+        terminationRedirectRef.current = null;
+      }
+      terminationNotifiedRef.current = false;
+      useSocketStore.setState({
+        roomTerminated: false,
+        roomTerminationMessage: null,
+      });
+    },
+    [roomCode],
+  );
+
   useEffect(() => {
-    if (!roomTerminated || terminationNotifiedRef.current) return;
+    if (
+      !isRoomTerminated ||
+      !useSocketStore.getState().roomTerminated ||
+      terminationNotifiedRef.current
+    ) {
+      return;
+    }
     terminationNotifiedRef.current = true;
 
     toast({
@@ -200,21 +216,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
     terminationRedirectRef.current = window.setTimeout(() => {
       router.push("/");
     }, 1500);
-  }, [roomTerminated, roomTerminationMessage, router, toast, tTermination]);
-
-  useEffect(
-    () => () => {
-      if (terminationRedirectRef.current !== null) {
-        window.clearTimeout(terminationRedirectRef.current);
-        terminationRedirectRef.current = null;
-      }
-      useSocketStore.setState({
-        roomTerminated: false,
-        roomTerminationMessage: null,
-      });
-    },
-    [],
-  );
+  }, [isRoomTerminated, roomTerminationMessage, router, toast, tTermination]);
 
   const handleStartGame = () => {
     if (room?.id) {
