@@ -89,6 +89,9 @@ export class AuthHandler extends BaseHandler {
         this.connectedPlayers.set(decoded.userId, client.id);
         const newGen = (this.connectionGeneration.get(decoded.userId) ?? 0) + 1;
         this.connectionGeneration.set(decoded.userId, newGen);
+        const socketAuthEpoch =
+          ((client.data.socketAuthEpoch as number | undefined) ?? 0) + 1;
+        client.data.socketAuthEpoch = socketAuthEpoch;
         client.data.connectionGen = newGen;
         client.data.userId = decoded.userId;
         client.data.username = decoded.username;
@@ -104,7 +107,16 @@ export class AuthHandler extends BaseHandler {
             void client.leave(roomName);
           }
         }
-        await client.join(getPlayerChannel(decoded.userId));
+        const playerChannel = getPlayerChannel(decoded.userId);
+        await client.join(playerChannel);
+        if (
+          !this.isCurrentSocketAuth(client, decoded.userId, socketAuthEpoch)
+        ) {
+          if (client.data?.userId !== decoded.userId) {
+            void client.leave(playerChannel);
+          }
+          return;
+        }
 
         if (
           previousUserId &&
@@ -116,6 +128,11 @@ export class AuthHandler extends BaseHandler {
             client.nsp.server,
             client,
           );
+          if (
+            !this.isCurrentSocketAuth(client, decoded.userId, socketAuthEpoch)
+          ) {
+            return;
+          }
         }
 
         // Kick existing connection of this user if exists (O(1) lookup)
@@ -150,8 +167,8 @@ export class AuthHandler extends BaseHandler {
 
         this.logger.log(`Player authenticated: ${decoded.username}`);
 
-        // Reconnection sync: restore room/match state
-        await this.syncReconnection(client, decoded.userId);
+        // Reconnection sync: restore room/match state bound to this auth epoch
+        await this.syncReconnection(client, decoded.userId, socketAuthEpoch);
       },
       (error) => {
         // A WsValidationError means the AUTHENTICATE payload itself was
@@ -231,7 +248,7 @@ export class AuthHandler extends BaseHandler {
     // because leaving it would force-disconnect the socket itself.
     for (const roomName of Array.from(client.rooms ?? [])) {
       if (roomName === client.id) continue;
-      if (roomName.startsWith("room:")) {
+      if (roomName.startsWith("room:") || roomName.startsWith("room-sub:")) {
         void client.leave(roomName);
       }
     }
@@ -282,9 +299,26 @@ export class AuthHandler extends BaseHandler {
     this.logger.error(`Token verification failed: ${String(error)}`);
   }
 
-  private async syncReconnection(client: Socket, userId: string) {
+  private isCurrentSocketAuth(
+    client: Socket,
+    userId: string,
+    socketAuthEpoch: number,
+  ): boolean {
+    return (
+      client.disconnected !== true &&
+      client.data?.userId === userId &&
+      client.data?.socketAuthEpoch === socketAuthEpoch
+    );
+  }
+
+  private async syncReconnection(
+    client: Socket,
+    userId: string,
+    socketAuthEpoch: number,
+  ) {
     try {
       const userActiveRooms = await this.roomService.getUserActiveRooms(userId);
+      if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) return;
       if (userActiveRooms.length === 0) return;
 
       // C3 fix: a user can have RoomPlayer rows in more than one active
@@ -321,6 +355,9 @@ export class AuthHandler extends BaseHandler {
       // at the pre-disconnect state.
       await Promise.all(
         sortedByJoinedAt.map(async (roomPlayer) => {
+          if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+            return;
+          }
           const room = roomPlayer.room;
           if (roomPlayer.id) {
             const membershipChannel = getRoomMembershipChannel(
@@ -341,15 +378,33 @@ export class AuthHandler extends BaseHandler {
             if (leaves.length > 0) {
               await Promise.all(leaves);
             }
+            if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+              return;
+            }
             await client.join(membershipChannel);
+            if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+              void client.leave(membershipChannel);
+              return;
+            }
           }
-          await client.join(getRoomChannel(room.id));
+          const roomChannel = getRoomChannel(room.id);
+          await client.join(roomChannel);
+          if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+            void client.leave(roomChannel);
+            return;
+          }
           await this.presenceService.updatePresence(room.id, userId);
+          if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+            return;
+          }
 
           if (room.currentMatchId) {
             const stateMachine = await this.matchService.getStateMachine(
               room.currentMatchId,
             );
+            if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+              return;
+            }
             if (stateMachine) {
               stateMachine.reconnectPlayer(userId);
               await this.matchService.persistStateMachine(room.currentMatchId);
@@ -357,6 +412,7 @@ export class AuthHandler extends BaseHandler {
           }
         }),
       );
+      if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) return;
 
       // Pass 2: emit the user-facing ROOM_JOINED + SNAPSHOT for the
       // most recent room only. The web store has a single `room`
@@ -380,6 +436,7 @@ export class AuthHandler extends BaseHandler {
           };
         }),
       );
+      if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) return;
 
       client.emit(ServerEvent.ROOM_JOINED, {
         roomId: mostRecentRoom.id,
@@ -404,6 +461,7 @@ export class AuthHandler extends BaseHandler {
         const stateMachine = await this.matchService.getStateMachine(
           mostRecentRoom.currentMatchId,
         );
+        if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) return;
         if (stateMachine) {
           // Use log head (same as REQUEST_SNAPSHOT full-snapshot path)
           // so reconnect clients learn a real cursor, not 0.

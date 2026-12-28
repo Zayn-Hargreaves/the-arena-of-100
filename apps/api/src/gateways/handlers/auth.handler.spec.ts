@@ -1011,6 +1011,168 @@ describe("AuthHandler", () => {
           "room:r1",
         ]);
       });
+
+      it("aborts superseded user A reconnection sync after user B authenticates on the same socket", async () => {
+        let resolveAliceRooms!: (rooms: any[]) => void;
+        const aliceRoomsPromise = new Promise<any[]>((resolve) => {
+          resolveAliceRooms = resolve;
+        });
+        const aliceStateMachine = {
+          reconnectPlayer: vi.fn(),
+          getHeadSeqNo: vi.fn().mockReturnValue(7),
+          getSnapshot: vi.fn().mockReturnValue({
+            matchId: "match-a",
+            status: "TOPIC_VOTING",
+            seqNo: 7,
+            myVotedTopic: "SCIENCE",
+            players: [],
+          }),
+        };
+
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        let aliceLookupCalls = 0;
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a") {
+              aliceLookupCalls += 1;
+              // First call is Alice's syncReconnection; second call is
+              // handleTrackedUserSwitchDisconnect when Bob takes over.
+              return aliceLookupCalls === 1 ? aliceRoomsPromise : [];
+            }
+            return [];
+          },
+        );
+        vi.mocked(matchService.getStateMachine).mockResolvedValue(
+          aliceStateMachine as any,
+        );
+
+        const aliceAuthPromise = handler.handleAuthenticate(client, {
+          token: "token-a",
+        });
+        // Wait until Alice emits AUTHENTICATED and suspends on getUserActiveRooms.
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Bob authenticates on the same socket and has no active rooms.
+        await handler.handleAuthenticate(client, { token: "token-b" });
+
+        vi.mocked(client.emit).mockClear();
+        vi.mocked(client.join).mockClear();
+        vi.mocked(presenceService.updatePresence).mockClear();
+
+        // Now Alice's delayed getUserActiveRooms resolves with an active match.
+        resolveAliceRooms([
+          {
+            id: "rp-a",
+            joinedAt: new Date("2026-01-01T10:00:00Z"),
+            room: {
+              id: "room-a",
+              code: "ALICE1",
+              hostId: "u-a",
+              type: "CUSTOM",
+              status: "IN_GAME",
+              maxPlayers: 100,
+              currentMatchId: "match-a",
+              players: [{ userId: "u-a", user: { username: "Alice" } }],
+            },
+          },
+        ]);
+        await aliceAuthPromise;
+
+        expect(client.join).not.toHaveBeenCalledWith("room:room-a");
+        expect(client.join).not.toHaveBeenCalledWith(
+          "room-sub:room-a:u-a:rp-a",
+        );
+        expect(presenceService.updatePresence).not.toHaveBeenCalled();
+        expect(aliceStateMachine.reconnectPlayer).not.toHaveBeenCalled();
+        expect(client.emit).not.toHaveBeenCalledWith(
+          ServerEvent.ROOM_JOINED,
+          expect.anything(),
+        );
+        expect(client.emit).not.toHaveBeenCalledWith(
+          ServerEvent.SNAPSHOT,
+          expect.anything(),
+        );
+      });
+
+      it("leaves room channel if user B supersedes user A while A's room join is in flight", async () => {
+        let resolveRoomJoin!: () => void;
+        const roomJoinGate = new Promise<void>((resolve) => {
+          resolveRoomJoin = resolve;
+        });
+
+        vi.mocked(authService.verifyToken).mockImplementation((token) => {
+          if (token === "token-a") {
+            return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+          }
+          return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+        });
+
+        let aliceLookupCalls = 0;
+        vi.mocked(roomService.getUserActiveRooms).mockImplementation(
+          async (userId) => {
+            if (userId === "u-a" && aliceLookupCalls++ === 0) {
+              return [
+                {
+                  id: "rp-a",
+                  joinedAt: new Date("2026-01-01T10:00:00Z"),
+                  room: {
+                    id: "room-a",
+                    code: "ALICE1",
+                    hostId: "u-a",
+                    type: "CUSTOM",
+                    status: "WAITING",
+                    maxPlayers: 100,
+                    currentMatchId: null,
+                    players: [{ userId: "u-a", user: { username: "Alice" } }],
+                  },
+                },
+              ] as any;
+            }
+            return [];
+          },
+        );
+
+        client.join = vi.fn().mockImplementation(async (ch: string) => {
+          if (ch === "room:room-a") {
+            await roomJoinGate;
+          }
+        });
+
+        const aliceAuthPromise = handler.handleAuthenticate(client, {
+          token: "token-a",
+        });
+        // Flush microtasks until Alice is suspended inside client.join("room:room-a").
+        for (let i = 0; i < 6; i++) {
+          await Promise.resolve();
+        }
+
+        // Bob authenticates on the same socket while Alice's room join is pending.
+        await handler.handleAuthenticate(client, { token: "token-b" });
+
+        vi.mocked(client.emit).mockClear();
+        vi.mocked(client.leave).mockClear();
+
+        // Alice's room join completes after Bob already took over the socket.
+        resolveRoomJoin();
+        await aliceAuthPromise;
+
+        expect(client.leave).toHaveBeenCalledWith("room:room-a");
+        expect(client.emit).not.toHaveBeenCalledWith(
+          ServerEvent.ROOM_JOINED,
+          expect.anything(),
+        );
+        expect(client.emit).not.toHaveBeenCalledWith(
+          ServerEvent.SNAPSHOT,
+          expect.anything(),
+        );
+      });
     });
   });
 });

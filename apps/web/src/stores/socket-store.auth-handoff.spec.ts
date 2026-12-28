@@ -551,4 +551,78 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().socket).toBe(socket);
     expect(socket.disconnect).not.toHaveBeenCalled();
   });
+
+  it("ignores in-flight ROOM_JOINED and SNAPSHOT from previous user while awaiting Bob's AUTHENTICATED even when Alice's AUTHENTICATED arrived earlier", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    // Alice's AUTHENTICATED arrived BEFORE switching to Bob.
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Switch to Bob on the same socket.
+    const bobAuthPromise = store.getState().updateAuth({
+      accessToken: "bob-token",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+
+    // Alice's in-flight restore events arrive before Bob's AUTHENTICATED.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-alice",
+      code: "ALICE1",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "IN_GAME",
+      maxPlayers: 100,
+      currentMatchId: "match-alice",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-alice",
+      status: "TOPIC_VOTING",
+      seqNo: 5,
+      myVotedTopic: "HISTORY",
+      players: [],
+    });
+
+    // Bob's AUTHENTICATED arrives; Bob has no active room.
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    await expect(bobAuthPromise).resolves.toBeUndefined();
+
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().topicVoting).toBeNull();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
 });

@@ -322,6 +322,16 @@ export const createConnectionSlice: StateCreator<
             lastSeenSeqNo: number;
           } | null = null;
           let ignoringStaleAuthRestore = false;
+          let authenticatedUserId: string | null = null;
+          const isStaleUserRestore = (): boolean => {
+            if (ignoringStaleAuthRestore) return true;
+            const currentUserId = get().userId;
+            return (
+              authenticatedUserId !== null &&
+              currentUserId !== null &&
+              authenticatedUserId !== currentUserId
+            );
+          };
 
           let isInitialConnect = true;
           newSocket.on("connect", () => {
@@ -346,6 +356,7 @@ export const createConnectionSlice: StateCreator<
             // Do not assume pending topic votes were rejected on disconnect;
             // server-confirmed myVotedTopic arrives in SNAPSHOT on reconnect.
             ignoringStaleAuthRestore = false;
+            authenticatedUserId = null;
             clearTopicVoteState();
             set(applySocketDisconnectedState);
             debugLog("🔌 Disconnected from game server");
@@ -364,6 +375,7 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             ignoringStaleAuthRestore = false;
+            authenticatedUserId = data?.userId ?? null;
             set(applyAuthenticatedState(data));
             if (!get().heartbeatInterval) {
               startHeartbeatInterval(newSocket, get, set);
@@ -387,9 +399,9 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.ROOM_JOINED, (data: RoomJoinedPayload) => {
             if (get().socket !== newSocket) return;
-            if (ignoringStaleAuthRestore) {
+            if (isStaleUserRestore()) {
               debugLog(
-                `⚠️ Ignoring stale ROOM_JOINED event for room ${data.code} after stale AUTHENTICATED`,
+                `⚠️ Ignoring stale ROOM_JOINED event for room ${data.code} after user switch or stale AUTHENTICATED`,
               );
               return;
             }
@@ -572,9 +584,9 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.SNAPSHOT, (data: SnapshotPayload) => {
             if (get().socket !== newSocket) return;
-            if (ignoringStaleAuthRestore) {
+            if (isStaleUserRestore()) {
               debugLog(
-                `⚠️ Ignoring stale SNAPSHOT event for match ${data.matchId} after stale AUTHENTICATED`,
+                `⚠️ Ignoring stale SNAPSHOT event for match ${data.matchId} after user switch or stale AUTHENTICATED`,
               );
               return;
             }
@@ -684,7 +696,7 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.ROOM_TERMINATED,
             (data: RoomTerminatedPayload) => {
               if (get().socket !== newSocket) return;
-              if (ignoringStaleAuthRestore) return;
+              if (isStaleUserRestore()) return;
               const currentRoomId = get().room?.id;
               if (!currentRoomId || currentRoomId !== data.roomId) return;
               clearCardCommandState();

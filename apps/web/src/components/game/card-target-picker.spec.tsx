@@ -181,4 +181,33 @@ describe("CardTargetPicker", () => {
     const footerCancelButton = cancelButtons.at(-1);
     expect(document.activeElement).toBe(footerCancelButton);
   });
+
+  it("focuses the footer cancel button when opened with empty targets and restores prior focus on unmount", () => {
+    const triggerButton = document.createElement("button");
+    triggerButton.textContent = "Open picker";
+    document.body.appendChild(triggerButton);
+    triggerButton.focus();
+    expect(document.activeElement).toBe(triggerButton);
+
+    try {
+      const { unmount } = render(
+        <CardTargetPicker
+          cardId="CB-1"
+          offerSeqNo={5}
+          targets={[]}
+          onPick={vi.fn()}
+          onCancel={vi.fn()}
+        />,
+      );
+
+      const cancelButtons = screen.getAllByRole("button", { name: "cancel" });
+      const footerCancelButton = cancelButtons.at(-1);
+      expect(document.activeElement).toBe(footerCancelButton);
+
+      unmount();
+      expect(document.activeElement).toBe(triggerButton);
+    } finally {
+      triggerButton.remove();
+    }
+  });
 });

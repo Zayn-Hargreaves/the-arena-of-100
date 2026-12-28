@@ -76,11 +76,6 @@ export function CardTargetPicker({
   onCancelRef.current = onCancel;
 
   React.useEffect(() => {
-    if (shouldBypassDialog || targets.length > 0) return;
-    cancelButtonRef.current?.focus();
-  }, [shouldBypassDialog, targets.length]);
-
-  React.useEffect(() => {
     if (shouldBypassDialog) return;
     previousActiveElement.current =
       document.activeElement as HTMLElement | null;
@@ -145,6 +140,11 @@ export function CardTargetPicker({
       }
     };
   }, [shouldBypassDialog]);
+
+  React.useEffect(() => {
+    if (shouldBypassDialog || targets.length > 0) return;
+    cancelButtonRef.current?.focus();
+  }, [shouldBypassDialog, targets.length]);
 
   const filteredTargets = (() => {
     if (!searchQuery.trim()) return targets;
