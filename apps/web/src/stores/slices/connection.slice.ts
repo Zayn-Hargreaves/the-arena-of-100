@@ -856,7 +856,7 @@ export const createConnectionSlice: StateCreator<
                 }
                 const nextToken = get().accessToken;
                 if (!nextToken) {
-                  return;
+                  throw new AuthSupersededError();
                 }
                 effectiveToken = nextToken;
                 continue;
@@ -891,7 +891,7 @@ export const createConnectionSlice: StateCreator<
               }
               const nextToken = get().accessToken;
               if (!nextToken) {
-                return;
+                throw new AuthSupersededError();
               }
               effectiveToken = nextToken;
               continue;

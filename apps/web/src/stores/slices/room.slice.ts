@@ -12,7 +12,6 @@ import {
   type SocketState,
 } from "../socket-store.types";
 import {
-  applyClearedTerminationState,
   emitIfConnected,
   requireSocket,
   waitForSocketAck,
@@ -37,6 +36,24 @@ function getMatchLeavingResetState(): Partial<SocketState> {
     roomTerminated: false,
     roomTerminationMessage: null,
   };
+}
+
+/**
+ * The connection slice's ROOM_CREATED / ROOM_JOINED listeners are the single
+ * source of truth for room entry: they hydrate the room (and clear any previous
+ * termination notice) unless a buffered termination blocked it. Those listeners
+ * run synchronously during the same emit, before this ACK's continuation, so a
+ * room entry only counts as successful if that room is now hydrated.
+ */
+function assertRoomHydrated(
+  state: SocketState,
+  roomId: string,
+  fallbackMessage: string,
+): void {
+  if (state.room?.id === roomId) return;
+  throw new Error(
+    (state.roomTerminated && state.roomTerminationMessage) || fallbackMessage,
+  );
 }
 
 export interface RoomSlice {
@@ -76,12 +93,15 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
   createRoom: async (config) => {
     const socket = requireSocket(get().socket);
 
-    const ack = waitForSocketAck<string, { roomId: string; code: string }>({
+    const ack = waitForSocketAck<
+      { roomId: string; code: string },
+      { roomId: string; code: string }
+    >({
       socket,
       successEvent: ServerEvent.ROOM_CREATED,
       timeoutMs: 8000,
       timeoutMessage: "Create room timed out",
-      mapSuccess: (data) => data.code,
+      mapSuccess: (data) => ({ roomId: data.roomId, code: data.code }),
       getErrorMessage: (data) => data.message || "Failed to create room",
     });
 
@@ -92,27 +112,27 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       category: config.category,
     });
 
-    const code = await ack;
-    applyClearedTerminationState(set, get);
+    const { roomId, code } = await ack;
+    assertRoomHydrated(get(), roomId, "Failed to create room");
     return code;
   },
 
   joinRoom: async (roomCode: string) => {
     const socket = requireSocket(get().socket);
 
-    const ack = waitForSocketAck<void, RoomJoinedPayload>({
+    const ack = waitForSocketAck<string, RoomJoinedPayload>({
       socket,
       successEvent: ServerEvent.ROOM_JOINED,
       timeoutMs: 8000,
       timeoutMessage: "Join room timed out",
       matchesSuccess: (data) => data.code === roomCode,
-      mapSuccess: () => undefined,
+      mapSuccess: (data) => data.roomId,
       getErrorMessage: (data) => data.message || "Failed to join room",
     });
 
     emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode });
-    await ack;
-    applyClearedTerminationState(set, get);
+    const roomId = await ack;
+    assertRoomHydrated(get(), roomId, "Failed to join room");
   },
 
   leaveRoom: (roomId: string) => {

@@ -208,6 +208,11 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
           if (generation !== authGeneration) {
             throw new AuthSupersededError();
           }
+          if (err instanceof AuthSupersededError) {
+            // This generation is still current, so nothing superseded it:
+            // connect() lost the token (e.g. a failed refresh cleared it).
+            throw new Error("Authentication required");
+          }
           throw err;
         }
         if (generation !== authGeneration) {

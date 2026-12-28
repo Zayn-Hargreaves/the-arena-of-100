@@ -59,6 +59,9 @@ function createRoomEnteredState(
     lastSeenSeqNo: 0,
     isEliminated: false,
     eliminationReason: null,
+    // Entering a room supersedes any previous room's termination notice.
+    roomTerminated: false,
+    roomTerminationMessage: null,
     room: {
       id: data.roomId,
       code: data.code,

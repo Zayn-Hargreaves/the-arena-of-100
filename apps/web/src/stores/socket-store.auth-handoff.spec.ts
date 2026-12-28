@@ -44,6 +44,13 @@ vi.mock("socket.io-client", () => ({
   io: vi.fn(() => ioState.nextSocket),
 }));
 
+const loginAsGuestMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@/lib/api/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/api/auth")>()),
+  loginAsGuest: loginAsGuestMock,
+}));
+
 describe("connect() and updateAuth() real combined slices handoff", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -849,5 +856,414 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
+  });
+
+  it("rejects createRoom() and preserves termination state when ROOM_TERMINATED arrives before ROOM_CREATED", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const createPromise = store.getState().createRoom({
+      roomType: "PRIVATE",
+      timeLimit: 15,
+      maxPlayers: 10,
+      category: "ALL",
+    });
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-create-1",
+      reason: "EXPIRED",
+      message: "Room terminated before create ACK",
+    });
+    socket.trigger(ServerEvent.ROOM_CREATED, {
+      roomId: "room-create-1",
+      code: "CRT001",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: "WAITING",
+      maxPlayers: 10,
+      currentMatchId: null,
+      players: [],
+    });
+
+    await expect(createPromise).rejects.toThrow(
+      "Room terminated before create ACK",
+    );
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room terminated before create ACK",
+    );
+
+    // Creating a healthy room B afterwards must succeed despite room A's stale
+    // termination flag, and the flag must be cleared before the promise settles.
+    const createB = store.getState().createRoom({
+      roomType: "PRIVATE",
+      timeLimit: 15,
+      maxPlayers: 10,
+      category: "ALL",
+    });
+    socket.trigger(ServerEvent.ROOM_CREATED, {
+      roomId: "room-create-2",
+      code: "CRT002",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: "WAITING",
+      maxPlayers: 10,
+      currentMatchId: null,
+      players: [],
+    });
+
+    await expect(createB).resolves.toBe("CRT002");
+    expect(store.getState().room?.id).toBe("room-create-2");
+    expect(store.getState().roomTerminated).toBe(false);
+    expect(store.getState().roomTerminationMessage).toBeNull();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("rejects joinRoom() and preserves termination state when ROOM_TERMINATED arrives before ROOM_JOINED, while clearing stale termination on a healthy join", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const terminatedJoin = store.getState().joinRoom("JNT001");
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-join-1",
+      reason: "EXPIRED",
+      message: "Room terminated before join ACK",
+    });
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-join-1",
+      code: "JNT001",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: "WAITING",
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    await expect(terminatedJoin).rejects.toThrow(
+      "Room terminated before join ACK",
+    );
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room terminated before join ACK",
+    );
+
+    // Subsequent join to a healthy room hydrates and clears the previous termination notice.
+    const healthyJoin = store.getState().joinRoom("OK0001");
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-ok-1",
+      code: "OK0001",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: "WAITING",
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    await expect(healthyJoin).resolves.toBeUndefined();
+    expect(store.getState().room?.id).toBe("room-ok-1");
+    expect(store.getState().roomTerminated).toBe(false);
+    expect(store.getState().roomTerminationMessage).toBeNull();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("rejects connect() with AuthSupersededError when authGeneration changed and accessToken is empty after ACK rejects", async () => {
+    let authGen = 1;
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+      getAuthGeneration: () => authGen,
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    authGen = 2;
+    store.setState({ accessToken: null, isAuthenticated: false });
+    const rejection =
+      expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+
+    await rejection;
+    expect(store.getState().socket).toBe(socket);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("rejects connect() with AuthSupersededError when authGeneration changed and accessToken is empty after ACK resolves", async () => {
+    let authGen = 1;
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+      getAuthGeneration: () => authGen,
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    authGen = 2;
+    store.setState({ accessToken: null, isAuthenticated: false });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    // Simulate AUTHENTICATED being cleared before the post-ACK check (e.g. concurrent reset).
+    store.setState({ accessToken: null, isAuthenticated: false });
+
+    await expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    expect(store.getState().socket).toBe(socket);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("lets a newer authenticate() finish login on the same socket after the in-flight connect() is superseded with no token", async () => {
+    let resolveLogin!: (value: {
+      accessToken: string;
+      user: { id: string; username: string; role: string };
+    }) => void;
+    loginAsGuestMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLogin = resolve;
+        }),
+    );
+
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    // A newer guest login bumps authGeneration while the old ACK is pending,
+    // then the token is cleared (e.g. failed refresh in the new generation).
+    const authPromise = store.getState().authenticate("Bob");
+    store.setState({ accessToken: null });
+
+    const connectRejection =
+      expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    await connectRejection;
+    expect(store.getState().socket).toBe(socket);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+
+    resolveLogin({
+      accessToken: "bob-token",
+      user: { id: "bob", username: "Bob", role: "GUEST" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "bob-token",
+    });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+
+    await expect(authPromise).resolves.toBeUndefined();
+    expect(store.getState().isAuthenticated).toBe(true);
+    expect(store.getState().userId).toBe("bob");
+    expect(store.getState().socket).toBe(socket);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("re-authenticates with the newer token when updateAuth() awaits the shared in-flight connect() and the old ACK times out", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    void store
+      .getState()
+      .connect()
+      .catch(() => undefined);
+    await Promise.resolve();
+
+    // Socket not yet connected -> updateAuth() joins the shared connect() promise.
+    socket.connected = false;
+    const updatePromise = store.getState().updateAuth({
+      accessToken: "bob-token",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    expect(socket.emit).toHaveBeenLastCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "bob-token",
+    });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+
+    await expect(updatePromise).resolves.toBeUndefined();
+    expect(store.getState().isAuthenticated).toBe(true);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("surfaces a real error (not AuthSupersededError) from updateAuth() when its own generation is current but connect() lost the token", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    void store
+      .getState()
+      .connect()
+      .catch(() => undefined);
+    await Promise.resolve();
+
+    socket.connected = false;
+    const updatePromise = store.getState().updateAuth({
+      accessToken: "bob-token",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+    // Failed refresh within updateAuth's (still current) generation clears the token.
+    store.setState({ accessToken: null });
+
+    const rejection = expect(updatePromise).rejects.toThrow(
+      "Authentication required",
+    );
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    await rejection;
+    await expect(updatePromise).rejects.not.toBeInstanceOf(AuthSupersededError);
   });
 });

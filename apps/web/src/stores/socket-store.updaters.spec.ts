@@ -1980,6 +1980,8 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.room?.players).toHaveLength(1);
       expect(res.match).toBeNull();
       expect(res.isEliminated).toBe(false);
+      expect(res.roomTerminated).toBe(false);
+      expect(res.roomTerminationMessage).toBeNull();
     });
 
     it("applyRoomJoinedState initializes joined room", () => {
@@ -2000,6 +2002,8 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.room?.id).toBe("r2");
       expect(res.room?.joinMode).toBe("SPECTATOR");
       expect(res.room?.countdownEndsAt).toBe(12345);
+      expect(res.roomTerminated).toBe(false);
+      expect(res.roomTerminationMessage).toBeNull();
     });
   });
 
