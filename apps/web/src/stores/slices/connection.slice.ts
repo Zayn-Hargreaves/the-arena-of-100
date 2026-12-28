@@ -29,7 +29,10 @@ import {
   type TopicVotingSummaryPayload,
 } from "@arena/shared";
 import { API_URL } from "@/lib/api";
-import type { SocketState } from "../socket-store.types";
+import {
+  createInitialCardState,
+  type SocketState,
+} from "../socket-store.types";
 import { debugLog, waitForAuthAck } from "../socket-store.helpers";
 import {
   applyAnswerResultState,
@@ -278,6 +281,7 @@ export const createConnectionSlice: StateCreator<
             clearInterval(state.heartbeatInterval);
           }
           if (state.socket) {
+            state.socket.removeAllListeners();
             state.socket.disconnect();
           }
 
@@ -702,10 +706,18 @@ export const createConnectionSlice: StateCreator<
             ) {
               return;
             }
-            const authGenAtEmit = get().getAuthGeneration();
+            const currentState = get();
+            if (currentState.isAuthenticated) {
+              startHeartbeatInterval(newSocket, get, set);
+              return;
+            }
+            if (currentState.accessToken) {
+              effectiveToken = currentState.accessToken;
+            }
+            const authGenAtEmit = currentState.getAuthGeneration();
             const authPromise = waitForAuthAck(
               newSocket,
-              get().userId ?? undefined,
+              currentState.userId ?? undefined,
             );
             newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });
             try {
@@ -779,6 +791,7 @@ export const createConnectionSlice: StateCreator<
       if (socket) {
         clearTopicVoteState();
         clearCardCommandState();
+        socket.removeAllListeners();
         socket.disconnect();
         set((state) => ({
           socket: null,
@@ -790,10 +803,13 @@ export const createConnectionSlice: StateCreator<
           userRole: null,
           room: null,
           match: null,
+          cardState: createInitialCardState(),
           topicVoting: null,
           remainingCount: null,
           lastAnswerResult: null,
           pendingAnswer: null,
+          isEliminated: false,
+          eliminationReason: null,
           heartbeatInterval: null,
           roomTerminated: false,
           roomTerminationMessage: null,

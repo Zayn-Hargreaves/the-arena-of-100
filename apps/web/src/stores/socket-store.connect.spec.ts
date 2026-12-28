@@ -2077,5 +2077,74 @@ describe("socket-store connect heartbeat ownership", () => {
         socket?.removeAllListeners();
       }
     });
+
+    it("removes listeners before disconnecting the old socket on reconnect and disconnect()", async () => {
+      waitForSocketAckMock.mockResolvedValue(undefined);
+      useSocketStore.setState({
+        accessToken: "token-a",
+        userId: "user-a",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        isEliminated: true,
+        eliminationReason: "WRONG_ANSWER",
+      });
+
+      await useSocketStore.getState().connect();
+      const firstSocket = useSocketStore.getState().socket;
+      expect(firstSocket).not.toBeNull();
+      const order: string[] = [];
+      const removeSpy = vi
+        .spyOn(
+          firstSocket as unknown as {
+            removeAllListeners: () => unknown;
+          },
+          "removeAllListeners",
+        )
+        .mockImplementation(() => {
+          order.push("removeAllListeners");
+          return firstSocket;
+        });
+      const disconnectSpy = vi
+        .spyOn(
+          firstSocket as unknown as { disconnect: () => unknown },
+          "disconnect",
+        )
+        .mockImplementation(() => {
+          order.push("disconnect");
+          return firstSocket;
+        });
+
+      await useSocketStore.getState().connect();
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(["removeAllListeners", "disconnect"]);
+
+      const secondSocket = useSocketStore.getState().socket;
+      expect(secondSocket).not.toBeNull();
+      const secondOrder: string[] = [];
+      vi.spyOn(
+        secondSocket as unknown as {
+          removeAllListeners: () => unknown;
+        },
+        "removeAllListeners",
+      ).mockImplementation(() => {
+        secondOrder.push("removeAllListeners");
+        return secondSocket;
+      });
+      vi.spyOn(
+        secondSocket as unknown as { disconnect: () => unknown },
+        "disconnect",
+      ).mockImplementation(() => {
+        secondOrder.push("disconnect");
+        return secondSocket;
+      });
+
+      useSocketStore.getState().disconnect();
+      expect(secondOrder).toEqual(["removeAllListeners", "disconnect"]);
+      expect(useSocketStore.getState().isEliminated).toBe(false);
+      expect(useSocketStore.getState().eliminationReason).toBeNull();
+      expect(useSocketStore.getState().cardState).toEqual(INITIAL_CARD_STATE);
+    });
   });
 });
