@@ -1998,7 +1998,11 @@ describe("AuthService.refreshAccessToken (real Redis Lua CAS)", () => {
 
     const activeReplacementKeys: string[] = [];
     for (const key of createdKeys) {
-      if (key.startsWith("refresh:") && !key.startsWith("refresh:grace:")) {
+      if (
+        key.startsWith("refresh:") &&
+        !key.startsWith("refresh:grace:") &&
+        !key.startsWith("refresh:family:")
+      ) {
         if ((await client.get(key)) !== null) {
           activeReplacementKeys.push(key);
         }
