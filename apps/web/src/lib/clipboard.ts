@@ -10,12 +10,16 @@ interface LegacyClipboardDocument {
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (typeof window === "undefined") return false;
 
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
       await navigator.clipboard.writeText(text);
       return true;
+    } catch {
+      // Fall back to legacy execCommand when writeText fails (e.g. permission denied).
     }
+  }
 
+  try {
     const textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.readOnly = true;

@@ -142,17 +142,36 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
         try {
           await ack;
-          if (generation === authGeneration && get().socket === socket) {
+          if (generation !== authGeneration) {
+            throw new AuthSupersededError();
+          }
+          if (get().socket === socket) {
             set({ isAuthenticated: true });
           }
         } catch (err) {
-          if (generation === authGeneration && get().socket === socket) {
+          if (err instanceof AuthSupersededError) {
+            throw err;
+          }
+          if (generation !== authGeneration) {
+            throw new AuthSupersededError();
+          }
+          if (get().socket === socket) {
             socket.disconnect();
           }
           throw err;
         }
       } else {
-        await get().connect();
+        try {
+          await get().connect();
+        } catch (err) {
+          if (generation !== authGeneration) {
+            throw new AuthSupersededError();
+          }
+          throw err;
+        }
+        if (generation !== authGeneration) {
+          throw new AuthSupersededError();
+        }
       }
     },
 

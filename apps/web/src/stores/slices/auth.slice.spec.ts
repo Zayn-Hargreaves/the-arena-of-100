@@ -372,4 +372,70 @@ describe("auth.slice", () => {
     expect(getState().accessToken).toBe("admin-jwt");
     expect(getState().isAuthenticated).toBe(true);
   });
+
+  it("rejects with AuthSupersededError when updateAuth is superseded while awaiting connect()", async () => {
+    let resolveConnect!: () => void;
+    const sharedConnectPromise = new Promise<void>((resolve) => {
+      resolveConnect = resolve;
+    });
+    const connectMock = vi.fn(() => sharedConnectPromise);
+    const { getState, socket } = setupAuthStore();
+    socket.connected = false;
+    getState().connect = connectMock;
+
+    const firstUpdate = getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    const secondUpdate = getState().updateAuth({
+      accessToken: "user-jwt",
+      userId: "user-2",
+      username: "PlayerTwo",
+      userRole: "GUEST",
+    });
+
+    resolveConnect();
+
+    await expect(firstUpdate).rejects.toBeInstanceOf(AuthSupersededError);
+    await expect(secondUpdate).resolves.toBeUndefined();
+    expect(getState().accessToken).toBe("user-jwt");
+    expect(getState().userId).toBe("user-2");
+  });
+
+  it("rejects with AuthSupersededError when updateAuth is superseded while awaiting auth ACK", async () => {
+    let resolveFirstAck!: () => void;
+    waitForAuthAckMock
+      .mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          resolveFirstAck = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(undefined);
+    const { getState } = setupAuthStore();
+
+    const firstUpdate = getState().updateAuth({
+      accessToken: "admin-jwt",
+      userId: "admin-1",
+      username: "admin",
+      userRole: "ADMIN",
+    });
+
+    const secondUpdate = getState().updateAuth({
+      accessToken: "user-jwt",
+      userId: "user-2",
+      username: "PlayerTwo",
+      userRole: "GUEST",
+    });
+
+    resolveFirstAck();
+
+    await expect(firstUpdate).rejects.toBeInstanceOf(AuthSupersededError);
+    await expect(secondUpdate).resolves.toBeUndefined();
+    expect(getState().accessToken).toBe("user-jwt");
+    expect(getState().userId).toBe("user-2");
+    expect(getState().isAuthenticated).toBe(true);
+  });
 });

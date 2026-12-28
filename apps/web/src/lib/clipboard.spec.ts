@@ -87,6 +87,27 @@ describe("copyToClipboard", () => {
     expect(writeText).not.toHaveBeenCalled();
   });
 
+  it("falls back to document.execCommand when navigator.clipboard.writeText rejects", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("permission denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(window, "isSecureContext", {
+      value: true,
+      configurable: true,
+      writable: true,
+    });
+    const execCommand = vi.fn().mockReturnValue(true);
+    document.execCommand = execCommand;
+
+    const result = await copyToClipboard("fallback-on-reject");
+    expect(result).toBe(true);
+    expect(writeText).toHaveBeenCalledWith("fallback-on-reject");
+    expect(execCommand).toHaveBeenCalledWith("copy");
+  });
+
   it("returns false if both clipboard and execCommand fail", async () => {
     Object.defineProperty(navigator, "clipboard", {
       value: undefined,

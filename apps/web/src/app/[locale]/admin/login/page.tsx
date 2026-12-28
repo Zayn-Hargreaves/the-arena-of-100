@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { useToast } from "@/hooks/use-toast";
 import { useSocketStore } from "@/stores/socket-store";
+import { AuthSupersededError } from "@/stores/slices/auth.slice";
 import { loginAsAdmin } from "@/lib/api/auth";
 import { Link, useRouter } from "@/i18n/routing";
 
@@ -142,6 +143,9 @@ export default function AdminLoginPage() {
 
       router.push("/admin");
     } catch (err) {
+      if (err instanceof AuthSupersededError) {
+        return;
+      }
       toast({
         title: t("failedTitle"),
         description: err instanceof Error ? err.message : t("error"),
