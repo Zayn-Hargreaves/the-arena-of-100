@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // ticks / PLAYER_JOINED broadcasts.
 type StoreSnapshot = {
   isConnected: boolean;
+  roomTerminated: boolean;
   userId: string | null;
   username: string | null;
   room: {
@@ -34,6 +35,7 @@ type StoreSnapshot = {
 
 const store: StoreSnapshot = {
   isConnected: true,
+  roomTerminated: false,
   userId: "u1",
   username: "Alice",
   room: null,
@@ -43,6 +45,7 @@ const store: StoreSnapshot = {
 vi.mock("@/stores/socket-store", () => ({
   useSocketStore: () => ({
     isConnected: store.isConnected,
+    roomTerminated: store.roomTerminated,
     userId: store.userId,
     username: store.username,
     room: store.room,
@@ -57,6 +60,7 @@ const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
 describe("useLobbyLifecycle — F8 auto-join guard", () => {
   beforeEach(() => {
     store.isConnected = true;
+    store.roomTerminated = false;
     store.userId = "u1";
     store.username = "Alice";
     store.room = null;
@@ -181,6 +185,34 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     // We start in the "already in room" state. The hook's
     // first short-circuit (`room.code === roomCode`) should
     // prevent joinRoom from being called at all.
+    expect(store.joinRoom).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-rejoin when the room is terminated and cleared to null", async () => {
+    store.joinRoom = vi.fn().mockResolvedValue(undefined);
+    store.room = {
+      id: "r1",
+      code: "ABC",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+
+    const { rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ABC" } },
+    );
+    expect(store.joinRoom).not.toHaveBeenCalled();
+
+    // Server emits ROOM_TERMINATED -> store clears room to null and sets
+    // roomTerminated = true while LobbyPage waits 1500ms before redirecting.
+    await act(async () => {
+      store.room = null;
+      store.roomTerminated = true;
+    });
+    rerender({ code: "ABC" });
+
     expect(store.joinRoom).not.toHaveBeenCalled();
   });
 });
