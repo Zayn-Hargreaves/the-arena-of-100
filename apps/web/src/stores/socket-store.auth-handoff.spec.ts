@@ -625,4 +625,229 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
   });
+
+  it("buffers ROOM_TERMINATED received during session restore before ROOM_JOINED and suppresses trailing SNAPSHOT", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Room is still null during restore when admin terminates the room.
+    expect(store.getState().room).toBeNull();
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-restore-1",
+      reason: "EXPIRED",
+      message: "Room terminated by admin",
+    });
+    // Buffered until ROOM_JOINED confirms this room belongs to the restore.
+    expect(store.getState().roomTerminated).toBe(false);
+
+    // ROOM_JOINED arrives for the terminated room -> apply termination instead of hydrating.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-restore-1",
+      code: "REST01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "IN_GAME",
+      maxPlayers: 100,
+      currentMatchId: "match-restore-1",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room terminated by admin",
+    );
+
+    // Trailing SNAPSHOTs (e.g. reconnect + requestSnapshot) for that terminated
+    // room's match must not rehydrate match state.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-restore-1",
+      status: "ROUND_ACTIVE",
+      seqNo: 4,
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-restore-1",
+      status: "ROUND_ACTIVE",
+      seqNo: 5,
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("preserves buffered ROOM_TERMINATED across a same-user re-AUTHENTICATED before ROOM_JOINED", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    // Sequence: AUTHENTICATED(A) -> ROOM_TERMINATED(R) -> AUTHENTICATED(A) -> ROOM_JOINED(R)
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-reauth-1",
+      reason: "EXPIRED",
+      message: "Room closed before re-auth",
+    });
+
+    // Second AUTHENTICATED for the SAME user (e.g. token refresh / overlapping re-auth)
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-reauth-1",
+      code: "REAU01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "IN_GAME",
+      maxPlayers: 100,
+      currentMatchId: "match-reauth-1",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room closed before re-auth",
+    );
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears buffered ROOM_TERMINATED when ROOM_JOINED arrives for a different room", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-other",
+      reason: "EXPIRED",
+      message: "Other room closed",
+    });
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-active",
+      code: "ACTV01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "WAITING",
+      maxPlayers: 100,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    expect(store.getState().room?.id).toBe("room-active");
+    expect(store.getState().roomTerminated).toBe(false);
+    expect(store.getState().roomTerminationMessage).toBeNull();
+
+    // Verify the buffered termination for room-other was actually cleared:
+    // a subsequent ROOM_JOINED for room-other must hydrate normally.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-other",
+      code: "OTHR01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "WAITING",
+      maxPlayers: 100,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    expect(store.getState().room?.id).toBe("room-other");
+    expect(store.getState().roomTerminated).toBe(false);
+    expect(store.getState().roomTerminationMessage).toBeNull();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
 });

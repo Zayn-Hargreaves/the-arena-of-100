@@ -323,6 +323,12 @@ export const createConnectionSlice: StateCreator<
           } | null = null;
           let ignoringStaleAuthRestore = false;
           let authenticatedUserId: string | null = null;
+          const pendingTerminatedRooms = new Map<
+            string,
+            RoomTerminatedPayload
+          >();
+          let terminatedRestoreMatchId: string | null = null;
+          const MAX_PENDING_TERMINATED_ROOMS = 16;
           const isStaleUserRestore = (): boolean => {
             if (ignoringStaleAuthRestore) return true;
             const currentUserId = get().userId;
@@ -357,6 +363,8 @@ export const createConnectionSlice: StateCreator<
             // server-confirmed myVotedTopic arrives in SNAPSHOT on reconnect.
             ignoringStaleAuthRestore = false;
             authenticatedUserId = null;
+            pendingTerminatedRooms.clear();
+            terminatedRestoreMatchId = null;
             clearTopicVoteState();
             set(applySocketDisconnectedState);
             debugLog("🔌 Disconnected from game server");
@@ -375,7 +383,15 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             ignoringStaleAuthRestore = false;
-            authenticatedUserId = data?.userId ?? null;
+            const nextAuthenticatedUserId = data?.userId ?? null;
+            if (
+              authenticatedUserId !== null &&
+              authenticatedUserId !== nextAuthenticatedUserId
+            ) {
+              pendingTerminatedRooms.clear();
+              terminatedRestoreMatchId = null;
+            }
+            authenticatedUserId = nextAuthenticatedUserId;
             set(applyAuthenticatedState(data));
             if (!get().heartbeatInterval) {
               startHeartbeatInterval(newSocket, get, set);
@@ -393,6 +409,18 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.ROOM_CREATED, (data: RoomCreatedPayload) => {
             if (get().socket !== newSocket) return;
+            const pendingTermination = pendingTerminatedRooms.get(data.roomId);
+            pendingTerminatedRooms.clear();
+            terminatedRestoreMatchId = null;
+            if (pendingTermination) {
+              clearCardCommandState();
+              set(applyRoomTerminatedState(pendingTermination));
+              console.warn(
+                "🛑 Room terminated before ROOM_CREATED:",
+                pendingTermination,
+              );
+              return;
+            }
             set(applyRoomCreatedState(data));
             debugLog("🏠 Room created", { code: data.code });
           });
@@ -405,6 +433,19 @@ export const createConnectionSlice: StateCreator<
               );
               return;
             }
+            const pendingTermination = pendingTerminatedRooms.get(data.roomId);
+            pendingTerminatedRooms.clear();
+            if (pendingTermination) {
+              terminatedRestoreMatchId = data.currentMatchId ?? null;
+              clearCardCommandState();
+              set(applyRoomTerminatedState(pendingTermination));
+              console.warn(
+                "🛑 Room terminated during session restore:",
+                pendingTermination,
+              );
+              return;
+            }
+            terminatedRestoreMatchId = null;
             set(applyRoomJoinedState(data));
             debugLog("🏠 Room joined", {
               code: data.code,
@@ -590,6 +631,15 @@ export const createConnectionSlice: StateCreator<
               );
               return;
             }
+            if (
+              terminatedRestoreMatchId &&
+              data.matchId === terminatedRestoreMatchId
+            ) {
+              debugLog(
+                `⚠️ Ignoring SNAPSHOT for match ${data.matchId} belonging to a terminated room`,
+              );
+              return;
+            }
 
             const hasPendingVote = hasPendingTopicVoteCommands(data.matchId);
             if (data.myVotedTopic !== undefined) {
@@ -698,7 +748,30 @@ export const createConnectionSlice: StateCreator<
               if (get().socket !== newSocket) return;
               if (isStaleUserRestore()) return;
               const currentRoomId = get().room?.id;
-              if (!currentRoomId || currentRoomId !== data.roomId) return;
+              if (!currentRoomId) {
+                if (
+                  authenticatedUserId !== null &&
+                  authenticatedUserId === get().userId
+                ) {
+                  if (
+                    !pendingTerminatedRooms.has(data.roomId) &&
+                    pendingTerminatedRooms.size >= MAX_PENDING_TERMINATED_ROOMS
+                  ) {
+                    const oldestKey = pendingTerminatedRooms
+                      .keys()
+                      .next().value;
+                    if (oldestKey !== undefined) {
+                      pendingTerminatedRooms.delete(oldestKey);
+                    }
+                  }
+                  pendingTerminatedRooms.set(data.roomId, data);
+                }
+                return;
+              }
+              if (currentRoomId !== data.roomId) return;
+              pendingTerminatedRooms.delete(data.roomId);
+              terminatedRestoreMatchId =
+                get().match?.id ?? get().room?.currentMatchId ?? null;
               clearCardCommandState();
               set(applyRoomTerminatedState(data));
               console.warn("🛑 Room terminated by server:", data);
