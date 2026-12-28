@@ -341,6 +341,29 @@ export const createConnectionSlice: StateCreator<
             }
             terminatedRoomIds.add(roomId);
           };
+          const isTerminatedRoom = (
+            roomId: string | null | undefined,
+          ): boolean =>
+            Boolean(
+              roomId &&
+              (terminatedRoomIds.has(roomId) ||
+                pendingTerminatedRooms.has(roomId)),
+            );
+          const isTerminatedMatch = (
+            matchId: string | null | undefined,
+          ): boolean =>
+            Boolean(
+              matchId &&
+              terminatedRestoreMatchId !== null &&
+              matchId === terminatedRestoreMatchId,
+            );
+          const rememberTerminatedMatchIfNoRoom = (
+            matchId: string | null | undefined,
+          ): void => {
+            if (!get().room && matchId) {
+              terminatedRestoreMatchId = matchId;
+            }
+          };
           const isStaleUserRestore = (): boolean => {
             if (ignoringStaleAuthRestore) return true;
             const currentUserId = get().userId;
@@ -423,6 +446,12 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.ROOM_CREATED, (data: RoomCreatedPayload) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore()) {
+              debugLog(
+                `⚠️ Ignoring stale ROOM_CREATED event for room ${data.code} after user switch or stale AUTHENTICATED`,
+              );
+              return;
+            }
             const pendingTermination = pendingTerminatedRooms.get(data.roomId);
             if (pendingTermination) {
               pendingTerminatedRooms.clear();
@@ -470,9 +499,7 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             if (terminatedRoomIds.has(data.roomId)) {
-              if (!get().room && data.currentMatchId) {
-                terminatedRestoreMatchId = data.currentMatchId;
-              }
+              rememberTerminatedMatchIfNoRoom(data.currentMatchId);
               debugLog(
                 `⚠️ Ignoring late ROOM_JOINED event for already-terminated room ${data.code}`,
               );
@@ -541,6 +568,12 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.TOPIC_VOTING_STARTED,
             (data: TopicVotingStartedPayload) => {
               if (get().socket !== newSocket) return;
+              if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+                debugLog(
+                  `⚠️ Ignoring stale/terminated TOPIC_VOTING_STARTED for match ${data.matchId}`,
+                );
+                return;
+              }
               clearTopicVoteState(data.matchId);
               set((state) => applyTopicVotingStartedState(state, data));
               debugLog("🗳️ Topic voting started", { matchId: data.matchId });
@@ -570,6 +603,12 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.MATCHMAKING_STATUS,
             (data: MatchmakingStatusPayload) => {
               if (get().socket !== newSocket) return;
+              if (isStaleUserRestore()) {
+                debugLog(
+                  "⚠️ Ignoring stale MATCHMAKING_STATUS after user switch or stale AUTHENTICATED",
+                );
+                return;
+              }
               set((state) => applyMatchmakingStatusState(state, data));
               debugLog("🎯 Matchmaking status");
             },
@@ -579,6 +618,19 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.MATCHMAKING_MATCHED,
             (data: MatchmakingMatchedPayload) => {
               if (get().socket !== newSocket) return;
+              if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+                debugLog(
+                  `⚠️ Ignoring stale/terminated MATCHMAKING_MATCHED for room ${data.roomCode}`,
+                );
+                return;
+              }
+              if (isTerminatedRoom(data.roomId)) {
+                rememberTerminatedMatchIfNoRoom(data.matchId);
+                debugLog(
+                  `⚠️ Ignoring MATCHMAKING_MATCHED for terminated room ${data.roomCode}`,
+                );
+                return;
+              }
               set((state) => applyMatchmakingMatchedState(state, data));
               debugLog("🎉 Matchmaking matched", { roomCode: data.roomCode });
             },
@@ -586,6 +638,19 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTING, (data) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring stale/terminated MATCH_STARTING for match ${data.matchId}`,
+              );
+              return;
+            }
+            if (isTerminatedRoom(data.roomId)) {
+              rememberTerminatedMatchIfNoRoom(data.matchId);
+              debugLog(
+                `⚠️ Ignoring MATCH_STARTING for terminated room ${data.roomId}`,
+              );
+              return;
+            }
             if (!shouldApplyMatchStarting(get(), data)) return;
             clearCardCommandState();
             set((state) => applyMatchStartingState(state, data));
@@ -594,6 +659,19 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTED, (data) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring stale/terminated MATCH_STARTED for match ${data.matchId}`,
+              );
+              return;
+            }
+            if (isTerminatedRoom(data.roomId)) {
+              rememberTerminatedMatchIfNoRoom(data.matchId);
+              debugLog(
+                `⚠️ Ignoring MATCH_STARTED for terminated room ${data.roomId}`,
+              );
+              return;
+            }
             const currentRoomId = get().room?.id;
             if (currentRoomId && currentRoomId !== data.roomId) return;
             set((state) => applyMatchStartedState(state, data));

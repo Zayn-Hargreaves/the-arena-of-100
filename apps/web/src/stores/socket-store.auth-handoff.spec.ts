@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { create } from "zustand";
-import { ClientEvent, ErrorCode, RoomStatus, ServerEvent } from "@arena/shared";
+import {
+  ClientEvent,
+  ErrorCode,
+  MatchStatus,
+  RoomStatus,
+  ServerEvent,
+} from "@arena/shared";
 import { createConnectionSlice } from "./slices/connection.slice";
 import { AuthSupersededError, createAuthSlice } from "./slices/auth.slice";
 import { createRoomSlice } from "./slices/room.slice";
@@ -1454,5 +1460,199 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
     await rejection;
     await expect(updatePromise).rejects.not.toBeInstanceOf(AuthSupersededError);
+  });
+
+  it("ignores stale ROOM_CREATED, MATCH_STARTING, MATCH_STARTED, TOPIC_VOTING_STARTED, and MATCHMAKING events after user switch", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Switch local store to Bob while Alice's in-flight events are still arriving
+    // before Bob's AUTHENTICATED completes.
+    const bobUpdate = store.getState().updateAuth({
+      accessToken: "bob-token",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+
+    socket.trigger(ServerEvent.ROOM_CREATED, {
+      roomId: "room-alice-late",
+      code: "ALC001",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      players: [],
+    });
+    socket.trigger(ServerEvent.MATCHMAKING_STATUS, {
+      isQueued: true,
+      queuedAt: 1000,
+      elapsedSeconds: 5,
+      estimatedWaitSeconds: 15,
+      playersInQueue: 3,
+    });
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-alice-mm",
+      roomCode: "ALCMM1",
+      matchId: "match-alice-mm",
+    });
+    socket.trigger(ServerEvent.MATCH_STARTING, {
+      roomId: "room-alice-late",
+      matchId: "match-alice-1",
+      countdown: 5,
+    });
+    socket.trigger(ServerEvent.MATCH_STARTED, {
+      roomId: "room-alice-late",
+      matchId: "match-alice-1",
+      status: MatchStatus.COUNTDOWN,
+      countdownMs: 3000,
+    });
+    socket.trigger(ServerEvent.TOPIC_VOTING_STARTED, {
+      matchId: "match-alice-1",
+      candidateTopics: ["SCIENCE", "HISTORY"],
+      endsAt: Date.now() + 10000,
+    });
+
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().topicVoting).toBeNull();
+    expect(store.getState().matchmaking.isQueued).toBe(false);
+    expect(store.getState().matchmaking.matchedRoomCode).toBeNull();
+
+    // Once Bob authenticates, Bob's own events hydrate normally.
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    await expect(bobUpdate).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_CREATED, {
+      roomId: "room-bob-1",
+      code: "BOB001",
+      hostId: "bob",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-bob-1");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("ignores late MATCH_STARTING, MATCH_STARTED, MATCHMAKING_MATCHED, TOPIC_VOTING_STARTED, and SNAPSHOT for a terminated room", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+      room: {
+        id: "room-term-boot",
+        code: "TRM001",
+        status: RoomStatus.WAITING,
+        hostId: "alice",
+        roomType: "CUSTOM",
+        maxPlayers: 100,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Room terminates while currentMatchId was still null -> room is cleared.
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-term-boot",
+      reason: "EXPIRED",
+      message: "Room terminated",
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+
+    // Late match bootstrapping events for the terminated room must NOT hydrate
+    // match/topicVoting/matchmaking and must remember the terminated matchId.
+    socket.trigger(ServerEvent.MATCH_STARTING, {
+      roomId: "room-term-boot",
+      matchId: "match-term-boot",
+      countdown: 5,
+    });
+    socket.trigger(ServerEvent.MATCH_STARTED, {
+      roomId: "room-term-boot",
+      matchId: "match-term-boot",
+      status: MatchStatus.COUNTDOWN,
+      countdownMs: 3000,
+    });
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-term-boot",
+      roomCode: "TRM001",
+      matchId: "match-term-boot",
+    });
+    socket.trigger(ServerEvent.TOPIC_VOTING_STARTED, {
+      matchId: "match-term-boot",
+      candidateTopics: ["SCIENCE", "HISTORY"],
+      endsAt: Date.now() + 10000,
+    });
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-term-boot",
+      status: MatchStatus.TOPIC_VOTING,
+      seqNo: 1,
+      players: [],
+    });
+
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().topicVoting).toBeNull();
+    expect(store.getState().matchmaking.matchedRoomCode).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
   });
 });
