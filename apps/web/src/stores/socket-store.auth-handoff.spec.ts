@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { create } from "zustand";
-import { ClientEvent, ErrorCode, ServerEvent } from "@arena/shared";
+import { ClientEvent, ErrorCode, RoomStatus, ServerEvent } from "@arena/shared";
 import { createConnectionSlice } from "./slices/connection.slice";
 import { AuthSupersededError, createAuthSlice } from "./slices/auth.slice";
 import { createRoomSlice } from "./slices/room.slice";
@@ -703,6 +703,25 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().match).toBeNull();
     expect(store.getState().roomTerminated).toBe(true);
 
+    // A second late ROOM_JOINED for the same terminated room must not rehydrate it.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-restore-1",
+      code: "REST01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "IN_GAME",
+      maxPlayers: 100,
+      currentMatchId: "match-restore-1",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room terminated by admin",
+    );
+
     socket.trigger(ServerEvent.SNAPSHOT, {
       matchId: "match-restore-1",
       status: "ROUND_ACTIVE",
@@ -712,6 +731,176 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().room).toBeNull();
     expect(store.getState().match).toBeNull();
     expect(store.getState().roomTerminated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("ignores late ROOM_JOINED and trailing SNAPSHOT after direct ROOM_TERMINATED during reconnect while still holding the old room, yet allows joining another room", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+      room: {
+        id: "room-live-1",
+        code: "LIVE01",
+        status: RoomStatus.WAITING,
+        hostId: "alice",
+        roomType: "CUSTOM",
+        maxPlayers: 100,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    // Reconnect AUTHENTICATED while store still holds room-live-1.
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+    expect(store.getState().room?.id).toBe("room-live-1");
+
+    // Server terminates room-live-1 while Pass 2 of syncReconnection is still
+    // awaiting presence/roster -> listener applies termination directly.
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-live-1",
+      reason: "EXPIRED",
+      message: "Room expired during reconnect",
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room expired during reconnect",
+    );
+
+    // Late ROOM_JOINED for room-live-1 arrives from Pass 2 -> must NOT
+    // rehydrate the terminated room or clear the termination notice.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-live-1",
+      code: "LIVE01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "IN_GAME",
+      maxPlayers: 100,
+      currentMatchId: "match-live-1",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().roomTerminationMessage).toBe(
+      "Room expired during reconnect",
+    );
+
+    // Trailing SNAPSHOT for match-live-1 must also be suppressed.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-live-1",
+      status: "ROUND_ACTIVE",
+      seqNo: 3,
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+
+    // Joining a different healthy room clears the old termination notice.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-live-2",
+      code: "LIVE02",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "WAITING",
+      maxPlayers: 100,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-live-2");
+    expect(store.getState().roomTerminated).toBe(false);
+    expect(store.getState().roomTerminationMessage).toBeNull();
+
+    // Another late ROOM_JOINED for room-live-1 must not clobber room-live-2.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-live-1",
+      code: "LIVE01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: "WAITING",
+      maxPlayers: 100,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-live-2");
+    expect(store.getState().roomTerminated).toBe(false);
+
+    // Switching user clears terminated room IDs for the new session.
+    store.setState({ userId: "bob", username: "Bob", isAuthenticated: false });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-live-1",
+      code: "LIVE01",
+      hostId: "bob",
+      roomType: "CUSTOM",
+      roomStatus: "WAITING",
+      maxPlayers: 100,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-live-1");
+
+    // Disconnecting also clears terminated room IDs on the socket session.
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-live-1",
+      reason: "EXPIRED",
+      message: "Closed again",
+    });
+    expect(store.getState().room).toBeNull();
+    socket.trigger("disconnect");
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-live-1",
+      code: "LIVE01",
+      hostId: "bob",
+      roomType: "CUSTOM",
+      roomStatus: "WAITING",
+      maxPlayers: 100,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-live-1");
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
