@@ -1,6 +1,8 @@
 import { ArgumentsHost } from "@nestjs/common";
+import { ExecutionContextHost } from "@nestjs/core/helpers/execution-context-host";
 import { Socket } from "socket.io";
 import {
+  ClientEvent,
   ErrorCode,
   ServerEvent,
   RoomError,
@@ -11,12 +13,20 @@ import { WsValidationError } from "../pipes/ws-validation.pipe";
 
 interface MockHost {
   getType: () => "http" | "ws" | "rpc";
-  switchToWs: () => { getClient: () => Socket };
+  switchToWs: () => {
+    getClient: () => Socket;
+    getPattern?: () => unknown;
+    getData?: () => unknown;
+  };
 }
 
-const buildWsHost = (): MockHost => ({
+const buildWsHost = (pattern?: unknown, data?: unknown): MockHost => ({
   getType: () => "ws",
-  switchToWs: () => ({ getClient: () => client }),
+  switchToWs: () => ({
+    getClient: () => client,
+    ...(pattern !== undefined ? { getPattern: () => pattern } : {}),
+    ...(data !== undefined ? { getData: () => data } : {}),
+  }),
 });
 
 const buildHttpHost = (): MockHost => ({
@@ -164,6 +174,177 @@ describe("WsExceptionFilter", () => {
     expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
       code: unknownCode,
       message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+    });
+  });
+
+  it("echoes failedEvent, requestId, and roomCode for JOIN_ROOM validation errors and omits invalid/other-event fields", () => {
+    const err = new WsValidationError("roomCode: Invalid input");
+
+    filter.catch(
+      err,
+      buildWsHost(ClientEvent.JOIN_ROOM, {
+        requestId: "req-1",
+        roomCode: "ABC123",
+      }) as unknown as ArgumentsHost,
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_PAYLOAD,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+      details: "roomCode: Invalid input",
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: "req-1",
+      roomCode: "ABC123",
+    });
+
+    vi.mocked(client.emit).mockClear();
+    filter.catch(
+      err,
+      buildWsHost(ClientEvent.JOIN_ROOM, {
+        requestId: "x".repeat(65),
+        roomCode: "",
+      }) as unknown as ArgumentsHost,
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_PAYLOAD,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+      details: "roomCode: Invalid input",
+      failedEvent: ClientEvent.JOIN_ROOM,
+    });
+
+    vi.mocked(client.emit).mockClear();
+    filter.catch(
+      err,
+      buildWsHost(ClientEvent.CREATE_ROOM, {
+        requestId: "should-not-leak",
+        roomCode: "ABC123",
+      }) as unknown as ArgumentsHost,
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_PAYLOAD,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+      details: "roomCode: Invalid input",
+      failedEvent: ClientEvent.CREATE_ROOM,
+    });
+  });
+
+  it("echoes failedEvent, requestId, and roomCode for JOIN_ROOM RoomError and unexpected errors", () => {
+    const data = { requestId: "req-room-err", roomCode: "ABC123" };
+
+    filter.catch(
+      new RoomError(ErrorCode.ROOM_NOT_FOUND),
+      buildWsHost(ClientEvent.JOIN_ROOM, data) as unknown as ArgumentsHost,
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.ROOM_NOT_FOUND,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.ROOM_NOT_FOUND],
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: "req-room-err",
+      roomCode: "ABC123",
+    });
+
+    vi.mocked(client.emit).mockClear();
+    filter.catch(
+      new Error("boom"),
+      buildWsHost(ClientEvent.JOIN_ROOM, data) as unknown as ArgumentsHost,
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INTERNAL_ERROR,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: "req-room-err",
+      roomCode: "ABC123",
+    });
+  });
+
+  it("echoes correlation IDs for REQUEST_SNAPSHOT, SUBMIT_ANSWER, CARD_PICK, CARD_PLAY, and VOTE_BAN_TOPIC while omitting invalid values", () => {
+    const err = new WsValidationError("invalid");
+
+    const cases = [
+      {
+        pattern: ClientEvent.REQUEST_SNAPSHOT,
+        data: { matchId: "m-1", lastSeenSeqNo: -1 },
+        expected: { failedEvent: ClientEvent.REQUEST_SNAPSHOT, matchId: "m-1" },
+      },
+      {
+        pattern: ClientEvent.SUBMIT_ANSWER,
+        data: { matchId: "m-1", submissionId: "sub-1", answer: "" },
+        expected: {
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          matchId: "m-1",
+          submissionId: "sub-1",
+        },
+      },
+      {
+        pattern: ClientEvent.CARD_PICK,
+        data: { matchId: "m-1", commandId: "cmd-pick-1", cardId: "" },
+        expected: {
+          failedEvent: ClientEvent.CARD_PICK,
+          matchId: "m-1",
+          commandId: "cmd-pick-1",
+        },
+      },
+      {
+        pattern: ClientEvent.CARD_PLAY,
+        data: { matchId: "m-1", commandId: "cmd-play-1", cardId: "" },
+        expected: {
+          failedEvent: ClientEvent.CARD_PLAY,
+          matchId: "m-1",
+          commandId: "cmd-play-1",
+        },
+      },
+      {
+        pattern: ClientEvent.VOTE_BAN_TOPIC,
+        data: { matchId: "m-1", commandId: "cmd-vote-1", topic: "" },
+        expected: {
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+          matchId: "m-1",
+          commandId: "cmd-vote-1",
+        },
+      },
+      {
+        pattern: ClientEvent.VOTE_BAN_TOPIC,
+        data: { matchId: "", commandId: 123, topic: "" },
+        expected: {
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      vi.mocked(client.emit).mockClear();
+      filter.catch(
+        err,
+        buildWsHost(
+          testCase.pattern,
+          testCase.data,
+        ) as unknown as ArgumentsHost,
+      );
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_PAYLOAD,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+        details: "invalid",
+        ...testCase.expected,
+      });
+    }
+  });
+
+  it("extracts pattern and payload from Nest's real ExecutionContextHost", () => {
+    const nestHost = new ExecutionContextHost([
+      client,
+      { matchId: "m-real", submissionId: "sub-real", answer: "" },
+      ClientEvent.SUBMIT_ANSWER,
+    ]);
+    nestHost.setType("ws");
+
+    filter.catch(new WsValidationError("answer: invalid"), nestHost);
+
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_PAYLOAD,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+      details: "answer: invalid",
+      failedEvent: ClientEvent.SUBMIT_ANSWER,
+      matchId: "m-real",
+      submissionId: "sub-real",
     });
   });
 });

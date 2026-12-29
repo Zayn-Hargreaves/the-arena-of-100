@@ -150,6 +150,9 @@ describe("socket-store connect heartbeat ownership", () => {
       isEliminated: false,
       roomTerminated: false,
       roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
+      terminatedMatchId: null,
       lastSeenSeqNo: 0,
     });
   });
@@ -778,10 +781,25 @@ describe("socket-store connect heartbeat ownership", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: "fail",
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
 
       expect(useSocketStore.getState().match?.currentRoundNo).toBe(1);
       expect(useSocketStore.getState().lastSeenSeqNo).toBe(42);
+    });
+
+    it("does not apply fallback snapshot on REQUEST_SNAPSHOT error for a different matchId", () => {
+      useSocketStore.getState().requestSnapshot("m1", 0, mockFallbackSnapshot);
+
+      triggerSocketEvent(mockSocket, ServerEvent.ERROR, {
+        code: ErrorCode.INTERNAL_ERROR,
+        message: "other match fail",
+        failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m2",
+      });
+
+      expect(useSocketStore.getState().match?.currentRoundNo).toBe(0);
+      expect(useSocketStore.getState().lastSeenSeqNo).toBe(0);
     });
 
     it("does not apply fallback on unrelated ERROR", () => {
@@ -1470,7 +1488,7 @@ describe("socket-store connect heartbeat ownership", () => {
 
       expect(mockSocket.emit).toHaveBeenCalledWith(
         ClientEvent.JOIN_MATCHMAKING,
-        { category: "SCIENCE" },
+        { category: "SCIENCE", queueAttemptId: expect.any(String) },
       );
 
       // Verify state was NOT updated optimistically
@@ -1722,6 +1740,429 @@ describe("socket-store connect heartbeat ownership", () => {
         socket?.disconnect();
         resetSocketStateMaps();
       }
+    });
+  });
+
+  describe("stale refresh handling during connect()", () => {
+    it.each(["resolve", "reject"] as const)(
+      "does not clean up a newer session started via updateAuth when a stale refresh %ss",
+      async (settlement) => {
+        const hadCsrfCookie = document.cookie.includes("csrf_token=");
+        document.cookie = "csrf_token=test-csrf";
+        const refreshDeferred = deferred<Response>();
+        const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+        vi.stubGlobal("fetch", fetchMock);
+        waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+        useSocketStore.setState({
+          accessToken: null,
+          isAuthenticated: false,
+          userId: null,
+          username: null,
+          userRole: null,
+          error: null,
+        });
+
+        let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+        try {
+          const connectPromise = useSocketStore.getState().connect();
+          await vi.waitFor(() =>
+            expect(useSocketStore.getState().socket).not.toBeNull(),
+          );
+          socket = useSocketStore.getState().socket;
+          await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+          // Simulate the newly created socket already being connected when updateAuth runs.
+          Object.defineProperty(socket, "connected", {
+            configurable: true,
+            get: () => true,
+          });
+          const disconnectSpy = vi.spyOn(
+            socket as unknown as { disconnect: () => void },
+            "disconnect",
+          );
+
+          await useSocketStore.getState().updateAuth({
+            accessToken: "admin-jwt",
+            userId: "admin-1",
+            username: "admin",
+            userRole: "ADMIN",
+          });
+
+          if (settlement === "resolve") {
+            refreshDeferred.resolve({
+              ok: true,
+              json: async () => ({
+                accessToken: "stale-jwt",
+                user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+              }),
+            } as Response);
+          } else {
+            refreshDeferred.reject(new Error("Request timed out"));
+          }
+
+          await expect(connectPromise).resolves.toBeUndefined();
+
+          const state = useSocketStore.getState();
+          expect(state.socket).toBe(socket);
+          expect(state.isAuthenticated).toBe(true);
+          expect(state.accessToken).toBe("admin-jwt");
+          expect(state.userId).toBe("admin-1");
+          expect(state.username).toBe("admin");
+          expect(state.userRole).toBe("ADMIN");
+          expect(state.error).toBeNull();
+          expect(state.heartbeatInterval).not.toBeNull();
+          expect(disconnectSpy).not.toHaveBeenCalled();
+        } finally {
+          const hb = useSocketStore.getState().heartbeatInterval;
+          if (hb) {
+            clearInterval(hb);
+            useSocketStore.setState({ heartbeatInterval: null });
+          }
+          vi.unstubAllGlobals();
+          if (!hadCsrfCookie) {
+            document.cookie = "csrf_token=; Max-Age=0";
+          }
+          socket?.removeAllListeners();
+        }
+      },
+    );
+
+    it("starts heartbeat emitting HEARTBEAT after 25s when updateAuth finishes during a stale refresh", async () => {
+      vi.useFakeTimers();
+      const hadCsrfCookie = document.cookie.includes("csrf_token=");
+      document.cookie = "csrf_token=test-csrf";
+      const refreshDeferred = deferred<Response>();
+      const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+      vi.stubGlobal("fetch", fetchMock);
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+      useSocketStore.setState({
+        accessToken: null,
+        isAuthenticated: false,
+        userId: null,
+        username: null,
+        userRole: null,
+        heartbeatInterval: null,
+        room: {
+          id: "r-hb",
+          code: "HB1234",
+          status: RoomStatus.WAITING,
+          hostId: "admin-1",
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          joinMode: "PLAYER",
+          players: [],
+        },
+        error: null,
+      });
+
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      try {
+        const connectPromise = useSocketStore.getState().connect();
+        await vi.waitFor(() =>
+          expect(useSocketStore.getState().socket).not.toBeNull(),
+        );
+        socket = useSocketStore.getState().socket;
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+        Object.defineProperty(socket, "connected", {
+          configurable: true,
+          get: () => true,
+        });
+        const emitSpy = vi.spyOn(
+          socket as unknown as { emit: (...args: unknown[]) => unknown },
+          "emit",
+        );
+
+        await useSocketStore.getState().updateAuth({
+          accessToken: "admin-jwt",
+          userId: "admin-1",
+          username: "admin",
+          userRole: "ADMIN",
+        });
+
+        refreshDeferred.resolve({
+          ok: true,
+          json: async () => ({
+            accessToken: "stale-jwt",
+            user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+          }),
+        } as Response);
+
+        await expect(connectPromise).resolves.toBeUndefined();
+        expect(useSocketStore.getState().heartbeatInterval).not.toBeNull();
+
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(emitSpy).toHaveBeenCalledWith(
+          ClientEvent.HEARTBEAT,
+          expect.objectContaining({ roomId: "r-hb" }),
+        );
+      } finally {
+        const hb = useSocketStore.getState().heartbeatInterval;
+        if (hb) {
+          clearInterval(hb);
+          useSocketStore.setState({ heartbeatInterval: null });
+        }
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        if (!hadCsrfCookie) {
+          document.cookie = "csrf_token=; Max-Age=0";
+        }
+        socket?.removeAllListeners();
+      }
+    });
+
+    it("completes handshake with the new token when updateAuth runs while the socket is still disconnected and the old refresh turns stale", async () => {
+      const hadCsrfCookie = document.cookie.includes("csrf_token=");
+      document.cookie = "csrf_token=test-csrf";
+      const refreshDeferred = deferred<Response>();
+      const fetchMock = vi.fn().mockReturnValueOnce(refreshDeferred.promise);
+      vi.stubGlobal("fetch", fetchMock);
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+
+      useSocketStore.setState({
+        accessToken: null,
+        isAuthenticated: false,
+        userId: null,
+        username: null,
+        userRole: null,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      try {
+        const connectPromise = useSocketStore.getState().connect();
+        await vi.waitFor(() =>
+          expect(useSocketStore.getState().socket).not.toBeNull(),
+        );
+        socket = useSocketStore.getState().socket;
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+        // Ensure socket is NOT connected when updateAuth runs, so updateAuth
+        // delegates the handshake to the in-flight connect() promise.
+        Object.defineProperty(socket, "connected", {
+          configurable: true,
+          get: () => false,
+        });
+        const emitSpy = vi.spyOn(
+          socket as unknown as { emit: (...args: unknown[]) => unknown },
+          "emit",
+        );
+
+        const updateAuthPromise = useSocketStore.getState().updateAuth({
+          accessToken: "admin-jwt",
+          userId: "admin-1",
+          username: "admin",
+          userRole: "ADMIN",
+        });
+
+        refreshDeferred.resolve({
+          ok: true,
+          json: async () => ({
+            accessToken: "stale-jwt",
+            user: { id: "guest-1", username: "OldGuest", role: "GUEST" },
+          }),
+        } as Response);
+
+        await Promise.all([connectPromise, updateAuthPromise]);
+
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+          token: "admin-jwt",
+        });
+        expect(emitSpy).not.toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+          token: "stale-jwt",
+        });
+        expect(useSocketStore.getState().heartbeatInterval).not.toBeNull();
+        expect(useSocketStore.getState().accessToken).toBe("admin-jwt");
+        expect(useSocketStore.getState().userId).toBe("admin-1");
+      } finally {
+        const hb = useSocketStore.getState().heartbeatInterval;
+        if (hb) {
+          clearInterval(hb);
+          useSocketStore.setState({ heartbeatInterval: null });
+        }
+        vi.unstubAllGlobals();
+        if (!hadCsrfCookie) {
+          document.cookie = "csrf_token=; Max-Age=0";
+        }
+        socket?.removeAllListeners();
+      }
+    });
+
+    it("ignores a stale AUTHENTICATED event whose userId does not match the active session", async () => {
+      waitForSocketAckMock.mockResolvedValueOnce(undefined);
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+
+      try {
+        await useSocketStore.getState().connect();
+        socket = useSocketStore.getState().socket;
+
+        useSocketStore.setState({
+          userId: "user-b",
+          username: "Bob",
+          accessToken: "token-b",
+          isAuthenticated: false,
+        });
+
+        triggerSocketEvent(socket, ServerEvent.AUTHENTICATED, {
+          userId: "user-a",
+          username: "Alice",
+        });
+
+        const state = useSocketStore.getState();
+        expect(state.userId).toBe("user-b");
+        expect(state.username).toBe("Bob");
+        expect(state.isAuthenticated).toBe(false);
+      } finally {
+        socket?.removeAllListeners();
+        socket?.disconnect();
+      }
+    });
+
+    it("re-authenticates with the new token when updateAuth supersedes an in-flight connect() ACK that rejects", async () => {
+      const ack1 = deferred<void>();
+      const ack2 = deferred<void>();
+      waitForSocketAckMock
+        .mockReturnValueOnce(ack1.promise)
+        .mockReturnValueOnce(ack2.promise);
+
+      useSocketStore.setState({
+        accessToken: "token-a",
+        userId: "user-a",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      let socket: ReturnType<typeof useSocketStore.getState>["socket"] = null;
+      try {
+        const connectPromise = useSocketStore.getState().connect();
+        await vi.waitFor(() =>
+          expect(useSocketStore.getState().socket).not.toBeNull(),
+        );
+        socket = useSocketStore.getState().socket;
+        Object.defineProperty(socket, "connected", {
+          configurable: true,
+          get: () => false,
+        });
+        const emitSpy = vi.spyOn(
+          socket as unknown as { emit: (...args: unknown[]) => unknown },
+          "emit",
+        );
+        await vi.waitFor(() =>
+          expect(waitForSocketAckMock).toHaveBeenCalledTimes(1),
+        );
+
+        const updateAuthPromise = useSocketStore.getState().updateAuth({
+          accessToken: "token-b",
+          userId: "user-a",
+          username: "Alice",
+          userRole: "GUEST",
+        });
+
+        let updateResolved = false;
+        void updateAuthPromise.then(() => {
+          updateResolved = true;
+        });
+
+        ack1.reject(new Error("Authentication timed out"));
+        await vi.waitFor(() =>
+          expect(waitForSocketAckMock).toHaveBeenCalledTimes(2),
+        );
+        expect(updateResolved).toBe(false);
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+          token: "token-b",
+        });
+
+        ack2.resolve(undefined);
+        await Promise.all([connectPromise, updateAuthPromise]);
+
+        expect(updateResolved).toBe(true);
+        expect(useSocketStore.getState().heartbeatInterval).not.toBeNull();
+        expect(useSocketStore.getState().accessToken).toBe("token-b");
+      } finally {
+        const hb = useSocketStore.getState().heartbeatInterval;
+        if (hb) {
+          clearInterval(hb);
+          useSocketStore.setState({ heartbeatInterval: null });
+        }
+        socket?.removeAllListeners();
+      }
+    });
+
+    it("removes listeners before disconnecting the old socket on reconnect and disconnect()", async () => {
+      waitForSocketAckMock.mockResolvedValue(undefined);
+      useSocketStore.setState({
+        accessToken: "token-a",
+        userId: "user-a",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        isEliminated: true,
+        eliminationReason: "WRONG_ANSWER",
+      });
+
+      await useSocketStore.getState().connect();
+      const firstSocket = useSocketStore.getState().socket;
+      expect(firstSocket).not.toBeNull();
+      const order: string[] = [];
+      const removeSpy = vi
+        .spyOn(
+          firstSocket as unknown as {
+            removeAllListeners: () => unknown;
+          },
+          "removeAllListeners",
+        )
+        .mockImplementation(() => {
+          order.push("removeAllListeners");
+          return firstSocket;
+        });
+      const disconnectSpy = vi
+        .spyOn(
+          firstSocket as unknown as { disconnect: () => unknown },
+          "disconnect",
+        )
+        .mockImplementation(() => {
+          order.push("disconnect");
+          return firstSocket;
+        });
+
+      await useSocketStore.getState().connect();
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(["removeAllListeners", "disconnect"]);
+
+      const secondSocket = useSocketStore.getState().socket;
+      expect(secondSocket).not.toBeNull();
+      const secondOrder: string[] = [];
+      vi.spyOn(
+        secondSocket as unknown as {
+          removeAllListeners: () => unknown;
+        },
+        "removeAllListeners",
+      ).mockImplementation(() => {
+        secondOrder.push("removeAllListeners");
+        return secondSocket;
+      });
+      vi.spyOn(
+        secondSocket as unknown as { disconnect: () => unknown },
+        "disconnect",
+      ).mockImplementation(() => {
+        secondOrder.push("disconnect");
+        return secondSocket;
+      });
+
+      useSocketStore.getState().disconnect();
+      expect(secondOrder).toEqual(["removeAllListeners", "disconnect"]);
+      expect(useSocketStore.getState().isEliminated).toBe(false);
+      expect(useSocketStore.getState().eliminationReason).toBeNull();
+      expect(useSocketStore.getState().cardState).toEqual(INITIAL_CARD_STATE);
     });
   });
 });

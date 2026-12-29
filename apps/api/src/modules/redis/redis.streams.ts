@@ -58,6 +58,10 @@ export function acquireBlockingReader(
     const minted = client.duplicate({
       maxRetriesPerRequest: null,
       commandTimeout: undefined,
+      // Re-enable resend on blocking XREADGROUP duplicates because ioredis drops
+      // prevCommandQueue without rejecting when autoResendUnfulfilledCommands is false,
+      // which would hang indefinite BLOCK readers across reconnects.
+      autoResendUnfulfilledCommands: true,
     });
     // Log-only error listener so a mid-BLOCK socket error on a fresh
     // duplicate does not surface as an unhandled EventEmitter warning. The

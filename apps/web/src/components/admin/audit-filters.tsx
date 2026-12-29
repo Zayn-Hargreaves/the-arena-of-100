@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import { useTranslations } from "next-intl";
 import { Filter, RotateCcw, Search } from "lucide-react";
 import { KNOWN_AUDIT_EVENT_TYPES } from "@arena/shared";
@@ -38,11 +38,14 @@ export function AuditFilters({
   const t = useTranslations("admin.audit");
   const [draft, setDraft] = useState<AuditFilters>(value);
 
+  const [prevValue, setPrevValue] = useState<AuditFilters>(value);
+
   // Keep the draft in sync if the applied filters change elsewhere
   // (e.g. a reset triggered from the empty state).
-  useEffect(() => {
+  if (value !== prevValue) {
+    setPrevValue(value);
     setDraft(value);
-  }, [value]);
+  }
 
   const handleSubmit = (e: React.SubmitEvent) => {
     e.preventDefault();

@@ -151,10 +151,16 @@ export function createRedisClient(
   configSource: ConfigService | Record<string, string | undefined>,
 ): Redis {
   const parsed = parseRedisConnectionOptions(configSource);
+  // Prevent ioredis from automatically replaying unfulfilled non-idempotent
+  // commands (such as mmNextJoinSeq Lua scripts) after a reconnect drops a reply.
+  const clientOptions: RedisOptions = {
+    ...parsed.options,
+    autoResendUnfulfilledCommands: false,
+  };
   if (parsed.mode === "sentinel") {
-    return new Redis(parsed.options);
+    return new Redis(clientOptions);
   }
-  return new Redis(parsed.url!, parsed.options);
+  return new Redis(parsed.url!, clientOptions);
 }
 
 export async function quitRedisClient(

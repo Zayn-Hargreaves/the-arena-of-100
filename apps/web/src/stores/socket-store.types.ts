@@ -36,6 +36,7 @@ export interface Room {
   code: string;
   status: RoomStatus;
   hostId: string;
+  hostVersion?: number;
   roomType: RoomType;
   maxPlayers: number;
   currentMatchId: string | null;
@@ -46,6 +47,7 @@ export interface Room {
 
 export interface Match {
   id: string;
+  roomId?: string | null;
   status: MatchStatus;
   currentRoundNo: number;
   players: Player[];
@@ -105,6 +107,7 @@ export interface MatchmakingState {
   matchedRoomCode: string | null;
   matchedRoomId: string | null;
   matchedMatchId: string | null;
+  queueAttemptId?: string | null;
 }
 
 export interface CardOfferState {
@@ -180,9 +183,12 @@ export interface SocketState extends ConnectionState {
   eliminationReason: EliminationReason | null;
   roomTerminated: boolean;
   roomTerminationMessage: string | null;
+  terminatedRoomId: string | null;
+  terminatedRoomCode: string | null;
+  terminatedMatchId: string | null;
 
   connect: () => Promise<void>;
-  disconnect: () => void;
+  disconnect: (reason?: "auth_failure") => void;
   authenticate: (nickname: string) => Promise<void>;
   updateAuth: (auth: {
     accessToken: string;
@@ -191,6 +197,7 @@ export interface SocketState extends ConnectionState {
     userRole: string;
   }) => Promise<void>;
   refreshAccessToken: () => Promise<string | null>;
+  getAuthGeneration: () => number;
   createRoom: (config: {
     roomType: RoomType;
     timeLimit: number;

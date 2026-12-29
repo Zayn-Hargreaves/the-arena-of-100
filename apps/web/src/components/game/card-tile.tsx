@@ -63,20 +63,12 @@ export function CardTile({
   disabled,
   isBurning = false,
   className,
-}: CardTileProps) {
+}: Readonly<CardTileProps>) {
   const def = getCardDefinition(cardId);
   const t = useTranslations("Cards");
   const glyph = getGlyphForCardId(cardId);
-  // Phase 3 — localize the card name + description from the i18n
-  // catalog. Falls back to the canonical English name (def.name) when
-  // a translation key is missing — keeps untranslated locales from
-  // showing an empty string while the i18n rollout is in progress.
-  const localizedName = t.has(`byId.${cardId}.name`)
-    ? t(`byId.${cardId}.name`)
-    : def.name;
-  const localizedDescription = t.has(`byId.${cardId}.description`)
-    ? t(`byId.${cardId}.description`)
-    : def.description;
+  const localizedName = t(`byId.${cardId}.name`);
+  const localizedDescription = t(`byId.${cardId}.description`);
   return (
     <button
       type="button"

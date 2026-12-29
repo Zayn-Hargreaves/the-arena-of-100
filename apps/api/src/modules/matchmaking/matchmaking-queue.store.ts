@@ -13,11 +13,89 @@ export interface MatchmakingTicket {
   category?: string;
   joinedAt: number; // Unix timestamp in ms
   ticketId?: string;
+  joinSeq?: number;
 }
 
 export const MATCHMAKING_QUEUE_ZSET = "matchmaking:queue:zset";
 export const MATCHMAKING_TICKET_PREFIX = "matchmaking:ticket:";
+export const MATCHMAKING_TICKET_SEQ_PREFIX = "matchmaking:ticket-seq:";
 export const MATCHMAKING_TICKET_TTL_SEC = 300; // 5 minutes
+
+export function matchmakingTicketSeqKey(userId: string): string {
+  return `${MATCHMAKING_TICKET_SEQ_PREFIX}${userId}`;
+}
+
+const NEXT_JOIN_SEQ_COMMAND = "mmNextJoinSeq";
+const ADD_TICKET_IF_LATEST_COMMAND = "mmAddTicketIfLatest";
+
+const NEXT_JOIN_SEQ_SCRIPT = `
+  local ttl = tonumber(ARGV[1])
+  local currentSeq = tonumber(redis.call('GET', KEYS[1]) or '0')
+  local existingSeq = 0
+  local existingRaw = redis.call('GET', KEYS[2])
+  if existingRaw then
+    local ok, existing = pcall(cjson.decode, existingRaw)
+    if ok and type(existing) == 'table' then
+      existingSeq = tonumber(existing.joinSeq) or 0
+    end
+  end
+  local nextSeq = math.max(currentSeq, existingSeq) + 1
+  redis.call('SET', KEYS[1], tostring(nextSeq), 'EX', ttl)
+  return nextSeq
+`;
+
+const ADD_TICKET_IF_LATEST_SCRIPT = `
+  local nextSeq = tonumber(ARGV[3])
+  local currentSeq = tonumber(redis.call('GET', KEYS[3]) or '0')
+  if nextSeq and nextSeq < currentSeq then
+    return 0
+  end
+  local existingRaw = redis.call('GET', KEYS[1])
+  local existingSeq = nil
+  if existingRaw then
+    local ok, existing = pcall(cjson.decode, existingRaw)
+    if ok and type(existing) == 'table' then
+      existingSeq = tonumber(existing.joinSeq)
+      if existingSeq and nextSeq and nextSeq < existingSeq then
+        return 0
+      end
+    end
+  end
+  local ttl = tonumber(ARGV[4])
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
+  redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), ARGV[5])
+  if nextSeq or existingSeq then
+    local targetSeq = math.max(currentSeq, existingSeq or 0, nextSeq or 0)
+    redis.call('SET', KEYS[3], tostring(targetSeq), 'EX', ttl)
+  end
+  return 1
+`;
+
+type DefineCommandClient = {
+  defineCommand?: (
+    name: string,
+    def: { lua: string; numberOfKeys: number },
+  ) => void;
+};
+
+const registeredNextJoinSeqClients = new WeakSet<object>();
+const registeredAddTicketIfLatestClients = new WeakSet<object>();
+
+function ensureCommandRegistered(
+  client: DefineCommandClient,
+  registry: WeakSet<object>,
+  name: string,
+  lua: string,
+  numberOfKeys: number,
+): boolean {
+  if (registry.has(client as object)) return true;
+  if (typeof client.defineCommand !== "function") {
+    return false;
+  }
+  client.defineCommand(name, { lua, numberOfKeys });
+  registry.add(client as object);
+  return true;
+}
 
 @Injectable()
 export class MatchmakingQueueStore {
@@ -61,6 +139,101 @@ export class MatchmakingQueueStore {
         throw setErr ?? zaddErr;
       }
     }
+  }
+
+  /**
+   * Allocate a monotonic per-user join sequence number in Redis.
+   * Reads the live ticket's joinSeq as a floor so a new join can never receive
+   * a sequence lower than an existing live ticket even if the sequence key expired.
+   */
+  async nextJoinSeq(userId: string): Promise<number> {
+    const client = this.redis.getClient();
+    const seqKey = matchmakingTicketSeqKey(userId);
+    const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${userId}`;
+    const useCommand = ensureCommandRegistered(
+      client,
+      registeredNextJoinSeqClients,
+      NEXT_JOIN_SEQ_COMMAND,
+      NEXT_JOIN_SEQ_SCRIPT,
+      2,
+    );
+    const result = useCommand
+      ? await (
+          client as unknown as {
+            mmNextJoinSeq: (...args: string[]) => Promise<unknown>;
+          }
+        ).mmNextJoinSeq(seqKey, ticketKey, String(MATCHMAKING_TICKET_TTL_SEC))
+      : await client.eval(
+          NEXT_JOIN_SEQ_SCRIPT,
+          2,
+          seqKey,
+          ticketKey,
+          MATCHMAKING_TICKET_TTL_SEC,
+        );
+    if (
+      typeof result !== "number" ||
+      !Number.isSafeInteger(result) ||
+      result <= 0
+    ) {
+      throw new Error(`Unexpected nextJoinSeq Lua reply: ${String(result)}`);
+    }
+    return result;
+  }
+
+  /**
+   * Atomically add or update a player's ticket only if no newer joinSeq exists.
+   * Refreshes the sequence key value/TTL alongside the ticket write so the
+   * sequence key lives at least as long as the ticket.
+   * Returns true when the ticket was written, false when a newer ticket won.
+   */
+  async addTicketIfLatest(ticket: MatchmakingTicket): Promise<boolean> {
+    const client = this.redis.getClient();
+    const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${ticket.userId}`;
+    const seqKey = matchmakingTicketSeqKey(ticket.userId);
+    const payload = JSON.stringify(ticket);
+    const incomingSeq =
+      typeof ticket.joinSeq === "number" ? String(ticket.joinSeq) : "";
+    const useCommand = ensureCommandRegistered(
+      client,
+      registeredAddTicketIfLatestClients,
+      ADD_TICKET_IF_LATEST_COMMAND,
+      ADD_TICKET_IF_LATEST_SCRIPT,
+      3,
+    );
+
+    const result = useCommand
+      ? await (
+          client as unknown as {
+            mmAddTicketIfLatest: (...args: string[]) => Promise<unknown>;
+          }
+        ).mmAddTicketIfLatest(
+          ticketKey,
+          MATCHMAKING_QUEUE_ZSET,
+          seqKey,
+          payload,
+          String(ticket.elo),
+          incomingSeq,
+          String(MATCHMAKING_TICKET_TTL_SEC),
+          ticket.userId,
+        )
+      : await client.eval(
+          ADD_TICKET_IF_LATEST_SCRIPT,
+          3,
+          ticketKey,
+          MATCHMAKING_QUEUE_ZSET,
+          seqKey,
+          payload,
+          ticket.elo,
+          incomingSeq,
+          MATCHMAKING_TICKET_TTL_SEC,
+          ticket.userId,
+        );
+    if (result !== 0 && result !== 1) {
+      throw new Error(
+        `Unexpected addTicketIfLatest Lua reply: ${String(result)}`,
+      );
+    }
+    return result === 1;
   }
 
   /**
@@ -212,6 +385,9 @@ export class MatchmakingQueueStore {
           return false
         end
         if normOpt(actual.ticketId) ~= normOpt(expected.ticketId) then
+          return false
+        end
+        if normOpt(actual.joinSeq) ~= normOpt(expected.joinSeq) then
           return false
         end
         if actual.userId ~= expected.userId

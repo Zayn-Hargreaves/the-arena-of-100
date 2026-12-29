@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React from "react";
 import { useTranslations } from "next-intl";
 import type { EliminationReason } from "@arena/shared";
 import { ProfessorAvatar } from "@/components/character/professor-avatar";
@@ -30,6 +30,18 @@ export interface EliminatedOverlayProps {
   onLeave?: () => void;
 }
 
+function getProfessorDialogueContext(
+  reason: EliminationReason | undefined | null,
+): DialogueContext {
+  if (reason === "WRONG_ANSWER") {
+    return "game_wrong_answer";
+  }
+  if (reason === "TIMEOUT") {
+    return "game_eliminated_timeout";
+  }
+  return "game_eliminated";
+}
+
 /**
  * Fullscreen overlay shown when the local player has been eliminated.
  * Provides actions to continue spectating the remaining match or leave.
@@ -53,17 +65,11 @@ export const EliminatedOverlay: React.FC<EliminatedOverlayProps> = ({
   const matchId = match?.id;
   const roundNo = match?.currentRoundNo;
 
-  const professorRoast = useMemo(() => {
-    let context: DialogueContext = "game_eliminated";
-    if (reason === "WRONG_ANSWER") {
-      context = "game_wrong_answer";
-    } else if (reason === "TIMEOUT") {
-      context = "game_eliminated_timeout";
-    }
-    const seed = `${reason ?? "eliminated"}-${matchId ?? "match"}-${roundNo ?? 0}`;
-    const d = getDeterministicProfessorDialogue(context, seed);
-    return tProf(d.key);
-  }, [reason, matchId, roundNo, tProf]);
+  const roastContext = getProfessorDialogueContext(reason);
+  const roastSeed = `${reason ?? "eliminated"}-${matchId ?? "match"}-${roundNo ?? 0}`;
+  const professorRoast = tProf(
+    getDeterministicProfessorDialogue(roastContext, roastSeed).key,
+  );
 
   const dialogRef = React.useRef<HTMLDialogElement>(null);
   const previousActiveElement = React.useRef<HTMLElement | null>(null);

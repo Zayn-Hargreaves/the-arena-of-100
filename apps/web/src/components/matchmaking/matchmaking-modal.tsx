@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useSocketStore } from "@/stores/socket-store";
+import { RoomTerminatedError } from "@/stores/socket-store.helpers";
 import { useRouter } from "@/i18n/routing";
 import { ZapSvg, CloseSvg } from "@/components/home/home-icons";
 import { ProfessorAvatar } from "@/components/character/professor-avatar";
@@ -35,12 +36,19 @@ export function MatchmakingModal() {
     leaveRoom,
   } = useSocketStore();
 
-  const [displaySeconds, setDisplaySeconds] = useState(0);
-  const [joinError, setJoinError] = useState<string | null>(null);
+  const [displaySeconds, setDisplaySeconds] = useState<{
+    queuedAt: number | null;
+    seconds: number;
+  }>({ queuedAt: null, seconds: 0 });
+  const [joinError, setJoinError] = useState<{
+    message: string;
+    isTranslationKey: boolean;
+    retryable: boolean;
+  } | null>(null);
   const [professorLine, setProfessorLine] = useState(() =>
     tProf("dialogues.matchmaking_waiting.0"),
   );
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const previouslyFocusedElementRef = useRef<FocusableElement | null>(null);
   const routerRef = useRef(router);
   routerRef.current = router;
@@ -72,7 +80,7 @@ export function MatchmakingModal() {
   }, []);
 
   const isVisible = Boolean(
-    matchmaking.isQueued || matchmaking.matchedRoomCode,
+    matchmaking.isQueued || matchmaking.matchedRoomCode || joinError,
   );
   const isMatched = Boolean(matchmaking.matchedRoomCode);
 
@@ -123,7 +131,7 @@ export function MatchmakingModal() {
     if (!isVisible) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isMatched) {
+      if (e.key === "Escape" && (!isMatched || Boolean(joinError))) {
         e.preventDefault();
         handleLeaveMatchmaking();
         return;
@@ -148,33 +156,34 @@ export function MatchmakingModal() {
             e.preventDefault();
             lastElement.focus();
           }
-        } else {
-          if (document.activeElement === lastElement) {
-            e.preventDefault();
-            firstElement.focus();
-          }
+        } else if (document.activeElement === lastElement) {
+          e.preventDefault();
+          firstElement.focus();
         }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isVisible, isMatched, handleLeaveMatchmaking]);
+  }, [isVisible, isMatched, joinError, handleLeaveMatchmaking]);
 
   // Local ticker for smooth second counting starting from matchmaking.elapsedSeconds
   useEffect(() => {
     if (!matchmaking.isQueued || !matchmaking.queuedAt) {
-      setDisplaySeconds(0);
       return;
     }
 
+    const activeQueuedAt = matchmaking.queuedAt;
     const startClientTime = Date.now();
     const baseElapsed = matchmaking.elapsedSeconds ?? 0;
-    setDisplaySeconds(baseElapsed);
+    setDisplaySeconds({ queuedAt: activeQueuedAt, seconds: baseElapsed });
 
     const interval = setInterval(() => {
       const delta = Math.floor((Date.now() - startClientTime) / 1000);
-      setDisplaySeconds(baseElapsed + delta);
+      setDisplaySeconds({
+        queuedAt: activeQueuedAt,
+        seconds: baseElapsed + delta,
+      });
     }, 1000);
 
     return () => clearInterval(interval);
@@ -182,24 +191,29 @@ export function MatchmakingModal() {
 
   // Dialogue ticker for Professor during matchmaking
   useEffect(() => {
-    if (isMatched) {
-      setProfessorLine(tProf("dialogues.matchmaking_matched.0"));
+    if (!isVisible || isMatched) {
       return undefined;
     }
-    if (isVisible) {
-      const interval = setInterval(() => {
-        const d = getRandomProfessorDialogue("matchmaking_waiting");
-        setProfessorLine(tProf(d.key));
-      }, 4000);
-      return () => clearInterval(interval);
-    }
-    return undefined;
+    const interval = setInterval(() => {
+      const d = getRandomProfessorDialogue("matchmaking_waiting");
+      setProfessorLine(tProf(d.key));
+    }, 4000);
+    return () => clearInterval(interval);
   }, [isVisible, isMatched, tProf]);
 
-  const getErrorMessage = (errorKey: string | null) => {
-    if (!errorKey) return "";
+  const getErrorMessage = (
+    error: {
+      message: string;
+      isTranslationKey: boolean;
+      retryable: boolean;
+    } | null,
+  ) => {
+    if (!error) return "";
+    if (!error.isTranslationKey) {
+      return error.message || tErrors("UNKNOWN_ERROR");
+    }
     try {
-      return tErrors(errorKey as Parameters<typeof tErrors>[0]);
+      return tErrors(error.message as Parameters<typeof tErrors>[0]);
     } catch {
       return tErrors("UNKNOWN_ERROR");
     }
@@ -222,6 +236,11 @@ export function MatchmakingModal() {
         initialMatchmaking.matchedRoomCode === targetCode
           ? initialMatchmaking.matchedRoomId
           : null;
+      const initialMatchedMatchId =
+        targetMatchId ??
+        (initialMatchmaking.matchedRoomCode === targetCode
+          ? initialMatchmaking.matchedMatchId
+          : null);
       const delayPromise = new Promise((resolve) => setTimeout(resolve, 500));
       const joinPromise = joinRoomRef.current(targetCode);
 
@@ -243,8 +262,20 @@ export function MatchmakingModal() {
             return;
           }
           const socketState = useSocketStore.getState();
+          const isTargetRoomTerminated = Boolean(
+            socketState.roomTerminated &&
+            (socketState.terminatedRoomCode === targetCode ||
+              (initialMatchedRoomId !== null &&
+                socketState.terminatedRoomId === initialMatchedRoomId) ||
+              (initialMatchedMatchId != null &&
+                socketState.terminatedMatchId === initialMatchedMatchId)),
+          );
+          if (isTargetRoomTerminated) {
+            clearMatchedRef.current();
+            return;
+          }
           const resolvedMatchId =
-            targetMatchId ??
+            initialMatchedMatchId ??
             socketState.match?.id ??
             socketState.room?.currentMatchId;
 
@@ -261,9 +292,22 @@ export function MatchmakingModal() {
           }
           console.warn("Auto-joining matched room error:", err);
           attemptedRoomCodeRef.current = null;
+          if (err instanceof RoomTerminatedError) {
+            clearMatchedRef.current();
+            setJoinError({
+              message: err.message,
+              isTranslationKey: false,
+              retryable: false,
+            });
+            return;
+          }
           const errorCode =
             err instanceof Error && err.message ? err.message : "UNKNOWN_ERROR";
-          setJoinError(errorCode);
+          setJoinError({
+            message: errorCode,
+            isTranslationKey: true,
+            retryable: true,
+          });
         })
         .finally(() => {
           if (attemptId === joinAttemptIdRef.current) {
@@ -278,18 +322,28 @@ export function MatchmakingModal() {
   useEffect(() => {
     const targetCode = matchmaking.matchedRoomCode;
     if (targetCode && attemptedRoomCodeRef.current !== targetCode) {
-      void handleJoinMatchedRoom(targetCode);
+      void handleJoinMatchedRoom(targetCode, matchmaking.matchedMatchId);
     }
-  }, [matchmaking.matchedRoomCode, handleJoinMatchedRoom]);
+  }, [
+    matchmaking.matchedRoomCode,
+    matchmaking.matchedMatchId,
+    handleJoinMatchedRoom,
+  ]);
 
   if (!isVisible) {
     return null;
   }
 
-  const minutes = Math.floor(displaySeconds / 60)
+  const shownSeconds =
+    matchmaking.isQueued && matchmaking.queuedAt
+      ? displaySeconds.queuedAt === matchmaking.queuedAt
+        ? displaySeconds.seconds
+        : (matchmaking.elapsedSeconds ?? 0)
+      : 0;
+  const minutes = Math.floor(shownSeconds / 60)
     .toString()
     .padStart(2, "0");
-  const seconds = (displaySeconds % 60).toString().padStart(2, "0");
+  const seconds = (shownSeconds % 60).toString().padStart(2, "0");
 
   const estSeconds =
     matchmaking.estimatedWaitSeconds && matchmaking.estimatedWaitSeconds > 0
@@ -300,15 +354,120 @@ export function MatchmakingModal() {
     .padStart(2, "0");
   const estSecs = (estSeconds % 60).toString().padStart(2, "0");
 
+  const renderContentBody = () => {
+    if (joinError) {
+      return (
+        <div className="flex flex-col items-center gap-3">
+          <ProfessorAvatar mood="angry_roast" size="lg" />
+          <div role="alert" aria-live="assertive">
+            <h3 className="font-display font-black text-lg text-candy-red">
+              {getErrorMessage(joinError)}
+            </h3>
+          </div>
+          <div className="flex gap-2">
+            {joinError.retryable && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (matchmaking.matchedRoomCode) {
+                    void handleJoinMatchedRoom(
+                      matchmaking.matchedRoomCode,
+                      matchmaking.matchedMatchId,
+                    );
+                  }
+                }}
+                className="px-4 py-2 bg-candy-yellow border-2 border-candy-ink rounded-xl font-display font-black text-xs uppercase shadow-[2px_2px_0_0_#2B2D42] cursor-pointer"
+              >
+                {t("retry")}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setJoinError(null);
+                handleLeaveMatchmaking();
+              }}
+              className="px-4 py-2 bg-white border-2 border-candy-ink rounded-xl font-display font-black text-xs uppercase shadow-[2px_2px_0_0_#2B2D42] cursor-pointer"
+            >
+              {t("cancelButton")}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (isMatched) {
+      return (
+        <div className="flex flex-col items-center gap-3 animate-bounce motion-reduce:animate-none">
+          <ProfessorAvatar mood="proud_cheer" size="lg" />
+          <h3 className="font-display font-black text-2xl text-candy-ink">
+            {t("readyToBattle")}
+          </h3>
+          <ProfessorDialogueBox
+            text={tProf("dialogues.matchmaking_matched.0")}
+            tailPosition="bottom"
+            variant="paper"
+            className="w-full text-center"
+          />
+          <p className="font-display text-xs text-candy-slate font-bold">
+            {t("redirecting", {
+              roomCode: matchmaking.matchedRoomCode ?? "",
+            })}
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        {/* Professor Examining with Magnifying Glass */}
+        <div className="relative flex items-center justify-center my-1">
+          <ProfessorAvatar mood="searching" size="lg" />
+        </div>
+
+        {/* Professor Dialogue */}
+        <ProfessorDialogueBox
+          text={professorLine}
+          tailPosition="bottom"
+          variant="paper"
+          className="w-full text-center text-xs"
+        />
+
+        {/* Timer Display */}
+        <div>
+          <div className="font-display font-black text-3xl tracking-widest text-candy-ink">
+            {minutes}:{seconds}
+          </div>
+          <div className="font-display text-xs text-candy-slate font-bold mt-0.5">
+            {t("estimatedWait", { time: `${estMinutes}:${estSecs}` })}
+          </div>
+        </div>
+
+        {/* Players in Queue Indicator */}
+        <div className="w-full bg-[#FFF8E7] border-3 border-candy-ink rounded-2xl p-3 shadow-[2px_2px_0_0_#2B2D42] flex items-center justify-between text-xs font-display">
+          <span className="text-candy-slate font-bold flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-candy-mint animate-pulse inline-block" />
+            {t("playersInQueue")}
+          </span>
+          <span className="font-black text-candy-ink bg-white px-2.5 py-0.5 border-2 border-candy-ink rounded-lg">
+            {t("playerCount", {
+              count: Math.max(1, matchmaking.playersInQueue),
+            })}
+          </span>
+        </div>
+      </>
+    );
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-      <div
+      <dialog
         ref={dialogRef}
-        role="dialog"
+        open
         aria-modal="true"
         aria-labelledby="matchmaking-modal-title"
         tabIndex={-1}
-        className="relative w-full max-w-md bg-white border-4 border-candy-ink rounded-3xl p-6 shadow-[8px_8px_0_0_#2B2D42] overflow-hidden outline-none"
+        className="relative w-full max-w-md bg-white border-4 border-candy-ink rounded-3xl p-6 shadow-[8px_8px_0_0_#2B2D42] overflow-hidden outline-none m-0"
       >
         {/* Playful Top Badge */}
         <div className="flex justify-between items-center mb-4">
@@ -336,95 +495,7 @@ export function MatchmakingModal() {
 
         {/* Content Body */}
         <div className="flex flex-col items-center text-center my-4 gap-3">
-          {joinError ? (
-            <div className="flex flex-col items-center gap-3">
-              <ProfessorAvatar mood="angry_roast" size="lg" />
-              <div role="alert" aria-live="assertive">
-                <h3 className="font-display font-black text-lg text-candy-red">
-                  {getErrorMessage(joinError)}
-                </h3>
-              </div>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (matchmaking.matchedRoomCode) {
-                      void handleJoinMatchedRoom(matchmaking.matchedRoomCode);
-                    }
-                  }}
-                  className="px-4 py-2 bg-candy-yellow border-2 border-candy-ink rounded-xl font-display font-black text-xs uppercase shadow-[2px_2px_0_0_#2B2D42] cursor-pointer"
-                >
-                  {t("retry")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setJoinError(null);
-                    handleLeaveMatchmaking();
-                  }}
-                  className="px-4 py-2 bg-white border-2 border-candy-ink rounded-xl font-display font-black text-xs uppercase shadow-[2px_2px_0_0_#2B2D42] cursor-pointer"
-                >
-                  {t("cancelButton")}
-                </button>
-              </div>
-            </div>
-          ) : isMatched ? (
-            <div className="flex flex-col items-center gap-3 animate-bounce motion-reduce:animate-none">
-              <ProfessorAvatar mood="proud_cheer" size="lg" />
-              <h3 className="font-display font-black text-2xl text-candy-ink">
-                {t("readyToBattle")}
-              </h3>
-              <ProfessorDialogueBox
-                text={professorLine}
-                tailPosition="bottom"
-                variant="paper"
-                className="w-full text-center"
-              />
-              <p className="font-display text-xs text-candy-slate font-bold">
-                {t("redirecting", {
-                  roomCode: matchmaking.matchedRoomCode ?? "",
-                })}
-              </p>
-            </div>
-          ) : (
-            <>
-              {/* Professor Examining with Magnifying Glass */}
-              <div className="relative flex items-center justify-center my-1">
-                <ProfessorAvatar mood="searching" size="lg" />
-              </div>
-
-              {/* Professor Dialogue */}
-              <ProfessorDialogueBox
-                text={professorLine}
-                tailPosition="bottom"
-                variant="paper"
-                className="w-full text-center text-xs"
-              />
-
-              {/* Timer Display */}
-              <div>
-                <div className="font-display font-black text-3xl tracking-widest text-candy-ink">
-                  {minutes}:{seconds}
-                </div>
-                <div className="font-display text-xs text-candy-slate font-bold mt-0.5">
-                  {t("estimatedWait", { time: `${estMinutes}:${estSecs}` })}
-                </div>
-              </div>
-
-              {/* Players in Queue Indicator */}
-              <div className="w-full bg-[#FFF8E7] border-3 border-candy-ink rounded-2xl p-3 shadow-[2px_2px_0_0_#2B2D42] flex items-center justify-between text-xs font-display">
-                <span className="text-candy-slate font-bold flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-candy-mint animate-pulse inline-block" />
-                  {t("playersInQueue")}
-                </span>
-                <span className="font-black text-candy-ink bg-white px-2.5 py-0.5 border-2 border-candy-ink rounded-lg">
-                  {t("playerCount", {
-                    count: Math.max(1, matchmaking.playersInQueue),
-                  })}
-                </span>
-              </div>
-            </>
-          )}
+          {renderContentBody()}
         </div>
 
         {/* Footer Actions */}
@@ -439,7 +510,7 @@ export function MatchmakingModal() {
             </button>
           </div>
         )}
-      </div>
+      </dialog>
     </div>
   );
 }

@@ -776,13 +776,13 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     matchId: string,
     successfulPlayers: MatchmakingTicket[],
   ): void {
-    const payload: MatchmakingMatchedPayload = {
-      roomId: room.id,
-      roomCode: room.code,
-      matchId,
-    };
-
     for (const player of successfulPlayers) {
+      const payload: MatchmakingMatchedPayload = {
+        roomId: room.id,
+        roomCode: room.code,
+        matchId,
+        queueAttemptId: player.ticketId,
+      };
       server.to(player.socketId).emit(ServerEvent.MATCHMAKING_MATCHED, payload);
     }
 
@@ -839,6 +839,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           Math.floor((MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS - elapsedMs) / 1000),
         ),
         playersInQueue: count,
+        queueAttemptId: player.ticketId,
       };
       this.server
         ?.to(player.socketId)

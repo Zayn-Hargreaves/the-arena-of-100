@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import React from "react";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { RoomTerminatedError } from "@/stores/socket-store.helpers";
 import { MatchmakingModal } from "./matchmaking-modal";
 
 const mockPush = vi.fn();
@@ -19,9 +20,14 @@ let mockSocketStore = {
     playersInQueue: 0,
     matchedRoomCode: null as string | null,
     matchedRoomId: null as string | null,
+    matchedMatchId: null as string | null,
   },
-  room: null as { id?: string; currentMatchId?: string } | null,
+  room: null as { id?: string; currentMatchId?: string; code?: string } | null,
   match: null as { id: string } | null,
+  roomTerminated: false,
+  terminatedRoomId: null as string | null,
+  terminatedRoomCode: null as string | null,
+  terminatedMatchId: null as string | null,
   leaveMatchmaking: mockLeaveMatchmaking,
   clearMatchmakingMatched: mockClearMatchmakingMatched,
   joinRoom: mockJoinRoom,
@@ -97,9 +103,14 @@ describe("MatchmakingModal", () => {
         playersInQueue: 0,
         matchedRoomCode: null,
         matchedRoomId: null,
+        matchedMatchId: null,
       },
       room: null,
       match: null,
+      roomTerminated: false,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
+      terminatedMatchId: null,
       leaveMatchmaking: mockLeaveMatchmaking,
       clearMatchmakingMatched: mockClearMatchmakingMatched,
       joinRoom: mockJoinRoom,
@@ -264,6 +275,32 @@ describe("MatchmakingModal", () => {
     expect(screen.getByText("00:12")).toBeInTheDocument();
   });
 
+  it("resets shownSeconds to the new session elapsedSeconds when queuedAt changes", () => {
+    vi.useFakeTimers();
+    const firstQueuedAt = 1_000;
+    mockSocketStore.matchmaking.isQueued = true;
+    mockSocketStore.matchmaking.queuedAt = firstQueuedAt;
+    mockSocketStore.matchmaking.elapsedSeconds = 10;
+
+    const { rerender } = render(<MatchmakingModal />);
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.getByText("00:13")).toBeInTheDocument();
+
+    mockSocketStore.matchmaking.queuedAt = firstQueuedAt + 10_000;
+    mockSocketStore.matchmaking.elapsedSeconds = 0;
+    rerender(<MatchmakingModal />);
+
+    expect(screen.getByText("00:00")).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.getByText("00:02")).toBeInTheDocument();
+  });
+
   it("auto redirects on match found after timer", async () => {
     vi.useFakeTimers();
     mockSocketStore.matchmaking.matchedRoomCode = "ROOM999";
@@ -348,7 +385,7 @@ describe("MatchmakingModal", () => {
     mockSocketStore.matchmaking.isQueued = true;
 
     const querySpy = vi
-      .spyOn(HTMLDivElement.prototype, "querySelector")
+      .spyOn(HTMLDialogElement.prototype, "querySelector")
       .mockReturnValue(null);
 
     render(<MatchmakingModal />);
@@ -367,7 +404,7 @@ describe("MatchmakingModal", () => {
     mockSocketStore.matchmaking.isQueued = true;
 
     const queryAllSpy = vi
-      .spyOn(HTMLDivElement.prototype, "querySelectorAll")
+      .spyOn(HTMLDialogElement.prototype, "querySelectorAll")
       .mockReturnValue([] as unknown as NodeListOf<HTMLElement>);
 
     render(<MatchmakingModal />);
@@ -604,5 +641,131 @@ describe("MatchmakingModal", () => {
 
     expect(mockClearMatchmakingMatched).toHaveBeenCalledTimes(1);
     expect(mockPush).toHaveBeenCalledWith("/lobby/ROOM_B");
+  });
+
+  it("aborts navigation when the matched room is terminated during the post-join redirect delay", async () => {
+    vi.useFakeTimers();
+    mockSocketStore.matchmaking.matchedRoomCode = "ROOM_DEAD";
+    mockSocketStore.matchmaking.matchedRoomId = "room_dead_id";
+    mockJoinRoom.mockImplementationOnce(async () => {
+      mockSocketStore.room = { id: "room_dead_id", code: "ROOM_DEAD" };
+    });
+
+    render(<MatchmakingModal />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(mockJoinRoom).toHaveBeenCalledWith("ROOM_DEAD");
+
+    // Simulate ROOM_TERMINATED arriving before the 500ms delay finishes.
+    mockSocketStore.room = null;
+    mockSocketStore.roomTerminated = true;
+    mockSocketStore.terminatedRoomId = "room_dead_id";
+    mockSocketStore.terminatedRoomCode = "ROOM_DEAD";
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(mockClearMatchmakingMatched).toHaveBeenCalledTimes(1);
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it("displays RoomTerminatedError message directly without a dead-room Retry button", async () => {
+    vi.useFakeTimers();
+    mockSocketStore.matchmaking.matchedRoomCode = "ROOM_DEAD";
+    mockSocketStore.matchmaking.matchedRoomId = "room_dead_id";
+    mockSocketStore.matchmaking.matchedMatchId = "match_dead_id";
+    mockClearMatchmakingMatched.mockImplementation(() => {
+      mockSocketStore.matchmaking.matchedRoomCode = null;
+      mockSocketStore.matchmaking.matchedRoomId = null;
+      mockSocketStore.matchmaking.matchedMatchId = null;
+    });
+    mockJoinRoom.mockRejectedValueOnce(
+      new RoomTerminatedError(
+        "Room closed by admin",
+        "room_dead_id",
+        "ROOM_DEAD",
+      ),
+    );
+
+    const { rerender } = render(<MatchmakingModal />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+
+    expect(mockClearMatchmakingMatched).toHaveBeenCalledTimes(1);
+    expect(mockSocketStore.matchmaking.matchedRoomCode).toBeNull();
+    rerender(<MatchmakingModal />);
+
+    expect(screen.getByText("Room closed by admin")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Thử lại" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: "Hủy tìm trận" }).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(mockLeaveMatchmaking).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts auto-join and retry navigation when termination carries only a matching terminatedMatchId", async () => {
+    vi.useFakeTimers();
+    mockSocketStore.matchmaking.matchedRoomCode = "ROOM_MATCH";
+    mockSocketStore.matchmaking.matchedRoomId = null;
+    mockSocketStore.matchmaking.matchedMatchId = "match_only_1";
+
+    // First attempt fails transiently so we can also exercise the Retry button path.
+    mockJoinRoom
+      .mockRejectedValueOnce(new Error("ROOM_FULL"))
+      .mockResolvedValueOnce(undefined);
+
+    render(<MatchmakingModal />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+    const retryButton = screen.getByRole("button", { name: "Thử lại" });
+    fireEvent.click(retryButton);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // Termination arrives with only terminatedMatchId matching our target match.
+    mockSocketStore.roomTerminated = true;
+    mockSocketStore.terminatedRoomId = null;
+    mockSocketStore.terminatedRoomCode = null;
+    mockSocketStore.terminatedMatchId = "match_only_1";
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(mockClearMatchmakingMatched).toHaveBeenCalledTimes(1);
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it("still navigates when roomTerminated carries a different terminatedMatchId", async () => {
+    vi.useFakeTimers();
+    mockSocketStore.matchmaking.matchedRoomCode = "ROOM_HEALTHY";
+    mockSocketStore.matchmaking.matchedRoomId = "room_healthy";
+    mockSocketStore.matchmaking.matchedMatchId = "match_healthy_1";
+    mockSocketStore.roomTerminated = true;
+    mockSocketStore.terminatedRoomId = "room_other";
+    mockSocketStore.terminatedRoomCode = "ROOM_OTHER";
+    mockSocketStore.terminatedMatchId = "match_other_9";
+
+    render(<MatchmakingModal />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+
+    expect(mockClearMatchmakingMatched).toHaveBeenCalledTimes(1);
+    expect(mockPush).toHaveBeenCalledWith("/game/match_healthy_1");
   });
 });

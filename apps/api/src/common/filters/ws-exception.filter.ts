@@ -27,12 +27,139 @@
 import { ArgumentsHost, Catch, ExceptionFilter, Logger } from "@nestjs/common";
 import { Socket } from "socket.io";
 import {
+  ClientEvent,
   ServerEvent,
   ErrorCode,
   RoomError,
   ERROR_MESSAGE_KEYS,
+  CardPickPayloadSchema,
+  CardPlayPayloadSchema,
+  JoinRoomPayloadSchema,
+  RequestSnapshotPayloadSchema,
+  SubmitAnswerPayloadSchema,
+  VoteBanTopicPayloadSchema,
+  type ErrorPayload,
 } from "@arena/shared";
 import { WsValidationError } from "../pipes/ws-validation.pipe";
+
+const VALID_CLIENT_EVENTS = new Set<string>(Object.values(ClientEvent));
+
+type ErrorMeta = Pick<
+  ErrorPayload,
+  | "failedEvent"
+  | "requestId"
+  | "roomCode"
+  | "matchId"
+  | "submissionId"
+  | "commandId"
+>;
+
+function parseOptionalStringField(
+  schema: {
+    safeParse: (
+      value: unknown,
+    ) => { success: true; data?: string } | { success: false };
+  },
+  value: unknown,
+): string | undefined {
+  const parsed = schema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function extractErrorMeta(host: ArgumentsHost): ErrorMeta {
+  const wsContext = host.switchToWs();
+  const rawPattern = wsContext.getPattern?.();
+  const failedEvent =
+    typeof rawPattern === "string" && VALID_CLIENT_EVENTS.has(rawPattern)
+      ? (rawPattern as ClientEvent)
+      : undefined;
+
+  if (failedEvent === undefined) {
+    return {};
+  }
+
+  const rawData = wsContext.getData?.();
+  const record =
+    typeof rawData === "object" && rawData !== null
+      ? (rawData as Record<string, unknown>)
+      : undefined;
+
+  let requestId: string | undefined;
+  let roomCode: string | undefined;
+  let matchId: string | undefined;
+  let submissionId: string | undefined;
+  let commandId: string | undefined;
+
+  switch (failedEvent) {
+    case ClientEvent.JOIN_ROOM:
+      requestId = parseOptionalStringField(
+        JoinRoomPayloadSchema.shape.requestId,
+        record?.requestId,
+      );
+      roomCode = parseOptionalStringField(
+        JoinRoomPayloadSchema.shape.roomCode,
+        record?.roomCode,
+      );
+      break;
+    case ClientEvent.REQUEST_SNAPSHOT:
+      matchId = parseOptionalStringField(
+        RequestSnapshotPayloadSchema.shape.matchId,
+        record?.matchId,
+      );
+      break;
+    case ClientEvent.SUBMIT_ANSWER:
+      matchId = parseOptionalStringField(
+        SubmitAnswerPayloadSchema.shape.matchId,
+        record?.matchId,
+      );
+      submissionId = parseOptionalStringField(
+        SubmitAnswerPayloadSchema.shape.submissionId,
+        record?.submissionId,
+      );
+      break;
+    case ClientEvent.CARD_PICK:
+      matchId = parseOptionalStringField(
+        CardPickPayloadSchema.shape.matchId,
+        record?.matchId,
+      );
+      commandId = parseOptionalStringField(
+        CardPickPayloadSchema.shape.commandId,
+        record?.commandId,
+      );
+      break;
+    case ClientEvent.CARD_PLAY:
+      matchId = parseOptionalStringField(
+        CardPlayPayloadSchema.shape.matchId,
+        record?.matchId,
+      );
+      commandId = parseOptionalStringField(
+        CardPlayPayloadSchema.shape.commandId,
+        record?.commandId,
+      );
+      break;
+    case ClientEvent.VOTE_BAN_TOPIC:
+      matchId = parseOptionalStringField(
+        VoteBanTopicPayloadSchema.shape.matchId,
+        record?.matchId,
+      );
+      commandId = parseOptionalStringField(
+        VoteBanTopicPayloadSchema.shape.commandId,
+        record?.commandId,
+      );
+      break;
+    default:
+      break;
+  }
+
+  return {
+    failedEvent,
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(roomCode !== undefined ? { roomCode } : {}),
+    ...(matchId !== undefined ? { matchId } : {}),
+    ...(submissionId !== undefined ? { submissionId } : {}),
+    ...(commandId !== undefined ? { commandId } : {}),
+  };
+}
 
 @Catch()
 export class WsExceptionFilter implements ExceptionFilter {
@@ -46,6 +173,7 @@ export class WsExceptionFilter implements ExceptionFilter {
     }
 
     const client = host.switchToWs().getClient<Socket>();
+    const meta = extractErrorMeta(host);
 
     if (exception instanceof WsValidationError) {
       // Translate the key client-side; the wire contract is
@@ -57,6 +185,7 @@ export class WsExceptionFilter implements ExceptionFilter {
         code: ErrorCode.INVALID_PAYLOAD,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
         details: exception.message,
+        ...meta,
       });
       return;
     }
@@ -70,6 +199,7 @@ export class WsExceptionFilter implements ExceptionFilter {
         message:
           ERROR_MESSAGE_KEYS[exception.code] ??
           ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+        ...meta,
       });
       return;
     }
@@ -83,6 +213,7 @@ export class WsExceptionFilter implements ExceptionFilter {
     client.emit(ServerEvent.ERROR, {
       code: ErrorCode.INTERNAL_ERROR,
       message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      ...meta,
     });
   }
 }

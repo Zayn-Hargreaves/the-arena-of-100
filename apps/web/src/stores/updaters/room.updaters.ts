@@ -17,9 +17,11 @@ import {
 } from "@arena/shared";
 import {
   createInitialCardState,
+  type MatchmakingState,
   type Player,
   type SocketState,
 } from "../socket-store.types";
+import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
 
 const ROOM_STATUS_BY_VALUE: Record<RoomStatusValue, RoomStatus> = {
   [RoomStatus.WAITING]: RoomStatus.WAITING,
@@ -45,6 +47,27 @@ function mapSocketPlayers(
   }));
 }
 
+function buildRoomState(
+  data: RoomCreatedPayload | RoomJoinedPayload,
+  countdownEndsAt: number | null,
+): NonNullable<SocketState["room"]> {
+  return {
+    id: data.roomId,
+    code: data.code,
+    status: toRoomStatus(data.roomStatus),
+    hostId: data.hostId,
+    ...(typeof data.hostVersion === "number"
+      ? { hostVersion: data.hostVersion }
+      : {}),
+    roomType: data.roomType,
+    maxPlayers: data.maxPlayers,
+    currentMatchId: data.currentMatchId,
+    countdownEndsAt,
+    joinMode: data.joinedAs ?? "PLAYER",
+    players: mapSocketPlayers(data.players),
+  };
+}
+
 function createRoomEnteredState(
   data: RoomCreatedPayload | RoomJoinedPayload,
   countdownEndsAt: number | null,
@@ -59,18 +82,9 @@ function createRoomEnteredState(
     lastSeenSeqNo: 0,
     isEliminated: false,
     eliminationReason: null,
-    room: {
-      id: data.roomId,
-      code: data.code,
-      status: toRoomStatus(data.roomStatus),
-      hostId: data.hostId,
-      roomType: data.roomType,
-      maxPlayers: data.maxPlayers,
-      currentMatchId: data.currentMatchId,
-      countdownEndsAt,
-      joinMode: data.joinedAs ?? "PLAYER",
-      players: mapSocketPlayers(data.players),
-    },
+    // Entering a room supersedes any previous room's termination notice.
+    ...CLEARED_ROOM_TERMINATION_STATE,
+    room: buildRoomState(data, countdownEndsAt),
   };
 }
 
@@ -84,6 +98,16 @@ export function applyRoomJoinedState(
   data: RoomJoinedPayload,
 ): Partial<SocketState> {
   return createRoomEnteredState(data, data.countdownEndsAt);
+}
+
+export function applyCompensationRoomJoinedState(
+  data: RoomJoinedPayload,
+): Partial<SocketState> {
+  return {
+    error: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
+    room: buildRoomState(data, data.countdownEndsAt),
+  };
 }
 
 export function applyPlayerJoinedState(
@@ -133,13 +157,35 @@ export function applyPlayerLeftState(
     return state;
   }
 
+  const remainingPlayers = state.room.players.filter(
+    (player) => player.id !== data.playerId,
+  );
+
+  let shouldUpdateHost = false;
+  if (data.hostId) {
+    if (typeof data.hostVersion === "number") {
+      shouldUpdateHost =
+        state.room.hostVersion === undefined ||
+        data.hostVersion > state.room.hostVersion;
+    } else {
+      shouldUpdateHost = remainingPlayers.some(
+        (player) => player.id === data.hostId,
+      );
+    }
+  }
+
   return {
     room: {
       ...state.room,
-      ...(data.hostId ? { hostId: data.hostId } : {}),
-      players: state.room.players.filter(
-        (player) => player.id !== data.playerId,
-      ),
+      ...(shouldUpdateHost
+        ? {
+            hostId: data.hostId,
+            ...(typeof data.hostVersion === "number"
+              ? { hostVersion: data.hostVersion }
+              : {}),
+          }
+        : {}),
+      players: remainingPlayers,
     },
   };
 }
@@ -218,7 +264,17 @@ export function applyRoomPresenceUpdatedState(
 
 export function applyRoomTerminatedState(
   data: RoomTerminatedPayload,
+  roomCode: string | null = null,
+  matchId: string | null = data.matchId ?? null,
+  currentMatchmaking?: MatchmakingState,
 ): Partial<SocketState> {
+  const matchesTerminatedMatchmaking = Boolean(
+    currentMatchmaking &&
+    (currentMatchmaking.matchedRoomId === data.roomId ||
+      (roomCode !== null && currentMatchmaking.matchedRoomCode === roomCode) ||
+      (matchId !== null && currentMatchmaking.matchedMatchId === matchId)),
+  );
+
   return {
     room: null,
     match: null,
@@ -232,6 +288,24 @@ export function applyRoomTerminatedState(
     eliminationReason: null,
     roomTerminated: true,
     roomTerminationMessage: data.message ?? null,
+    terminatedRoomId: data.roomId,
+    terminatedRoomCode: roomCode,
+    terminatedMatchId: matchId,
+    ...(matchesTerminatedMatchmaking && currentMatchmaking
+      ? {
+          matchmaking: {
+            ...currentMatchmaking,
+            isQueued: false,
+            queuedAt: null,
+            elapsedSeconds: 0,
+            estimatedWaitSeconds: 0,
+            matchedRoomCode: null,
+            matchedRoomId: null,
+            matchedMatchId: null,
+            queueAttemptId: null,
+          },
+        }
+      : {}),
   };
 }
 
@@ -250,6 +324,10 @@ export function applyMatchmakingStatusState(
       matchedRoomCode: state.matchmaking.matchedRoomCode,
       matchedRoomId: state.matchmaking.matchedRoomId,
       matchedMatchId: state.matchmaking.matchedMatchId,
+      queueAttemptId:
+        data.queueAttemptId != null
+          ? data.queueAttemptId
+          : (state.matchmaking.queueAttemptId ?? null),
     },
   };
 }
@@ -295,6 +373,10 @@ export function applyMatchmakingMatchedState(
       matchedRoomCode: data.roomCode,
       matchedRoomId: data.roomId,
       matchedMatchId: data.matchId ?? null,
+      queueAttemptId:
+        data.queueAttemptId !== undefined
+          ? data.queueAttemptId
+          : (state.matchmaking.queueAttemptId ?? null),
     },
   };
 }

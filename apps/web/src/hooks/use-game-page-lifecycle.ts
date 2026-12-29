@@ -3,6 +3,7 @@ import { useTranslations } from "next-intl";
 import { useRouter } from "@/i18n/routing";
 import { useToast } from "@/hooks/use-toast";
 import { useSocketStore } from "@/stores/socket-store";
+import { getClearedTerminationState } from "@/stores/socket-store.helpers";
 import type { Match } from "@/stores/socket-store.types";
 
 interface UseGamePageLifecycleOptions {
@@ -10,6 +11,9 @@ interface UseGamePageLifecycleOptions {
   matchStatus: Match["status"] | undefined;
   roomTerminated: boolean;
   roomTerminationMessage: string | null;
+  terminatedRoomId?: string | null;
+  terminatedMatchId?: string | null;
+  currentRoomId?: string | null;
   requestSnapshot: (matchId: string, lastSeenSeqNo: number) => void;
   clearCountdownTimer: () => void;
 }
@@ -19,6 +23,9 @@ export function useGamePageLifecycle({
   matchStatus,
   roomTerminated,
   roomTerminationMessage,
+  terminatedRoomId = null,
+  terminatedMatchId = null,
+  currentRoomId = null,
   requestSnapshot,
   clearCountdownTimer,
 }: UseGamePageLifecycleOptions) {
@@ -27,9 +34,29 @@ export function useGamePageLifecycle({
   const tTermination = useTranslations("Game.termination");
   const snapshotHydratedRef = useRef(false);
   const snapshotMatchIdRef = useRef<string | null>(null);
+  const observedRoomByMatchRef = useRef(
+    new Map<string, { roomId: string | null }>(),
+  );
   const terminationNotifiedRef = useRef(false);
   const terminationRedirectRef = useRef<number | null>(null);
   const resultRedirectRef = useRef<number | null>(null);
+
+  let matchTracker = observedRoomByMatchRef.current.get(matchId);
+  if (!matchTracker) {
+    matchTracker = { roomId: currentRoomId };
+    observedRoomByMatchRef.current.set(matchId, matchTracker);
+  } else if (currentRoomId) {
+    matchTracker.roomId = currentRoomId;
+  }
+
+  const isCurrentMatchTerminated =
+    roomTerminated &&
+    (terminatedMatchId != null
+      ? terminatedMatchId === matchId
+      : terminatedRoomId != null
+        ? matchTracker.roomId !== null &&
+          terminatedRoomId === matchTracker.roomId
+        : true);
 
   useEffect(() => {
     if (snapshotMatchIdRef.current !== matchId) {
@@ -43,7 +70,7 @@ export function useGamePageLifecycle({
   }, [matchId, requestSnapshot]);
 
   useEffect(() => {
-    if (!roomTerminated || terminationNotifiedRef.current) return;
+    if (!isCurrentMatchTerminated || terminationNotifiedRef.current) return;
     terminationNotifiedRef.current = true;
     clearCountdownTimer();
     if (resultRedirectRef.current !== null) {
@@ -60,7 +87,8 @@ export function useGamePageLifecycle({
       1500,
     );
   }, [
-    roomTerminated,
+    matchId,
+    isCurrentMatchTerminated,
     roomTerminationMessage,
     router,
     toast,
@@ -68,21 +96,38 @@ export function useGamePageLifecycle({
     clearCountdownTimer,
   ]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const trackerForMatch = matchTracker;
+    const trackersMap = observedRoomByMatchRef.current;
+    trackersMap.set(matchId, trackerForMatch);
+    return () => {
       if (terminationRedirectRef.current !== null) {
         window.clearTimeout(terminationRedirectRef.current);
+        terminationRedirectRef.current = null;
       }
-      useSocketStore.setState({
-        roomTerminated: false,
-        roomTerminationMessage: null,
-      });
-    },
-    [],
-  );
+      terminationNotifiedRef.current = false;
+      const state = useSocketStore.getState();
+      const matchesThisMatch =
+        state.terminatedMatchId != null
+          ? state.terminatedMatchId === matchId
+          : state.terminatedRoomId != null
+            ? trackerForMatch.roomId !== null &&
+              state.terminatedRoomId === trackerForMatch.roomId
+            : true;
+      if (matchesThisMatch) {
+        const cleared = getClearedTerminationState(state);
+        if (cleared) {
+          useSocketStore.setState(cleared);
+        }
+      }
+      if (trackersMap.get(matchId) === trackerForMatch) {
+        trackersMap.delete(matchId);
+      }
+    };
+  }, [matchId, matchTracker]);
 
   useEffect(() => {
-    if (matchStatus !== "FINISHED" || roomTerminated) return;
+    if (matchStatus !== "FINISHED" || isCurrentMatchTerminated) return;
     resultRedirectRef.current = window.setTimeout(
       () => router.push(`/result/${matchId}`),
       3000,
@@ -93,5 +138,5 @@ export function useGamePageLifecycle({
         resultRedirectRef.current = null;
       }
     };
-  }, [matchStatus, matchId, roomTerminated, router]);
+  }, [matchStatus, matchId, isCurrentMatchTerminated, router]);
 }

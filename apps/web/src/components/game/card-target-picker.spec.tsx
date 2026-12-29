@@ -72,6 +72,32 @@ describe("CardTargetPicker", () => {
     expect(onPick).toHaveBeenCalledTimes(1);
   });
 
+  it("renders empty-target feedback with cancel action for AOE ATTACK cards when targets is empty", async () => {
+    const onPick = vi.fn();
+    const onCancel = vi.fn();
+    render(
+      <CardTargetPicker
+        cardId="CB-8"
+        offerSeqNo={4}
+        targets={[]}
+        onPick={onPick}
+        onCancel={onCancel}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "select" });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByText("picker.noMatches")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "picker.randomTarget" }),
+    ).not.toBeInTheDocument();
+    await Promise.resolve();
+    expect(onPick).not.toHaveBeenCalled();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByText("cancel"));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it("renders the dialog for single-target ATTACK cards and picks on click", async () => {
     const onPick = vi.fn();
     const onCancel = vi.fn();
@@ -122,5 +148,66 @@ describe("CardTargetPicker", () => {
     );
     await Promise.resolve();
     expect(onPick).toHaveBeenCalledTimes(2);
+  });
+
+  it("moves focus to the footer cancel button when targets become empty while search input has focus", () => {
+    const onPick = vi.fn();
+    const onCancel = vi.fn();
+    const { rerender } = render(
+      <CardTargetPicker
+        cardId="CB-1"
+        offerSeqNo={4}
+        targets={TARGETS}
+        onPick={onPick}
+        onCancel={onCancel}
+      />,
+    );
+
+    const searchInput = screen.getByLabelText("picker.searchLabel");
+    searchInput.focus();
+    expect(document.activeElement).toBe(searchInput);
+
+    rerender(
+      <CardTargetPicker
+        cardId="CB-1"
+        offerSeqNo={4}
+        targets={[]}
+        onPick={onPick}
+        onCancel={onCancel}
+      />,
+    );
+
+    const cancelButtons = screen.getAllByRole("button", { name: "cancel" });
+    const footerCancelButton = cancelButtons.at(-1);
+    expect(document.activeElement).toBe(footerCancelButton);
+  });
+
+  it("focuses the footer cancel button when opened with empty targets and restores prior focus on unmount", () => {
+    const triggerButton = document.createElement("button");
+    triggerButton.textContent = "Open picker";
+    document.body.appendChild(triggerButton);
+    triggerButton.focus();
+    expect(document.activeElement).toBe(triggerButton);
+
+    try {
+      const { unmount } = render(
+        <CardTargetPicker
+          cardId="CB-1"
+          offerSeqNo={5}
+          targets={[]}
+          onPick={vi.fn()}
+          onCancel={vi.fn()}
+        />,
+      );
+
+      const cancelButtons = screen.getAllByRole("button", { name: "cancel" });
+      const footerCancelButton = cancelButtons.at(-1);
+      expect(document.activeElement).toBe(footerCancelButton);
+
+      unmount();
+      expect(document.activeElement).toBe(triggerButton);
+    } finally {
+      triggerButton.remove();
+    }
   });
 });
