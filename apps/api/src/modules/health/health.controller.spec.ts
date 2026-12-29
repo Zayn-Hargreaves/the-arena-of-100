@@ -536,6 +536,86 @@ describe("HealthController", () => {
         expect(mockPrismaService.$queryRaw).not.toHaveBeenCalled();
       });
 
+      it("returns 200 OK with diagnostics from /api/v1/health when database and redis are connected", async () => {
+        mockPrismaService.$queryRaw.mockResolvedValueOnce([{ "1": 1 }]);
+        mockRedisService.getClient.mockReturnValueOnce({
+          ping: vi.fn().mockResolvedValueOnce("PONG"),
+        });
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health",
+        });
+        expect(res.statusCode).toBe(200);
+        const body = JSON.parse(res.body);
+        expect(body.status).toBe("ok");
+        expect(body.services.database).toEqual({
+          status: "connected",
+          latency: expect.any(Number),
+        });
+        expect(body.services.redis).toEqual({
+          status: "connected",
+          latency: expect.any(Number),
+        });
+      });
+
+      it("returns 503 with diagnostics from /api/v1/health when database fails", async () => {
+        mockPrismaService.$queryRaw.mockRejectedValueOnce(new Error("db down"));
+        mockRedisService.getClient.mockReturnValueOnce({
+          ping: vi.fn().mockResolvedValueOnce("PONG"),
+        });
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health",
+        });
+        expect(res.statusCode).toBe(503);
+        const body = JSON.parse(res.body);
+        expect(body.status).toBe("unhealthy");
+        expect(body.services.database).toEqual({ status: "disconnected" });
+        expect(body.services.redis).toEqual({
+          status: "connected",
+          latency: expect.any(Number),
+        });
+      });
+
+      it("returns 503 with diagnostics from /api/v1/health when redis fails", async () => {
+        mockPrismaService.$queryRaw.mockResolvedValueOnce([{ "1": 1 }]);
+        mockRedisService.getClient.mockReturnValueOnce({
+          ping: vi.fn().mockRejectedValueOnce(new Error("redis down")),
+        });
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health",
+        });
+        expect(res.statusCode).toBe(503);
+        const body = JSON.parse(res.body);
+        expect(body.status).toBe("unhealthy");
+        expect(body.services.database).toEqual({
+          status: "connected",
+          latency: expect.any(Number),
+        });
+        expect(body.services.redis).toEqual({ status: "disconnected" });
+      });
+
+      it("returns 503 with diagnostics from /api/v1/health when both dependencies fail", async () => {
+        mockPrismaService.$queryRaw.mockRejectedValueOnce(new Error("db down"));
+        mockRedisService.getClient.mockReturnValueOnce({
+          ping: vi.fn().mockRejectedValueOnce(new Error("redis down")),
+        });
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health",
+        });
+        expect(res.statusCode).toBe(503);
+        const body = JSON.parse(res.body);
+        expect(body.status).toBe("unhealthy");
+        expect(body.services.database).toEqual({ status: "disconnected" });
+        expect(body.services.redis).toEqual({ status: "disconnected" });
+      });
+
       it("returns 401 Unauthorized for anonymous requests", async () => {
         const res = await app.inject({
           method: "GET",

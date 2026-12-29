@@ -14,6 +14,7 @@ import {
   ErrorCode,
   GAME_CONFIG,
   MATCHMAKING_CONFIG,
+  MatchStatus,
   RoomStatus,
   ServerEvent,
   getRoomChannel,
@@ -21,6 +22,7 @@ import {
   type MatchmakingStatusPayload,
 } from "@arena/shared";
 import {
+  MATCHMAKING_WORKER_BATCH_TTL_MS,
   MatchmakingQueueStore,
   isMatchmakingResetError,
   type MatchmakingTicket,
@@ -45,6 +47,14 @@ const MATCHMAKING_LEADER_TTL_SEC = 5;
 const MATCHMAKING_LEADER_FENCE_KEY = "matchmaking:leader:fence";
 const SOCKET_JOIN_CONFIRM_TIMEOUT_MS = 500;
 const SOCKET_JOIN_POLL_INTERVAL_MS = 25;
+const WORKER_BATCH_RENEW_INTERVAL_MS = Math.floor(
+  MATCHMAKING_WORKER_BATCH_TTL_MS / 3,
+);
+
+export interface CanceledQueueNotification {
+  socketId: string;
+  queueAttemptId?: string | null;
+}
 
 @Injectable()
 export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
@@ -54,6 +64,10 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private server?: Server;
   private leaderToken?: string;
   private readonly pendingBotCleanups = new Map<string, string[]>();
+  private readonly pendingMatchReconciliations = new Map<
+    string,
+    { room: { id: string; code: string }; players: MatchmakingTicket[] }
+  >();
 
   constructor(
     private readonly queueStore: MatchmakingQueueStore,
@@ -73,24 +87,44 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
    * Emit an unqueued/canceled `MATCHMAKING_STATUS` payload to affected sockets
    * (e.g. when an admin system reset purges matchmaking queue/ticket keys).
    * With the Redis Socket.IO adapter attached, emits reach sockets across nodes.
+   *
+   * Preserves `queueAttemptId` when provided and explicitly sends `null` when
+   * absent so clients never clear a newer queue attempt with an unattributed
+   * cancellation notification.
    */
-  notifyQueueCanceled(socketIds: readonly string[]): void {
-    if (!this.server || socketIds.length === 0) return;
+  notifyQueueCanceled(
+    targets: readonly (string | CanceledQueueNotification)[],
+  ): void {
+    if (!this.server || targets.length === 0) return;
 
-    const canceledStatus: MatchmakingStatusPayload = {
-      isQueued: false,
-      queuedAt: null,
-      elapsedSeconds: 0,
-      estimatedWaitSeconds: Math.floor(
-        MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
-      ),
-      playersInQueue: 0,
-    };
-
-    const uniqueSocketIds = new Set(
-      socketIds.filter((id) => typeof id === "string" && id.trim().length > 0),
+    const estimatedWaitSeconds = Math.floor(
+      MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
     );
-    for (const socketId of uniqueSocketIds) {
+    const seen = new Set<string>();
+
+    for (const target of targets) {
+      const socketId = typeof target === "string" ? target : target.socketId;
+      if (typeof socketId !== "string" || socketId.trim().length === 0) {
+        continue;
+      }
+      const rawAttemptId =
+        typeof target === "string" ? null : target.queueAttemptId;
+      const queueAttemptId =
+        typeof rawAttemptId === "string" && rawAttemptId.trim().length > 0
+          ? rawAttemptId
+          : null;
+      const dedupeKey = `${socketId}\0${queueAttemptId ?? ""}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const canceledStatus: MatchmakingStatusPayload = {
+        isQueued: false,
+        queuedAt: null,
+        elapsedSeconds: 0,
+        estimatedWaitSeconds,
+        playersInQueue: 0,
+        queueAttemptId,
+      };
       try {
         this.server
           .to(socketId)
@@ -166,6 +200,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       if (await this.queueStore.isResetInProgress()) return;
 
       await this.retryPendingBotCleanups();
+      await this.retryPendingMatchReconciliations();
       await this.processQueue();
     } catch (err) {
       this.logger.error("Error during matchmaking worker tick", err);
@@ -175,42 +210,112 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async processQueue(): Promise<void> {
-    const tickets = await this.queueStore.getAllTickets();
-    if (tickets.length === 0) {
-      return;
-    }
-
-    // Sort by joinedAt ascending (longest waiting player first)
-    tickets.sort((a, b) => a.joinedAt - b.joinedAt);
-
-    const groups = this.buildMatchGroups(tickets, Date.now());
-    if (groups.length === 0) {
-      return;
-    }
-
-    // Re-verify / renew leadership lease before popping tickets and launching matches
-    const activeToken = await this.acquireOrRenewLeadership();
-    if (!activeToken) {
-      this.logger.warn(
-        "Lost matchmaking leadership lease during queue processing; halting batch",
-      );
-      return;
-    }
-
     const batchId = `${this.clusterService.nodeId}:${randomUUID()}`;
+    const enterStartedAt = Date.now();
     const entered = await this.queueStore.tryEnterWorkerBatch(batchId);
     if (!entered) {
       this.logger.warn(
-        "System reset in progress; halting matchmaking batch before popping tickets",
+        "System reset in progress; halting matchmaking batch before reading queue",
       );
       return;
     }
 
+    let batchLeaseLost = false;
+    let lastBatchConfirmedAt = enterStartedAt;
+    let batchRenewInFlight = false;
+    let batchRenewTimer: NodeJS.Timeout | null = null;
+
+    const stopBatchRenewal = () => {
+      if (batchRenewTimer) {
+        clearInterval(batchRenewTimer);
+        batchRenewTimer = null;
+      }
+    };
+
+    const isBatchLeaseHeld = (): boolean => {
+      if (batchLeaseLost) return false;
+      if (
+        Date.now() - lastBatchConfirmedAt >=
+        MATCHMAKING_WORKER_BATCH_TTL_MS
+      ) {
+        batchLeaseLost = true;
+        stopBatchRenewal();
+        return false;
+      }
+      return true;
+    };
+
+    if (typeof this.queueStore.renewWorkerBatch === "function") {
+      batchRenewTimer = setInterval(() => {
+        if (batchLeaseLost || batchRenewInFlight) return;
+        batchRenewInFlight = true;
+        const renewStartedAt = Date.now();
+        void this.queueStore
+          .renewWorkerBatch(batchId)
+          .then((held) => {
+            if (!held) {
+              batchLeaseLost = true;
+              stopBatchRenewal();
+              this.logger.warn(
+                `Matchmaking worker batch ${batchId} marker expired or was removed; halting further batch writes`,
+              );
+              return;
+            }
+            lastBatchConfirmedAt = renewStartedAt;
+          })
+          .catch((renewErr) => {
+            this.logger.warn(
+              `Failed to renew matchmaking worker batch ${batchId}: ${
+                renewErr instanceof Error ? renewErr.message : String(renewErr)
+              }`,
+            );
+            if (
+              Date.now() - lastBatchConfirmedAt >=
+              MATCHMAKING_WORKER_BATCH_TTL_MS
+            ) {
+              batchLeaseLost = true;
+              stopBatchRenewal();
+            }
+          })
+          .finally(() => {
+            batchRenewInFlight = false;
+          });
+      }, WORKER_BATCH_RENEW_INTERVAL_MS);
+      batchRenewTimer.unref?.();
+    }
+
     try {
+      // Read/prune queue inside the batch scope so system reset waits for
+      // getAllTickets' ZREM pruning before accepting new post-reset joins.
+      const tickets = await this.queueStore.getAllTickets();
+      if (tickets.length === 0 || !isBatchLeaseHeld()) {
+        return;
+      }
+
+      // Sort by joinedAt ascending (longest waiting player first)
+      tickets.sort((a, b) => a.joinedAt - b.joinedAt);
+
+      const groups = this.buildMatchGroups(tickets, Date.now());
+      if (groups.length === 0 || !isBatchLeaseHeld()) {
+        return;
+      }
+
+      // Re-verify / renew leadership lease before popping tickets and launching matches
+      const activeToken = await this.acquireOrRenewLeadership();
+      if (!activeToken) {
+        this.logger.warn(
+          "Lost matchmaking leadership lease during queue processing; halting batch",
+        );
+        return;
+      }
+
       await Promise.all(
-        groups.map((selected) => this.popAndLaunchGroup(selected)),
+        groups.map((selected) =>
+          this.popAndLaunchGroup(selected, isBatchLeaseHeld),
+        ),
       );
     } finally {
+      stopBatchRenewal();
       await this.queueStore.leaveWorkerBatch(batchId).catch((leaveErr) => {
         this.logger.warn(
           `Failed to clear matchmaking worker batch ${batchId}: ${
@@ -287,27 +392,41 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
   private async popAndLaunchGroup(
     selected: MatchmakingTicket[],
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<void> {
+    if (!isBatchLeaseHeld()) {
+      this.logger.warn(
+        "Worker batch lease lost before popping tickets; skipping match group",
+      );
+      return;
+    }
     const selectedIds = selected.map((p) => p.userId);
     const popped = await this.queueStore.atomicPopTickets(
       selectedIds,
       selected,
     );
     if (popped.length < MATCHMAKING_CONFIG.MIN_PLAYERS_TO_MATCH) {
-      await this.requeueTicketsBestEffort(popped);
+      await this.requeueTicketsBestEffort(popped, isBatchLeaseHeld);
       return;
     }
 
-    await this.launchMatchedGame(popped);
+    await this.launchMatchedGame(popped, isBatchLeaseHeld);
   }
 
-  private async launchMatchedGame(players: MatchmakingTicket[]): Promise<void> {
+  private async launchMatchedGame(
+    players: MatchmakingTicket[],
+    isBatchLeaseHeld: () => boolean = () => true,
+  ): Promise<void> {
     const server = this.server;
     if (!server || players.length === 0) return;
 
     const host = players[0];
     // 1. Create PUBLIC room in Postgres (pre-room creation phase)
-    const created = await this.createRoomOrRequeue(players, host);
+    const created = await this.createRoomOrRequeue(
+      players,
+      host,
+      isBatchLeaseHeld,
+    );
     if (!created) return;
     const { room, hostMembershipId } = created;
 
@@ -321,28 +440,79 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           host,
           hostMembershipId,
           players.slice(1),
+          isBatchLeaseHeld,
         );
+      if (!isBatchLeaseHeld()) {
+        await this.compensateLostLeaseRoom(
+          room.id,
+          successfulPlayers,
+          "after adding human players",
+        );
+        return;
+      }
 
       // 3. Auto-fill bots if enabled
-      await this.autoFillBotsForRoom(room.id, room.code, successfulPlayers);
+      await this.autoFillBotsForRoom(
+        room.id,
+        room.code,
+        successfulPlayers,
+        isBatchLeaseHeld,
+      );
+      if (!isBatchLeaseHeld()) {
+        await this.compensateLostLeaseRoom(
+          room.id,
+          successfulPlayers,
+          "after auto-filling bots",
+        );
+        return;
+      }
 
       // 4. Join human player sockets to the room channel (and versioned membership channel)
-      const joined = await this.joinPlayerSocketsToRoom(
+      const joinResult = await this.joinPlayerSocketsToRoom(
         server,
         room.id,
         successfulPlayers,
         membershipIdsByUserId,
+        isBatchLeaseHeld,
       );
-      if (!joined) return;
+      if (joinResult === "LEASE_LOST") {
+        await this.compensateLostLeaseRoom(
+          room.id,
+          successfulPlayers,
+          "during socket join",
+        );
+        return;
+      }
+      if (joinResult !== "JOINED") return;
+
+      if (!isBatchLeaseHeld()) {
+        await this.compensateLostLeaseRoom(
+          room.id,
+          successfulPlayers,
+          "before starting matched room",
+        );
+        return;
+      }
 
       // 5. Trigger game loop launch
       const match = await this.startRoomMatchOrRollback(
         server,
         room.id,
         successfulPlayers,
+        isBatchLeaseHeld,
       );
       if (!match) return;
       matchStarted = true;
+
+      if (!isBatchLeaseHeld()) {
+        await this.reconcileMatchAfterLeaseLoss(
+          server,
+          room,
+          match.id,
+          successfulPlayers,
+        );
+        return;
+      }
 
       // 6. Notify human clients via WebSocket
       this.notifyPlayersMatched(server, room, match.id, successfulPlayers);
@@ -360,10 +530,23 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private async createRoomOrRequeue(
     players: MatchmakingTicket[],
     host: MatchmakingTicket,
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<{
     room: Awaited<ReturnType<RoomService["createRoom"]>>;
     hostMembershipId?: string;
   } | null> {
+    if (!isBatchLeaseHeld()) {
+      this.logger.warn(
+        "Worker batch lease lost before room creation; canceling affected tickets without writing",
+      );
+      this.notifyQueueCanceled(
+        players.map((player) => ({
+          socketId: player.socketId,
+          queueAttemptId: player.ticketId ?? null,
+        })),
+      );
+      return null;
+    }
     const category = host.category ?? "ALL";
     try {
       return await this.roomService.createRoomWithMembership(
@@ -376,7 +559,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       );
     } catch (error) {
       this.logger.error("Failed to create room for matched players", error);
-      await this.requeueTicketsBestEffort(players);
+      await this.requeueTicketsBestEffort(players, isBatchLeaseHeld);
       return null;
     }
   }
@@ -391,9 +574,22 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
   private async requeueTicketsBestEffort(
     players: MatchmakingTicket[],
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<void> {
     await Promise.all(
       players.map(async (player) => {
+        if (!isBatchLeaseHeld()) {
+          this.logger.warn(
+            `Worker batch lease lost before re-enqueueing user ${player.userId}; notifying canceled instead`,
+          );
+          this.notifyQueueCanceled([
+            {
+              socketId: player.socketId,
+              queueAttemptId: player.ticketId ?? null,
+            },
+          ]);
+          return;
+        }
         try {
           await this.queueStore.addTicket(player);
         } catch (reErr) {
@@ -405,7 +601,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
             isMatchmakingResetError(reErr) ||
             (await this.isResetInProgressSafe())
           ) {
-            this.notifyQueueCanceled([player.socketId]);
+            this.notifyQueueCanceled([
+              {
+                socketId: player.socketId,
+                queueAttemptId: player.ticketId ?? null,
+              },
+            ]);
           }
         }
       }),
@@ -417,6 +618,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     host: MatchmakingTicket,
     hostMembershipId: string | undefined,
     remainingPlayers: MatchmakingTicket[],
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<{
     successfulPlayers: MatchmakingTicket[];
     membershipIdsByUserId: Map<string, string>;
@@ -428,7 +630,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
     const results = await Promise.all(
       remainingPlayers.map((player) =>
-        this.addHumanPlayerToRoom(roomId, player),
+        this.addHumanPlayerToRoom(roomId, player, isBatchLeaseHeld),
       ),
     );
     const successfulPlayers: MatchmakingTicket[] = [host];
@@ -442,10 +644,147 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     return { successfulPlayers, membershipIdsByUserId };
   }
 
+  private cancelTicketsForLostLease(
+    players: MatchmakingTicket[],
+    stage: string,
+  ): void {
+    this.logger.warn(
+      `Worker batch lease lost ${stage}; halting launch and canceling affected tickets`,
+    );
+    this.notifyQueueCanceled(
+      players.map((player) => ({
+        socketId: player.socketId,
+        queueAttemptId: player.ticketId ?? null,
+      })),
+    );
+  }
+
+  /**
+   * Idempotent room-scoped compensation when worker batch lease is lost after
+   * room creation: cancels affected tickets (never re-enqueues stale tickets),
+   * deletes memberships + Redis player set entries, closes the room, and
+   * releases bot reservations safely.
+   */
+  private async compensateLostLeaseRoom(
+    roomId: string,
+    players: MatchmakingTicket[],
+    stage: string,
+  ): Promise<void> {
+    this.cancelTicketsForLostLease(players, stage);
+
+    try {
+      await this.prisma.roomPlayer.deleteMany({
+        where: { roomId },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Failed to delete RoomPlayer rows during lost-lease cleanup for room ${roomId}`,
+        err,
+      );
+    }
+
+    const userIds = players.map((player) => player.userId);
+    if (userIds.length > 0) {
+      try {
+        await this.redis.srem(roomPlayersKey(roomId), ...userIds);
+      } catch (err) {
+        this.logger.warn(
+          `Failed to remove Redis room members during lost-lease cleanup for room ${roomId}`,
+          err,
+        );
+      }
+    }
+
+    let roomClosed = false;
+    try {
+      await this.roomService.updateRoomStatus(roomId, RoomStatus.FINISHED);
+      roomClosed = true;
+    } catch (closeErr) {
+      const code = (closeErr as { code?: unknown } | null)?.code;
+      if (code === "P2025" || code === ErrorCode.ROOM_NOT_FOUND) {
+        roomClosed = true;
+      } else {
+        this.logger.warn(
+          `Failed to close room ${roomId} during lost-lease cleanup`,
+          closeErr,
+        );
+      }
+    }
+
+    await this.releaseRoomBotReservationsSafely(roomId, { roomClosed });
+  }
+
+  private async retryPendingMatchReconciliations(): Promise<void> {
+    if (!this.server || this.pendingMatchReconciliations.size === 0) return;
+
+    const entries = Array.from(this.pendingMatchReconciliations.entries());
+    await Promise.all(
+      entries.map(([matchId, entry]) =>
+        this.reconcileMatchAfterLeaseLoss(
+          this.server!,
+          entry.room,
+          matchId,
+          entry.players,
+        ),
+      ),
+    );
+  }
+
+  /**
+   * Reconciles a match after `forceStartRoomMatch` finishes with a lost batch
+   * lease so every player receives either `MATCHMAKING_MATCHED` (match still
+   * active) or a canceled `MATCHMAKING_STATUS` with `queueAttemptId` (match
+   * definitively deleted/finished). Transient DB read errors are retained for
+   * retry instead of falsely canceling an active match.
+   */
+  private async reconcileMatchAfterLeaseLoss(
+    server: Server,
+    room: { id: string; code: string },
+    matchId: string,
+    successfulPlayers: MatchmakingTicket[],
+  ): Promise<void> {
+    let matchRow: { id: string; status: string } | null;
+    try {
+      matchRow = await this.prisma.match.findUnique({
+        where: { id: matchId },
+        select: { id: true, status: true },
+      });
+    } catch (err) {
+      this.pendingMatchReconciliations.set(matchId, {
+        room,
+        players: successfulPlayers,
+      });
+      this.logger.warn(
+        `Failed to reconcile match ${matchId} in room ${room.id} after lease loss; retaining for retry`,
+        err,
+      );
+      return;
+    }
+
+    this.pendingMatchReconciliations.delete(matchId);
+    if (matchRow && matchRow.status !== MatchStatus.FINISHED) {
+      this.notifyPlayersMatched(server, room, matchId, successfulPlayers);
+      return;
+    }
+
+    this.cancelTicketsForLostLease(
+      successfulPlayers,
+      `after forceStartRoomMatch reconciliation for room ${room.id}`,
+    );
+  }
+
   private async addHumanPlayerToRoom(
     roomId: string,
     player: MatchmakingTicket,
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<{ player: MatchmakingTicket; membershipId?: string } | null> {
+    if (!isBatchLeaseHeld()) {
+      this.cancelTicketsForLostLease(
+        [player],
+        `before adding user ${player.userId} to room ${roomId}`,
+      );
+      return null;
+    }
     try {
       const created = await this.prisma.roomPlayer.create({
         data: {
@@ -453,6 +792,13 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           userId: player.userId,
         },
       });
+      if (!isBatchLeaseHeld()) {
+        this.cancelTicketsForLostLease(
+          [player],
+          `after roomPlayer.create for user ${player.userId} in room ${roomId}`,
+        );
+        return null;
+      }
       await this.redis.sadd(roomPlayersKey(roomId), player.userId);
       return {
         player,
@@ -463,13 +809,14 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         `Failed to add human player ${player.userId} to matched room ${roomId}`,
         err,
       );
-      return this.recoverOrRequeueHumanPlayer(roomId, player);
+      return this.recoverOrRequeueHumanPlayer(roomId, player, isBatchLeaseHeld);
     }
   }
 
   private async recoverOrRequeueHumanPlayer(
     roomId: string,
     player: MatchmakingTicket,
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<{ player: MatchmakingTicket; membershipId?: string } | null> {
     try {
       const existing = await this.prisma.roomPlayer.findUnique({
@@ -482,6 +829,13 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       });
 
       if (existing) {
+        if (!isBatchLeaseHeld()) {
+          this.cancelTicketsForLostLease(
+            [player],
+            `after recovering user ${player.userId} in room ${roomId}`,
+          );
+          return null;
+        }
         await this.redis.sadd(roomPlayersKey(roomId), player.userId);
         return {
           player,
@@ -489,13 +843,13 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         };
       }
 
-      await this.failPlayerAndRequeue(roomId, player);
+      await this.failPlayerAndRequeue(roomId, player, isBatchLeaseHeld);
     } catch (recoveryErr) {
       this.logger.error(
         `Error during player-add recovery for user ${player.userId}`,
         recoveryErr,
       );
-      await this.failPlayerAndRequeue(roomId, player);
+      await this.failPlayerAndRequeue(roomId, player, isBatchLeaseHeld);
     }
     return null;
   }
@@ -504,10 +858,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     roomId: string,
     roomCode: string,
     successfulPlayers: MatchmakingTicket[],
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<void> {
     if (
       !MATCHMAKING_CONFIG.AUTO_FILL_BOTS ||
-      successfulPlayers.length >= MATCHMAKING_CONFIG.TARGET_PLAYERS_PER_MATCH
+      successfulPlayers.length >= MATCHMAKING_CONFIG.TARGET_PLAYERS_PER_MATCH ||
+      !isBatchLeaseHeld()
     ) {
       return;
     }
@@ -525,13 +881,21 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         avgElo,
         roomId,
       );
+      if (!isBatchLeaseHeld()) {
+        this.logger.warn(
+          `Worker batch lease lost after ensureBotUsers for room ${roomId}; skipping bot inserts`,
+        );
+        return;
+      }
       const addResults = await Promise.all(
-        bots.map((bot) => this.addBotToRoom(roomId, bot.id, bot.username)),
+        bots.map((bot) =>
+          this.addBotToRoom(roomId, bot.id, bot.username, isBatchLeaseHeld),
+        ),
       );
       const releasableBotIds = bots
         .filter((_, index) => addResults[index] === "SAFE_TO_RELEASE")
         .map((bot) => bot.id);
-      if (releasableBotIds.length > 0) {
+      if (releasableBotIds.length > 0 && isBatchLeaseHeld()) {
         await releaseBotReservationsBestEffort(
           this.redis,
           releasableBotIds,
@@ -544,7 +908,9 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         `Filled room ${roomCode} with ${botCount} AI bots (total ${successfulPlayers.length + botCount} players)`,
       );
     } catch (botErr) {
-      await this.releaseRoomBotReservationsSafely(roomId);
+      if (isBatchLeaseHeld()) {
+        await this.releaseRoomBotReservationsSafely(roomId);
+      }
       this.logger.warn(
         `Failed to auto-fill bots for matched room ${roomId}`,
         botErr,
@@ -556,7 +922,11 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     roomId: string,
     botId: string,
     botUsername: string,
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<"ADDED" | "SAFE_TO_RELEASE" | "KEEP_RESERVATION"> {
+    if (!isBatchLeaseHeld()) {
+      return "KEEP_RESERVATION";
+    }
     let roomPlayerCreated = false;
     try {
       await this.prisma.roomPlayer.create({
@@ -566,6 +936,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         },
       });
       roomPlayerCreated = true;
+      if (!isBatchLeaseHeld()) {
+        this.logger.warn(
+          `Worker batch lease lost after creating bot ${botUsername} in room ${roomId}; skipping Redis sadd`,
+        );
+        return "KEEP_RESERVATION";
+      }
       await this.redis.sadd(roomPlayersKey(roomId), botId);
       return "ADDED";
     } catch (err) {
@@ -673,9 +1049,14 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     roomId: string,
     successfulPlayers: MatchmakingTicket[],
     membershipIdsByUserId?: ReadonlyMap<string, string>,
-  ): Promise<boolean> {
+    isBatchLeaseHeld: () => boolean = () => true,
+  ): Promise<"JOINED" | "ROLLED_BACK" | "LEASE_LOST"> {
     if (typeof server.in !== "function") {
-      return true;
+      return "JOINED";
+    }
+
+    if (!isBatchLeaseHeld()) {
+      return "LEASE_LOST";
     }
 
     const roomChannel = getRoomChannel(roomId);
@@ -684,6 +1065,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       // return a Promise; wrapping in `Promise.resolve` handles both safely.
       await Promise.all(
         successfulPlayers.map(async (player) => {
+          if (!isBatchLeaseHeld()) return;
           const membershipId = membershipIdsByUserId?.get(player.userId);
           if (membershipId) {
             await Promise.resolve(
@@ -694,25 +1076,33 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
                 ),
             );
           }
+          if (!isBatchLeaseHeld()) return;
           await Promise.resolve(
             server.in(player.socketId).socketsJoin(roomChannel),
           );
         }),
       );
+      if (!isBatchLeaseHeld()) {
+        return "LEASE_LOST";
+      }
       await this.confirmRoomSocketMembership(
         server,
         roomChannel,
         successfulPlayers.map((player) => player.socketId),
       );
-      return true;
+      if (!isBatchLeaseHeld()) {
+        return "LEASE_LOST";
+      }
+      return "JOINED";
     } catch (joinErr) {
       this.logger.error(`Failed to join sockets to room ${roomId}`, joinErr);
       await this.rollbackMatchedRoom(
         roomId,
         successfulPlayers,
         "after socket join failure",
+        isBatchLeaseHeld,
       );
-      return false;
+      return "ROLLED_BACK";
     }
   }
 
@@ -800,10 +1190,27 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     server: Server,
     roomId: string,
     successfulPlayers: MatchmakingTicket[],
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<{ id: string } | null> {
+    if (!isBatchLeaseHeld()) {
+      await this.compensateLostLeaseRoom(
+        roomId,
+        successfulPlayers,
+        `before forceStartRoomMatch for room ${roomId}`,
+      );
+      return null;
+    }
     let match: { id: string } | null = null;
     try {
-      match = await this.gameLoopService.forceStartRoomMatch(roomId, server);
+      match = await this.gameLoopService.forceStartRoomMatch(roomId, server, {
+        assertCanLaunch: () => {
+          if (!isBatchLeaseHeld()) {
+            throw new Error(
+              `Worker batch lease lost while launching room ${roomId}`,
+            );
+          }
+        },
+      });
     } catch (launchErr) {
       this.logger.error(
         `Failed to forceStartRoomMatch for matched room ${roomId}`,
@@ -812,10 +1219,19 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (!match) {
+      if (!isBatchLeaseHeld()) {
+        await this.compensateLostLeaseRoom(
+          roomId,
+          successfulPlayers,
+          `after aborted forceStartRoomMatch for room ${roomId}`,
+        );
+        return null;
+      }
       await this.rollbackMatchedRoom(
         roomId,
         successfulPlayers,
         "after match start failure",
+        isBatchLeaseHeld,
       );
       return null;
     }
@@ -827,9 +1243,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     roomId: string,
     players: MatchmakingTicket[],
     reason: string,
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<void> {
     await Promise.all(
-      players.map((player) => this.failPlayerAndRequeue(roomId, player)),
+      players.map((player) =>
+        this.failPlayerAndRequeue(roomId, player, isBatchLeaseHeld),
+      ),
     );
     let roomClosed = false;
     try {
@@ -865,6 +1284,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private async failPlayerAndRequeue(
     roomId: string,
     player: MatchmakingTicket,
+    isBatchLeaseHeld: () => boolean = () => true,
   ): Promise<void> {
     let requeued = false;
     try {
@@ -876,19 +1296,36 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       });
       await this.redis.srem(roomPlayersKey(roomId), player.userId);
 
-      try {
-        await this.queueStore.addTicket(player);
-        requeued = true;
-      } catch (reErr) {
+      if (!isBatchLeaseHeld()) {
         this.logger.warn(
-          `Failed to re-enqueue ticket for user ${player.userId}`,
-          reErr,
+          `Worker batch lease lost before re-enqueueing user ${player.userId}; notifying canceled instead`,
         );
-        if (
-          isMatchmakingResetError(reErr) ||
-          (await this.isResetInProgressSafe())
-        ) {
-          this.notifyQueueCanceled([player.socketId]);
+        this.notifyQueueCanceled([
+          {
+            socketId: player.socketId,
+            queueAttemptId: player.ticketId ?? null,
+          },
+        ]);
+      } else {
+        try {
+          await this.queueStore.addTicket(player);
+          requeued = true;
+        } catch (reErr) {
+          this.logger.warn(
+            `Failed to re-enqueue ticket for user ${player.userId}`,
+            reErr,
+          );
+          if (
+            isMatchmakingResetError(reErr) ||
+            (await this.isResetInProgressSafe())
+          ) {
+            this.notifyQueueCanceled([
+              {
+                socketId: player.socketId,
+                queueAttemptId: player.ticketId ?? null,
+              },
+            ]);
+          }
         }
       }
     } catch (cleanupErr) {

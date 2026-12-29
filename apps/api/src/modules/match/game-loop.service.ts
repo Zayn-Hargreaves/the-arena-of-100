@@ -56,6 +56,7 @@ export type FinishResult = {
 };
 
 const ROOM_STOP_SUBSCRIBE_RETRY_MS = 5_000;
+const ROOM_STOP_RECONCILE_INTERVAL_MS = 60_000;
 
 @Injectable()
 export class GameLoopService implements OnModuleInit, OnModuleDestroy {
@@ -259,18 +260,18 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private async runReconcileWithRetry(): Promise<void> {
     if (this.isDestroyed) return;
     const allSucceeded = await this.reconcileOwnedMatches();
-    if (allSucceeded) {
-      if (this.reconcileRetryTimer) {
-        clearTimeout(this.reconcileRetryTimer);
-        this.reconcileRetryTimer = null;
-      }
-      return;
+    if (this.reconcileRetryTimer) {
+      clearTimeout(this.reconcileRetryTimer);
+      this.reconcileRetryTimer = null;
     }
-    if (!this.isDestroyed && !this.reconcileRetryTimer) {
+    if (!this.isDestroyed) {
+      const delayMs = allSucceeded
+        ? ROOM_STOP_RECONCILE_INTERVAL_MS
+        : ROOM_STOP_SUBSCRIBE_RETRY_MS;
       this.reconcileRetryTimer = setTimeout(() => {
         this.reconcileRetryTimer = null;
         void this.runReconcileWithRetry();
-      }, ROOM_STOP_SUBSCRIBE_RETRY_MS);
+      }, delayMs);
       this.reconcileRetryTimer.unref?.();
     }
   }
@@ -362,8 +363,11 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       return false;
     }
 
+    if (this.isDestroyed) return false;
+
     let allSucceeded = true;
     for (const match of finishedMatches) {
+      if (this.isDestroyed) return false;
       if (this.roundRunner.isMatchFinishing(match.id)) continue;
       this.logger.warn(
         `Reconciling finished match ${match.id} in room ${match.roomId}: stopping local runtime and releasing lease`,
@@ -397,12 +401,15 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   async forceStartRoomMatch(
     roomId: string,
     server: Server,
-    options?: { expectedHostId?: string },
+    options?: { expectedHostId?: string; assertCanLaunch?: () => void },
   ) {
     return this.launchRoomMatch(roomId, server, {
       isAutoStart: false,
       ...(options?.expectedHostId !== undefined
         ? { expectedHostId: options.expectedHostId }
+        : {}),
+      ...(options?.assertCanLaunch
+        ? { assertCanLaunch: options.assertCanLaunch }
         : {}),
     });
   }
@@ -410,7 +417,11 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private async launchRoomMatch(
     roomId: string,
     server: Server,
-    options: { isAutoStart: boolean; expectedHostId?: string },
+    options: {
+      isAutoStart: boolean;
+      expectedHostId?: string;
+      assertCanLaunch?: () => void;
+    },
   ) {
     const room = await this.roomService.getRoom(roomId);
     if (
@@ -419,16 +430,34 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     ) {
       throw new RoomError(ErrorCode.NOT_ROOM_HOST);
     }
+    options.assertCanLaunch?.();
     await this.validateRoomForLaunch(room, roomId, server, options.isAutoStart);
 
     let match:
       | Awaited<ReturnType<typeof this.matchService.createMatch>>
       | undefined = undefined;
     let ownershipAcquired = false;
+    let launchGuardAborted = false;
+    const checkLaunchGuard = options.assertCanLaunch
+      ? () => {
+          try {
+            options.assertCanLaunch!();
+          } catch (guardError) {
+            launchGuardAborted = true;
+            throw guardError;
+          }
+        }
+      : undefined;
 
     try {
-      await this.acquireRoomLaunchLock(roomId, options.expectedHostId);
+      checkLaunchGuard?.();
+      await this.acquireRoomLaunchLock(
+        roomId,
+        options.expectedHostId,
+        checkLaunchGuard,
+      );
 
+      checkLaunchGuard?.();
       emitRoomStatusUpdated(server, {
         roomId,
         roomStatus: RoomStatus.STARTING,
@@ -438,6 +467,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
 
       match = await this.matchService.createMatch(roomId);
 
+      checkLaunchGuard?.();
       emitMatchStarting(
         server,
         roomId,
@@ -456,7 +486,9 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       }
       ownershipAcquired = true;
 
+      checkLaunchGuard?.();
       await this.matchCommand.registerMatch(match.id, server);
+      checkLaunchGuard?.();
       await this.roundRunner.startMatchLoop(match.id, roomId, server);
 
       return match;
@@ -467,6 +499,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         server,
         match,
         ownershipAcquired,
+        launchGuardAborted,
       );
       /* c8 ignore next */
       throw error;
@@ -509,6 +542,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private async acquireRoomLaunchLock(
     roomId: string,
     expectedHostId?: string,
+    assertCanLaunch?: () => void,
   ): Promise<void> {
     // B3 fix: atomic guard against the double-launch race.
     //
@@ -588,6 +622,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         // the lock holder is the canonical truth. Abort.
         throw new RoomError(ErrorCode.ROOM_ALREADY_STARTED);
       }
+      assertCanLaunch?.();
       await tx.room.update({
         where: { id: roomId },
         data: { status: RoomStatus.STARTING },
@@ -624,6 +659,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       | Awaited<ReturnType<typeof this.matchService.createMatch>>
       | undefined,
     ownershipAcquired: boolean,
+    launchGuardAborted = false,
   ): Promise<never> {
     if (this.isRaceLostError(error)) {
       this.logger.warn(
@@ -655,7 +691,9 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       await this.cleanupOrphanedMatch(match, roomId, ownershipAcquired);
     }
 
-    await this.revertRoomStatusToWaiting(roomId, server);
+    if (!launchGuardAborted) {
+      await this.revertRoomStatusToWaiting(roomId, server);
+    }
     throw error;
   }
 
@@ -669,7 +707,14 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       // Consumer đã được register sau khi acquire lease; dọn stream + dedup set
       // để nhánh launch-fail không để lại poll mồ côi và key rác trên Redis.
       this.matchCommand.deregisterMatch(match.id);
-      await this.matchCommand.disposeStream(match.id);
+      try {
+        await this.matchCommand.disposeStream(match.id);
+      } catch (disposeError) {
+        this.logger.error(
+          `Failed to dispose command stream for match ${match.id} during launch rollback.`,
+          disposeError instanceof Error ? disposeError.stack : undefined,
+        );
+      }
       try {
         await this.matchOwnership.release(match.id);
       } catch (releaseError) {
@@ -738,6 +783,17 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (matchId) {
+      // Re-check after awaiting clearCountdown so a stop signal cannot cancel
+      // or release the lease of a natural finish that started in the meantime.
+      if (this.roundRunner.isMatchFinishing(matchId)) {
+        this.logger.warn(
+          `stopRoomRuntime: skipping match teardown for ${matchId} in room ${roomId} because natural finish is in flight`,
+        );
+        if (hasError) {
+          throw firstError;
+        }
+        return;
+      }
       this.roundRunner.cancelMatchLoop(matchId);
       // B2b: release the owner lease + match:active entry so recovery does not
       // adopt a match we intentionally tore down.
@@ -748,6 +804,9 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       }
       // B4b: stop the command consumer + drop the stream/dedup set.
       this.matchCommand.deregisterMatch(matchId);
+      if (!this.roundRunner.isMatchFinishing(matchId)) {
+        this.matchService.evictStateMachine(matchId);
+      }
       try {
         await this.matchCommand.disposeStream(matchId);
       } catch (error) {

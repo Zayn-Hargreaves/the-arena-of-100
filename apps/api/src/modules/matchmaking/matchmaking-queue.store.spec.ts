@@ -362,17 +362,24 @@ describe("MatchmakingQueueStore", () => {
     mockClient.eval.mockResolvedValueOnce(0);
     await expect(store.addTicketIfLatest(ticket)).resolves.toBe(false);
     expect(mockClient.eval).toHaveBeenLastCalledWith(
-      expect.stringContaining("KEYS[3]"),
-      3,
+      expect.stringContaining("KEYS[4]"),
+      4,
       `${MATCHMAKING_TICKET_PREFIX}u1`,
       MATCHMAKING_QUEUE_ZSET,
       matchmakingTicketSeqKey("u1"),
+      MATCHMAKING_RESET_LOCK_KEY,
       JSON.stringify(ticket),
       ticket.elo,
       "1",
       300,
       "u1",
     );
+
+    mockClient.eval.mockResolvedValueOnce(-1);
+    await expect(store.addTicketIfLatest(ticket)).rejects.toMatchObject({
+      code: ErrorCode.INTERNAL_ERROR,
+      message: MATCHMAKING_RESET_PAUSED_MESSAGE,
+    });
 
     mockClient.eval.mockResolvedValueOnce(1);
     await expect(store.addTicketIfLatest(ticket)).resolves.toBe(true);
@@ -442,8 +449,8 @@ describe("MatchmakingQueueStore", () => {
       numberOfKeys: 2,
     });
     expect(defineCommand).toHaveBeenNthCalledWith(2, "mmAddTicketIfLatest", {
-      lua: expect.stringContaining("KEYS[3]"),
-      numberOfKeys: 3,
+      lua: expect.stringContaining("KEYS[4]"),
+      numberOfKeys: 4,
     });
     expect(mmNextJoinSeq).toHaveBeenNthCalledWith(
       1,
@@ -456,12 +463,105 @@ describe("MatchmakingQueueStore", () => {
       `${MATCHMAKING_TICKET_PREFIX}u1`,
       MATCHMAKING_QUEUE_ZSET,
       matchmakingTicketSeqKey("u1"),
+      MATCHMAKING_RESET_LOCK_KEY,
       JSON.stringify(ticket),
       "1200",
       "2",
       "300",
       "u1",
     );
+    expect(mockClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("renews an active worker batch marker only while unexpired using Redis TIME", async () => {
+    mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+    await expect(store.renewWorkerBatch("batch-1", 60_000)).resolves.toBe(true);
+    expect(mockClient.eval).toHaveBeenLastCalledWith(
+      expect.stringContaining("redis.call('TIME')"),
+      1,
+      "matchmaking:worker:batches",
+      "60000",
+      "batch-1",
+    );
+    await expect(store.renewWorkerBatch("batch-1", 60_000)).resolves.toBe(
+      false,
+    );
+  });
+
+  it("throws on unknown Lua replies from addTicket and worker batch operations", async () => {
+    const ticket: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+    };
+
+    for (const badReply of [2, -1, null, "1", true]) {
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.addTicket(ticket)).rejects.toThrow(
+        `Unexpected addTicket Lua reply: ${String(badReply)}`,
+      );
+
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.tryEnterWorkerBatch("batch-1")).rejects.toThrow(
+        `Unexpected tryEnterWorkerBatch Lua reply: ${String(badReply)}`,
+      );
+
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.renewWorkerBatch("batch-1")).rejects.toThrow(
+        `Unexpected renewWorkerBatch Lua reply: ${String(badReply)}`,
+      );
+
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.hasActiveWorkerBatches()).rejects.toThrow(
+        `Unexpected hasActiveWorkerBatches Lua reply: ${String(badReply)}`,
+      );
+    }
+  });
+
+  it("registers addTicket and worker batch scripts via defineCommand when supported", async () => {
+    const mmAddTicket = vi.fn().mockResolvedValueOnce(1);
+    const mmTryEnterWorkerBatch = vi.fn().mockResolvedValueOnce(1);
+    const mmRenewWorkerBatch = vi.fn().mockResolvedValueOnce(1);
+    const mmHasActiveWorkerBatches = vi.fn().mockResolvedValueOnce(0);
+    const defineCommand = vi.fn();
+    mockClient.defineCommand = defineCommand;
+    mockClient.mmAddTicket = mmAddTicket;
+    mockClient.mmTryEnterWorkerBatch = mmTryEnterWorkerBatch;
+    mockClient.mmRenewWorkerBatch = mmRenewWorkerBatch;
+    mockClient.mmHasActiveWorkerBatches = mmHasActiveWorkerBatches;
+
+    const ticket: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+    };
+
+    await store.addTicket(ticket);
+    await expect(store.tryEnterWorkerBatch("b1", 30_000)).resolves.toBe(true);
+    await expect(store.renewWorkerBatch("b1", 30_000)).resolves.toBe(true);
+    await expect(store.hasActiveWorkerBatches()).resolves.toBe(false);
+
+    expect(defineCommand).toHaveBeenCalledWith("mmAddTicket", {
+      lua: expect.stringContaining("redis.call('EXISTS', KEYS[1])"),
+      numberOfKeys: 3,
+    });
+    expect(defineCommand).toHaveBeenCalledWith("mmTryEnterWorkerBatch", {
+      lua: expect.stringContaining("redis.call('TIME')"),
+      numberOfKeys: 2,
+    });
+    expect(defineCommand).toHaveBeenCalledWith("mmRenewWorkerBatch", {
+      lua: expect.stringContaining("redis.call('TIME')"),
+      numberOfKeys: 1,
+    });
+    expect(defineCommand).toHaveBeenCalledWith("mmHasActiveWorkerBatches", {
+      lua: expect.stringContaining("redis.call('TIME')"),
+      numberOfKeys: 1,
+    });
     expect(mockClient.eval).not.toHaveBeenCalled();
   });
 
@@ -505,20 +605,16 @@ describe("MatchmakingQueueStore", () => {
     );
 
     mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
-    expect(await store.tryEnterWorkerBatch("batch-1", 5_000, 30_000)).toBe(
-      true,
-    );
+    expect(await store.tryEnterWorkerBatch("batch-1", 30_000)).toBe(true);
     expect(mockClient.eval).toHaveBeenCalledWith(
-      expect.stringContaining("ZREMRANGEBYSCORE"),
+      expect.stringContaining("redis.call('TIME')"),
       2,
       MATCHMAKING_RESET_LOCK_KEY,
       MATCHMAKING_WORKER_BATCHES_ZSET,
-      "5000",
-      "35000",
-      "batch-1",
       "30000",
+      "batch-1",
     );
-    expect(await store.hasActiveWorkerBatches(5_000)).toBe(false);
+    expect(await store.hasActiveWorkerBatches()).toBe(false);
     await store.leaveWorkerBatch("batch-1");
     expect(mockClient.zrem).toHaveBeenCalledWith(
       MATCHMAKING_WORKER_BATCHES_ZSET,

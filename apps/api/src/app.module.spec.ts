@@ -157,15 +157,19 @@ describe("RedisThrottlerStorage", () => {
     expect(client.defineCommand).toHaveBeenCalledTimes(1);
     expect(client.defineCommand).toHaveBeenCalledWith(
       "throttleIncrement",
-      expect.objectContaining({ numberOfKeys: 2 }),
+      expect.objectContaining({
+        numberOfKeys: 2,
+        lua: expect.stringContaining("ZREMRANGEBYSCORE"),
+      }),
     );
     expect(customCmd).toHaveBeenNthCalledWith(
       1,
-      "throttle:default:tracker-key",
-      "throttle:default:tracker-key:block",
+      "throttle:v2:default:tracker-key",
+      "throttle:v2:default:tracker-key:block",
       "60000",
       "100",
       "60000",
+      expect.any(String),
     );
     expect(redis.eval).not.toHaveBeenCalled();
   });
@@ -263,28 +267,50 @@ describe("RedisThrottlerStorage", () => {
     expect(redis.eval).toHaveBeenCalledTimes(1);
   });
 
-  it("handles malformed/empty Redis replies and non-positive pttl with safe defaults", async () => {
+  it("degrades to in-memory fallback on malformed Lua replies and defaults non-positive pttl", async () => {
     const redis = {
       getClient: vi.fn().mockReturnValue({}),
       eval: vi
         .fn()
         .mockResolvedValueOnce("not-an-array")
+        .mockResolvedValueOnce([1, 60_000, 2, 0])
         .mockResolvedValueOnce([2, 0, 0, 0]),
     } as unknown as RedisService;
 
     const storage = new RedisThrottlerStorage(redis);
+    const warnSpy = vi.spyOn((storage as any).logger, "warn");
 
     expect(
       await storage.increment("malformed", 60_000, 10, 0, "default"),
     ).toEqual({
-      totalHits: 0,
+      totalHits: 1,
+      timeToExpire: 60,
+      isBlocked: false,
+      timeToBlockExpire: 0,
+    });
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("Unexpected throttleIncrement Lua reply"),
+    );
+
+    const storage2 = new RedisThrottlerStorage({
+      getClient: vi.fn().mockReturnValue({}),
+      eval: vi.fn().mockResolvedValueOnce([1, 60_000, 2, 0]),
+    } as unknown as RedisService);
+    expect(
+      await storage2.increment("bad-flag", 60_000, 10, 0, "default"),
+    ).toEqual({
+      totalHits: 1,
       timeToExpire: 60,
       isBlocked: false,
       timeToBlockExpire: 0,
     });
 
+    const storage3 = new RedisThrottlerStorage({
+      getClient: vi.fn().mockReturnValue({}),
+      eval: vi.fn().mockResolvedValueOnce([2, 0, 0, 0]),
+    } as unknown as RedisService);
     expect(
-      await storage.increment("zero-pttl", 60_000, 10, 0, "default"),
+      await storage3.increment("zero-pttl", 60_000, 10, 0, "default"),
     ).toEqual({
       totalHits: 2,
       timeToExpire: 60,
@@ -350,6 +376,50 @@ describe("RedisThrottlerStorage", () => {
     expect((storage as any).fallbackBuckets.size).toBe(1);
   });
 
+  it("expires each hit independently in fallback storage at the TTL boundary (sliding window)", async () => {
+    let now = 0;
+    const redis = {
+      getClient: vi.fn().mockReturnValue({}),
+      eval: vi.fn().mockRejectedValue(new Error("OOM")),
+    } as unknown as RedisService;
+    const storage = new RedisThrottlerStorage(redis, () => now);
+
+    // Hit 1 at t=0s (expires at t=60s)
+    expect(await storage.increment("k", 60_000, 2, 0, "default")).toMatchObject(
+      {
+        totalHits: 1,
+        isBlocked: false,
+      },
+    );
+
+    // Hit 2 at t=59s (expires at t=119s)
+    now = 59_000;
+    expect(await storage.increment("k", 60_000, 2, 0, "default")).toMatchObject(
+      {
+        totalHits: 2,
+        isBlocked: false,
+      },
+    );
+
+    // At t=60.1s, hit 1 expired but hit 2 is STILL active:
+    // - 1st request at t=60.1s is allowed (totalHits=2)
+    // - 2nd request at t=60.1s exceeds limit=2 and is blocked (totalHits=3)
+    now = 60_100;
+    expect(await storage.increment("k", 60_000, 2, 0, "default")).toMatchObject(
+      {
+        totalHits: 2,
+        isBlocked: false,
+        timeToExpire: 59,
+      },
+    );
+    expect(await storage.increment("k", 60_000, 2, 0, "default")).toMatchObject(
+      {
+        totalHits: 3,
+        isBlocked: true,
+      },
+    );
+  });
+
   it("evicts expired entries or the oldest bucket when fallback storage reaches capacity", async () => {
     const MAX_KEYS = 10_000;
 
@@ -372,8 +442,8 @@ describe("RedisThrottlerStorage", () => {
 
       await storage.increment("overflow", 60_000, 5, 10_000, "default");
       expect(buckets.size).toBe(MAX_KEYS);
-      expect(buckets.has("throttle:default:seed")).toBe(false);
-      expect(buckets.has("throttle:default:overflow")).toBe(true);
+      expect(buckets.has("throttle:v2:default:seed")).toBe(false);
+      expect(buckets.has("throttle:v2:default:overflow")).toBe(true);
     }
 
     // Scenario B: oldest entry is expired -> eviction deletes it so no extra
@@ -395,8 +465,8 @@ describe("RedisThrottlerStorage", () => {
       await storage.increment("overflow", 60_000, 5, 10_000, "default");
 
       expect(buckets.size).toBe(MAX_KEYS);
-      expect(buckets.has("throttle:default:short")).toBe(false);
-      expect(buckets.has("throttle:default:k1")).toBe(true);
+      expect(buckets.has("throttle:v2:default:short")).toBe(false);
+      expect(buckets.has("throttle:v2:default:k1")).toBe(true);
     }
   });
 

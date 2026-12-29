@@ -92,6 +92,7 @@ describe("AdminService", () => {
     mget: ReturnType<typeof vi.fn>;
     del: ReturnType<typeof vi.fn>;
     srem: ReturnType<typeof vi.fn>;
+    eval: ReturnType<typeof vi.fn>;
   };
   let roomService: {
     getRoom: ReturnType<typeof vi.fn>;
@@ -184,6 +185,12 @@ describe("AdminService", () => {
       mget: vi.fn().mockResolvedValue([]),
       del: vi.fn().mockResolvedValue(0),
       srem: vi.fn().mockResolvedValue(0),
+      eval: vi.fn(
+        async (_script: string, numKeys: number, ...args: unknown[]) => {
+          const keys = args.slice(1, numKeys) as string[];
+          return redisClient.del(...keys);
+        },
+      ),
     };
     redis = {
       getClient: vi.fn().mockReturnValue(redisClient),
@@ -774,7 +781,7 @@ describe("AdminService", () => {
           ],
         ]);
       redisClient.mget.mockResolvedValueOnce([
-        JSON.stringify({ userId: "u1", socketId: "sock-1" }),
+        JSON.stringify({ userId: "u1", socketId: "sock-1", ticketId: "att-1" }),
         JSON.stringify({ userId: "u2", socketId: "sock-2" }),
         "not-json",
         "",
@@ -793,7 +800,10 @@ describe("AdminService", () => {
         "matchmaking:ticket:empty",
       );
       expect(matchmakingWorkerService.notifyQueueCanceled).toHaveBeenCalledWith(
-        ["sock-1", "sock-2"],
+        [
+          { socketId: "sock-1", queueAttemptId: "att-1" },
+          { socketId: "sock-2", queueAttemptId: null },
+        ],
       );
     });
 
@@ -931,6 +941,68 @@ describe("AdminService", () => {
         await assertion;
         expect(redisClient.scan).not.toHaveBeenCalled();
         expect(redisClient.del).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("throws inside the interactive $transaction callback (rolling back deletes) when lease is lost mid-transaction", async () => {
+      vi.useFakeTimers();
+      try {
+        let capturedTxOptions:
+          | { maxWait?: number; timeout?: number }
+          | undefined;
+        let resolveRoomDelete!: (res: { count: number }) => void;
+        const queryRaw = vi.fn().mockResolvedValue([{ 1: 1 }]);
+        const tx = {
+          $queryRaw: queryRaw,
+          answer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          matchRound: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          matchPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          match: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          roomPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          room: {
+            deleteMany: vi.fn(
+              () =>
+                new Promise<{ count: number }>((resolve) => {
+                  resolveRoomDelete = resolve;
+                }),
+            ),
+          },
+        };
+        let txCallbackThrew = false;
+        prisma.$transaction.mockImplementationOnce(
+          async (
+            fn: (client: typeof tx) => Promise<unknown>,
+            opts?: { maxWait?: number; timeout?: number },
+          ) => {
+            capturedTxOptions = opts;
+            try {
+              return await fn(tx);
+            } catch (err) {
+              txCallbackThrew = true;
+              throw err;
+            }
+          },
+        );
+        matchmakingService.renewSystemReset.mockResolvedValueOnce(false);
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock was lost",
+        );
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(1);
+
+        resolveRoomDelete({ count: 1 });
+        await assertion;
+
+        expect(txCallbackThrew).toBe(true);
+        expect(capturedTxOptions?.timeout).toBeLessThanOrEqual(30_000);
+        expect(queryRaw).toHaveBeenCalledTimes(2);
+        expect(redisClient.scan).not.toHaveBeenCalled();
         expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
       } finally {
         vi.useRealTimers();
@@ -1118,6 +1190,49 @@ describe("AdminService", () => {
       }
     });
 
+    it("computes renewal lease deadline from send time so delayed replies cannot extend expiry", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset
+          .mockImplementationOnce(
+            () =>
+              new Promise<boolean>((resolve) => {
+                setTimeout(() => resolve(true), 4_000);
+              }),
+          )
+          .mockRejectedValue(new Error("renew down"));
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock renewal failed before expiry",
+        );
+
+        // Renew starts at t=20s and resolves at t=24s; conservative deadline is 20s + 60s = 80s.
+        await vi.advanceTimersByTimeAsync(81_000);
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await assertion;
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(redisClient.del).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("times out when an active worker batch never drains", async () => {
       vi.useFakeTimers();
       try {
@@ -1233,6 +1348,22 @@ describe("AdminService", () => {
           }),
         }),
       );
+    });
+
+    it("refuses to delete Redis keys when lease token is no longer held at Redis (Lua returns -1)", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
+        .mockResolvedValueOnce(["0", []]);
+      redisClient.eval.mockResolvedValueOnce(-1);
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "System reset lock was lost before Redis delete",
+      );
+      expect(redisClient.del).not.toHaveBeenCalled();
     });
   });
 

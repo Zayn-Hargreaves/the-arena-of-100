@@ -3,6 +3,7 @@
 // Modular Monolith Architecture
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import { Logger, Module } from "@nestjs/common";
 import { APP_FILTER, APP_INTERCEPTOR, APP_GUARD } from "@nestjs/core";
 import { ConfigModule } from "@nestjs/config";
@@ -43,19 +44,23 @@ const THROTTLE_INCREMENT_LUA = `
 local ttlMs = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
 local blockMs = tonumber(ARGV[3])
+local hitId = ARGV[4]
+local t = redis.call('TIME')
+local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local blockPttl = redis.call('PTTL', KEYS[2])
 if blockPttl > 0 then
-  local hits = tonumber(redis.call('GET', KEYS[1]) or '0')
-  local pttl = redis.call('PTTL', KEYS[1])
-  if pttl < 0 then pttl = ttlMs end
+  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+  local hits = redis.call('ZCARD', KEYS[1])
+  local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  local pttl = oldest[2] and math.max(1, tonumber(oldest[2]) - nowMs) or ttlMs
   return { hits, pttl, 1, blockPttl }
 end
-local totalHits = redis.call('INCR', KEYS[1])
-local pttl = redis.call('PTTL', KEYS[1])
-if totalHits == 1 or pttl < 0 then
-  redis.call('PEXPIRE', KEYS[1], ttlMs)
-  pttl = ttlMs
-end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+redis.call('ZADD', KEYS[1], nowMs + ttlMs, hitId)
+redis.call('PEXPIRE', KEYS[1], ttlMs)
+local totalHits = redis.call('ZCARD', KEYS[1])
+local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+local pttl = oldest[2] and math.max(1, tonumber(oldest[2]) - nowMs) or ttlMs
 local isBlocked = 0
 local timeToBlockExpire = 0
 if totalHits > limit then
@@ -95,8 +100,7 @@ export function resolveThrottleTracker(req: Record<string, unknown>): string {
 }
 
 interface FallbackThrottleBucket {
-  hits: number;
-  expiresAt: number;
+  hitExpiresAt: number[];
   blockExpiresAt: number;
 }
 
@@ -131,7 +135,9 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
     const safeTtlMs = Math.max(1, Math.floor(ttl));
     const safeBlockMs =
       blockDuration > 0 ? Math.floor(blockDuration) : safeTtlMs;
-    const hitKey = `throttle:${throttlerName}:${key}`;
+    // Versioned key namespace (`v2`) avoids WRONGTYPE collisions with legacy
+    // STRING `INCR` counters during rolling deployments (60s TTL overlap).
+    const hitKey = `throttle:v2:${throttlerName}:${key}`;
     const currentNow = this.now();
 
     if (currentNow < this.fallbackUntilMs) {
@@ -149,11 +155,13 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
     // Unblocked keys proceed directly to Redis.
     const localBucket = this.fallbackBuckets.get(hitKey);
     if (localBucket && currentNow < localBucket.blockExpiresAt) {
+      this.pruneExpiredHits(localBucket, currentNow);
+      const oldestExpiresAt = localBucket.hitExpiresAt[0] ?? currentNow;
       return {
-        totalHits: localBucket.hits,
+        totalHits: localBucket.hitExpiresAt.length,
         timeToExpire: Math.max(
           1,
-          Math.ceil(Math.max(0, localBucket.expiresAt - currentNow) / 1000),
+          Math.ceil(Math.max(0, oldestExpiresAt - currentNow) / 1000),
         ),
         isBlocked: true,
         timeToBlockExpire: Math.max(
@@ -164,20 +172,38 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
     }
 
     const blockKey = `${hitKey}:block`;
-    const args = [String(safeTtlMs), String(limit), String(safeBlockMs)];
+    const args = [
+      String(safeTtlMs),
+      String(limit),
+      String(safeBlockMs),
+      randomUUID(),
+    ];
 
     try {
       const result = await this.executeIncrement([hitKey, blockKey], args);
-      const [totalHitsRaw, pttlRaw, isBlockedRaw, blockPttlRaw] = Array.isArray(
-        result,
-      )
-        ? result
-        : [0, safeTtlMs, 0, 0];
-
-      const totalHits = Number(totalHitsRaw) || 0;
-      const pttlMs = Number(pttlRaw);
-      const isBlocked = Number(isBlockedRaw) === 1;
-      const blockPttlMs = Number(blockPttlRaw);
+      if (
+        !Array.isArray(result) ||
+        result.length !== 4 ||
+        result.some(
+          (value) => typeof value !== "number" || !Number.isFinite(value),
+        )
+      ) {
+        throw new Error(
+          `Unexpected throttleIncrement Lua reply: ${JSON.stringify(result)}`,
+        );
+      }
+      const [totalHits, pttlMs, isBlockedRaw, blockPttlMs] = result as [
+        number,
+        number,
+        number,
+        number,
+      ];
+      if (totalHits < 0 || (isBlockedRaw !== 0 && isBlockedRaw !== 1)) {
+        throw new Error(
+          `Unexpected throttleIncrement Lua reply values: ${JSON.stringify(result)}`,
+        );
+      }
+      const isBlocked = isBlockedRaw === 1;
 
       return {
         totalHits,
@@ -209,6 +235,19 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
     }
   }
 
+  private pruneExpiredHits(bucket: FallbackThrottleBucket, now: number): void {
+    let firstLiveIndex = 0;
+    while (
+      firstLiveIndex < bucket.hitExpiresAt.length &&
+      bucket.hitExpiresAt[firstLiveIndex] <= now
+    ) {
+      firstLiveIndex += 1;
+    }
+    if (firstLiveIndex > 0) {
+      bucket.hitExpiresAt.splice(0, firstLiveIndex);
+    }
+  }
+
   private incrementFallback(
     bucketKey: string,
     safeTtlMs: number,
@@ -217,12 +256,16 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
     now: number,
   ): ThrottlerStorageRecord {
     const existing = this.fallbackBuckets.get(bucketKey);
+    if (existing) {
+      this.pruneExpiredHits(existing, now);
+    }
     if (existing && now < existing.blockExpiresAt) {
+      const oldestExpiresAt = existing.hitExpiresAt[0] ?? now;
       return {
-        totalHits: existing.hits,
+        totalHits: existing.hitExpiresAt.length,
         timeToExpire: Math.max(
           1,
-          Math.ceil(Math.max(0, existing.expiresAt - now) / 1000),
+          Math.ceil(Math.max(0, oldestExpiresAt - now) / 1000),
         ),
         isBlocked: true,
         timeToBlockExpire: Math.max(
@@ -233,31 +276,35 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
     }
 
     let bucket = existing;
-    if (!bucket || now >= bucket.expiresAt) {
+    if (
+      !bucket ||
+      (bucket.hitExpiresAt.length === 0 && now >= bucket.blockExpiresAt)
+    ) {
       if (existing) {
         this.fallbackBuckets.delete(bucketKey);
       } else if (this.fallbackBuckets.size >= THROTTLE_FALLBACK_MAX_KEYS) {
         this.evictFallbackBuckets(now);
       }
       bucket = {
-        hits: 0,
-        expiresAt: now + safeTtlMs,
+        hitExpiresAt: [],
         blockExpiresAt: 0,
       };
       this.fallbackBuckets.set(bucketKey, bucket);
     }
 
-    bucket.hits += 1;
-    const isBlocked = bucket.hits > limit;
+    bucket.hitExpiresAt.push(now + safeTtlMs);
+    const totalHits = bucket.hitExpiresAt.length;
+    const isBlocked = totalHits > limit;
     if (isBlocked) {
       bucket.blockExpiresAt = now + safeBlockMs;
     }
+    const oldestExpiresAt = bucket.hitExpiresAt[0] ?? now + safeTtlMs;
 
     return {
-      totalHits: bucket.hits,
+      totalHits,
       timeToExpire: Math.max(
         1,
-        Math.ceil(Math.max(0, bucket.expiresAt - now) / 1000),
+        Math.ceil(Math.max(0, oldestExpiresAt - now) / 1000),
       ),
       isBlocked,
       timeToBlockExpire: isBlocked
@@ -268,7 +315,8 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
 
   private evictFallbackBuckets(now: number): void {
     for (const [key, entry] of this.fallbackBuckets) {
-      if (now >= entry.expiresAt && now >= entry.blockExpiresAt) {
+      this.pruneExpiredHits(entry, now);
+      if (entry.hitExpiresAt.length === 0 && now >= entry.blockExpiresAt) {
         this.fallbackBuckets.delete(key);
       }
     }

@@ -65,7 +65,9 @@ describe("GameLoopService", () => {
     // launchRoomMatch calls matchService.createMatch directly; each
     // test that needs it assigns a fresh vi.fn() (matching the
     // pattern used throughout this file).
-    matchService = {} as unknown as MatchService;
+    matchService = {
+      evictStateMachine: vi.fn(),
+    } as unknown as MatchService;
 
     questionService = {} as unknown as QuestionService;
 
@@ -982,11 +984,12 @@ describe("GameLoopService", () => {
 
         await svc.stopRoomRuntime("r2", "m1");
 
-        // match-level state was cleared
+        // match-level state was cleared and T0 cache evicted
         expect(
           (svc as any).roundRunner.timers.getUsedQuestions("m1"),
         ).toBeUndefined();
         expect((svc as any).roundRunner.timers.hasTimers("m1")).toBe(false);
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith("m1");
       });
 
       it("is a no-op for runtime state when neither countdown nor matchId are present", async () => {
@@ -2384,6 +2387,254 @@ describe("GameLoopService", () => {
       expect(ownership2.release).toHaveBeenCalledWith("m2");
       expect(matchCommand2.disposeStream).toHaveBeenCalledWith("m2");
       expect(redis2.unsubscribe).not.toHaveBeenCalled();
+    });
+
+    it("schedules periodic reconciliation after success and skips T0 eviction when natural finish is in flight", async () => {
+      vi.useFakeTimers();
+      try {
+        const redis = createMockRedisService() as any;
+        const prisma = {
+          ...createMockPrismaService(),
+          match: {
+            findMany: vi.fn().mockResolvedValue([]),
+          },
+        };
+        const ownership = {
+          ...createMockMatchOwnership(),
+          getOwnedMatchIds: vi.fn().mockReturnValue(["m1"]),
+        };
+        const { svc } = buildStopService({ redis, prisma, ownership });
+
+        svc.onModuleInit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(2);
+
+        await svc.onModuleDestroy();
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(prisma.match.findMany).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      const { svc } = buildStopService({});
+      vi.spyOn((svc as any).roundRunner, "isMatchFinishing").mockReturnValue(
+        true,
+      );
+      vi.mocked(matchService.evictStateMachine).mockClear();
+      await svc.stopRoomRuntime("r-fin", "m-fin");
+      expect(matchService.evictStateMachine).not.toHaveBeenCalled();
+    });
+
+    it("does not cancel loop, release lease, deregister, or dispose stream when natural finish starts during clearCountdown", async () => {
+      let resolveClear!: () => void;
+      const clearCountdown = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveClear = resolve;
+          }),
+      );
+      const cancelMatchLoop = vi.fn();
+      const release = vi.fn().mockResolvedValue(undefined);
+      const deregisterMatch = vi.fn();
+      const disposeStream = vi.fn().mockResolvedValue(undefined);
+      const ownership = {
+        ...createMockMatchOwnership(),
+        release,
+      };
+      const { svc } = buildStopService({ ownership });
+      (svc as any).lobbyCountdown.clearCountdown = clearCountdown;
+      (svc as any).roundRunner.cancelMatchLoop = cancelMatchLoop;
+      let finishing = false;
+      vi.spyOn((svc as any).roundRunner, "isMatchFinishing").mockImplementation(
+        () => finishing,
+      );
+      (svc as any).matchCommand = {
+        registerMatch: vi.fn(),
+        deregisterMatch,
+        disposeStream,
+      };
+
+      const stopPromise = svc.stopRoomRuntime("r-race", "m-race");
+      finishing = true;
+      resolveClear();
+      await stopPromise;
+
+      expect(cancelMatchLoop).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
+      expect(deregisterMatch).not.toHaveBeenCalled();
+      expect(disposeStream).not.toHaveBeenCalled();
+      expect(matchService.evictStateMachine).not.toHaveBeenCalled();
+    });
+
+    it("stops reconciling owned matches immediately if destroyed while findMany is in flight", async () => {
+      let resolveFindMany!: (
+        rows: Array<{ id: string; roomId: string }>,
+      ) => void;
+      const prisma = {
+        match: {
+          findMany: vi.fn(
+            () =>
+              new Promise<Array<{ id: string; roomId: string }>>((resolve) => {
+                resolveFindMany = resolve;
+              }),
+          ),
+        },
+      };
+      const ownership = {
+        ...createMockMatchOwnership(),
+        getOwnedMatchIds: vi.fn().mockReturnValue(["m-late"]),
+      };
+      const { svc } = buildStopService({ prisma, ownership });
+      const stopSpy = vi.spyOn(svc, "stopRoomRuntime");
+
+      const reconcilePromise = (svc as any).reconcileOwnedMatches();
+      await svc.onModuleDestroy();
+      resolveFindMany([{ id: "m-late", roomId: "r-late" }]);
+      await reconcilePromise;
+
+      expect(stopSpy).not.toHaveBeenCalled();
+    });
+
+    it("aborts forceStartRoomMatch without creating match or reverting room when assertCanLaunch throws", async () => {
+      const { svc } = buildStopService({});
+      const createMatch = vi.fn();
+      const updateRoomStatus = vi.fn();
+      const getRoom = vi.fn().mockResolvedValueOnce({
+        id: "r-guard",
+        hostId: "u1",
+        status: RoomStatus.WAITING,
+        players: [{ userId: "u1" }, { userId: "u2" }],
+      });
+      (svc as any).roomService = {
+        ...roomService,
+        getRoom,
+        updateRoomStatus,
+      };
+      (svc as any).matchService = {
+        ...matchService,
+        createMatch,
+      };
+
+      await expect(
+        svc.forceStartRoomMatch("r-guard", {} as any, {
+          assertCanLaunch: () => {
+            throw new Error("batch lease lost");
+          },
+        }),
+      ).rejects.toThrow("batch lease lost");
+
+      expect(createMatch).not.toHaveBeenCalled();
+      expect(updateRoomStatus).not.toHaveBeenCalled();
+    });
+
+    it("still reverts room status to WAITING when assertCanLaunch passes and createMatch fails", async () => {
+      const { svc } = buildStopService({});
+      const updateRoomStatus = vi.fn().mockResolvedValue({});
+      const createMatch = vi.fn().mockRejectedValueOnce(new Error("db down"));
+      (svc as any).roomService = {
+        ...roomService,
+        getRoom: vi.fn().mockResolvedValueOnce({
+          id: "r-revert",
+          hostId: "u1",
+          status: RoomStatus.WAITING,
+          players: [{ userId: "u1" }, { userId: "u2" }],
+        }),
+        updateRoomStatus,
+      };
+      (svc as any).matchService = { ...matchService, createMatch };
+      (svc as any).prisma = {
+        $transaction: vi.fn(async (fn: any) =>
+          fn({
+            $queryRaw: vi.fn().mockResolvedValue([
+              {
+                id: "r-revert",
+                status: RoomStatus.WAITING,
+                currentMatchId: null,
+                hostId: "u1",
+              },
+            ]),
+            room: { update: vi.fn().mockResolvedValue({}) },
+          }),
+        ),
+      };
+
+      await expect(
+        svc.forceStartRoomMatch(
+          "r-revert",
+          { to: () => ({ emit: vi.fn() }) } as any,
+          {
+            assertCanLaunch: () => {},
+          },
+        ),
+      ).rejects.toThrow("db down");
+
+      expect(updateRoomStatus).toHaveBeenCalledWith(
+        "r-revert",
+        RoomStatus.WAITING,
+        null,
+      );
+    });
+
+    it("still releases ownership and deletes orphaned match when disposeStream throws during launch rollback", async () => {
+      const release = vi.fn().mockResolvedValue(undefined);
+      const deleteMatch = vi.fn().mockResolvedValue({});
+      const { svc } = buildStopService({
+        ownership: { ...createMockMatchOwnership(), release },
+        prisma: { match: { delete: deleteMatch } },
+      });
+      (svc as any).matchCommand = {
+        registerMatch: vi.fn(),
+        deregisterMatch: vi.fn(),
+        disposeStream: vi.fn().mockRejectedValueOnce(new Error("stream boom")),
+      };
+      (svc as any).roundRunner.cancelMatchLoop = vi.fn();
+
+      await (svc as any).cleanupOrphanedMatch(
+        { id: "m-orphan" },
+        "r-orphan",
+        true,
+      );
+
+      expect(release).toHaveBeenCalledWith("m-orphan");
+      expect(deleteMatch).toHaveBeenCalledWith({ where: { id: "m-orphan" } });
+    });
+
+    it("does not call createMatch when lease is lost while getRoom is pending", async () => {
+      const { svc } = buildStopService({});
+      let resolveRoom!: (room: unknown) => void;
+      const createMatch = vi.fn();
+      (svc as any).roomService = {
+        ...roomService,
+        getRoom: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveRoom = resolve;
+            }),
+        ),
+      };
+      (svc as any).matchService = { ...matchService, createMatch };
+
+      let leaseHeld = true;
+      const promise = svc.forceStartRoomMatch("r-pending", {} as any, {
+        assertCanLaunch: () => {
+          if (!leaseHeld) {
+            throw new Error("lease lost during getRoom");
+          }
+        },
+      });
+      leaseHeld = false;
+      resolveRoom({
+        id: "r-pending",
+        hostId: "u1",
+        status: RoomStatus.WAITING,
+        players: [{ userId: "u1" }, { userId: "u2" }],
+      });
+
+      await expect(promise).rejects.toThrow("lease lost during getRoom");
+      expect(createMatch).not.toHaveBeenCalled();
     });
   });
 });

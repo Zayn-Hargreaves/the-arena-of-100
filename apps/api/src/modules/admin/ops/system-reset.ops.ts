@@ -7,12 +7,104 @@ import { randomUUID } from "node:crypto";
 import { Logger } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
+import { SYSTEM_RESET_DB_LOCK_NAME } from "../../room/room.service";
+import { MATCHMAKING_RESET_LOCK_KEY } from "../../matchmaking/matchmaking-queue.store";
 import { appendAudit } from "./admin-audit.ops";
+
+const RESET_DELETE_IF_LEASE_HELD_COMMAND = "resetDeleteIfLeaseHeld";
+const RESET_DELETE_IF_LEASE_HELD_LUA = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return -1
+end
+local deleted = 0
+for i = 2, #KEYS do
+  deleted = deleted + redis.call('DEL', KEYS[i])
+end
+return deleted
+`;
+
+const registeredResetDeleteClients = new WeakSet<object>();
+
+type ResetDeleteCommandClient = {
+  defineCommand?: (name: string, def: { lua: string }) => void;
+  del: (...keys: string[]) => Promise<number>;
+  eval?: (...args: unknown[]) => Promise<unknown>;
+  [key: string]: unknown;
+};
+
+async function deleteKeysIfLeaseHeld(
+  client: ResetDeleteCommandClient,
+  keys: string[],
+  resetToken: string,
+  useLeaseGuard: boolean,
+): Promise<number> {
+  if (keys.length === 0) return 0;
+  if (!useLeaseGuard) {
+    return client.del(...keys);
+  }
+
+  let reply: unknown;
+  if (
+    !registeredResetDeleteClients.has(client) &&
+    typeof client.defineCommand === "function"
+  ) {
+    // Variable number of keys: omit numberOfKeys so ioredis accepts keyCount arg.
+    client.defineCommand(RESET_DELETE_IF_LEASE_HELD_COMMAND, {
+      lua: RESET_DELETE_IF_LEASE_HELD_LUA,
+    });
+    if (typeof client[RESET_DELETE_IF_LEASE_HELD_COMMAND] === "function") {
+      registeredResetDeleteClients.add(client);
+    }
+  }
+
+  if (
+    registeredResetDeleteClients.has(client) &&
+    typeof client[RESET_DELETE_IF_LEASE_HELD_COMMAND] === "function"
+  ) {
+    reply = await (
+      client[RESET_DELETE_IF_LEASE_HELD_COMMAND] as (
+        keyCount: number,
+        ...args: string[]
+      ) => Promise<unknown>
+    )(keys.length + 1, MATCHMAKING_RESET_LOCK_KEY, ...keys, resetToken);
+  } else if (typeof client.eval === "function") {
+    reply = await client.eval(
+      RESET_DELETE_IF_LEASE_HELD_LUA,
+      keys.length + 1,
+      MATCHMAKING_RESET_LOCK_KEY,
+      ...keys,
+      resetToken,
+    );
+  } else {
+    throw new Error(
+      "Redis client does not support atomic lease-checked DEL (missing defineCommand/eval)",
+    );
+  }
+
+  if (reply === -1) {
+    throw new Error("System reset lock was lost before Redis delete");
+  }
+  if (typeof reply !== "number" || !Number.isSafeInteger(reply) || reply < 0) {
+    throw new Error(
+      `Unexpected ${RESET_DELETE_IF_LEASE_HELD_COMMAND} Lua reply: ${String(reply)}`,
+    );
+  }
+  return reply;
+}
 
 const RESET_LEASE_TTL_MS = 60_000;
 const RESET_LEASE_RENEW_INTERVAL_MS = 20_000;
+const RESET_TX_MAX_WAIT_MS = 5_000;
+const RESET_TX_MAX_TIMEOUT_MS = 30_000;
+const RESET_TX_LEASE_SAFETY_MARGIN_MS = 5_000;
+const RESET_TX_MIN_BUDGET_MS = 1_000;
 const WORKER_BATCH_DRAIN_POLL_MS = 50;
 const WORKER_BATCH_DRAIN_TIMEOUT_MS = 15_000;
+
+export interface CanceledQueueTarget {
+  socketId: string;
+  queueAttemptId?: string | null;
+}
 
 export interface MatchmakingResetCoordinator {
   beginSystemReset(token: string): Promise<boolean>;
@@ -25,7 +117,9 @@ export interface SystemResetDeps {
   prisma: PrismaService;
   redis: RedisService;
   logger: Logger;
-  notifyMatchmakingCanceled?: (socketIds: string[]) => void;
+  notifyMatchmakingCanceled?: (
+    targets: Array<string | CanceledQueueTarget>,
+  ) => void;
   matchmakingCoordinator?: MatchmakingResetCoordinator;
 }
 
@@ -82,6 +176,13 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     }
   };
 
+  const getRemainingLeaseMs = (): number => {
+    if (!resetLockAcquired || !deps.matchmakingCoordinator) {
+      return Number.POSITIVE_INFINITY;
+    }
+    return RESET_LEASE_TTL_MS - (Date.now() - lastLeaseConfirmedAt);
+  };
+
   const assertResetLeaseHeld = () => {
     if (!resetLockAcquired || !deps.matchmakingCoordinator) return;
     if (leaseLost) {
@@ -100,12 +201,13 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     // so new joins cannot slip between queue and ticket deletion and the
     // worker pauses until reset finishes.
     if (deps.matchmakingCoordinator) {
+      const acquireStartedAt = Date.now();
       resetLockAcquired =
         await deps.matchmakingCoordinator.beginSystemReset(resetToken);
       if (!resetLockAcquired) {
         throw new Error("Another system reset is already in progress");
       }
-      lastLeaseConfirmedAt = Date.now();
+      lastLeaseConfirmedAt = acquireStartedAt;
 
       if (deps.matchmakingCoordinator.renewSystemReset) {
         const renewFn = deps.matchmakingCoordinator.renewSystemReset.bind(
@@ -114,6 +216,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
         leaseRenewTimer = setInterval(() => {
           if (leaseLost || leaseRenewInFlight) return;
           leaseRenewInFlight = true;
+          const renewStartedAt = Date.now();
           void renewFn(resetToken)
             .then((held) => {
               if (!held) {
@@ -122,7 +225,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
                 stopLeaseRenewal();
                 return;
               }
-              lastLeaseConfirmedAt = Date.now();
+              lastLeaseConfirmedAt = renewStartedAt;
             })
             .catch((renewErr) => {
               const msg =
@@ -169,17 +272,25 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
 
     assertResetLeaseHeld();
 
-    // Delete DB entries in dependent order, atomically.
-    // PR 3: each deleteMany now returns `{ count }` so we can capture
-    // the exact number of rows wiped per table for the audit row.
-    // Counts are merged into a follow-up audit row written AFTER
-    // the deletes complete (the count is only meaningful once the
-    // deletes have run).
-    //
-    // Wrapped in $transaction(array) so either every table is purged
-    // or none is — preventing a half-reset state if a mid-sequence
-    // delete fails (e.g. FK violation, transient DB error). Pattern
-    // mirrors match.service.ts finishMatch.
+    const remainingLeaseMs = getRemainingLeaseMs();
+    const leaseBudgetMs = Number.isFinite(remainingLeaseMs)
+      ? remainingLeaseMs - RESET_TX_LEASE_SAFETY_MARGIN_MS
+      : RESET_TX_MAX_TIMEOUT_MS;
+    if (leaseBudgetMs < RESET_TX_MIN_BUDGET_MS) {
+      throw new Error(
+        "Insufficient remaining reset lease TTL to execute DB reset transaction safely",
+      );
+    }
+    const txTimeoutMs = Math.max(
+      RESET_TX_MIN_BUDGET_MS,
+      Math.min(RESET_TX_MAX_TIMEOUT_MS, Math.floor(leaseBudgetMs)),
+    );
+    const txMaxWaitMs = Math.min(RESET_TX_MAX_WAIT_MS, txTimeoutMs);
+
+    // Delete DB entries in dependent order inside an interactive transaction
+    // bounded strictly below the remaining reset lease TTL.
+    // Checking assertResetLeaseHeld() inside the transaction callback ensures
+    // lease loss rolls back all deletes instead of committing after expiry.
     const [
       answersDeleted,
       matchRoundsDeleted,
@@ -187,14 +298,34 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       matchesDeleted,
       roomPlayersDeleted,
       roomsDeleted,
-    ] = await prisma.$transaction([
-      prisma.answer.deleteMany(),
-      prisma.matchRound.deleteMany(),
-      prisma.matchPlayer.deleteMany(),
-      prisma.match.deleteMany(),
-      prisma.roomPlayer.deleteMany(),
-      prisma.room.deleteMany(),
-    ]);
+    ] = await prisma.$transaction(
+      async (tx) => {
+        if (typeof tx.$queryRaw === "function") {
+          await tx.$queryRaw`
+            SELECT set_config('lock_timeout', ${`${txTimeoutMs}ms`}, true)
+          `;
+          await tx.$queryRaw`
+            SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${SYSTEM_RESET_DB_LOCK_NAME}, 0))
+          `;
+        }
+        const answers = await tx.answer.deleteMany();
+        const matchRounds = await tx.matchRound.deleteMany();
+        const matchPlayers = await tx.matchPlayer.deleteMany();
+        const matches = await tx.match.deleteMany();
+        const roomPlayers = await tx.roomPlayer.deleteMany();
+        const rooms = await tx.room.deleteMany();
+        assertResetLeaseHeld();
+        return [
+          answers,
+          matchRounds,
+          matchPlayers,
+          matches,
+          roomPlayers,
+          rooms,
+        ] as const;
+      },
+      { maxWait: txMaxWaitMs, timeout: txTimeoutMs },
+    );
 
     dbDeleted = {
       answers: answersDeleted.count,
@@ -225,7 +356,9 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       bucket: ScanCounterBucket,
       cursor = "0",
       deletedCount = 0,
-      onBeforeDelete?: (normalizedKeys: string[]) => Promise<string[]>,
+      onBeforeDelete?: (
+        normalizedKeys: string[],
+      ) => Promise<CanceledQueueTarget[]>,
     ): Promise<number> => {
       assertResetLeaseHeld();
       const fullPattern = `${keyPrefix}${pattern}`;
@@ -244,18 +377,23 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
               key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key,
             )
           : keys;
-        const socketIdsToNotify = onBeforeDelete
+        const cancelTargets = onBeforeDelete
           ? await onBeforeDelete(normalizedKeys)
           : [];
         assertResetLeaseHeld();
-        const deleted = await client.del(...normalizedKeys);
+        const deleted = await deleteKeysIfLeaseHeld(
+          client as unknown as ResetDeleteCommandClient,
+          normalizedKeys,
+          resetToken,
+          resetLockAcquired && Boolean(deps.matchmakingCoordinator),
+        );
         nextDeletedCount += deleted;
         redisKeysDeleted[bucket] += deleted;
         redisKeysDeleted.total += deleted;
 
-        if (socketIdsToNotify.length > 0 && deps.notifyMatchmakingCanceled) {
+        if (cancelTargets.length > 0 && deps.notifyMatchmakingCanceled) {
           try {
-            deps.notifyMatchmakingCanceled(socketIdsToNotify);
+            deps.notifyMatchmakingCanceled(cancelTargets);
           } catch (notifyErr) {
             const msg =
               notifyErr instanceof Error
@@ -281,30 +419,41 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       return nextDeletedCount;
     };
 
-    const readTicketSocketIds = async (
+    const readTicketCancelTargets = async (
       normalizedKeys: string[],
-    ): Promise<string[]> => {
+    ): Promise<CanceledQueueTarget[]> => {
       if (!deps.notifyMatchmakingCanceled || normalizedKeys.length === 0) {
         return [];
       }
       try {
         const rawTickets = await client.mget(...normalizedKeys);
-        const socketIds: string[] = [];
+        const targets: CanceledQueueTarget[] = [];
         for (const raw of rawTickets) {
           if (!raw) continue;
           try {
-            const parsed = JSON.parse(raw) as { socketId?: unknown };
+            const parsed = JSON.parse(raw) as {
+              socketId?: unknown;
+              ticketId?: unknown;
+            };
             if (
               typeof parsed?.socketId === "string" &&
               parsed.socketId.trim().length > 0
             ) {
-              socketIds.push(parsed.socketId);
+              const queueAttemptId =
+                typeof parsed.ticketId === "string" &&
+                parsed.ticketId.trim().length > 0
+                  ? parsed.ticketId
+                  : null;
+              targets.push({
+                socketId: parsed.socketId,
+                queueAttemptId,
+              });
             }
           } catch {
             // Skip malformed ticket payload; key will still be deleted.
           }
         }
-        return socketIds;
+        return targets;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn(
@@ -331,11 +480,16 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       "matchmaking",
       "0",
       0,
-      readTicketSocketIds,
+      readTicketCancelTargets,
     );
 
     assertResetLeaseHeld();
-    const healthDeleted = await client.del("health:active-room-count");
+    const healthDeleted = await deleteKeysIfLeaseHeld(
+      client as unknown as ResetDeleteCommandClient,
+      ["health:active-room-count"],
+      resetToken,
+      resetLockAcquired && Boolean(deps.matchmakingCoordinator),
+    );
     redisKeysDeleted.health = healthDeleted;
     redisKeysDeleted.total += healthDeleted;
 

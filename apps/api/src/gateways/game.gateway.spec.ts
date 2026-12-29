@@ -1037,14 +1037,19 @@ describe("GameGateway", () => {
     it("delegates card/snapshot events when under the limit", () => {
       gateway.handleCardPick(client, {
         matchId: "m1",
+        cardId: "TN-1",
+        offerSeqNo: 1,
         commandId: "cmd-pick",
       });
       gateway.handleCardPlay(client, {
         matchId: "m1",
+        cardId: "TN-1",
+        offerSeqNo: 1,
         commandId: "cmd-play",
       });
       gateway.handleVoteBanTopic(client, {
         matchId: "m1",
+        topic: "GENERAL",
         commandId: "cmd-vote",
       });
       gateway.handleRequestSnapshot(client, {
@@ -1055,17 +1060,27 @@ describe("GameGateway", () => {
       expect(matchHandler.handleCardPick).toHaveBeenCalledWith(
         client,
         (gateway as any)._server,
-        { matchId: "m1", commandId: "cmd-pick" },
+        {
+          matchId: "m1",
+          cardId: "TN-1",
+          offerSeqNo: 1,
+          commandId: "cmd-pick",
+        },
       );
       expect(matchHandler.handleCardPlay).toHaveBeenCalledWith(
         client,
         (gateway as any)._server,
-        { matchId: "m1", commandId: "cmd-play" },
+        {
+          matchId: "m1",
+          cardId: "TN-1",
+          offerSeqNo: 1,
+          commandId: "cmd-play",
+        },
       );
       expect(matchHandler.handleVoteBanTopic).toHaveBeenCalledWith(
         client,
         (gateway as any)._server,
-        { matchId: "m1", commandId: "cmd-vote" },
+        { matchId: "m1", topic: "GENERAL", commandId: "cmd-vote" },
       );
       expect(matchHandler.handleRequestSnapshot).toHaveBeenCalledWith(client, {
         matchId: "m1",
@@ -1111,12 +1126,19 @@ describe("GameGateway", () => {
       for (let i = 0; i < 10; i++) {
         gateway.handleCardPick(client, {
           matchId: "m1",
+          cardId: "TN-1",
+          offerSeqNo: 1,
           commandId: `pick-${i}`,
         });
       }
       vi.mocked(client.emit).mockClear();
 
-      gateway.handleCardPick(client, { matchId: "m1", commandId: "pick-over" });
+      gateway.handleCardPick(client, {
+        matchId: "m1",
+        cardId: "TN-1",
+        offerSeqNo: 1,
+        commandId: "pick-over",
+      });
 
       expect(matchHandler.handleCardPick).toHaveBeenCalledTimes(10);
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
@@ -1131,12 +1153,19 @@ describe("GameGateway", () => {
       for (let i = 0; i < 10; i++) {
         gateway.handleCardPlay(client, {
           matchId: "m1",
+          cardId: "TN-1",
+          offerSeqNo: 1,
           commandId: `play-${i}`,
         });
       }
       vi.mocked(client.emit).mockClear();
 
-      gateway.handleCardPlay(client, { matchId: "m1", commandId: "play-over" });
+      gateway.handleCardPlay(client, {
+        matchId: "m1",
+        cardId: "TN-1",
+        offerSeqNo: 1,
+        commandId: "play-over",
+      });
 
       expect(matchHandler.handleCardPlay).toHaveBeenCalledTimes(10);
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
@@ -1151,14 +1180,14 @@ describe("GameGateway", () => {
       for (let i = 0; i < 10; i++) {
         gateway.handleVoteBanTopic(client, {
           matchId: "m1",
-          category: "GENERAL",
+          topic: "GENERAL",
           commandId: `vote-${i}`,
         });
       }
       vi.mocked(client.emit).mockClear();
       gateway.handleVoteBanTopic(client, {
         matchId: "m1",
-        category: "GENERAL",
+        topic: "GENERAL",
         commandId: "vote-over",
       });
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
@@ -1176,13 +1205,13 @@ describe("GameGateway", () => {
       for (let i = 0; i < 10; i++) {
         gateway.handleVoteBanTopic(clientNoCommandId, {
           matchId: "m1",
-          category: "GENERAL",
+          topic: "GENERAL",
         });
       }
       vi.mocked(clientNoCommandId.emit).mockClear();
       gateway.handleVoteBanTopic(clientNoCommandId, {
         matchId: "m1",
-        category: "GENERAL",
+        topic: "GENERAL",
       });
       expect(clientNoCommandId.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.RATE_LIMITED,

@@ -416,7 +416,13 @@ describe("RoomService", () => {
 
       expect(prisma.roomPlayer.findMany).not.toHaveBeenCalled();
       expect(prisma.roomPlayer.deleteMany).not.toHaveBeenCalled();
-      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(prisma.$queryRaw).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.stringContaining("pg_advisory_xact_lock_shared"),
+        ]),
+        "system-reset",
+      );
       expect(hook).not.toHaveBeenCalled();
     });
 
@@ -464,6 +470,7 @@ describe("RoomService", () => {
 
       expect(callOrder).toEqual([
         "pre-findMany",
+        "lock:system-reset",
         "lock:room-membership:u-lock",
         "createRoom",
         "findMany",
@@ -571,6 +578,7 @@ describe("RoomService", () => {
       await service.createRoom("host-1", "PUBLIC", 100);
 
       expect(callOrder).toEqual([
+        "user-lock:system-reset",
         "user-lock:room-membership:host-1",
         "room-lock:r-priv",
         "deleteMany",

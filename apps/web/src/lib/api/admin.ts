@@ -126,6 +126,12 @@ export async function getAdminHealth(
       try {
         raw = await response.json();
       } catch (error) {
+        if (request?.wasTimeout()) {
+          throw new TimeoutError();
+        }
+        if (effectiveSignal?.aborted) {
+          throw effectiveSignal.reason;
+        }
         if (isAbortError(error)) {
           throw error;
         }
@@ -133,6 +139,13 @@ export async function getAdminHealth(
           `Request failed with status ${response.status}`,
           response.status,
         );
+      }
+
+      if (request?.wasTimeout()) {
+        throw new TimeoutError();
+      }
+      if (effectiveSignal?.aborted) {
+        throw effectiveSignal.reason;
       }
 
       const unwrapped = unwrapApiData(raw);
@@ -160,10 +173,8 @@ export async function getAdminHealth(
     if (request?.wasTimeout()) {
       throw new TimeoutError();
     }
-    if (request?.signal.aborted) {
-      const abortErr = new Error("Aborted");
-      abortErr.name = "AbortError";
-      throw abortErr;
+    if (effectiveSignal?.aborted) {
+      throw effectiveSignal.reason;
     }
 
     try {
@@ -183,6 +194,9 @@ export async function getAdminHealth(
     }
     if (request?.wasTimeout()) {
       throw new TimeoutError();
+    }
+    if (effectiveSignal?.aborted) {
+      throw effectiveSignal.reason;
     }
     throw error;
   } finally {

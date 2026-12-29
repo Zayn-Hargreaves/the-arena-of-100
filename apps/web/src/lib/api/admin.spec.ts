@@ -234,4 +234,81 @@ describe("getAdminHealth", () => {
     await vi.advanceTimersByTimeAsync(100);
     await assertion;
   });
+
+  it("preserves custom AbortSignal.reason when aborted between headers and body read", async () => {
+    const controller = new AbortController();
+    const customReason = new Error("caller canceled before body");
+
+    apiFetchMock.mockImplementationOnce(async () => {
+      controller.abort(customReason);
+      return jsonResponse(200, { status: "ok", services: {} });
+    });
+
+    await expect(getAdminHealth({ signal: controller.signal })).rejects.toBe(
+      customReason,
+    );
+  });
+
+  it("preserves custom AbortSignal.reason when aborted during HTTP 200 body parsing", async () => {
+    const controller = new AbortController();
+    const customReason = new Error("caller canceled during json");
+
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => {
+        controller.abort(customReason);
+        throw new SyntaxError("Unexpected end of JSON input");
+      },
+    } as unknown as Response);
+
+    await expect(getAdminHealth({ signal: controller.signal })).rejects.toBe(
+      customReason,
+    );
+  });
+
+  it("rejects with AbortSignal.reason when aborted after HTTP 503 diagnostics json() resolves", async () => {
+    const controller = new AbortController();
+    const customReason = new Error("caller canceled after 503 json");
+
+    apiFetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      json: async () => {
+        controller.abort(customReason);
+        return {
+          success: true,
+          data: {
+            status: "unhealthy",
+            services: {
+              database: { status: "connected" },
+              redis: { status: "disconnected" },
+            },
+          },
+        };
+      },
+    } as unknown as Response);
+
+    await expect(getAdminHealth({ signal: controller.signal })).rejects.toBe(
+      customReason,
+    );
+  });
+
+  it("preserves a plain Error abort reason when HTTP 503 response.json() rejects during abort", async () => {
+    const controller = new AbortController();
+    const customReason = new Error("plain cancel during 503 body read");
+
+    apiFetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      json: async () => {
+        controller.abort(customReason);
+        throw new SyntaxError("Unexpected end of JSON input");
+      },
+    } as unknown as Response);
+
+    await expect(getAdminHealth({ signal: controller.signal })).rejects.toBe(
+      customReason,
+    );
+  });
 });

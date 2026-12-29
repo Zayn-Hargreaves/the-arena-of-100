@@ -76,6 +76,7 @@ type LockedRoomRow = {
   hostId: string;
 };
 
+export const SYSTEM_RESET_DB_LOCK_NAME = "system-reset";
 const JOIN_CACHE_INCREMENT_TIMEOUT_MS = 500;
 
 @Injectable()
@@ -177,6 +178,14 @@ export class RoomService {
     }
     const { room, hostMembershipId, removedRooms } =
       await this.prisma.$transaction(async (tx) => {
+        // Shared advisory lock prevents overlap with an in-flight system reset
+        // transaction (which takes the matching exclusive lock). Uses SELECT 1
+        // because @prisma/adapter-pg cannot decode `void` (OID 2278).
+        if (typeof tx.$queryRaw === "function") {
+          await tx.$queryRaw`
+            SELECT 1 FROM pg_advisory_xact_lock_shared(hashtextextended(${SYSTEM_RESET_DB_LOCK_NAME}, 0))
+          `;
+        }
         if (!options?.skipAutoLeave) {
           await this.lockUserForMembershipChangeInTx(tx, hostId);
         }
