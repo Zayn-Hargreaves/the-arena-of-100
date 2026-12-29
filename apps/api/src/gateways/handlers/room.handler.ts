@@ -257,6 +257,12 @@ export class RoomHandler extends BaseHandler {
     );
   }
 
+  private deleteOwnedRoomChannel(client: Socket, channel: string): void {
+    (
+      client.data?.ownedRoomChannels as Map<string, unknown> | undefined
+    )?.delete(channel);
+  }
+
   private async leaveOtherSocketRooms(
     client: Socket,
     activeRoomId: string,
@@ -271,6 +277,7 @@ export class RoomHandler extends BaseHandler {
         (roomName.startsWith(ROOM_MEMBERSHIP_CHANNEL_PREFIX) &&
           roomName !== activeMembershipChannel)
       ) {
+        this.deleteOwnedRoomChannel(client, roomName);
         leaves.push(Promise.resolve(client.leave(roomName)));
       }
     }
@@ -289,6 +296,7 @@ export class RoomHandler extends BaseHandler {
     const leaves: Promise<unknown>[] = [];
     for (const roomName of Array.from(client.rooms ?? [])) {
       if (roomName.startsWith(prefix) && roomName !== keepChannel) {
+        this.deleteOwnedRoomChannel(client, roomName);
         leaves.push(Promise.resolve(client.leave(roomName)));
       }
     }
@@ -403,7 +411,9 @@ export class RoomHandler extends BaseHandler {
           payload.roomId,
           userId,
         );
-        void client.leave(getRoomChannel(payload.roomId));
+        const roomChannel = getRoomChannel(payload.roomId);
+        this.deleteOwnedRoomChannel(client, roomChannel);
+        void client.leave(roomChannel);
 
         // Two diverging paths:
         //

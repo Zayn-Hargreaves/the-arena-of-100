@@ -761,10 +761,16 @@ describe("RoomHandler", () => {
         },
       } as any);
 
+      const owned = new Map<string, { epoch: number; userId: string }>([
+        ["room:r1", { epoch: 2, userId: "u1" }],
+      ]);
+      client.data.ownedRoomChannels = owned;
+
       await handler.handleLeaveRoom(client, server, { roomId: "r1" });
 
       expect(roomService.leaveRoomWithResult).toHaveBeenCalledWith("r1", "u1");
       expect(client.leave).toHaveBeenCalledWith("room:r1");
+      expect(owned.has("room:r1")).toBe(false);
       expect(server.to).toHaveBeenCalledWith("room:r1");
       const serverEmit = (server.to as any).mock.results[0].value.emit;
       expect(serverEmit).toHaveBeenCalledWith(ServerEvent.PLAYER_LEFT, {
@@ -822,10 +828,16 @@ describe("RoomHandler", () => {
         }
       ).handleMatchPlayerLeft = vi.fn().mockResolvedValue(undefined);
 
+      const owned = new Map<string, { epoch: number; userId: string }>([
+        ["room:r1", { epoch: 2, userId: "u1" }],
+      ]);
+      client.data.ownedRoomChannels = owned;
+
       await handler.handleLeaveRoom(client, server, { roomId: "r1" });
 
       expect(roomService.leaveRoomWithResult).toHaveBeenCalledWith("r1", "u1");
       expect(client.leave).toHaveBeenCalledWith("room:r1");
+      expect(owned.has("room:r1")).toBe(false);
       // The new C1 path is taken: game loop is notified.
       expect(
         (

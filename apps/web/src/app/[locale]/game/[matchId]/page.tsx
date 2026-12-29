@@ -637,7 +637,12 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     roomTerminationMessage,
     terminatedRoomId,
     terminatedMatchId,
-    currentRoomId: room?.currentMatchId === matchId ? room.id : null,
+    currentRoomId:
+      room?.currentMatchId === matchId
+        ? room.id
+        : match?.id === matchId
+          ? (match.roomId ?? null)
+          : null,
     requestSnapshot,
     clearCountdownTimer,
   });

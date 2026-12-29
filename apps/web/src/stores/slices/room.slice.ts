@@ -18,6 +18,7 @@ import {
   RoomTerminatedError,
   emitIfConnected,
   nextJoinRequestId,
+  recoverOrClearCompensatedRoom,
   requireSocket,
   waitForSocketAck,
 } from "../socket-store.helpers";
@@ -26,10 +27,12 @@ import {
   beginJoinRoomRequest,
   clearCardCommandState,
   clearPendingJoinMatchmakingEpoch,
+  clearRoomNeedsCompensation,
   clearTopicVoteState,
   finishCreateRoomRequest,
   finishJoinRoomRequest,
   markJoinMatchmakingEpoch,
+  markQueueAttemptCancelled,
   supersedeAllActiveJoinRooms,
 } from "../socket-store.state-maps";
 
@@ -144,6 +147,17 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       const { roomId, code } = await ack;
       assertRoomHydrated(get(), roomId, code, "Failed to create room");
       return code;
+    } catch (error) {
+      finishCreateRoomRequest(createRequestToken);
+      if (get().socket === socket) {
+        recoverOrClearCompensatedRoom(
+          socket,
+          get,
+          set,
+          getMatchLeavingResetState(),
+        );
+      }
+      throw error;
     } finally {
       finishCreateRoomRequest(createRequestToken);
     }
@@ -185,17 +199,31 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode, requestId });
       const roomId = await ack;
       assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
+    } catch (error) {
+      if (get().socket === socket && finishJoinRoomRequest(requestId)) {
+        recoverOrClearCompensatedRoom(
+          socket,
+          get,
+          set,
+          getMatchLeavingResetState(),
+        );
+      }
+      throw error;
     } finally {
       finishJoinRoomRequest(requestId);
     }
   },
 
   leaveRoom: (roomId: string) => {
-    const { socket } = get();
+    const { socket, room } = get();
+    emitIfConnected(socket, ClientEvent.LEAVE_ROOM, { roomId });
+    if (room && room.id !== roomId) {
+      return;
+    }
     supersedeAllActiveJoinRooms();
+    clearRoomNeedsCompensation();
     clearTopicVoteState();
     clearCardCommandState();
-    emitIfConnected(socket, ClientEvent.LEAVE_ROOM, { roomId });
     set(getMatchLeavingResetState());
   },
 
@@ -212,6 +240,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     }
     supersedeAllActiveJoinRooms();
     markJoinMatchmakingEpoch();
+    markQueueAttemptCancelled(get().matchmaking.queueAttemptId);
     clearTopicVoteState();
     clearCardCommandState();
     const queueAttemptId = nextJoinRequestId();
@@ -232,6 +261,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
   },
 
   leaveMatchmaking: () => {
+    markQueueAttemptCancelled(get().matchmaking.queueAttemptId);
     clearPendingJoinMatchmakingEpoch();
     clearTopicVoteState();
     clearCardCommandState();

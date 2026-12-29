@@ -4,6 +4,7 @@ import {
   ClientEvent,
   ErrorCode,
   MatchStatus,
+  PlayerStatus,
   RoomStatus,
   ServerEvent,
 } from "@arena/shared";
@@ -488,15 +489,31 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().roomTerminated).toBe(false);
     expect(store.getState().roomTerminationMessage).toBeNull();
 
+    let bobAuthSettled = false;
+    void bobAuthPromise.then(
+      () => {
+        bobAuthSettled = true;
+      },
+      () => {
+        bobAuthSettled = true;
+      },
+    );
+
     bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "alice",
       username: "Alice",
     });
+    await Promise.resolve();
+    expect(bobAuthSettled).toBe(false);
+    expect(store.getState().isAuthenticated).toBe(false);
+
     bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
     await bobAuthPromise;
+    expect(bobAuthSettled).toBe(true);
+    expect(store.getState().isAuthenticated).toBe(true);
     await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 100);
     await connectPromise;
 
@@ -616,6 +633,51 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     await expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
     expect(store.getState().socket).toBe(socket);
     expect(socket.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale null refresh result after updateAuth() authenticates the new session", async () => {
+    let resolveOldRefresh!: (token: string | null) => void;
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+      refreshAccessToken: () =>
+        new Promise<string | null>((resolve) => {
+          resolveOldRefresh = resolve;
+        }),
+    }));
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    // New session authenticates on the same socket, bumping authGeneration.
+    const authPromise = store.getState().updateAuth({
+      accessToken: "new-token",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    await authPromise;
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    // Old refresh now settles with null and must not record error or disconnect Bob's socket.
+    resolveOldRefresh(null);
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    expect(store.getState().socket).toBe(socket);
+    expect(store.getState().isAuthenticated).toBe(true);
+    expect(store.getState().error).toBeNull();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
   });
 
   it("ignores in-flight ROOM_JOINED and SNAPSHOT from previous user while awaiting Bob's AUTHENTICATED even when Alice's AUTHENTICATED arrived earlier", async () => {
@@ -1369,6 +1431,51 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     await expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
     expect(store.getState().socket).toBe(socket);
     expect(socket.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale null refresh result after updateAuth() authenticates the new session", async () => {
+    let resolveOldRefresh!: (token: string | null) => void;
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+      refreshAccessToken: () =>
+        new Promise<string | null>((resolve) => {
+          resolveOldRefresh = resolve;
+        }),
+    }));
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+
+    // New session authenticates on the same socket, bumping authGeneration.
+    const authPromise = store.getState().updateAuth({
+      accessToken: "new-token",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    await authPromise;
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    // Old refresh now settles with null and must not record error or disconnect Bob's socket.
+    resolveOldRefresh(null);
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    expect(store.getState().socket).toBe(socket);
+    expect(store.getState().isAuthenticated).toBe(true);
+    expect(store.getState().error).toBeNull();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
   });
 
   it("lets a newer authenticate() finish login on the same socket after the in-flight connect() is superseded with no token", async () => {
@@ -2888,6 +2995,1176 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     if (hb) clearInterval(hb);
   });
 
+  it("compensates C when C -> join A -> join B -> superseded ACK A -> ERROR B occurs", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Start in room C.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-c",
+      code: "ROOMC",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.code).toBe("ROOMC");
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    // Superseded ACK for A arrives while B is still pending: socket left C on server.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.LEAVE_ROOM, {
+      roomId: "room-a",
+    });
+
+    // B then fails: client must emit compensating JOIN_ROOM back to C.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.ROOM_NOT_FOUND,
+      message: "Room B not found",
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: reqB,
+      roomCode: "ROOMB",
+    });
+    await expect(joinB).rejects.toThrow("Room B not found");
+
+    const compensationCalls = socket.emit.mock.calls.filter(
+      ([event, payload]) =>
+        event === ClientEvent.JOIN_ROOM &&
+        (payload as { roomCode?: string })?.roomCode === "ROOMC",
+    );
+    expect(compensationCalls).toHaveLength(1);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears stale room C when C -> join A -> join B -> superseded ACK A -> timeout B occurs while disconnected", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-c",
+        code: "ROOMC",
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+
+      const joinA = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const joinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinA).rejects.toThrow("Failed to join room");
+
+      // Socket drops before B times out so compensation cannot be sent.
+      socket.connected = false;
+      const joinBAssertion = expect(joinB).rejects.toThrow(
+        "Join room timed out",
+      );
+      await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+      await joinBAssertion;
+
+      expect(store.getState().room).toBeNull();
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops late SNAPSHOT(A) arriving after expected cross-room SNAPSHOT(B) before ROOM_JOINED(B)", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Hydrate room A and match A.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-a",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    // User explicitly requests snapshot for match B (cross-room).
+    store.getState().requestSnapshot("match-b", 0);
+
+    // Expected cross-room SNAPSHOT(B) arrives before ROOM_JOINED(B): sets room=null, match.roomId="room-b".
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 2,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 15,
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().match?.roomId).toBe("room-b");
+    expect(store.getState().lastSeenSeqNo).toBe(15);
+
+    // Late SNAPSHOT(A) arrives before ROOM_JOINED(B) and must NOT overwrite match B or lastSeenSeqNo.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-a",
+      roomId: "room-a",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 3,
+    });
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().match?.roomId).toBe("room-b");
+    expect(store.getState().lastSeenSeqNo).toBe(15);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears requestedSnapshotMatchId on EVENT_BATCH and ROOM_JOINED so late SNAPSHOT(A) cannot wipe room B", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Request snapshot for match A, completed via EVENT_BATCH(A).
+    store.getState().requestSnapshot("match-a", 1);
+    socket.trigger(ServerEvent.EVENT_BATCH, {
+      matchId: "match-a",
+      events: [],
+    });
+
+    // User switches to room B.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+
+    // Late SNAPSHOT(A) arrives and must be deferred, preserving room B.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-a",
+      roomId: "room-a",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 4,
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+    expect(store.getState().match).toBeNull();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("ignores stale ERROR A after joinRoom(A) -> joinRoom(B) -> ACK B without clearing room B or cursor", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 12,
+    });
+
+    // Late ERROR for superseded A must leave room B, match B, and cursor intact.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.ROOM_NOT_FOUND,
+      message: "Room A not found",
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: reqA,
+      roomCode: "ROOMA",
+    });
+    await expect(joinA).rejects.toThrow("Room A not found");
+
+    expect(store.getState().room?.id).toBe("room-b");
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().lastSeenSeqNo).toBe(12);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears pendingSnapshotRequest when ROOM_JOINED switches match so late SNAPSHOT(A) is ignored", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+        status: RoomStatus.IN_GAME,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-a",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+      match: {
+        id: "match-a",
+        roomId: "room-a",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 1,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+      },
+      lastSeenSeqNo: 5,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    // Sets pendingSnapshotRequest = { matchId: "match-a", lastSeenSeqNo: 5 }.
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // User enters room B / match B.
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCall = socket.emit.mock.calls.find(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqB = (joinCall?.[1] as { requestId?: string })?.requestId;
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    // Late SNAPSHOT(A) arrives and must be deferred.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-a",
+      roomId: "room-a",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 2,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 9,
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+    expect(store.getState().match).toBeNull();
+
+    // Late server-initiated restore ROOM_JOINED(A) without requestId must also be ignored.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-a",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("preserves pending cross-room requestSnapshot(B) across late SNAPSHOT(A) and restores room B on ROOM_JOINED(B) without requestId", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // User explicitly joins room A (sets hasCompletedExplicitRoomEntry = true).
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinCall = socket.emit.mock.calls.find(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCall?.[1] as { requestId?: string })?.requestId;
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-a",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).resolves.toBeUndefined();
+
+    // Request snapshot for match B (no pendingSnapshotRequest or matchmaking metadata).
+    store.getState().requestSnapshot("match-b", 0);
+
+    // Late SNAPSHOT(A) and same-room ROOM_JOINED(A) must NOT clear requestSnapshot(match-b).
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-a",
+      roomId: "room-a",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 3,
+    });
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-a",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    // SNAPSHOT(B) must still hydrate match B and cursor B (setting room=null, match.roomId="room-b").
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 2,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 18,
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().match?.roomId).toBe("room-b");
+    expect(store.getState().lastSeenSeqNo).toBe(18);
+
+    // Follow-up ROOM_JOINED(B) without requestId must be accepted and restore room B.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+      matchId: "match-b",
+      lastSeenSeqNo: 0,
+    });
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("accepts ROOM_JOINED(B) without requestId during pending requestSnapshot(B) while in explicit room A", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinCall = socket.emit.mock.calls.find(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCall?.[1] as { requestId?: string })?.requestId;
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-a",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).resolves.toBeUndefined();
+
+    store.getState().requestSnapshot("match-b", 0);
+
+    // ROOM_JOINED(B) without requestId arrives before SNAPSHOT(B).
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      hostId: "bob",
+      roomType: "PUBLIC",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 50,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "SPECTATOR",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+    expect(store.getState().room?.joinMode).toBe("SPECTATOR");
+
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 3,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 21,
+    });
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().room?.joinMode).toBe("SPECTATOR");
+    expect(store.getState().lastSeenSeqNo).toBe(21);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("compensates C when C -> join A -> create B -> superseded ACK A -> create B fails", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-c",
+      code: "ROOMC",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinCall = socket.emit.mock.calls.find(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCall?.[1] as { requestId?: string })?.requestId;
+    const createB = store.getState().createRoom({
+      roomType: "PRIVATE",
+      maxPlayers: 10,
+      timeLimit: 15,
+      category: "ALL",
+    });
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INTERNAL_ERROR,
+      message: "Create failed",
+      failedEvent: ClientEvent.CREATE_ROOM,
+    });
+    await expect(createB).rejects.toThrow("Create failed");
+
+    const compensationCalls = socket.emit.mock.calls.filter(
+      ([event, payload]) =>
+        event === ClientEvent.JOIN_ROOM &&
+        (payload as { roomCode?: string })?.roomCode === "ROOMC",
+    );
+    expect(compensationCalls).toHaveLength(1);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears unconfirmed room state after compensation timeout grace window when no ACK/ERROR ever arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      const joinA = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const joinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+      const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: reqB,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinB).resolves.toBeUndefined();
+
+      // Superseded ACK A triggers compensating JOIN_ROOM back to B.
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinA).rejects.toThrow("Failed to join room");
+
+      // After first 8s timeout, room B stays temporarily addressable for late replies.
+      await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+      expect(store.getState().room?.id).toBe("room-b");
+
+      // After grace period with still no reply, unconfirmed room B is cleared.
+      await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+      expect(store.getState().room).toBeNull();
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains timed-out compensation marker across 8s -> 16s when join C is pending so late ERROR for B clears B at 18s", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      const joinA = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const joinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+      const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: reqB,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinB).resolves.toBeUndefined();
+
+      // Superseded ACK A triggers compensating JOIN_ROOM back to B (t = 0s).
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinA).rejects.toThrow("Failed to join room");
+
+      const compReqB = (
+        socket.emit.mock.calls.find(
+          ([event, payload]) =>
+            event === ClientEvent.JOIN_ROOM &&
+            (payload as { roomCode?: string })?.roomCode === "ROOMB" &&
+            (payload as { requestId?: string })?.requestId !== reqB,
+        )?.[1] as { requestId?: string }
+      )?.requestId;
+      expect(compReqB).toBeTruthy();
+
+      // t = 8s: compReqB times out and enters grace period.
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(store.getState().room?.id).toBe("room-b");
+
+      // t = 12s: user starts joinRoom(C) while grace timer is running.
+      await vi.advanceTimersByTimeAsync(4_000);
+      const joinC = store.getState().joinRoom("ROOMC");
+      const reqC = (
+        socket.emit.mock.calls.find(
+          ([event, payload]) =>
+            event === ClientEvent.JOIN_ROOM &&
+            (payload as { roomCode?: string })?.roomCode === "ROOMC",
+        )?.[1] as { requestId?: string }
+      )?.requestId;
+
+      // t = 16s: grace timer fires while C is still pending; must NOT consume compReqB.
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(store.getState().room?.id).toBe("room-b");
+
+      // t = 17s: joinRoom(C) fails.
+      await vi.advanceTimersByTimeAsync(1_000);
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.ROOM_NOT_FOUND,
+        message: "Room C not found",
+        failedEvent: ClientEvent.JOIN_ROOM,
+        requestId: reqC,
+        roomCode: "ROOMC",
+      });
+      await expect(joinC).rejects.toThrow("Room C not found");
+      expect(store.getState().room?.id).toBe("room-b");
+
+      // t = 18s: late ERROR for compReqB arrives and MUST clear stale room B.
+      await vi.advanceTimersByTimeAsync(1_000);
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.ROOM_FULL,
+        message: "Room B full",
+        failedEvent: ClientEvent.JOIN_ROOM,
+        requestId: compReqB,
+        roomCode: "ROOMB",
+      });
+      expect(store.getState().room).toBeNull();
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves pending queueAttemptId B when terminated MATCHMAKING_MATCHED(A) arrives before MATCHMAKING_STATUS(B)", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Attempt A starts and its room terminates before B starts.
+    store.getState().joinMatchmaking("ALL");
+    const attemptA = store.getState().matchmaking.queueAttemptId;
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-old-a",
+      matchId: "match-old-a",
+      reason: "EXPIRED",
+      message: "Room A expired",
+      terminatedAt: 1000,
+    });
+
+    // User initiates attempt B; isQueued is still false while waiting for MATCHMAKING_STATUS(B).
+    store.getState().joinMatchmaking("SCIENCE");
+    const attemptB = store.getState().matchmaking.queueAttemptId;
+    expect(attemptB).not.toBe(attemptA);
+    expect(store.getState().matchmaking.isQueued).toBe(false);
+
+    // Late terminated MATCHMAKING_MATCHED(A) must preserve pending attempt B.
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-old-a",
+      roomCode: "OLDA01",
+      matchId: "match-old-a",
+      queueAttemptId: attemptA,
+    });
+    // Also test when queueAttemptId is omitted on the terminated match payload.
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-old-a",
+      roomCode: "OLDA01",
+      matchId: "match-old-a",
+    });
+    expect(store.getState().matchmaking.queueAttemptId).toBe(attemptB);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("keeps pending requestSnapshot(C) when room is null (match B) and late ROOM_JOINED(B) arrives before SNAPSHOT(C)", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // SNAPSHOT(B) hydrates match B with room = null and match.roomId = "room-b".
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 5,
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match?.roomId).toBe("room-b");
+
+    // User switches intent to match C.
+    store.getState().requestSnapshot("match-c", 0);
+
+    // Late ROOM_JOINED(B) arrives; must NOT clear pending requestSnapshot(C).
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    // SNAPSHOT(C) must hydrate match C, and follow-up ROOM_JOINED(C) restores room C.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-c",
+      roomId: "room-c",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 2,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 11,
+    });
+    expect(store.getState().match?.id).toBe("match-c");
+    expect(store.getState().lastSeenSeqNo).toBe(11);
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-c",
+      code: "ROOMC",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-c",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-c");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
   it("expires an unanswered compensating JOIN_ROOM after JOIN_ROOM_TIMEOUT_MS so a later superseded ROOM_JOINED retries recovery", async () => {
     vi.useFakeTimers();
     try {
@@ -3671,6 +4948,8 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     // User initiates attempt A.
     store.getState().joinMatchmaking("ALL");
+    const queueAttemptId = store.getState().matchmaking.queueAttemptId;
+    expect(queueAttemptId).toBeTruthy();
 
     // ROOM_TERMINATED(A) arrives before MATCHMAKING_STATUS(isQueued: true) of the same attempt A.
     socket.trigger(ServerEvent.ROOM_TERMINATED, {
@@ -3686,6 +4965,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       elapsedSeconds: 1,
       estimatedWaitSeconds: 15,
       playersInQueue: 4,
+      queueAttemptId,
     });
     expect(store.getState().matchmaking.isQueued).toBe(true);
 
@@ -3694,6 +4974,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-same-a",
       roomCode: "SMA001",
       matchId: "match-same-a",
+      queueAttemptId,
     });
 
     expect(store.getState().matchmaking.isQueued).toBe(false);
@@ -4410,6 +5691,941 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     });
     await expect(joinA2).resolves.toBeUndefined();
     expect(store.getState().room?.id).toBe("room-a");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("preserves live match state on compensating ROOM_JOINED with unchanged room, match, and joinMode and requests delta snapshot", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    // Hydrate an active match in room-b with a real cursor and question.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 3,
+      players: [
+        { id: "alice", name: "Alice", status: PlayerStatus.ACTIVE, score: 30 },
+      ],
+      currentQuestion: {
+        id: "q3",
+        content: "2 + 2?",
+        options: ["3", "4"],
+      },
+      roundEndTime: 999999,
+      lastEventSeqNo: 12,
+    });
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().lastSeenSeqNo).toBe(12);
+
+    // Late superseded ROOM_JOINED(A) triggers compensating JOIN_ROOM(B).
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+
+    const compCall = socket.emit.mock.calls.filter(
+      ([event, payload]) =>
+        event === ClientEvent.JOIN_ROOM &&
+        (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+          "ROOMB" &&
+        (payload as { requestId?: string })?.requestId !== reqB,
+    )[0];
+    const compReqId = (compCall?.[1] as { requestId?: string })?.requestId;
+    expect(compReqId).toBeTruthy();
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: compReqId,
+      hostId: "bob",
+      hostVersion: 2,
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [{ playerId: "bob", playerName: "Bob", isOnline: true }],
+    });
+
+    // Live match state survives while room metadata refreshes + delta snapshot fires.
+    expect(store.getState().room?.hostId).toBe("bob");
+    expect(store.getState().room?.hostVersion).toBe(2);
+    expect(store.getState().match?.id).toBe("match-b");
+    expect(store.getState().match?.currentQuestion?.id).toBe("q3");
+    expect(store.getState().lastSeenSeqNo).toBe(12);
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+      matchId: "match-b",
+      lastSeenSeqNo: 12,
+    });
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("re-hydrates from cursor 0 when compensating ROOM_JOINED changes joinedAs or currentMatchId", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 5,
+    });
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+
+    const compCall = socket.emit.mock.calls.filter(
+      ([event, payload]) =>
+        event === ClientEvent.JOIN_ROOM &&
+        (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+          "ROOMB" &&
+        (payload as { requestId?: string })?.requestId !== reqB,
+    )[0];
+    const compReqId = (compCall?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: compReqId,
+      hostId: "bob",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "SPECTATOR",
+      players: [],
+    });
+
+    expect(store.getState().room?.joinMode).toBe("SPECTATOR");
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().lastSeenSeqNo).toBe(0);
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+      matchId: "match-b",
+      lastSeenSeqNo: 0,
+    });
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears room and dangling match state when compensating JOIN_ROOM fails with ROOM_FULL after JOIN_ROOM_TIMEOUT_MS", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      const joinA = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const joinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+      const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: reqB,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.IN_GAME,
+        maxPlayers: 10,
+        currentMatchId: "match-b",
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinB).resolves.toBeUndefined();
+
+      socket.trigger(ServerEvent.SNAPSHOT, {
+        matchId: "match-b",
+        roomId: "room-b",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 2,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 6,
+      });
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinA).rejects.toThrow("Failed to join room");
+
+      const compCall = socket.emit.mock.calls.filter(
+        ([event, payload]) =>
+          event === ClientEvent.JOIN_ROOM &&
+          (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+            "ROOMB" &&
+          (payload as { requestId?: string })?.requestId !== reqB,
+      )[0];
+      const compReqId = (compCall?.[1] as { requestId?: string })?.requestId;
+      expect(compReqId).toBeTruthy();
+
+      await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+
+      // Late ROOM_FULL error arriving after timeout must still clear room + match.
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.ROOM_FULL,
+        message: "Room B is full",
+        failedEvent: ClientEvent.JOIN_ROOM,
+        requestId: compReqId,
+        roomCode: "ROOMB",
+      });
+
+      expect(store.getState().room).toBeNull();
+      expect(store.getState().match).toBeNull();
+      expect(store.getState().lastSeenSeqNo).toBe(0);
+      expect(store.getState().error).toBe("Room B is full");
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops late SNAPSHOT matching buffered ROOM_TERMINATED roomId when matchId was null", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-term-only",
+      matchId: null,
+      reason: "EXPIRED",
+      message: "Room closed",
+      terminatedAt: 1000,
+    });
+
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-term-only",
+      roomId: "room-term-only",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 3,
+    });
+
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().terminatedRoomId).toBe("room-term-only");
+    expect(store.getState().terminatedMatchId).toBe("match-term-only");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears matchedRoomId when ROOM_TERMINATED arrives for that room while another room is active", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-mm",
+      roomCode: "MM0001",
+      matchId: "match-mm",
+    });
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-active",
+      code: "ACTV01",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-mm",
+      matchId: "match-mm",
+      reason: "EXPIRED",
+      message: "Matched room closed",
+      terminatedAt: 2000,
+    });
+
+    expect(store.getState().room?.id).toBe("room-active");
+    expect(store.getState().roomTerminated).toBe(false);
+    expect(store.getState().matchmaking.matchedRoomId).toBeNull();
+    expect(store.getState().matchmaking.matchedRoomCode).toBeNull();
+    expect(store.getState().matchmaking.matchedMatchId).toBeNull();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("does not wipe active room B when leaveRoom(roomA) runs for a stale room", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    store.getState().leaveRoom("room-a");
+
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.LEAVE_ROOM, {
+      roomId: "room-a",
+    });
+    expect(store.getState().room?.id).toBe("room-b");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("drops late cancelled queueAttemptId events and unattributed idle MATCHMAKING_STATUS while a newer attempt is active", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    store.getState().joinMatchmaking("SCIENCE");
+    const attempt1 = store.getState().matchmaking.queueAttemptId;
+    store.getState().leaveMatchmaking();
+    expect(store.getState().matchmaking.queueAttemptId).toBeNull();
+
+    // Late status and matched events for cancelled attempt1 must be ignored.
+    socket.trigger(ServerEvent.MATCHMAKING_STATUS, {
+      isQueued: true,
+      queuedAt: 1000,
+      elapsedSeconds: 2,
+      estimatedWaitSeconds: 20,
+      playersInQueue: 5,
+      queueAttemptId: attempt1,
+    });
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-cancelled",
+      roomCode: "CNCL01",
+      matchId: "match-cancelled",
+      queueAttemptId: attempt1,
+    });
+    expect(store.getState().matchmaking.isQueued).toBe(false);
+    expect(store.getState().matchmaking.matchedRoomId).toBeNull();
+
+    // Start attempt2; late unattributed idle status from LEAVE_MATCHMAKING must not wipe attempt2.
+    store.getState().joinMatchmaking("HISTORY");
+    const attempt2 = store.getState().matchmaking.queueAttemptId;
+    socket.trigger(ServerEvent.MATCHMAKING_STATUS, {
+      isQueued: false,
+      queuedAt: null,
+      elapsedSeconds: 0,
+      estimatedWaitSeconds: 30,
+      playersInQueue: 1,
+      queueAttemptId: null,
+    });
+    expect(store.getState().matchmaking.queueAttemptId).toBe(attempt2);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("applies late compensating ROOM_JOINED after JOIN_ROOM_TIMEOUT_MS when no newer transition exists so joinMode matches server", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      const joinA = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const joinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+      const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: reqB,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.IN_GAME,
+        maxPlayers: 10,
+        currentMatchId: "match-b",
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinB).resolves.toBeUndefined();
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinA).rejects.toThrow("Failed to join room");
+
+      const compCall = socket.emit.mock.calls.filter(
+        ([event, payload]) =>
+          event === ClientEvent.JOIN_ROOM &&
+          (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+            "ROOMB" &&
+          (payload as { requestId?: string })?.requestId !== reqB,
+      )[0];
+      const compReqId = (compCall?.[1] as { requestId?: string })?.requestId;
+      expect(compReqId).toBeTruthy();
+
+      await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+
+      // Late server ACK arrives after timeout switching joinedAs to SPECTATOR.
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: compReqId,
+        hostId: "bob",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.IN_GAME,
+        maxPlayers: 10,
+        currentMatchId: "match-b",
+        countdownEndsAt: null,
+        joinedAs: "SPECTATOR",
+        players: [],
+      });
+
+      expect(store.getState().room?.joinMode).toBe("SPECTATOR");
+      expect(store.getState().room?.hostId).toBe("bob");
+      expect(socket.emit).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+        matchId: "match-b",
+        lastSeenSeqNo: 0,
+      });
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles cross-room SNAPSHOT(B) arriving before ROOM_JOINED(B) for both requested and deferred flows", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Start in room-a.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+
+    // Unrequested cross-room SNAPSHOT(room-b) is deferred without corrupting room-a.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-b",
+      roomId: "room-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 2,
+    });
+    expect(store.getState().room?.id).toBe("room-a");
+    expect(store.getState().match).toBeNull();
+
+    // When ROOM_JOINED(room-b) arrives afterwards, client re-requests snapshot for match-b.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+      matchId: "match-b",
+      lastSeenSeqNo: 0,
+    });
+
+    // Now test explicitly requested cross-room SNAPSHOT(match-c) while still in room-b.
+    store.getState().requestSnapshot("match-c", 0);
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-c",
+      roomId: "room-c",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 2,
+      players: [],
+      currentQuestion: {
+        id: "qc",
+        content: "C?",
+        options: ["1", "2"],
+      },
+      roundEndTime: null,
+      lastEventSeqNo: 4,
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match?.id).toBe("match-c");
+    expect(store.getState().match?.roomId).toBe("room-c");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("opens a new socket and authenticates Bob when refreshAccessToken switches Alice -> Bob during reconnect", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const aliceSocket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    aliceSocket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Clear cached token so reconnect triggers refreshAccessToken().
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
+    store.setState({ accessToken: null });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+      async () => {
+        store.getState().disconnect();
+        store.setState({
+          accessToken: "bob-token",
+          userId: "bob",
+          username: "Bob",
+          userRole: "GUEST",
+          isAuthenticated: false,
+        });
+        return "bob-token";
+      },
+    );
+
+    // First "connect" marks initial connection; second "connect" is the reconnect.
+    aliceSocket.trigger("connect");
+    aliceSocket.trigger("connect");
+    await vi.waitFor(() =>
+      expect(bobSocket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "bob-token",
+      }),
+    );
+
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+    expect(bobSocket).not.toBe(aliceSocket);
+
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    await vi.waitFor(() => expect(store.getState().isAuthenticated).toBe(true));
+    expect(store.getState().userId).toBe("bob");
+    expect(store.getState().socket).toBe(bobSocket);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("reconnects with a new socket for Bob when resolveConnectToken refreshes Alice -> Bob during connect()", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: null,
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const aliceSocket = ioState.nextSocket!;
+    const bobSocket = createFakeSocket();
+    vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+      async () => {
+        ioState.nextSocket = bobSocket;
+        store.getState().disconnect();
+        store.setState({
+          accessToken: "bob-token",
+          userId: "bob",
+          username: "Bob",
+          userRole: "GUEST",
+          isAuthenticated: false,
+        });
+        return "bob-token";
+      },
+    );
+
+    const connectPromise = store.getState().connect();
+    await vi.waitFor(() =>
+      expect(bobSocket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "bob-token",
+      }),
+    );
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "bob",
+      username: "Bob",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+    expect(store.getState().isAuthenticated).toBe(true);
+    expect(store.getState().userId).toBe("bob");
+    expect(store.getState().socket).toBe(bobSocket);
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);

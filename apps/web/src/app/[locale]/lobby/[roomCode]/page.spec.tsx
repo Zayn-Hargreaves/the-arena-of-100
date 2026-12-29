@@ -204,4 +204,196 @@ describe("LobbyPage — scoped room termination handling", () => {
       terminatedMatchId: null,
     });
   });
+
+  it("preserves termination marker for session B on lobby A unmount when terminatedRoomCode is null", async () => {
+    h.state = baseState({
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-a",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+      roomTerminated: true,
+      roomTerminationMessage: "Room B closed",
+      terminatedRoomId: "room-b",
+      terminatedRoomCode: null,
+      terminatedMatchId: "match-b",
+    });
+
+    const utils = await renderLobby("ROOMA");
+    utils.unmount();
+    expect(h.setState).not.toHaveBeenCalled();
+  });
+
+  it("clears termination marker on lobby A unmount when terminatedRoomCode is null and terminatedRoomId matches A", async () => {
+    h.state = baseState({
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-a",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+      roomTerminated: true,
+      roomTerminationMessage: "Room A closed",
+      terminatedRoomId: "room-a",
+      terminatedRoomCode: null,
+      terminatedMatchId: "match-a",
+    });
+
+    const utils = await renderLobby("ROOMA");
+    utils.unmount();
+    expect(h.setState).toHaveBeenCalledWith({
+      roomTerminated: false,
+      roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
+      terminatedMatchId: null,
+    });
+  });
+
+  it("preserves session B termination marker when switching A -> B on the same component with terminatedRoomCode=null", async () => {
+    const roomAParams = Promise.resolve({ roomCode: "ROOMA" });
+    const roomBParams = Promise.resolve({ roomCode: "ROOMB" });
+    h.state = baseState({
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-a",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+    });
+
+    const utils = await renderLobby("ROOMA", roomAParams);
+
+    // Switch to B and record termination for B without roomCode.
+    h.state = baseState({
+      room: {
+        id: "room-b",
+        code: "ROOMB",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-b",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+      roomTerminated: true,
+      roomTerminationMessage: "Room B closed",
+      terminatedRoomId: "room-b",
+      terminatedRoomCode: null,
+      terminatedMatchId: "match-b",
+    });
+
+    await act(async () => {
+      utils.rerender(
+        <Suspense fallback={<div>loading</div>}>
+          <LobbyPage params={roomBParams} />
+        </Suspense>,
+      );
+      await Promise.resolve();
+    });
+
+    // A's cleanup must use A's captured session and NOT wipe B's marker.
+    expect(h.setState).not.toHaveBeenCalled();
+  });
+
+  it("re-initializes sessionForCode under StrictMode so unmount clears A's marker and preserves B's when terminatedRoomCode=null", async () => {
+    // Case 1: termination belongs to A -> cleared on final unmount after StrictMode replay.
+    h.state = baseState({
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-a",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+      roomTerminated: true,
+      roomTerminationMessage: "Room A closed",
+      terminatedRoomId: "room-a",
+      terminatedRoomCode: null,
+      terminatedMatchId: "match-a",
+    });
+
+    let utilsA!: ReturnType<typeof render>;
+    await act(async () => {
+      utilsA = render(
+        <React.StrictMode>
+          <Suspense fallback={<div>loading</div>}>
+            <LobbyPage params={Promise.resolve({ roomCode: "ROOMA" })} />
+          </Suspense>
+        </React.StrictMode>,
+      );
+      await Promise.resolve();
+    });
+    h.setState.mockClear();
+    utilsA.unmount();
+    expect(h.setState).toHaveBeenCalledWith({
+      roomTerminated: false,
+      roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
+      terminatedMatchId: null,
+    });
+
+    // Case 2: termination belongs to B -> preserved on A's final unmount under StrictMode.
+    h.setState.mockClear();
+    h.state = baseState({
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+        status: RoomStatus.WAITING,
+        hostId: "u1",
+        roomType: "PRIVATE",
+        maxPlayers: 10,
+        currentMatchId: "match-a",
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+      roomTerminated: true,
+      roomTerminationMessage: "Room B closed",
+      terminatedRoomId: "room-b",
+      terminatedRoomCode: null,
+      terminatedMatchId: "match-b",
+    });
+
+    let utilsB!: ReturnType<typeof render>;
+    await act(async () => {
+      utilsB = render(
+        <React.StrictMode>
+          <Suspense fallback={<div>loading</div>}>
+            <LobbyPage params={Promise.resolve({ roomCode: "ROOMA" })} />
+          </Suspense>
+        </React.StrictMode>,
+      );
+      await Promise.resolve();
+    });
+    utilsB.unmount();
+    expect(h.setState).not.toHaveBeenCalled();
+  });
 });

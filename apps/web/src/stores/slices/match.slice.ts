@@ -27,6 +27,7 @@ import {
 import {
   enqueuePendingTopicVoteCommand,
   recordPendingSecondChanceConsumption,
+  recordRequestedSnapshotMatch,
 } from "../socket-store.state-maps";
 
 export interface MatchSlice {
@@ -152,6 +153,9 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     const socket = get().socket;
     if (!socket) return;
 
+    if (socket.connected) {
+      recordRequestedSnapshotMatch(matchId);
+    }
     emitIfConnected(socket, ClientEvent.REQUEST_SNAPSHOT, {
       matchId,
       lastSeenSeqNo,

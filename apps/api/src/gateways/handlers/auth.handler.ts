@@ -22,6 +22,8 @@ import { LobbyCountdownService } from "../../modules/match/lobby-countdown.servi
 import { PresenceService } from "../../modules/match/presence.service";
 import { BaseHandler } from "./base.handler";
 
+const AUTH_HANDOFF_TIMEOUT_MS = 5_000;
+
 @Injectable()
 export class AuthHandler extends BaseHandler {
   private readonly logger = new Logger(AuthHandler.name);
@@ -73,6 +75,7 @@ export class AuthHandler extends BaseHandler {
         if (client.disconnected === true) {
           return;
         }
+        const authStartedAt = Date.now();
 
         // If this same socket was previously authenticated as a DIFFERENT
         // user, clean up that user's mapping and room channels synchronously
@@ -115,6 +118,11 @@ export class AuthHandler extends BaseHandler {
               client,
               this.leaveUserRoomChannels(client),
             );
+            (
+              client.data.ownedRoomChannels as
+                | Map<string, { epoch: number; userId: string }>
+                | undefined
+            )?.clear();
             if (this.connectedPlayers.get(previousUserId) === client.id) {
               this.clearTrackedConnection(previousUserId);
               this.enqueuePendingUserDisconnect(
@@ -196,6 +204,7 @@ export class AuthHandler extends BaseHandler {
               delete client.data.pendingUserDisconnects;
             }
             if (
+              Date.now() - authStartedAt >= AUTH_HANDOFF_TIMEOUT_MS ||
               !this.canCommitPendingAuth(
                 client,
                 decoded.userId,
@@ -388,13 +397,69 @@ export class AuthHandler extends BaseHandler {
     // for the previous user. The socket's own room (`client.id`) is skipped
     // because leaving it would force-disconnect the socket itself.
     const leaves: Promise<unknown>[] = [];
+    const ownedChannels = client.data?.ownedRoomChannels as
+      | Map<string, { epoch: number; userId: string }>
+      | undefined;
     for (const roomName of Array.from(client.rooms ?? [])) {
       if (roomName === client.id) continue;
       if (roomName.startsWith("room:") || roomName.startsWith("room-sub:")) {
+        ownedChannels?.delete(roomName);
         leaves.push(Promise.resolve(client.leave(roomName)));
       }
     }
     return leaves;
+  }
+
+  private getOwnedRoomChannels(
+    client: Socket,
+  ): Map<string, { epoch: number; userId: string }> {
+    let owned = client.data.ownedRoomChannels as
+      | Map<string, { epoch: number; userId: string }>
+      | undefined;
+    if (!owned) {
+      owned = new Map<string, { epoch: number; userId: string }>();
+      client.data.ownedRoomChannels = owned;
+    }
+    return owned;
+  }
+
+  private markRoomChannelOwned(
+    client: Socket,
+    channel: string,
+    socketAuthEpoch: number,
+    userId: string,
+  ): void {
+    const owned = this.getOwnedRoomChannels(client);
+    const currentOwner = owned.get(channel);
+    if (!currentOwner || socketAuthEpoch >= currentOwner.epoch) {
+      owned.set(channel, { epoch: socketAuthEpoch, userId });
+    }
+  }
+
+  private leaveRoomChannelIfNotOwned(
+    client: Socket,
+    channel: string,
+    socketAuthEpoch: number,
+  ): void {
+    const owned = client.data?.ownedRoomChannels as
+      | Map<string, { epoch: number; userId: string }>
+      | undefined;
+    const currentOwner = owned?.get(channel);
+    const activeUserId = (client.data?.pendingAuthUserId ??
+      client.data?.userId) as string | undefined;
+    // Do not leave a channel that a newer epoch of the SAME user still owns,
+    // even if a third re-auth epoch for that user has not yet run syncReconnection.
+    if (
+      currentOwner !== undefined &&
+      currentOwner.epoch > socketAuthEpoch &&
+      currentOwner.userId === activeUserId
+    ) {
+      return;
+    }
+    if (currentOwner?.epoch === socketAuthEpoch) {
+      owned?.delete(channel);
+    }
+    void client.leave(channel);
   }
 
   private enqueuePendingRoomLeaves(client: Socket, leaves: Promise<unknown>[]) {
@@ -621,6 +686,11 @@ export class AuthHandler extends BaseHandler {
                 roomName.startsWith(prefix) &&
                 roomName !== membershipChannel
               ) {
+                (
+                  client.data?.ownedRoomChannels as
+                    | Map<string, unknown>
+                    | undefined
+                )?.delete(roomName);
                 leaves.push(Promise.resolve(client.leave(roomName)));
               }
             }
@@ -630,16 +700,36 @@ export class AuthHandler extends BaseHandler {
             if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
               return;
             }
+            this.markRoomChannelOwned(
+              client,
+              membershipChannel,
+              socketAuthEpoch,
+              userId,
+            );
             await client.join(membershipChannel);
             if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
-              void client.leave(membershipChannel);
+              this.leaveRoomChannelIfNotOwned(
+                client,
+                membershipChannel,
+                socketAuthEpoch,
+              );
               return;
             }
           }
           const roomChannel = getRoomChannel(room.id);
+          this.markRoomChannelOwned(
+            client,
+            roomChannel,
+            socketAuthEpoch,
+            userId,
+          );
           await client.join(roomChannel);
           if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
-            void client.leave(roomChannel);
+            this.leaveRoomChannelIfNotOwned(
+              client,
+              roomChannel,
+              socketAuthEpoch,
+            );
             return;
           }
           await this.presenceService.updatePresence(room.id, userId);

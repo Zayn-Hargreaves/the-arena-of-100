@@ -162,6 +162,7 @@ describe("RedisService", () => {
     expect(Redis).toHaveBeenCalledWith("redis://localhost:6379", {
       commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
+      autoResendUnfulfilledCommands: false,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
     });
@@ -226,6 +227,7 @@ describe("RedisService", () => {
       keyPrefix: "arena:",
       commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
+      autoResendUnfulfilledCommands: false,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
     });
@@ -254,6 +256,7 @@ describe("RedisService", () => {
       keyPrefix: "arena:",
       commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
+      autoResendUnfulfilledCommands: false,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
     });
@@ -281,6 +284,7 @@ describe("RedisService", () => {
       password: "redis-pass",
       commandTimeout: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 3,
+      autoResendUnfulfilledCommands: false,
       retryStrategy: expect.any(Function),
       reconnectOnError: expect.any(Function),
     });
@@ -883,6 +887,7 @@ describe("RedisService", () => {
       expect(client.duplicate).toHaveBeenCalledWith({
         maxRetriesPerRequest: null,
         commandTimeout: undefined,
+        autoResendUnfulfilledCommands: true,
       });
       expect(subscriber.xreadgroup).toHaveBeenCalled();
       expect(client.xreadgroup).not.toHaveBeenCalled();

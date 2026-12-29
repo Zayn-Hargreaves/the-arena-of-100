@@ -2276,6 +2276,72 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       });
       expect(res).toEqual({});
     });
+
+    it("applySnapshotState ignores late snapshot matching terminatedRoomId when terminatedMatchId is null", () => {
+      const state = makeState({
+        roomTerminated: true,
+        roomTerminationMessage: "Room r1 terminated",
+        terminatedRoomId: "r1",
+        terminatedRoomCode: "ROOM01",
+        terminatedMatchId: null,
+      });
+      const res = applySnapshotState(state, {
+        matchId: "m1",
+        roomId: "r1",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 2,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 9,
+      });
+      expect(res).toEqual({});
+    });
+
+    it("applySnapshotState ignores cross-room snapshot when state.room.id differs from data.roomId", () => {
+      const state = makeState({
+        room: {
+          id: "r-active",
+          code: "ACTV01",
+          status: RoomStatus.WAITING,
+          hostId: "u1",
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          players: [],
+        },
+      });
+      const res = applySnapshotState(state, {
+        matchId: "m-other",
+        roomId: "r-other",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 1,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 4,
+      });
+      expect(res).toEqual({});
+
+      const allowed = applySnapshotState(
+        state,
+        {
+          matchId: "m-other",
+          roomId: "r-other",
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 1,
+          players: [],
+          currentQuestion: null,
+          roundEndTime: null,
+          lastEventSeqNo: 4,
+        },
+        { allowRoomMismatch: true },
+      );
+      expect(allowed.room).toBeNull();
+      expect(allowed.match?.id).toBe("m-other");
+      expect(allowed.match?.roomId).toBe("r-other");
+    });
   });
 
   describe("Match starting and elimination updaters", () => {
@@ -2546,6 +2612,41 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         matchedMatchId: null,
         queueAttemptId: null,
       });
+    });
+
+    it("applyMatchmakingStatusState preserves existing queueAttemptId when payload omits it or sends null", () => {
+      const state = makeState({
+        matchmaking: {
+          isQueued: true,
+          queuedAt: 1000,
+          elapsedSeconds: 1,
+          estimatedWaitSeconds: 15,
+          playersInQueue: 3,
+          matchedRoomCode: null,
+          matchedRoomId: null,
+          matchedMatchId: null,
+          queueAttemptId: "attempt-b",
+        },
+      });
+
+      const withNull = applyMatchmakingStatusState(state, {
+        isQueued: true,
+        queuedAt: 1000,
+        elapsedSeconds: 2,
+        estimatedWaitSeconds: 14,
+        playersInQueue: 4,
+        queueAttemptId: null,
+      });
+      expect(withNull.matchmaking?.queueAttemptId).toBe("attempt-b");
+
+      const withUndefined = applyMatchmakingStatusState(state, {
+        isQueued: true,
+        queuedAt: 1000,
+        elapsedSeconds: 3,
+        estimatedWaitSeconds: 13,
+        playersInQueue: 5,
+      });
+      expect(withUndefined.matchmaking?.queueAttemptId).toBe("attempt-b");
     });
 
     it("applyMatchmakingMatchedState updates matchmaking state with roomCode", () => {

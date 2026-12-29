@@ -33,6 +33,8 @@ export class MatchmakingService {
     category?: string,
     queueAttemptId?: string,
   ): Promise<MatchmakingStatusPayload> {
+    const joinSeq = await this.queueStore.nextJoinSeq(user.id);
+
     let playerElo = user.elo;
     if (playerElo === undefined) {
       const dbUser = await this.prisma.user.findUnique({
@@ -53,12 +55,15 @@ export class MatchmakingService {
       category,
       joinedAt,
       ticketId: queueAttemptId ?? randomUUID(),
+      joinSeq,
     };
 
-    await this.queueStore.addTicket(ticket);
-    this.logger.log(
-      `Player ${user.id} joined matchmaking queue [ELO: ${playerElo}]`,
-    );
+    const written = await this.queueStore.addTicketIfLatest(ticket);
+    if (written) {
+      this.logger.log(
+        `Player ${user.id} joined matchmaking queue [ELO: ${playerElo}]`,
+      );
+    }
 
     return this.getQueueStatus(user.id);
   }

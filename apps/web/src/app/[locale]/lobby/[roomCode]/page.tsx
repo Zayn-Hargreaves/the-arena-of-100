@@ -192,26 +192,61 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   // React strict-mode double-invoke and any future re-renders.
   const terminationNotifiedRef = useRef(false);
   const terminationRedirectRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
+  const lobbySessionsByCodeRef = useRef(
+    new Map<string, { roomId: string | null; matchId: string | null }>(),
+  );
+  const observedRoomId = room?.code === roomCode ? room.id : null;
+  const observedMatchId =
+    room?.code === roomCode ? (room.currentMatchId ?? null) : null;
+  let activeLobbySession = lobbySessionsByCodeRef.current.get(roomCode);
+  if (!activeLobbySession) {
+    activeLobbySession = {
+      roomId: observedRoomId,
+      matchId: observedMatchId,
+    };
+    lobbySessionsByCodeRef.current.set(roomCode, activeLobbySession);
+  } else if (room?.code === roomCode) {
+    activeLobbySession.roomId = room.id;
+    activeLobbySession.matchId = room.currentMatchId ?? null;
+  }
+  useEffect(() => {
+    const capturedSessions = lobbySessionsByCodeRef.current;
+    let sessionForCode = capturedSessions.get(roomCode);
+    if (!sessionForCode) {
+      sessionForCode = {
+        roomId: observedRoomId,
+        matchId: observedMatchId,
+      };
+      capturedSessions.set(roomCode, sessionForCode);
+    }
+    return () => {
       if (terminationRedirectRef.current !== null) {
         window.clearTimeout(terminationRedirectRef.current);
         terminationRedirectRef.current = null;
       }
       terminationNotifiedRef.current = false;
       const state = useSocketStore.getState();
-      if (
-        state.terminatedRoomCode === null ||
-        state.terminatedRoomCode === roomCode
-      ) {
+      const { roomId: trackedRoomId, matchId: trackedMatchId } = sessionForCode;
+      const matchesThisLobby =
+        state.terminatedRoomCode !== null
+          ? state.terminatedRoomCode === roomCode
+          : state.terminatedRoomId !== null
+            ? trackedRoomId !== null && state.terminatedRoomId === trackedRoomId
+            : state.terminatedMatchId !== null
+              ? trackedMatchId !== null &&
+                state.terminatedMatchId === trackedMatchId
+              : true;
+      if (matchesThisLobby) {
         const cleared = getClearedTerminationState(state);
         if (cleared) {
           useSocketStore.setState(cleared);
         }
       }
-    },
-    [roomCode],
-  );
+      if (capturedSessions.get(roomCode) === sessionForCode) {
+        capturedSessions.delete(roomCode);
+      }
+    };
+  }, [roomCode]);
 
   useEffect(() => {
     const state = useSocketStore.getState();

@@ -8,6 +8,18 @@ import {
 } from "@arena/shared";
 import type { Socket } from "socket.io-client";
 import type { SocketState, CardState } from "./socket-store.types";
+import {
+  beginJoinRoomRequest,
+  clearCardCommandState,
+  clearTopicVoteState,
+  consumeCompensationJoinRequest,
+  consumeRoomNeedsCompensation,
+  consumeTimedOutCompensationJoinRequest,
+  finishJoinRoomRequest,
+  hasPendingRoomTransition,
+  markCompensationJoinRequestTimedOut,
+  trackCompensationJoinRequest,
+} from "./socket-store.state-maps";
 
 export const SOCKET_NOT_CONNECTED_MESSAGE = "Socket not connected";
 export const JOIN_ROOM_TIMEOUT_MS = 8000;
@@ -186,6 +198,77 @@ export function debugLog(...args: unknown[]) {
 }
 
 export const AUTH_TIMEOUT_MS = 5000;
+
+export function emitCompensationJoinRoom(
+  socket: Socket,
+  roomCode: string,
+  get: () => SocketState,
+  onUnconfirmedTimeout?: () => void,
+): void {
+  const compensationRequestId = nextJoinRequestId();
+  beginJoinRoomRequest(roomCode, compensationRequestId);
+  const timeoutId = setTimeout(() => {
+    consumeCompensationJoinRequest(compensationRequestId);
+    finishJoinRoomRequest(compensationRequestId);
+    if (get().socket === socket && get().room?.code === roomCode) {
+      markCompensationJoinRequestTimedOut(compensationRequestId, roomCode);
+      debugLog(`⏱️ Compensating JOIN_ROOM timed out for room ${roomCode}`);
+      if (onUnconfirmedTimeout) {
+        const graceTimer = setTimeout(() => {
+          const currentRoom = get().room;
+          if (
+            get().socket !== socket ||
+            currentRoom?.code !== roomCode ||
+            hasPendingRoomTransition(currentRoom.id)
+          ) {
+            return;
+          }
+          const timedOutCode = consumeTimedOutCompensationJoinRequest(
+            compensationRequestId,
+          );
+          if (timedOutCode !== roomCode) return;
+          onUnconfirmedTimeout();
+        }, JOIN_ROOM_TIMEOUT_MS);
+        graceTimer.unref?.();
+      }
+    }
+  }, JOIN_ROOM_TIMEOUT_MS);
+  trackCompensationJoinRequest(compensationRequestId, roomCode, timeoutId);
+  emitIfConnected(socket, ClientEvent.JOIN_ROOM, {
+    roomCode,
+    requestId: compensationRequestId,
+  });
+}
+
+export function recoverOrClearCompensatedRoom(
+  socket: Socket,
+  get: () => SocketState,
+  set: (partial: Partial<SocketState>) => void,
+  clearState: Partial<SocketState>,
+): void {
+  if (get().socket !== socket) {
+    return;
+  }
+  const currentRoom = get().room;
+  if (!currentRoom || hasPendingRoomTransition(currentRoom.id)) {
+    return;
+  }
+  const compRoomCode = consumeRoomNeedsCompensation(currentRoom.id);
+  if (!compRoomCode) {
+    return;
+  }
+  if (socket.connected) {
+    emitCompensationJoinRoom(socket, compRoomCode, get, () => {
+      clearTopicVoteState();
+      clearCardCommandState();
+      set(clearState);
+    });
+    return;
+  }
+  clearTopicVoteState();
+  clearCardCommandState();
+  set(clearState);
+}
 
 export function waitForAuthAck(
   socket: Socket,

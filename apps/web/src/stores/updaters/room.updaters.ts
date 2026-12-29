@@ -47,6 +47,27 @@ function mapSocketPlayers(
   }));
 }
 
+function buildRoomState(
+  data: RoomCreatedPayload | RoomJoinedPayload,
+  countdownEndsAt: number | null,
+): NonNullable<SocketState["room"]> {
+  return {
+    id: data.roomId,
+    code: data.code,
+    status: toRoomStatus(data.roomStatus),
+    hostId: data.hostId,
+    ...(typeof data.hostVersion === "number"
+      ? { hostVersion: data.hostVersion }
+      : {}),
+    roomType: data.roomType,
+    maxPlayers: data.maxPlayers,
+    currentMatchId: data.currentMatchId,
+    countdownEndsAt,
+    joinMode: data.joinedAs ?? "PLAYER",
+    players: mapSocketPlayers(data.players),
+  };
+}
+
 function createRoomEnteredState(
   data: RoomCreatedPayload | RoomJoinedPayload,
   countdownEndsAt: number | null,
@@ -63,21 +84,7 @@ function createRoomEnteredState(
     eliminationReason: null,
     // Entering a room supersedes any previous room's termination notice.
     ...CLEARED_ROOM_TERMINATION_STATE,
-    room: {
-      id: data.roomId,
-      code: data.code,
-      status: toRoomStatus(data.roomStatus),
-      hostId: data.hostId,
-      ...(typeof data.hostVersion === "number"
-        ? { hostVersion: data.hostVersion }
-        : {}),
-      roomType: data.roomType,
-      maxPlayers: data.maxPlayers,
-      currentMatchId: data.currentMatchId,
-      countdownEndsAt,
-      joinMode: data.joinedAs ?? "PLAYER",
-      players: mapSocketPlayers(data.players),
-    },
+    room: buildRoomState(data, countdownEndsAt),
   };
 }
 
@@ -91,6 +98,16 @@ export function applyRoomJoinedState(
   data: RoomJoinedPayload,
 ): Partial<SocketState> {
   return createRoomEnteredState(data, data.countdownEndsAt);
+}
+
+export function applyCompensationRoomJoinedState(
+  data: RoomJoinedPayload,
+): Partial<SocketState> {
+  return {
+    error: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
+    room: buildRoomState(data, data.countdownEndsAt),
+  };
 }
 
 export function applyPlayerJoinedState(
@@ -308,7 +325,7 @@ export function applyMatchmakingStatusState(
       matchedRoomId: state.matchmaking.matchedRoomId,
       matchedMatchId: state.matchmaking.matchedMatchId,
       queueAttemptId:
-        data.queueAttemptId !== undefined
+        data.queueAttemptId != null
           ? data.queueAttemptId
           : (state.matchmaking.queueAttemptId ?? null),
     },

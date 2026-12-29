@@ -467,6 +467,78 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     expect(result.current.joinError).toBeNull();
   });
 
+  it("keeps joinError null on B when join A fails with ROOM_NOT_FOUND after switching to B and B joins", async () => {
+    let rejectA!: (err: Error) => void;
+    let resolveB!: () => void;
+    store.joinRoom = vi.fn((code: string) => {
+      if (code === "ROOMA") {
+        return new Promise<void>((_, reject) => {
+          rejectA = reject;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveB = resolve;
+      });
+    });
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+
+    rerender({ code: "ROOMB" });
+
+    await act(async () => {
+      rejectA(new Error("ROOM_NOT_FOUND"));
+      await flushPromises();
+    });
+    expect(result.current.joinError).toBeNull();
+    expect(result.current.joining).toBe(true);
+
+    store.room = {
+      id: "r-b",
+      code: "ROOMB",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+    await act(async () => {
+      resolveB();
+      await flushPromises();
+    });
+    expect(result.current.joining).toBe(false);
+    expect(result.current.joinError).toBeNull();
+  });
+
+  it("clears stale joinError when the target room hydrates externally", async () => {
+    store.joinRoom = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Join room timed out"));
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+
+    await act(async () => {
+      await flushPromises();
+    });
+    expect(result.current.joinError).toBe("Join room timed out");
+
+    store.room = {
+      id: "r-a",
+      code: "ROOMA",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+    rerender({ code: "ROOMA" });
+    expect(result.current.joinError).toBeNull();
+    expect(result.current.joining).toBe(false);
+  });
+
   it("clears stale joinError when switching to an already-hydrated room", async () => {
     store.joinRoom = vi
       .fn()
@@ -523,6 +595,45 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     });
 
     expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(result.current.joining).toBe(false);
+  });
+
+  it("ignores stale joinRoom timeout after store already restored target room", async () => {
+    let rejectJoin!: (err: Error) => void;
+    store.joinRoom = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectJoin = reject;
+        }),
+    );
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(result.current.joining).toBe(true);
+
+    // Room A is restored before the old joinRoom promise times out.
+    store.room = {
+      id: "r-a",
+      code: "ROOMA",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+    rerender({ code: "ROOMA" });
+    expect(result.current.joining).toBe(false);
+    expect(result.current.joinError).toBeNull();
+
+    await act(async () => {
+      rejectJoin(new Error("Join room timed out"));
+      await flushPromises();
+    });
+
+    expect(result.current.joinError).toBeNull();
     expect(result.current.joining).toBe(false);
   });
 });

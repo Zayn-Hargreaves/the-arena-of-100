@@ -1,14 +1,17 @@
 import type { StateCreator } from "zustand";
 import { ClientEvent } from "@arena/shared";
 import { loginAsGuest, refreshAuthToken } from "@/lib/api/auth";
+import { ApiError } from "@/lib/api-client";
 import {
   createInitialCardState,
   type SocketState,
 } from "../socket-store.types";
 import {
+  clearCancelledQueueAttempts,
   clearCardCommandState,
   clearJoinRoomTrackingState,
   clearPendingJoinMatchmakingEpoch,
+  clearRequestedSnapshotMatch,
   clearTopicVoteState,
 } from "../socket-store.state-maps";
 import {
@@ -126,22 +129,48 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
             return null;
           }
 
+          const isUserSwitch =
+            get().userId !== null && get().userId !== data.user.id;
+          if (isUserSwitch) {
+            get().disconnect();
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
+            clearCancelledQueueAttempts();
+            clearCardCommandState();
+            clearTopicVoteState();
+          }
+
           set({
             accessToken: data.accessToken,
             userId: data.user.id,
             username: data.user.username,
             userRole: data.user.role,
+            ...(isUserSwitch ? buildUserSwitchResetState() : {}),
           });
 
           return data.accessToken;
-        } catch {
+        } catch (error) {
+          const isDefinitiveAuthFailure =
+            error instanceof ApiError &&
+            (error.status === 401 || error.status === 403);
+          if (!isDefinitiveAuthFailure) {
+            return null;
+          }
           if (generation === authGeneration) {
+            get().disconnect();
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
+            clearCancelledQueueAttempts();
+            clearCardCommandState();
+            clearTopicVoteState();
+            clearRequestedSnapshotMatch();
             set({
               accessToken: null,
               isAuthenticated: false,
               userId: null,
               username: null,
               userRole: null,
+              ...buildUserSwitchResetState(),
             });
           }
           return null;
@@ -173,6 +202,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         get().disconnect();
         clearPendingJoinMatchmakingEpoch();
         clearJoinRoomTrackingState();
+        clearCancelledQueueAttempts();
         clearCardCommandState();
         clearTopicVoteState();
       }
@@ -251,6 +281,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
           get().disconnect();
           clearPendingJoinMatchmakingEpoch();
           clearJoinRoomTrackingState();
+          clearCancelledQueueAttempts();
           clearCardCommandState();
           clearTopicVoteState();
         }

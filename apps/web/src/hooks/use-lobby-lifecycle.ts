@@ -129,7 +129,16 @@ export function useLobbyLifecycle(roomCode: string) {
 
   // Auto-join when the socket is ready and we are not already in the room.
   useEffect(() => {
-    if (!isConnected || isCurrentRoomTerminated || room?.code === roomCode) {
+    if (room?.code === roomCode) {
+      if (inFlightJoinRef.current?.roomCode === roomCode) {
+        inFlightJoinRef.current = null;
+        joinAttemptIdRef.current += 1;
+      }
+      setJoinError(null);
+      setJoining(false);
+      return;
+    }
+    if (!isConnected || isCurrentRoomTerminated) {
       return;
     }
 
@@ -177,7 +186,10 @@ export function useLobbyLifecycle(roomCode: string) {
         ) {
           terminatedRoomCodeRef.current = targetRoomCode;
         }
-        if (isStillCurrentAttempt()) {
+        if (
+          isStillCurrentAttempt() &&
+          latestState?.room?.code !== targetRoomCode
+        ) {
           setJoinError(
             error instanceof Error ? error.message : "lobby.unknownError",
           );
