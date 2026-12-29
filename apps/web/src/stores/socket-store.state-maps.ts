@@ -54,7 +54,10 @@ export const consumedSecondChanceBySubmissionId = new Map<
 // AUTHENTICATE) carries no requestId and is never treated as stale.
 const MAX_ACTIVE_JOIN_REQUESTS = 128;
 const activeJoinRequests = new Map<string, string>();
-const compensationJoinRequests = new Map<string, string>();
+const compensationJoinRequests = new Map<
+  string,
+  { roomCode: string; timeoutId: ReturnType<typeof setTimeout> | null }
+>();
 const activeCreateRoomOriginRoomIds = new Map<number, string | null>();
 let createRoomRequestSeq = 0;
 let matchmakingQueueEpoch = 0;
@@ -147,30 +150,38 @@ export function hasPendingRoomTransition(
 export function trackCompensationJoinRequest(
   requestId: string,
   roomCode: string,
+  timeoutId: ReturnType<typeof setTimeout> | null = null,
 ): void {
-  if (compensationJoinRequests.has(requestId)) {
+  const existing = compensationJoinRequests.get(requestId);
+  if (existing) {
+    if (existing.timeoutId !== null) clearTimeout(existing.timeoutId);
     compensationJoinRequests.delete(requestId);
   } else if (compensationJoinRequests.size >= MAX_ACTIVE_JOIN_REQUESTS) {
-    const oldestReqId = compensationJoinRequests.keys().next().value;
-    if (oldestReqId !== undefined) {
+    const oldest = compensationJoinRequests.entries().next().value;
+    if (oldest !== undefined) {
+      const [oldestReqId, oldestEntry] = oldest;
+      if (oldestEntry.timeoutId !== null) clearTimeout(oldestEntry.timeoutId);
       compensationJoinRequests.delete(oldestReqId);
     }
   }
-  compensationJoinRequests.set(requestId, roomCode);
+  compensationJoinRequests.set(requestId, { roomCode, timeoutId });
 }
 
 export function consumeCompensationJoinRequest(
   requestId?: string,
 ): string | null {
   if (requestId === undefined) return null;
-  const roomCode = compensationJoinRequests.get(requestId) ?? null;
-  if (roomCode !== null) {
-    compensationJoinRequests.delete(requestId);
-  }
-  return roomCode;
+  const entry = compensationJoinRequests.get(requestId);
+  if (!entry) return null;
+  if (entry.timeoutId !== null) clearTimeout(entry.timeoutId);
+  compensationJoinRequests.delete(requestId);
+  return entry.roomCode;
 }
 
 export function clearJoinRoomTrackingState(): void {
+  for (const entry of compensationJoinRequests.values()) {
+    if (entry.timeoutId !== null) clearTimeout(entry.timeoutId);
+  }
   activeJoinRequests.clear();
   compensationJoinRequests.clear();
   activeCreateRoomOriginRoomIds.clear();

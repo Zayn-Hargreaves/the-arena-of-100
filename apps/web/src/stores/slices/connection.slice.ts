@@ -35,6 +35,7 @@ import {
 } from "../socket-store.types";
 import {
   CLEARED_ROOM_TERMINATION_STATE,
+  JOIN_ROOM_TIMEOUT_MS,
   debugLog,
   emitIfConnected,
   nextJoinRequestId,
@@ -633,15 +634,31 @@ export const createConnectionSlice: StateCreator<
                 emitIfConnected(newSocket, ClientEvent.LEAVE_ROOM, {
                   roomId: data.roomId,
                 });
-                if (currentRoom && !hasPendingRoomTransition(currentRoom.id)) {
+                if (
+                  newSocket.connected &&
+                  currentRoom &&
+                  !hasPendingRoomTransition(currentRoom.id)
+                ) {
                   // A committed superseded non-spectator join auto-left
                   // currentRoom on the server; re-join so client and server
-                  // stay aligned.
+                  // stay aligned. Bound the tracked request with
+                  // JOIN_ROOM_TIMEOUT_MS so an unanswered emit cannot freeze
+                  // future recovery.
                   const compensationRequestId = nextJoinRequestId();
                   beginJoinRoomRequest(currentRoom.code, compensationRequestId);
+                  const timeoutId = setTimeout(() => {
+                    consumeCompensationJoinRequest(compensationRequestId);
+                    finishJoinRoomRequest(compensationRequestId);
+                    if (get().socket === newSocket) {
+                      debugLog(
+                        `⏱️ Compensating JOIN_ROOM timed out for room ${currentRoom.code}`,
+                      );
+                    }
+                  }, JOIN_ROOM_TIMEOUT_MS);
                   trackCompensationJoinRequest(
                     compensationRequestId,
                     currentRoom.code,
+                    timeoutId,
                   );
                   emitIfConnected(newSocket, ClientEvent.JOIN_ROOM, {
                     roomCode: currentRoom.code,

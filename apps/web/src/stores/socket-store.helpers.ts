@@ -10,6 +10,7 @@ import type { Socket } from "socket.io-client";
 import type { SocketState, CardState } from "./socket-store.types";
 
 export const SOCKET_NOT_CONNECTED_MESSAGE = "Socket not connected";
+export const JOIN_ROOM_TIMEOUT_MS = 8000;
 
 let joinRequestSeq = 0;
 

@@ -14,6 +14,7 @@ import {
 } from "../socket-store.types";
 import {
   CLEARED_ROOM_TERMINATION_STATE,
+  JOIN_ROOM_TIMEOUT_MS,
   RoomTerminatedError,
   emitIfConnected,
   nextJoinRequestId,
@@ -155,7 +156,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     const ack = waitForSocketAck<string, RoomJoinedPayload>({
       socket,
       successEvent: ServerEvent.ROOM_JOINED,
-      timeoutMs: 8000,
+      timeoutMs: JOIN_ROOM_TIMEOUT_MS,
       timeoutMessage: "Join room timed out",
       matchesSuccess: (data) =>
         data.requestId !== undefined

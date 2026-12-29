@@ -13,7 +13,11 @@ import { createRoomSlice } from "./slices/room.slice";
 import { createMatchSlice } from "./slices/match.slice";
 import { createCardSlice } from "./slices/card.slice";
 import type { SocketState } from "./socket-store.types";
-import { AUTH_TIMEOUT_MS, RoomTerminatedError } from "./socket-store.helpers";
+import {
+  AUTH_TIMEOUT_MS,
+  JOIN_ROOM_TIMEOUT_MS,
+  RoomTerminatedError,
+} from "./socket-store.helpers";
 import {
   beginJoinRoomRequest,
   clearJoinRoomTrackingState,
@@ -2836,6 +2840,128 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
+  });
+
+  it("expires an unanswered compensating JOIN_ROOM after JOIN_ROOM_TIMEOUT_MS so a later superseded ROOM_JOINED retries recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      const joinA1 = store.getState().joinRoom("ROOMA");
+      const joinA2 = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const joinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA1 = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+      const reqA2 = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+      const reqB = (joinCalls[2]?.[1] as { requestId?: string })?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: reqB,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinB).resolves.toBeUndefined();
+
+      // First superseded ROOM_JOINED(A1) triggers compensating JOIN_ROOM(B).
+      const joinA1Rejection = expect(joinA1).rejects.toThrow(
+        "Failed to join room",
+      );
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA1,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await joinA1Rejection;
+
+      const getCompCalls = () =>
+        socket.emit.mock.calls.filter(
+          ([event, payload]) =>
+            event === ClientEvent.JOIN_ROOM &&
+            (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+              "ROOMB" &&
+            (payload as { requestId?: string })?.requestId !== reqB,
+        );
+      expect(getCompCalls()).toHaveLength(1);
+      const compReq1 = (getCompCalls()[0]?.[1] as { requestId?: string })
+        ?.requestId;
+
+      // Leave compReq1 unanswered and advance past JOIN_ROOM_TIMEOUT_MS.
+      const joinA2Timeout = expect(joinA2).rejects.toThrow(
+        "Join room timed out",
+      );
+      await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+      await joinA2Timeout;
+
+      // A subsequent superseded ROOM_JOINED(A2) must emit a fresh compensating
+      // JOIN_ROOM(B) instead of staying wedged behind compReq1.
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA2,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      const compCalls = getCompCalls();
+      expect(compCalls).toHaveLength(2);
+      const compReq2 = (compCalls[1]?.[1] as { requestId?: string })?.requestId;
+      expect(compReq2).toBeTruthy();
+      expect(compReq2).not.toBe(compReq1);
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("clears room state if compensating JOIN_ROOM fails after an out-of-order superseded ROOM_JOINED", async () => {
