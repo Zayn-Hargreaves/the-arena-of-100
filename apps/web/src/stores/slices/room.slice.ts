@@ -151,7 +151,6 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     const socket = requireSocket(get().socket);
     const requestId = nextJoinRequestId();
     beginJoinRoomRequest(roomCode, requestId);
-    let rejectedByServer = false;
 
     const ack = waitForSocketAck<string, RoomJoinedPayload>({
       socket,
@@ -163,26 +162,20 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
           ? data.requestId === requestId
           : data.code === roomCode,
       mapSuccess: (data) => data.roomId,
-      shouldRejectOnError: (data) => {
-        const matches =
-          data.failedEvent !== undefined
-            ? data.failedEvent === ClientEvent.JOIN_ROOM &&
-              (data.requestId !== undefined
-                ? data.requestId === requestId
-                : data.roomCode !== undefined
-                  ? data.roomCode === roomCode
-                  : true)
-            : data.requestId !== undefined
+      shouldRejectOnError: (data) =>
+        data.failedEvent !== undefined
+          ? data.failedEvent === ClientEvent.JOIN_ROOM &&
+            (data.requestId !== undefined
               ? data.requestId === requestId
               : data.roomCode !== undefined
                 ? data.roomCode === roomCode
-                : data.code === ErrorCode.UNAUTHORIZED ||
-                  data.code === ErrorCode.INVALID_TOKEN;
-        if (matches) {
-          rejectedByServer = true;
-        }
-        return matches;
-      },
+                : true)
+          : data.requestId !== undefined
+            ? data.requestId === requestId
+            : data.roomCode !== undefined
+              ? data.roomCode === roomCode
+              : data.code === ErrorCode.UNAUTHORIZED ||
+                data.code === ErrorCode.INVALID_TOKEN,
       getErrorMessage: (data) => data.message || "Failed to join room",
     });
 
@@ -191,7 +184,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       const roomId = await ack;
       assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
     } finally {
-      finishJoinRoomRequest(requestId, rejectedByServer);
+      finishJoinRoomRequest(requestId);
     }
   },
 

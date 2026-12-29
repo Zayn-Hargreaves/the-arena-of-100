@@ -3689,7 +3689,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     // New session starts joining the same room code.
     beginJoinRoomRequest("ROOMA", "bob-req");
     // Alice's stale timeout/reject finishes late — must NOT clear Bob's entry.
-    finishJoinRoomRequest("alice-req", true);
+    finishJoinRoomRequest("alice-req");
     // Bob switches to ROOMB, which must supersede Bob's ROOMA request.
     beginJoinRoomRequest("ROOMB", "bob-req-b");
     expect(consumeSupersededJoinRequest("bob-req")).toBe(true);
@@ -3872,7 +3872,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     expect(oldSocket.removeAllListeners).toHaveBeenCalled();
     expect(oldSocket.disconnect).toHaveBeenCalled();
-    expect(consumeSupersededJoinRequest("stale-req-a")).toBe(false);
+    expect(consumeSupersededJoinRequest("stale-req-a")).toBe(true);
     expect(consumePendingJoinMatchmakingEpoch()).toBe(false);
 
     // Server-initiated restore ROOM_JOINED (no requestId) must hydrate room A.
@@ -3894,18 +3894,122 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     if (hb) clearInterval(hb);
   });
 
-  it("evicts the oldest activeJoinRequests entry at 128 without affecting newer active or superseded requestIds", () => {
+  it("treats evicted activeJoinRequests entries (>128) as stale and never lets a late ROOM_JOINED overwrite a newer room", async () => {
     resetSocketStateMaps();
     for (let i = 0; i < 129; i += 1) {
       beginJoinRoomRequest("ROOMA", `same-${i}`);
     }
     beginJoinRoomRequest("ROOMB", "req-b");
 
-    // Oldest entry (same-0) was evicted before switching to ROOMB; newer active
-    // request (same-128) is marked superseded while req-b remains active.
-    expect(consumeSupersededJoinRequest("same-0")).toBe(false);
+    // Oldest entry (same-0) was evicted from the allowlist and must be treated
+    // as stale, along with superseded same-128, while req-b stays valid.
+    expect(consumeSupersededJoinRequest("same-0")).toBe(true);
     expect(consumeSupersededJoinRequest("same-128")).toBe(true);
     expect(consumeSupersededJoinRequest("req-b")).toBe(false);
+
+    // End-to-end consumer proof: after 129 in-flight joinRoom("ROOMA") calls
+    // followed by joinRoom("ROOMB"), a late ROOM_JOINED for the evicted first
+    // ROOMA request must NOT replace ROOMB.
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const roomAJoins: Promise<void>[] = [];
+    for (let i = 0; i < 129; i += 1) {
+      roomAJoins.push(store.getState().joinRoom("ROOMA"));
+    }
+    const joinB = store.getState().joinRoom("ROOMB");
+
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const firstReqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[129]?.[1] as { requestId?: string })?.requestId;
+    expect(firstReqA).toBeTruthy();
+    expect(reqB).toBeTruthy();
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+    expect(store.getState().room?.id).toBe("room-b");
+
+    // Late ROOM_JOINED for evicted firstReqA must be treated as stale: leave
+    // room-a, compensate room-b, and keep room-b hydrated.
+    const firstJoinARejection = expect(roomAJoins[0]).rejects.toThrow(
+      "Failed to join room",
+    );
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: firstReqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await firstJoinARejection;
+    expect(store.getState().room?.id).toBe("room-b");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.LEAVE_ROOM, {
+      roomId: "room-a",
+    });
+
+    // Cleanly reject the remaining pending ROOMA joins so no timers linger.
+    const remainingAssertions = roomAJoins.slice(1).map((p, idx) => {
+      const reqId = (joinCalls[idx + 1]?.[1] as { requestId?: string })
+        ?.requestId;
+      const assertion = expect(p).rejects.toThrow("cancelled");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.ROOM_NOT_FOUND,
+        message: "cancelled",
+        failedEvent: ClientEvent.JOIN_ROOM,
+        requestId: reqId,
+        roomCode: "ROOMA",
+      });
+      return assertion;
+    });
+    await Promise.all(remainingAssertions);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
   });
 
   it("isolates ERROR by requestId for overlapping joinRoom calls on the same roomCode and ignores other-room errors without requestId", async () => {

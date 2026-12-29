@@ -141,7 +141,7 @@ function handleFailedEventError(
   if (data.failedEvent === ClientEvent.JOIN_ROOM && data.requestId) {
     const compRoomCode = consumeCompensationJoinRequest(data.requestId);
     if (compRoomCode) {
-      finishJoinRoomRequest(data.requestId, true);
+      finishJoinRoomRequest(data.requestId);
       const currentRoom = get().room;
       if (
         currentRoom?.code === compRoomCode &&
@@ -622,7 +622,6 @@ export const createConnectionSlice: StateCreator<
             }
             if (consumeSupersededJoinRequest(data.requestId)) {
               if (data.requestId !== undefined) {
-                finishJoinRoomRequest(data.requestId);
                 consumeCompensationJoinRequest(data.requestId);
               }
               const currentRoom = get().room;
@@ -656,7 +655,6 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             if (data.requestId !== undefined) {
-              finishJoinRoomRequest(data.requestId);
               consumeCompensationJoinRequest(data.requestId);
             }
             pendingTerminatedRooms.clear();

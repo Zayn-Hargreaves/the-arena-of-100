@@ -46,30 +46,19 @@ export const consumedSecondChanceBySubmissionId = new Map<
 >();
 
 // JOIN_ROOM correlation is keyed strictly by the client-generated `requestId`
-// that the server echoes on ROOM_JOINED / ERROR. Server-initiated ROOM_JOINED
-// (session restore after AUTHENTICATE) carries no requestId and is therefore
-// never treated as superseded.
-const MAX_SUPERSEDED_JOIN_REQUEST_IDS = 128;
+// that the server echoes on ROOM_JOINED / ERROR. `activeJoinRequests` is an
+// allowlist of currently valid, non-superseded, unsettled client requests: any
+// ROOM_JOINED carrying a requestId missing from this map (superseded, evicted
+// past MAX_ACTIVE_JOIN_REQUESTS, already settled, or from a prior socket) is
+// treated as stale. Server-initiated ROOM_JOINED (session restore after
+// AUTHENTICATE) carries no requestId and is never treated as stale.
 const MAX_ACTIVE_JOIN_REQUESTS = 128;
 const activeJoinRequests = new Map<string, string>();
-const supersededJoinRequestIds = new Set<string>();
 const compensationJoinRequests = new Map<string, string>();
 const activeCreateRoomOriginRoomIds = new Map<number, string | null>();
 let createRoomRequestSeq = 0;
 let matchmakingQueueEpoch = 0;
 let hasPendingJoinMatchmakingEpoch = false;
-
-function markSupersededJoinRequestId(requestId: string): void {
-  if (supersededJoinRequestIds.has(requestId)) {
-    supersededJoinRequestIds.delete(requestId);
-  } else if (supersededJoinRequestIds.size >= MAX_SUPERSEDED_JOIN_REQUEST_IDS) {
-    const oldest = supersededJoinRequestIds.values().next().value;
-    if (oldest !== undefined) {
-      supersededJoinRequestIds.delete(oldest);
-    }
-  }
-  supersededJoinRequestIds.add(requestId);
-}
 
 export function beginJoinRoomRequest(
   roomCode: string,
@@ -77,7 +66,8 @@ export function beginJoinRoomRequest(
 ): void {
   for (const [activeReqId, activeCode] of activeJoinRequests.entries()) {
     if (activeCode !== roomCode) {
-      markSupersededJoinRequestId(activeReqId);
+      activeJoinRequests.delete(activeReqId);
+      consumeCompensationJoinRequest(activeReqId);
     }
   }
   if (activeJoinRequests.has(requestId)) {
@@ -86,41 +76,35 @@ export function beginJoinRoomRequest(
     const oldestReqId = activeJoinRequests.keys().next().value;
     if (oldestReqId !== undefined) {
       activeJoinRequests.delete(oldestReqId);
+      consumeCompensationJoinRequest(oldestReqId);
     }
   }
   activeJoinRequests.set(requestId, roomCode);
 }
 
 /**
- * Marks a join request as settled. A superseded request that the server
- * explicitly rejected can never produce a late ROOM_JOINED, so its superseded
- * marker is dropped; on timeout the marker is kept so a late ROOM_JOINED is
- * still ignored.
+ * Removes a join request from the active allowlist once settled.
  */
-export function finishJoinRoomRequest(
-  requestId: string,
-  rejectedByServer = false,
-): void {
-  const wasActive = activeJoinRequests.delete(requestId);
-  if (wasActive && rejectedByServer) {
-    supersededJoinRequestIds.delete(requestId);
-  }
+export function finishJoinRoomRequest(requestId: string): void {
+  activeJoinRequests.delete(requestId);
 }
 
 export function supersedeAllActiveJoinRooms(): void {
   for (const activeReqId of activeJoinRequests.keys()) {
-    markSupersededJoinRequestId(activeReqId);
+    consumeCompensationJoinRequest(activeReqId);
   }
+  activeJoinRequests.clear();
 }
 
 /**
- * Returns true (and consumes the marker) when a ROOM_JOINED belongs to a join
- * request the user has since abandoned. ROOM_JOINED without a requestId is a
- * server-initiated restore and is never superseded.
+ * Consumes a client requestId from the active allowlist and returns true when
+ * the ROOM_JOINED is stale (superseded, evicted, already settled, or unknown).
+ * ROOM_JOINED without a requestId is a server-initiated restore and is never
+ * treated as stale.
  */
 export function consumeSupersededJoinRequest(requestId?: string): boolean {
   if (requestId === undefined) return false;
-  return supersededJoinRequestIds.delete(requestId);
+  return !activeJoinRequests.delete(requestId);
 }
 
 export function beginCreateRoomRequest(originRoomId: string | null): number {
@@ -141,8 +125,8 @@ export function finishCreateRoomRequest(token: number): void {
 }
 
 export function hasActiveJoinRequestForRoom(roomCode: string): boolean {
-  for (const [reqId, code] of activeJoinRequests.entries()) {
-    if (code === roomCode && !supersededJoinRequestIds.has(reqId)) {
+  for (const code of activeJoinRequests.values()) {
+    if (code === roomCode) {
       return true;
     }
   }
@@ -157,12 +141,7 @@ export function hasPendingRoomTransition(
       return true;
     }
   }
-  for (const reqId of activeJoinRequests.keys()) {
-    if (!supersededJoinRequestIds.has(reqId)) {
-      return true;
-    }
-  }
-  return false;
+  return activeJoinRequests.size > 0;
 }
 
 export function trackCompensationJoinRequest(
@@ -193,7 +172,6 @@ export function consumeCompensationJoinRequest(
 
 export function clearJoinRoomTrackingState(): void {
   activeJoinRequests.clear();
-  supersededJoinRequestIds.clear();
   compensationJoinRequests.clear();
   activeCreateRoomOriginRoomIds.clear();
 }
