@@ -71,11 +71,13 @@ let requestedSnapshotMatchId: string | null = null;
 export function beginJoinRoomRequest(
   roomCode: string,
   requestId: string,
-): void {
+): string[] {
+  const supersededCompRoomCodes: string[] = [];
   for (const [activeReqId, activeCode] of activeJoinRequests.entries()) {
     if (activeCode !== roomCode) {
       activeJoinRequests.delete(activeReqId);
-      consumeCompensationJoinRequest(activeReqId);
+      const compCode = consumeCompensationJoinRequest(activeReqId);
+      if (compCode) supersededCompRoomCodes.push(compCode);
     }
   }
   if (activeJoinRequests.has(requestId)) {
@@ -84,10 +86,12 @@ export function beginJoinRoomRequest(
     const oldestReqId = activeJoinRequests.keys().next().value;
     if (oldestReqId !== undefined) {
       activeJoinRequests.delete(oldestReqId);
-      consumeCompensationJoinRequest(oldestReqId);
+      const compCode = consumeCompensationJoinRequest(oldestReqId);
+      if (compCode) supersededCompRoomCodes.push(compCode);
     }
   }
   activeJoinRequests.set(requestId, roomCode);
+  return supersededCompRoomCodes;
 }
 
 /**
@@ -97,11 +101,14 @@ export function finishJoinRoomRequest(requestId: string): boolean {
   return activeJoinRequests.delete(requestId);
 }
 
-export function supersedeAllActiveJoinRooms(): void {
+export function supersedeAllActiveJoinRooms(): string[] {
+  const supersededCompRoomCodes: string[] = [];
   for (const activeReqId of activeJoinRequests.keys()) {
-    consumeCompensationJoinRequest(activeReqId);
+    const compCode = consumeCompensationJoinRequest(activeReqId);
+    if (compCode) supersededCompRoomCodes.push(compCode);
   }
   activeJoinRequests.clear();
+  return supersededCompRoomCodes;
 }
 
 /**

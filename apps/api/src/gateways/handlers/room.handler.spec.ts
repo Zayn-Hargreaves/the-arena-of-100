@@ -1423,5 +1423,101 @@ describe("RoomHandler", () => {
       expect(client.leave).not.toHaveBeenCalledWith("room:r-active");
       expect(client.join).toHaveBeenCalledWith("room:r-spec");
     });
+
+    it("records ownedRoomChannels with current socketAuthEpoch before joining room and membership channels", async () => {
+      client.data.socketAuthEpoch = 2;
+      const recordedBeforeJoin: Record<
+        string,
+        { epoch: number; userId: string } | undefined
+      > = {};
+      vi.mocked(client.join).mockImplementation(async (channel: any) => {
+        const owned = client.data.ownedRoomChannels as
+          | Map<string, { epoch: number; userId: string }>
+          | undefined;
+        recordedBeforeJoin[String(channel)] = owned?.get(String(channel));
+      });
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r-rejoin",
+        code: "REJ001",
+        hostId: "u1",
+        type: "PRIVATE",
+        status: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [{ id: "rp-new", userId: "u1", user: { username: "Alice" } }],
+      } as any);
+
+      await handler.handleJoinRoom(client, { roomCode: "REJ001" });
+
+      expect(recordedBeforeJoin["room-sub:r-rejoin:u1:rp-new"]).toEqual({
+        epoch: 2,
+        userId: "u1",
+      });
+      expect(recordedBeforeJoin["room:r-rejoin"]).toEqual({
+        epoch: 2,
+        userId: "u1",
+      });
+    });
+
+    it("aborts join without recording ownership or joining channels when socketAuthEpoch changes during await", async () => {
+      client.data.socketAuthEpoch = 1;
+      vi.mocked(roomService.joinRoom).mockImplementationOnce(async () => {
+        // Re-auth bumps socketAuthEpoch while DB join is in flight.
+        client.data.socketAuthEpoch = 2;
+        return {
+          id: "r-stale",
+          code: "STL001",
+          hostId: "u1",
+          type: "PRIVATE",
+          status: RoomStatus.WAITING,
+          maxPlayers: 10,
+          currentMatchId: null,
+          joined: true,
+          joinedAs: "PLAYER",
+          players: [{ id: "rp-1", userId: "u1", user: { username: "Alice" } }],
+        } as any;
+      });
+
+      await handler.handleJoinRoom(client, { roomCode: "STL001" });
+
+      expect(client.data.ownedRoomChannels).toBeUndefined();
+      expect(client.join).not.toHaveBeenCalled();
+      expect(client.emit).not.toHaveBeenCalledWith(
+        ServerEvent.ROOM_JOINED,
+        expect.anything(),
+      );
+    });
+
+    it("aborts join without recording ownership or joining channels when userId switches during await", async () => {
+      client.data.socketAuthEpoch = 1;
+      vi.mocked(roomService.joinRoom).mockImplementationOnce(async () => {
+        // Socket switches identity to u2 while join is in flight.
+        client.data.userId = "u2";
+        client.data.socketAuthEpoch = 2;
+        return {
+          id: "r-u1",
+          code: "SWC001",
+          hostId: "u1",
+          type: "PRIVATE",
+          status: RoomStatus.WAITING,
+          maxPlayers: 10,
+          currentMatchId: null,
+          joined: true,
+          joinedAs: "PLAYER",
+          players: [{ id: "rp-u1", userId: "u1", user: { username: "Alice" } }],
+        } as any;
+      });
+
+      await handler.handleJoinRoom(client, { roomCode: "SWC001" });
+
+      expect(client.data.ownedRoomChannels).toBeUndefined();
+      expect(client.join).not.toHaveBeenCalled();
+      expect(client.emit).not.toHaveBeenCalledWith(
+        ServerEvent.ROOM_JOINED,
+        expect.anything(),
+      );
+    });
   });
 });

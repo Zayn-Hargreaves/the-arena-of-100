@@ -159,6 +159,10 @@ export class RoomHandler extends BaseHandler {
     payload: JoinRoomPayload,
   ): Promise<void> {
     const userId = this.requireAuth(client);
+    const socketAuthEpoch =
+      typeof client.data?.socketAuthEpoch === "number"
+        ? client.data.socketAuthEpoch
+        : undefined;
 
     if (!payload.roomCode) throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
 
@@ -187,12 +191,18 @@ export class RoomHandler extends BaseHandler {
     // Spectators do not transfer active room membership, so keep their
     // existing socket room subscriptions intact when spectating another room,
     // while dropping any stale player membership tag for this room.
+    if (!this.isCurrentSocketIdentity(client, userId, socketAuthEpoch)) {
+      return;
+    }
     if (!isSpectator) {
       await this.leaveOtherSocketRooms(client, room.id, membershipChannel);
     } else {
       await this.leaveStaleRoomMembershipChannels(client, room.id, userId);
     }
 
+    if (!this.isCurrentSocketIdentity(client, userId, socketAuthEpoch)) {
+      return;
+    }
     if (!useSharedAutoLeaveHook && isActiveJoin) {
       await this.notifyPriorRoomsLeft(
         client.nsp.server,
@@ -203,10 +213,33 @@ export class RoomHandler extends BaseHandler {
       );
     }
 
-    if (membershipChannel) {
-      await client.join(membershipChannel);
+    if (!this.isCurrentSocketIdentity(client, userId, socketAuthEpoch)) {
+      return;
     }
-    await client.join(getRoomChannel(room.id));
+    if (membershipChannel) {
+      this.markRoomChannelOwned(
+        client,
+        membershipChannel,
+        userId,
+        socketAuthEpoch,
+      );
+      await client.join(membershipChannel);
+      if (!this.isCurrentSocketIdentity(client, userId, socketAuthEpoch)) {
+        this.leaveChannelIfNotReowned(
+          client,
+          membershipChannel,
+          socketAuthEpoch,
+        );
+        return;
+      }
+    }
+    const roomChannel = getRoomChannel(room.id);
+    this.markRoomChannelOwned(client, roomChannel, userId, socketAuthEpoch);
+    await client.join(roomChannel);
+    if (!this.isCurrentSocketIdentity(client, userId, socketAuthEpoch)) {
+      this.leaveChannelIfNotReowned(client, roomChannel, socketAuthEpoch);
+      return;
+    }
 
     // The presence sweep (every 5s) only sees a player as online once
     // this key exists — otherwise a player who joins and is still
@@ -255,6 +288,67 @@ export class RoomHandler extends BaseHandler {
     this.logger.log(
       `${isSpectator ? "Spectator" : "Player"} ${userId} joined room ${room.code} via socket (mode=${room.joinedAs})`,
     );
+  }
+
+  private isCurrentSocketIdentity(
+    client: Socket,
+    userId: string,
+    socketAuthEpoch?: number,
+  ): boolean {
+    if (client.data?.userId !== userId) return false;
+    if (
+      socketAuthEpoch !== undefined &&
+      client.data?.socketAuthEpoch !== socketAuthEpoch
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private markRoomChannelOwned(
+    client: Socket,
+    channel: string,
+    userId: string,
+    socketAuthEpoch?: number,
+  ): void {
+    if (typeof socketAuthEpoch !== "number") return;
+    let owned = client.data.ownedRoomChannels as
+      | Map<string, { epoch: number; userId: string }>
+      | undefined;
+    if (!owned) {
+      owned = new Map<string, { epoch: number; userId: string }>();
+      client.data.ownedRoomChannels = owned;
+    }
+    const currentOwner = owned.get(channel);
+    if (!currentOwner || socketAuthEpoch >= currentOwner.epoch) {
+      owned.set(channel, { epoch: socketAuthEpoch, userId });
+    }
+  }
+
+  private leaveChannelIfNotReowned(
+    client: Socket,
+    channel: string,
+    socketAuthEpoch?: number,
+  ): void {
+    if (typeof socketAuthEpoch === "number") {
+      const owned = client.data?.ownedRoomChannels as
+        | Map<string, { epoch: number; userId: string }>
+        | undefined;
+      const currentOwner = owned?.get(channel);
+      const activeUserId = (client.data?.pendingAuthUserId ??
+        client.data?.userId) as string | undefined;
+      if (
+        currentOwner !== undefined &&
+        currentOwner.epoch > socketAuthEpoch &&
+        currentOwner.userId === activeUserId
+      ) {
+        return;
+      }
+      if (currentOwner?.epoch === socketAuthEpoch) {
+        owned?.delete(channel);
+      }
+    }
+    void client.leave(channel);
   }
 
   private deleteOwnedRoomChannel(client: Socket, channel: string): void {

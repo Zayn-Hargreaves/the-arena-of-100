@@ -256,7 +256,7 @@ describe("MatchmakingQueueStore (Redis Integration)", () => {
     }
   });
 
-  it("preserves a higher sequence counter when rewriting a lower-seq ticket and recovers when sequence key is missing", async () => {
+  it("rejects lower-seq writes against a higher sequence counter, allows equal-seq writes, and recovers when sequence key is missing", async () => {
     if (!envReady) return;
 
     const client = realRedis.getClient();
@@ -276,15 +276,34 @@ describe("MatchmakingQueueStore (Redis Integration)", () => {
       };
       await expect(store.addTicketIfLatest(t3)).resolves.toBe(true);
 
-      // Higher counter must not regress when rewriting ticket with joinSeq = 3.
+      // Higher counter must reject a lower-seq write without regressing the counter.
       await client.set(seqKey, "10", "EX", 300);
-      await expect(store.addTicketIfLatest(t3)).resolves.toBe(true);
+      await expect(store.addTicketIfLatest(t3)).resolves.toBe(false);
       expect(await client.get(seqKey)).toBe("10");
+
+      // Even after the ticket key is deleted, a lower-seq attempt must be rejected.
+      await client.del(ticketKey);
+      await expect(store.addTicketIfLatest(t3)).resolves.toBe(false);
+      await expect(store.getTicket(uniqueId)).resolves.toBeNull();
+      expect(await client.get(seqKey)).toBe("10");
+
+      // Equal-seq write (e.g. same-attempt requeue) must still be accepted.
+      const t10: MatchmakingTicket = {
+        ...t3,
+        socketId: "sock-10",
+        ticketId: "t10",
+        joinSeq: 10,
+      };
+      await expect(store.addTicketIfLatest(t10)).resolves.toBe(true);
+      await expect(store.getTicket(uniqueId)).resolves.toMatchObject({
+        ticketId: "t10",
+        joinSeq: 10,
+      });
       await expect(store.nextJoinSeq(uniqueId)).resolves.toBe(11);
 
-      // Missing counter must recover from the live ticket's joinSeq = 3.
+      // Missing counter must recover from the live ticket's joinSeq = 10.
       await client.del(seqKey);
-      await expect(store.nextJoinSeq(uniqueId)).resolves.toBe(4);
+      await expect(store.nextJoinSeq(uniqueId)).resolves.toBe(11);
     } finally {
       await store.removeTicket(uniqueId);
       await client.del(ticketKey, seqKey);

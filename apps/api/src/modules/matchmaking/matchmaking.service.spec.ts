@@ -183,6 +183,24 @@ describe("MatchmakingService", () => {
     expect(statusA.queueAttemptId).toBe("attempt-b");
   });
 
+  it("returns unqueued status with echoed queueAttemptId when addTicketIfLatest rejects and no ticket exists", async () => {
+    mockQueueStore.addTicketIfLatest.mockResolvedValueOnce(false);
+    mockQueueStore.getTicket.mockResolvedValue(null);
+    mockQueueStore.getQueueCount.mockResolvedValue(2);
+
+    const status = await service.joinQueue(
+      { id: "u1", username: "Alice", elo: 1400 },
+      "sock-stale",
+      "ALL",
+      "attempt-stale",
+    );
+
+    expect(status.isQueued).toBe(false);
+    expect(status.queuedAt).toBeNull();
+    expect(status.queueAttemptId).toBe("attempt-stale");
+    expect(status.playersInQueue).toBe(2);
+  });
+
   it("returns unqueued status when ticket does not exist", async () => {
     mockQueueStore.getTicket.mockResolvedValue(null);
     mockQueueStore.getQueueCount.mockResolvedValue(5);

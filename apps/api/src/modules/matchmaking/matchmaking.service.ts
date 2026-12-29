@@ -65,7 +65,11 @@ export class MatchmakingService {
       );
     }
 
-    return this.getQueueStatus(user.id);
+    const status = await this.getQueueStatus(user.id);
+    if (!written && !status.isQueued && status.queueAttemptId === null) {
+      return { ...status, queueAttemptId: ticket.ticketId };
+    }
+    return status;
   }
 
   /**

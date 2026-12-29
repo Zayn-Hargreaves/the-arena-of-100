@@ -18,6 +18,7 @@ import {
   finishJoinRoomRequest,
   hasPendingRoomTransition,
   markCompensationJoinRequestTimedOut,
+  markRoomNeedsCompensation,
   trackCompensationJoinRequest,
 } from "./socket-store.state-maps";
 
@@ -216,17 +217,17 @@ export function emitCompensationJoinRoom(
       if (onUnconfirmedTimeout) {
         const graceTimer = setTimeout(() => {
           const currentRoom = get().room;
-          if (
-            get().socket !== socket ||
-            currentRoom?.code !== roomCode ||
-            hasPendingRoomTransition(currentRoom.id)
-          ) {
+          if (get().socket !== socket || currentRoom?.code !== roomCode) {
             return;
           }
           const timedOutCode = consumeTimedOutCompensationJoinRequest(
             compensationRequestId,
           );
           if (timedOutCode !== roomCode) return;
+          if (hasPendingRoomTransition(currentRoom.id)) {
+            markRoomNeedsCompensation(currentRoom.id, currentRoom.code);
+            return;
+          }
           onUnconfirmedTimeout();
         }, JOIN_ROOM_TIMEOUT_MS);
         graceTimer.unref?.();

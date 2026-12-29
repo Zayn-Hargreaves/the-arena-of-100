@@ -19,7 +19,10 @@ import {
   LobbyStartControls,
   LobbyProfessorBriefing,
 } from "@/components/lobby";
-import { useLobbyLifecycle } from "@/hooks/use-lobby-lifecycle";
+import {
+  matchesLobbyTermination,
+  useLobbyLifecycle,
+} from "@/hooks/use-lobby-lifecycle";
 
 interface LobbyPageProps {
   params: Promise<{ roomCode: string }>;
@@ -227,15 +230,14 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
       terminationNotifiedRef.current = false;
       const state = useSocketStore.getState();
       const { roomId: trackedRoomId, matchId: trackedMatchId } = sessionForCode;
-      const matchesThisLobby =
-        state.terminatedRoomCode !== null
-          ? state.terminatedRoomCode === roomCode
-          : state.terminatedRoomId !== null
-            ? trackedRoomId !== null && state.terminatedRoomId === trackedRoomId
-            : state.terminatedMatchId !== null
-              ? trackedMatchId !== null &&
-                state.terminatedMatchId === trackedMatchId
-              : true;
+      const matchesThisLobby = matchesLobbyTermination({
+        roomCode,
+        observedRoomId: trackedRoomId,
+        observedMatchId: trackedMatchId,
+        terminatedRoomCode: state.terminatedRoomCode,
+        terminatedRoomId: state.terminatedRoomId,
+        terminatedMatchId: state.terminatedMatchId,
+      });
       if (matchesThisLobby) {
         const cleared = getClearedTerminationState(state);
         if (cleared) {

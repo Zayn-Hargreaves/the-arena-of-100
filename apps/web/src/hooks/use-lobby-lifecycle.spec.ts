@@ -23,6 +23,8 @@ type StoreSnapshot = {
   isConnected: boolean;
   roomTerminated: boolean;
   terminatedRoomCode: string | null;
+  terminatedRoomId: string | null;
+  terminatedMatchId: string | null;
   userId: string | null;
   username: string | null;
   room: {
@@ -40,6 +42,8 @@ const store: StoreSnapshot = {
   isConnected: true,
   roomTerminated: false,
   terminatedRoomCode: null,
+  terminatedRoomId: null,
+  terminatedMatchId: null,
   userId: "u1",
   username: "Alice",
   room: null,
@@ -53,6 +57,8 @@ vi.mock("@/stores/socket-store", () => ({
         isConnected: store.isConnected,
         roomTerminated: store.roomTerminated,
         terminatedRoomCode: store.terminatedRoomCode,
+        terminatedRoomId: store.terminatedRoomId,
+        terminatedMatchId: store.terminatedMatchId,
         userId: store.userId,
         username: store.username,
         room: store.room,
@@ -75,6 +81,8 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     store.isConnected = true;
     store.roomTerminated = false;
     store.terminatedRoomCode = null;
+    store.terminatedRoomId = null;
+    store.terminatedMatchId = null;
     store.userId = "u1";
     store.username = "Alice";
     store.room = null;
@@ -635,5 +643,43 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
 
     expect(result.current.joinError).toBeNull();
     expect(result.current.joining).toBe(false);
+  });
+
+  it("matches terminatedRoomId against the observed roomId when terminatedRoomCode is null", async () => {
+    store.joinRoom = vi.fn().mockResolvedValue(undefined);
+    store.room = {
+      id: "room-a",
+      code: "ROOMA",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+    expect(result.current.isRoomTerminated).toBe(false);
+
+    // Room B terminates while room is cleared and terminatedRoomCode is null:
+    // observed room A must NOT be treated as terminated.
+    await act(async () => {
+      store.room = null;
+      store.roomTerminated = true;
+      store.terminatedRoomCode = null;
+      store.terminatedRoomId = "room-b";
+      store.terminatedMatchId = "match-b";
+    });
+    rerender({ code: "ROOMA" });
+    expect(result.current.isRoomTerminated).toBe(false);
+
+    // When terminatedRoomId matches observed room A, room A IS terminated.
+    await act(async () => {
+      store.terminatedRoomId = "room-a";
+      store.terminatedMatchId = "match-a";
+    });
+    rerender({ code: "ROOMA" });
+    expect(result.current.isRoomTerminated).toBe(true);
   });
 });

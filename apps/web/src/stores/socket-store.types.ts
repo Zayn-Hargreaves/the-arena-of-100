@@ -188,7 +188,7 @@ export interface SocketState extends ConnectionState {
   terminatedMatchId: string | null;
 
   connect: () => Promise<void>;
-  disconnect: () => void;
+  disconnect: (reason?: "auth_failure") => void;
   authenticate: (nickname: string) => Promise<void>;
   updateAuth: (auth: {
     accessToken: string;

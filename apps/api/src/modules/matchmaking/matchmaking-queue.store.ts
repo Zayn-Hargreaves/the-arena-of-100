@@ -45,24 +45,26 @@ const NEXT_JOIN_SEQ_SCRIPT = `
 `;
 
 const ADD_TICKET_IF_LATEST_SCRIPT = `
+  local nextSeq = tonumber(ARGV[3])
+  local currentSeq = tonumber(redis.call('GET', KEYS[3]) or '0')
+  if nextSeq and nextSeq < currentSeq then
+    return 0
+  end
   local existingRaw = redis.call('GET', KEYS[1])
   local existingSeq = nil
   if existingRaw then
     local ok, existing = pcall(cjson.decode, existingRaw)
     if ok and type(existing) == 'table' then
       existingSeq = tonumber(existing.joinSeq)
-      local nextSeq = tonumber(ARGV[3])
       if existingSeq and nextSeq and nextSeq < existingSeq then
         return 0
       end
     end
   end
   local ttl = tonumber(ARGV[4])
-  local nextSeq = tonumber(ARGV[3])
   redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
   redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), ARGV[5])
   if nextSeq or existingSeq then
-    local currentSeq = tonumber(redis.call('GET', KEYS[3]) or '0')
     local targetSeq = math.max(currentSeq, existingSeq or 0, nextSeq or 0)
     redis.call('SET', KEYS[3], tostring(targetSeq), 'EX', ttl)
   end

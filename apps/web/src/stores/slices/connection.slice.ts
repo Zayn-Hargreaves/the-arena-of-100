@@ -115,7 +115,7 @@ export interface ConnectionSlice {
   error: string | null;
 
   connect: () => Promise<void>;
-  disconnect: () => void;
+  disconnect: (reason?: "auth_failure") => void;
 }
 
 type SliceGet = () => SocketState;
@@ -180,26 +180,27 @@ function handleFailedEventError(
     if (compRoomCode) {
       finishJoinRoomRequest(data.requestId);
       const currentRoom = get().room;
-      if (
-        currentRoom?.code === compRoomCode &&
-        !hasPendingRoomTransition(currentRoom.id)
-      ) {
-        clearRoomNeedsCompensation();
-        clearTopicVoteState();
-        clearCardCommandState();
-        set({
-          room: null,
-          match: null,
-          cardState: createInitialCardState(),
-          topicVoting: null,
-          lastAnswerResult: null,
-          pendingAnswer: null,
-          remainingCount: null,
-          lastSeenSeqNo: 0,
-          isEliminated: false,
-          eliminationReason: null,
-          error: data.message,
-        });
+      if (currentRoom?.code === compRoomCode) {
+        if (hasPendingRoomTransition(currentRoom.id)) {
+          markRoomNeedsCompensation(currentRoom.id, compRoomCode);
+        } else {
+          clearRoomNeedsCompensation();
+          clearTopicVoteState();
+          clearCardCommandState();
+          set({
+            room: null,
+            match: null,
+            cardState: createInitialCardState(),
+            topicVoting: null,
+            lastAnswerResult: null,
+            pendingAnswer: null,
+            remainingCount: null,
+            lastSeenSeqNo: 0,
+            isEliminated: false,
+            eliminationReason: null,
+            error: data.message,
+          });
+        }
       }
       return;
     }
@@ -386,6 +387,7 @@ export const createConnectionSlice: StateCreator<
 > = (set, get) => {
   let inFlightConnectPromise: Promise<void> | null = null;
   let connectGeneration = 0;
+  let authFailureDisconnectGeneration = -1;
 
   return {
     socket: null,
@@ -1601,6 +1603,15 @@ export const createConnectionSlice: StateCreator<
             ) {
               return get().connect();
             }
+            if (
+              tokenResult.status === "missing" &&
+              authFailureDisconnectGeneration === generation &&
+              get().socket === null
+            ) {
+              authFailureDisconnectGeneration = -1;
+              set({ error: "Authentication required" });
+              throw new Error("Authentication required");
+            }
             return;
           }
 
@@ -1730,9 +1741,13 @@ export const createConnectionSlice: StateCreator<
       return connectPromise;
     },
 
-    disconnect: () => {
+    disconnect: (reason?: "auth_failure") => {
+      const disconnectedGeneration = connectGeneration;
       connectGeneration++;
       inFlightConnectPromise = null;
+      if (reason === "auth_failure") {
+        authFailureDisconnectGeneration = disconnectedGeneration;
+      }
 
       const { socket, heartbeatInterval } = get();
       if (heartbeatInterval) {

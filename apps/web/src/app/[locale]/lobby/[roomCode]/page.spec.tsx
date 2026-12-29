@@ -227,6 +227,8 @@ describe("LobbyPage — scoped room termination handling", () => {
     });
 
     const utils = await renderLobby("ROOMA");
+    expect(h.toast).not.toHaveBeenCalled();
+    expect(h.push).not.toHaveBeenCalled();
     utils.unmount();
     expect(h.setState).not.toHaveBeenCalled();
   });

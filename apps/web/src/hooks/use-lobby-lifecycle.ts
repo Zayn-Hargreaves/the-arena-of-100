@@ -17,6 +17,33 @@ import { RoomTerminatedError } from "@/stores/socket-store.helpers";
  * human-readable `roomStatusMessage` is built by the caller (LobbyPage) using
  * `useTranslations("lobby.status")` so the hook stays a pure domain adapter.
  */
+export function matchesLobbyTermination(params: {
+  roomCode: string;
+  observedRoomId: string | null;
+  observedMatchId?: string | null;
+  terminatedRoomCode: string | null | undefined;
+  terminatedRoomId: string | null | undefined;
+  terminatedMatchId?: string | null | undefined;
+}): boolean {
+  const terminatedRoomCode = params.terminatedRoomCode ?? null;
+  const terminatedRoomId = params.terminatedRoomId ?? null;
+  const terminatedMatchId = params.terminatedMatchId ?? null;
+  if (terminatedRoomCode !== null) {
+    return terminatedRoomCode === params.roomCode;
+  }
+  if (terminatedRoomId !== null) {
+    return (
+      params.observedRoomId !== null &&
+      terminatedRoomId === params.observedRoomId
+    );
+  }
+  if (terminatedMatchId !== null) {
+    const observedMatchId = params.observedMatchId ?? null;
+    return observedMatchId !== null && terminatedMatchId === observedMatchId;
+  }
+  return true;
+}
+
 export function useLobbyLifecycle(roomCode: string) {
   const {
     room,
@@ -25,6 +52,8 @@ export function useLobbyLifecycle(roomCode: string) {
     isConnected,
     roomTerminated,
     terminatedRoomCode,
+    terminatedRoomId,
+    terminatedMatchId,
     joinRoom,
   } = useSocketStore(
     useShallow((state) => ({
@@ -34,6 +63,8 @@ export function useLobbyLifecycle(roomCode: string) {
       isConnected: state.isConnected,
       roomTerminated: state.roomTerminated,
       terminatedRoomCode: state.terminatedRoomCode,
+      terminatedRoomId: state.terminatedRoomId,
+      terminatedMatchId: state.terminatedMatchId,
       joinRoom: state.joinRoom,
     })),
   );
@@ -98,23 +129,44 @@ export function useLobbyLifecycle(roomCode: string) {
   // navigating from a terminated room A to a new room B still emits joinRoom(B)
   // and never inherits A's termination state when joinRoom(B) fails for another
   // reason (e.g. timeout or server error).
-  const observedRoomCodeRef = useRef<string | null>(
-    room?.code === roomCode ? roomCode : null,
+  const observedRoomRef = useRef<{
+    code: string;
+    id: string;
+    matchId: string | null;
+  } | null>(
+    room?.code === roomCode
+      ? {
+          code: roomCode,
+          id: room.id,
+          matchId: room.currentMatchId ?? null,
+        }
+      : null,
   );
   const terminatedRoomCodeRef = useRef<string | null>(null);
 
   if (room?.code === roomCode) {
-    observedRoomCodeRef.current = roomCode;
-  } else if (observedRoomCodeRef.current !== roomCode) {
-    observedRoomCodeRef.current = null;
+    observedRoomRef.current = {
+      code: roomCode,
+      id: room.id,
+      matchId: room.currentMatchId ?? null,
+    };
+  } else if (observedRoomRef.current?.code !== roomCode) {
+    observedRoomRef.current = null;
   }
 
   const isStoreTerminatedForCurrentRoom =
     roomTerminated && terminatedRoomCode === roomCode;
   const isObservedRoomTerminated =
     roomTerminated &&
-    observedRoomCodeRef.current === roomCode &&
-    (terminatedRoomCode == null || terminatedRoomCode === roomCode);
+    observedRoomRef.current?.code === roomCode &&
+    matchesLobbyTermination({
+      roomCode,
+      observedRoomId: observedRoomRef.current.id,
+      observedMatchId: observedRoomRef.current.matchId,
+      terminatedRoomCode,
+      terminatedRoomId,
+      terminatedMatchId,
+    });
 
   if (isStoreTerminatedForCurrentRoom || isObservedRoomTerminated) {
     terminatedRoomCodeRef.current = roomCode;

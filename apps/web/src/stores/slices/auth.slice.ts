@@ -157,7 +157,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
             return null;
           }
           if (generation === authGeneration) {
-            get().disconnect();
+            get().disconnect("auth_failure");
             clearPendingJoinMatchmakingEpoch();
             clearJoinRoomTrackingState();
             clearCancelledQueueAttempts();

@@ -33,6 +33,7 @@ import {
   finishJoinRoomRequest,
   markJoinMatchmakingEpoch,
   markQueueAttemptCancelled,
+  markRoomNeedsCompensation,
   supersedeAllActiveJoinRooms,
 } from "../socket-store.state-maps";
 
@@ -117,8 +118,12 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
 
   createRoom: async (config) => {
     const socket = requireSocket(get().socket);
-    supersedeAllActiveJoinRooms();
-    const createRequestToken = beginCreateRoomRequest(get().room?.id ?? null);
+    const currentRoom = get().room;
+    const supersededCompCodes = supersedeAllActiveJoinRooms();
+    if (currentRoom && supersededCompCodes.includes(currentRoom.code)) {
+      markRoomNeedsCompensation(currentRoom.id, currentRoom.code);
+    }
+    const createRequestToken = beginCreateRoomRequest(currentRoom?.id ?? null);
 
     const ack = waitForSocketAck<
       { roomId: string; code: string },
@@ -166,7 +171,11 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
   joinRoom: async (roomCode: string) => {
     const socket = requireSocket(get().socket);
     const requestId = nextJoinRequestId();
-    beginJoinRoomRequest(roomCode, requestId);
+    const currentRoom = get().room;
+    const supersededCompCodes = beginJoinRoomRequest(roomCode, requestId);
+    if (currentRoom && supersededCompCodes.includes(currentRoom.code)) {
+      markRoomNeedsCompensation(currentRoom.id, currentRoom.code);
+    }
 
     const ack = waitForSocketAck<string, RoomJoinedPayload>({
       socket,
