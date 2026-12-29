@@ -477,6 +477,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: null,
     });
 
     aliceSocket.trigger(ServerEvent.ROOM_TERMINATED, {
@@ -1861,6 +1862,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: null,
     });
 
     // Trailing SNAPSHOT for match-term-mm is also suppressed.
@@ -3631,6 +3633,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: expect.any(String),
     });
 
     const hb = store.getState().heartbeatInterval;
@@ -3853,6 +3856,94 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().roomTerminated).toBe(true);
     expect(store.getState().terminatedRoomId).toBe("room-r");
     expect(store.getState().terminatedMatchId).toBe("match-m");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("drops stale MATCHMAKING_STATUS and MATCHMAKING_MATCHED from a prior queueAttemptId while accepting the active attempt", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Attempt 1
+    store.getState().joinMatchmaking("SCIENCE");
+    const firstAttemptId = store.getState().matchmaking.queueAttemptId;
+    expect(firstAttemptId).toBeTruthy();
+
+    // User cancels and re-queues as attempt 2
+    store.getState().leaveMatchmaking();
+    expect(store.getState().matchmaking.queueAttemptId).toBeNull();
+    store.getState().joinMatchmaking("HISTORY");
+    const secondAttemptId = store.getState().matchmaking.queueAttemptId;
+    expect(secondAttemptId).toBeTruthy();
+    expect(secondAttemptId).not.toBe(firstAttemptId);
+
+    // Late status and matched events from attempt 1 must be ignored.
+    socket.trigger(ServerEvent.MATCHMAKING_STATUS, {
+      isQueued: true,
+      queuedAt: 1000,
+      elapsedSeconds: 5,
+      estimatedWaitSeconds: 20,
+      playersInQueue: 9,
+      queueAttemptId: firstAttemptId,
+    });
+    expect(store.getState().matchmaking.isQueued).toBe(false);
+    expect(store.getState().matchmaking.queueAttemptId).toBe(secondAttemptId);
+
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-old",
+      roomCode: "OLD111",
+      matchId: "match-old",
+      queueAttemptId: firstAttemptId,
+    });
+    expect(store.getState().matchmaking.matchedRoomId).toBeNull();
+    expect(store.getState().match).toBeNull();
+
+    // Active attempt 2 events apply normally.
+    socket.trigger(ServerEvent.MATCHMAKING_STATUS, {
+      isQueued: true,
+      queuedAt: 2000,
+      elapsedSeconds: 1,
+      estimatedWaitSeconds: 24,
+      playersInQueue: 4,
+      queueAttemptId: secondAttemptId,
+    });
+    expect(store.getState().matchmaking.isQueued).toBe(true);
+    expect(store.getState().matchmaking.playersInQueue).toBe(4);
+
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-new",
+      roomCode: "NEW222",
+      matchId: "match-new",
+      queueAttemptId: secondAttemptId,
+    });
+    expect(store.getState().matchmaking.matchedRoomId).toBe("room-new");
+    expect(store.getState().matchmaking.matchedMatchId).toBe("match-new");
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);

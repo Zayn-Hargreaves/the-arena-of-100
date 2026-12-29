@@ -109,6 +109,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     matchedRoomCode: null,
     matchedRoomId: null,
     matchedMatchId: null,
+    queueAttemptId: null,
   },
 
   createRoom: async (config) => {
@@ -213,9 +214,20 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     markJoinMatchmakingEpoch();
     clearTopicVoteState();
     clearCardCommandState();
-    set(getMatchLeavingResetState());
+    const queueAttemptId = nextJoinRequestId();
+    set((state) => ({
+      ...getMatchLeavingResetState(),
+      matchmaking: {
+        ...state.matchmaking,
+        queueAttemptId,
+        matchedRoomCode: null,
+        matchedRoomId: null,
+        matchedMatchId: null,
+      },
+    }));
     emitIfConnected(socket, ClientEvent.JOIN_MATCHMAKING, {
       category: category && category !== "ALL" ? category : undefined,
+      queueAttemptId,
     });
   },
 
@@ -239,6 +251,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
         matchedRoomCode: null,
         matchedRoomId: null,
         matchedMatchId: null,
+        queueAttemptId: null,
       },
     }));
   },

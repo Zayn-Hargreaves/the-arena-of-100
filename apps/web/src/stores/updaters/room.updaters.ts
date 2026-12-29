@@ -285,6 +285,7 @@ export function applyRoomTerminatedState(
             matchedRoomCode: null,
             matchedRoomId: null,
             matchedMatchId: null,
+            queueAttemptId: null,
           },
         }
       : {}),
@@ -306,6 +307,10 @@ export function applyMatchmakingStatusState(
       matchedRoomCode: state.matchmaking.matchedRoomCode,
       matchedRoomId: state.matchmaking.matchedRoomId,
       matchedMatchId: state.matchmaking.matchedMatchId,
+      queueAttemptId:
+        data.queueAttemptId !== undefined
+          ? data.queueAttemptId
+          : (state.matchmaking.queueAttemptId ?? null),
     },
   };
 }
@@ -351,6 +356,10 @@ export function applyMatchmakingMatchedState(
       matchedRoomCode: data.roomCode,
       matchedRoomId: data.roomId,
       matchedMatchId: data.matchId ?? null,
+      queueAttemptId:
+        data.queueAttemptId !== undefined
+          ? data.queueAttemptId
+          : (state.matchmaking.queueAttemptId ?? null),
     },
   };
 }

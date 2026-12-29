@@ -204,6 +204,7 @@ export type VoteBanTopicPayload = z.infer<typeof VoteBanTopicPayloadSchema>;
 
 export const JoinMatchmakingPayloadSchema = z.object({
   category: z.string().min(1).max(64).optional(),
+  queueAttemptId: idSchema.optional(),
 });
 export type JoinMatchmakingPayload = z.infer<
   typeof JoinMatchmakingPayloadSchema
@@ -220,6 +221,7 @@ export const MatchmakingStatusPayloadSchema = z.object({
   elapsedSeconds: z.number().int().nonnegative(),
   estimatedWaitSeconds: z.number().int().nonnegative(),
   playersInQueue: z.number().int().nonnegative(),
+  queueAttemptId: idSchema.optional().nullable(),
 });
 export type MatchmakingStatusPayload = z.infer<
   typeof MatchmakingStatusPayloadSchema
@@ -229,6 +231,7 @@ export const MatchmakingMatchedPayloadSchema = z.object({
   roomId: idSchema,
   roomCode: z.string().min(1).max(32),
   matchId: idSchema.optional().nullable(),
+  queueAttemptId: idSchema.optional().nullable(),
 });
 export type MatchmakingMatchedPayload = z.infer<
   typeof MatchmakingMatchedPayloadSchema

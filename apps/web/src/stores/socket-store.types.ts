@@ -107,6 +107,7 @@ export interface MatchmakingState {
   matchedRoomCode: string | null;
   matchedRoomId: string | null;
   matchedMatchId: string | null;
+  queueAttemptId?: string | null;
 }
 
 export interface CardOfferState {

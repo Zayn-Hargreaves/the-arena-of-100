@@ -65,6 +65,7 @@ function buildUserSwitchResetState(): Partial<SocketState> {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: null,
     },
   };
 }

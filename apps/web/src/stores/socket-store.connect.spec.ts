@@ -1488,7 +1488,7 @@ describe("socket-store connect heartbeat ownership", () => {
 
       expect(mockSocket.emit).toHaveBeenCalledWith(
         ClientEvent.JOIN_MATCHMAKING,
-        { category: "SCIENCE" },
+        { category: "SCIENCE", queueAttemptId: expect.any(String) },
       );
 
       // Verify state was NOT updated optimistically

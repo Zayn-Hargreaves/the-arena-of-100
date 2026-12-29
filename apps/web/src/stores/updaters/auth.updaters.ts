@@ -48,6 +48,7 @@ export function applyUnauthorizedErrorState(
       matchedRoomCode: state.matchmaking.matchedRoomCode,
       matchedRoomId: state.matchmaking.matchedRoomId,
       matchedMatchId: state.matchmaking.matchedMatchId,
+      queueAttemptId: null,
     },
     error: errorMessage,
   };

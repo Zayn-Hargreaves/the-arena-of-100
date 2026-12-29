@@ -2228,6 +2228,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         matchedRoomCode: null,
         matchedRoomId: null,
         matchedMatchId: null,
+        queueAttemptId: null,
       });
     });
 
@@ -2543,6 +2544,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         matchedRoomCode: "PREV_CODE",
         matchedRoomId: "prev-id",
         matchedMatchId: null,
+        queueAttemptId: null,
       });
     });
 
@@ -2573,6 +2575,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         matchedRoomCode: "MATCH1",
         matchedRoomId: "r-123",
         matchedMatchId: "m-123",
+        queueAttemptId: null,
       });
     });
 

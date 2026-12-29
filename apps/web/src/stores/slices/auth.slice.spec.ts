@@ -504,6 +504,7 @@ describe("auth.slice", () => {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: null,
     });
   });
 

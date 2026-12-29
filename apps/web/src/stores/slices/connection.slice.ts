@@ -202,6 +202,7 @@ function applySocketDisconnectedState(
       elapsedSeconds: 0,
       estimatedWaitSeconds: 0,
       playersInQueue: 0,
+      queueAttemptId: null,
     },
   };
 }
@@ -780,6 +781,16 @@ export const createConnectionSlice: StateCreator<
                 return;
               }
               const prevMatchmaking = get().matchmaking;
+              if (
+                data.queueAttemptId != null &&
+                prevMatchmaking.queueAttemptId != null &&
+                data.queueAttemptId !== prevMatchmaking.queueAttemptId
+              ) {
+                debugLog(
+                  `⚠️ Ignoring stale MATCHMAKING_STATUS for queueAttemptId ${data.queueAttemptId}`,
+                );
+                return;
+              }
               if (data.isQueued) {
                 const consumedJoinEpoch = consumePendingJoinMatchmakingEpoch();
                 if (
@@ -806,6 +817,17 @@ export const createConnectionSlice: StateCreator<
               if (isStaleUserRestore()) {
                 debugLog(
                   `⚠️ Ignoring stale MATCHMAKING_MATCHED for room ${data.roomCode}`,
+                );
+                return;
+              }
+              const currentQueueAttemptId = get().matchmaking.queueAttemptId;
+              if (
+                data.queueAttemptId != null &&
+                currentQueueAttemptId != null &&
+                data.queueAttemptId !== currentQueueAttemptId
+              ) {
+                debugLog(
+                  `⚠️ Ignoring stale MATCHMAKING_MATCHED for queueAttemptId ${data.queueAttemptId}`,
                 );
                 return;
               }
@@ -840,6 +862,7 @@ export const createConnectionSlice: StateCreator<
                             queuedAt: null,
                             elapsedSeconds: 0,
                             estimatedWaitSeconds: 0,
+                            queueAttemptId: null,
                           }
                         : {}),
                       ...(matchesMatchedTarget
@@ -1436,6 +1459,7 @@ export const createConnectionSlice: StateCreator<
             matchedRoomCode: state.matchmaking.matchedRoomCode,
             matchedRoomId: state.matchmaking.matchedRoomId,
             matchedMatchId: state.matchmaking.matchedMatchId,
+            queueAttemptId: null,
           },
           lastSeenSeqNo: 0,
         }));

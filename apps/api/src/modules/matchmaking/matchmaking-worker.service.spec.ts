@@ -282,6 +282,7 @@ describe("MatchmakingWorkerService", () => {
         elo: 1200,
         socketId: "s1",
         joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+        ticketId: "ticket-u1",
       },
       {
         userId: "u2",
@@ -289,6 +290,7 @@ describe("MatchmakingWorkerService", () => {
         elo: 1250,
         socketId: "s2",
         joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+        ticketId: "ticket-u2",
       },
     ];
 
@@ -307,12 +309,14 @@ describe("MatchmakingWorkerService", () => {
       expect.objectContaining({
         isQueued: true,
         queuedAt: tickets[1].joinedAt,
+        queueAttemptId: "ticket-u2",
       }),
     );
     expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
       ServerEvent.MATCHMAKING_MATCHED,
       expect.objectContaining({
         roomId: "room_123",
+        queueAttemptId: "ticket-u1",
       }),
     );
     expect(mockGameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(

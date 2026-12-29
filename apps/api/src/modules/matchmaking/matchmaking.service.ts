@@ -31,6 +31,7 @@ export class MatchmakingService {
     user: { id: string; username: string; elo?: number },
     socketId: string,
     category?: string,
+    queueAttemptId?: string,
   ): Promise<MatchmakingStatusPayload> {
     let playerElo = user.elo;
     if (playerElo === undefined) {
@@ -51,7 +52,7 @@ export class MatchmakingService {
       socketId,
       category,
       joinedAt,
-      ticketId: randomUUID(),
+      ticketId: queueAttemptId ?? randomUUID(),
     };
 
     await this.queueStore.addTicket(ticket);
@@ -89,6 +90,7 @@ export class MatchmakingService {
           MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
         ),
         playersInQueue: count,
+        queueAttemptId: null,
       };
     }
 
@@ -104,6 +106,7 @@ export class MatchmakingService {
         Math.floor(MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000) - elapsedSeconds,
       ),
       playersInQueue: count,
+      queueAttemptId: ticket.ticketId,
     };
   }
 }

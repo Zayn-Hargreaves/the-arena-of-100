@@ -4,7 +4,11 @@
 
 import { Injectable, Logger } from "@nestjs/common";
 import { Socket } from "socket.io";
-import { ServerEvent, type JoinMatchmakingPayload } from "@arena/shared";
+import {
+  ClientEvent,
+  ServerEvent,
+  type JoinMatchmakingPayload,
+} from "@arena/shared";
 import { MatchmakingService } from "../../modules/matchmaking/matchmaking.service";
 import { BaseHandler } from "./base.handler";
 
@@ -36,6 +40,9 @@ export class MatchmakingHandler extends BaseHandler {
           { id: userId, username },
           client.id,
           payload.category,
+          ...(payload.queueAttemptId !== undefined
+            ? ([payload.queueAttemptId] as const)
+            : ([] as const)),
         );
 
         client.emit(ServerEvent.MATCHMAKING_STATUS, status);

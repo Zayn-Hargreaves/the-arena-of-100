@@ -101,6 +101,29 @@ describe("MatchmakingService", () => {
     expect(firstTicket.ticketId).not.toBe(secondTicket.ticketId);
   });
 
+  it("uses client-provided queueAttemptId as ticketId and echoes it in getQueueStatus", async () => {
+    mockQueueStore.getTicket.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      userId: "u1",
+      username: "Alice",
+      elo: 1400,
+      socketId: "s1",
+      joinedAt: Date.now(),
+      ticketId: "attempt-123",
+    });
+
+    const status = await service.joinQueue(
+      { id: "u1", username: "Alice", elo: 1400 },
+      "s1",
+      "SCIENCE",
+      "attempt-123",
+    );
+
+    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ ticketId: "attempt-123" }),
+    );
+    expect(status.queueAttemptId).toBe("attempt-123");
+  });
+
   it("returns unqueued status when ticket does not exist", async () => {
     mockQueueStore.getTicket.mockResolvedValue(null);
     mockQueueStore.getQueueCount.mockResolvedValue(5);
@@ -108,6 +131,7 @@ describe("MatchmakingService", () => {
     const status = await service.getQueueStatus("u1");
     expect(status.isQueued).toBe(false);
     expect(status.queuedAt).toBeNull();
+    expect(status.queueAttemptId).toBeNull();
     expect(status.playersInQueue).toBe(5);
     expect(status.estimatedWaitSeconds).toBe(
       Math.floor(MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000),
