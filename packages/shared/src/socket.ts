@@ -136,6 +136,8 @@ export interface ErrorPayload {
   message: string;
   submissionId?: string;
   commandId?: string;
+  requestId?: string;
+  roomCode?: string;
   failedEvent?: ClientEvent;
   // Optional per-field validation details, populated for
   // `INVALID_PAYLOAD` from `WsValidationError` so the client can
@@ -219,6 +221,7 @@ export interface RoomCreatedPayload {
 export interface RoomJoinedPayload {
   roomId: string;
   code: string;
+  requestId?: string;
   hostId: string;
   hostVersion?: number;
   roomType: RoomType;

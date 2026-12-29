@@ -1,5 +1,11 @@
 import { Socket } from "socket.io";
-import { ServerEvent, ErrorCode, RoomError, ClientEvent } from "@arena/shared";
+import {
+  ServerEvent,
+  ErrorCode,
+  RoomError,
+  ClientEvent,
+  type ErrorPayload,
+} from "@arena/shared";
 import { BaseHandler } from "./base.handler";
 
 // Concrete subclass to test abstract class
@@ -9,8 +15,9 @@ class TestHandler extends BaseHandler {
     code: ErrorCode,
     message: string,
     failedEvent?: ClientEvent,
+    meta?: Pick<ErrorPayload, "requestId" | "roomCode">,
   ) {
-    this.emitError(client, code, message, failedEvent);
+    this.emitError(client, code, message, failedEvent, meta);
   }
   testGetUserId(client: Socket) {
     return this.getUserId(client);
@@ -48,6 +55,38 @@ describe("BaseHandler", () => {
       code: ErrorCode.MATCH_NOT_FOUND,
       message: "not found",
       failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+    });
+  });
+
+  it("emitError includes requestId and roomCode meta when provided and omits undefined keys", () => {
+    handler.testEmitError(
+      client,
+      ErrorCode.ROOM_NOT_FOUND,
+      "not found",
+      ClientEvent.JOIN_ROOM,
+      { requestId: "req-1", roomCode: "ABC123" },
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.ROOM_NOT_FOUND,
+      message: "not found",
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: "req-1",
+      roomCode: "ABC123",
+    });
+
+    vi.mocked(client.emit).mockClear();
+    handler.testEmitError(
+      client,
+      ErrorCode.ROOM_NOT_FOUND,
+      "not found",
+      ClientEvent.JOIN_ROOM,
+      { requestId: undefined, roomCode: "XYZ999" },
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.ROOM_NOT_FOUND,
+      message: "not found",
+      failedEvent: ClientEvent.JOIN_ROOM,
+      roomCode: "XYZ999",
     });
   });
 

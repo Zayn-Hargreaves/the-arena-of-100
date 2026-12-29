@@ -82,7 +82,7 @@ import {
   clearPendingJoinMatchmakingEpoch,
   clearTopicVoteState,
   consumePendingJoinMatchmakingEpoch,
-  consumeSupersededJoinRoomCode,
+  consumeSupersededJoinRequest,
   consumedSecondChanceBySubmissionId,
   getMatchmakingQueueEpoch,
   hasPendingTopicVoteCommands,
@@ -582,7 +582,7 @@ export const createConnectionSlice: StateCreator<
               );
               return;
             }
-            if (consumeSupersededJoinRoomCode(data.code)) {
+            if (consumeSupersededJoinRequest(data.code, data.requestId)) {
               debugLog(
                 `⚠️ Ignoring superseded ROOM_JOINED event for room ${data.code}`,
               );
@@ -778,19 +778,28 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTING, (data) => {
             if (get().socket !== newSocket) return;
-            if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+            if (isStaleUserRestore()) {
               debugLog(
-                `⚠️ Ignoring stale/terminated MATCH_STARTING for match ${data.matchId}`,
+                `⚠️ Ignoring stale MATCH_STARTING for match ${data.matchId}`,
               );
               return;
             }
             if (isTerminatedRoom(data.roomId)) {
+              const roomQueueEpoch = data.roomId
+                ? terminatedRoomQueueEpoch.get(data.roomId)
+                : undefined;
               if (data.roomId) {
-                recordTerminatedRoomId(data.roomId);
+                recordTerminatedRoomId(data.roomId, roomQueueEpoch);
               }
-              recordTerminatedMatchId(data.matchId);
+              recordTerminatedMatchId(data.matchId, roomQueueEpoch);
               debugLog(
                 `⚠️ Ignoring MATCH_STARTING for terminated room ${data.roomId}`,
+              );
+              return;
+            }
+            if (isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring terminated MATCH_STARTING for match ${data.matchId}`,
               );
               return;
             }
@@ -802,19 +811,28 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTED, (data) => {
             if (get().socket !== newSocket) return;
-            if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+            if (isStaleUserRestore()) {
               debugLog(
-                `⚠️ Ignoring stale/terminated MATCH_STARTED for match ${data.matchId}`,
+                `⚠️ Ignoring stale MATCH_STARTED for match ${data.matchId}`,
               );
               return;
             }
             if (isTerminatedRoom(data.roomId)) {
+              const roomQueueEpoch = data.roomId
+                ? terminatedRoomQueueEpoch.get(data.roomId)
+                : undefined;
               if (data.roomId) {
-                recordTerminatedRoomId(data.roomId);
+                recordTerminatedRoomId(data.roomId, roomQueueEpoch);
               }
-              recordTerminatedMatchId(data.matchId);
+              recordTerminatedMatchId(data.matchId, roomQueueEpoch);
               debugLog(
                 `⚠️ Ignoring MATCH_STARTED for terminated room ${data.roomId}`,
+              );
+              return;
+            }
+            if (isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring terminated MATCH_STARTED for match ${data.matchId}`,
               );
               return;
             }
@@ -1067,11 +1085,13 @@ export const createConnectionSlice: StateCreator<
                     }
                   }
                   pendingTerminatedRooms.set(data.roomId, data);
-                  recordBoundedMapEntry(
-                    terminatedRoomQueueEpoch,
-                    data.roomId,
-                    getMatchmakingQueueEpoch(),
-                  );
+                  if (!terminatedRoomQueueEpoch.has(data.roomId)) {
+                    recordBoundedMapEntry(
+                      terminatedRoomQueueEpoch,
+                      data.roomId,
+                      getMatchmakingQueueEpoch(),
+                    );
+                  }
                   recordTerminatedMatchId(data.matchId);
                 }
                 return;

@@ -1,11 +1,13 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Socket, Server } from "socket.io";
 import {
+  ClientEvent,
   ServerEvent,
   ErrorCode,
   RoomStatus,
   getRoomChannel,
   type CreateRoomPayload,
+  type ErrorPayload,
   type JoinRoomPayload,
   type LeaveRoomPayload,
   type RoomCreatedPayload,
@@ -134,7 +136,7 @@ export class RoomHandler extends BaseHandler {
           this.logger.error("Error creating room:", error);
           msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
         }
-        this.emitError(client, code, msg);
+        this.emitError(client, code, msg, ClientEvent.CREATE_ROOM);
       },
     );
   }
@@ -143,7 +145,12 @@ export class RoomHandler extends BaseHandler {
     return this.runSafely(
       client,
       () => this.joinRoomInternal(client, payload),
-      (error) => this.handleRoomError(client, error, "Error joining room:"),
+      (error) =>
+        this.handleRoomError(client, error, "Error joining room:", {
+          failedEvent: ClientEvent.JOIN_ROOM,
+          requestId: payload.requestId,
+          roomCode: payload.roomCode,
+        }),
     );
   }
 
@@ -220,6 +227,9 @@ export class RoomHandler extends BaseHandler {
     client.emit(ServerEvent.ROOM_JOINED, {
       roomId: room.id,
       code: room.code,
+      ...(payload.requestId !== undefined
+        ? { requestId: payload.requestId }
+        : {}),
       hostId: room.hostId,
       ...(typeof room.hostVersion === "number"
         ? { hostVersion: room.hostVersion }
@@ -354,6 +364,7 @@ export class RoomHandler extends BaseHandler {
     client: Socket,
     error: unknown,
     logMessage: string,
+    context?: Pick<ErrorPayload, "failedEvent" | "requestId" | "roomCode">,
   ): void {
     const code = this.getErrorCode(error);
     let msg =
@@ -365,7 +376,10 @@ export class RoomHandler extends BaseHandler {
       this.logger.error(logMessage, error);
       msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
     }
-    this.emitError(client, code, msg);
+    this.emitError(client, code, msg, context?.failedEvent, {
+      requestId: context?.requestId,
+      roomCode: context?.roomCode,
+    });
   }
 
   async handleLeaveRoom(
@@ -424,7 +438,7 @@ export class RoomHandler extends BaseHandler {
           this.logger.error("Error leaving room:", error);
           msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
         }
-        this.emitError(client, code, msg);
+        this.emitError(client, code, msg, ClientEvent.LEAVE_ROOM);
       },
     );
   }

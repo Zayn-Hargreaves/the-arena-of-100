@@ -1,5 +1,6 @@
 import { Socket, Server } from "socket.io";
 import {
+  ClientEvent,
   ServerEvent,
   ErrorCode,
   ERROR_MESSAGE_KEYS,
@@ -500,10 +501,18 @@ describe("RoomHandler", () => {
       vi.mocked(roomService.joinRoom).mockRejectedValue(
         new RoomError(ErrorCode.ROOM_NOT_FOUND),
       );
-      await handler.handleJoinRoom(client, { roomCode: "INVALID" });
+      await handler.handleJoinRoom(client, {
+        roomCode: "INVALID",
+        requestId: "join-req-1",
+      });
       expect(client.emit).toHaveBeenCalledWith(
         ServerEvent.ERROR,
-        expect.objectContaining({ code: ErrorCode.ROOM_NOT_FOUND }),
+        expect.objectContaining({
+          code: ErrorCode.ROOM_NOT_FOUND,
+          failedEvent: ClientEvent.JOIN_ROOM,
+          requestId: "join-req-1",
+          roomCode: "INVALID",
+        }),
       );
     });
 
@@ -515,6 +524,41 @@ describe("RoomHandler", () => {
         expect.objectContaining({
           code: ErrorCode.INTERNAL_ERROR,
           message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+          failedEvent: ClientEvent.JOIN_ROOM,
+          roomCode: "ABC",
+        }),
+      );
+      const emittedPayload = vi
+        .mocked(client.emit)
+        .mock.calls.find(([event]) => event === ServerEvent.ERROR)?.[1] as
+        | Record<string, unknown>
+        | undefined;
+      expect(emittedPayload).not.toHaveProperty("requestId");
+    });
+
+    it("echoes requestId on ROOM_JOINED when provided", async () => {
+      vi.mocked(roomService.joinRoom).mockResolvedValue({
+        id: "r1",
+        code: "REQ123",
+        hostId: "u1",
+        type: "PRIVATE",
+        status: "WAITING",
+        maxPlayers: 10,
+        currentMatchId: null,
+        joined: true,
+        joinedAs: "PLAYER",
+        players: [{ id: "m1", userId: "u1", user: { username: "Alice" } }],
+      } as never);
+      await handler.handleJoinRoom(client, {
+        roomCode: "REQ123",
+        requestId: "join-req-echo",
+      });
+      expect(client.emit).toHaveBeenCalledWith(
+        ServerEvent.ROOM_JOINED,
+        expect.objectContaining({
+          roomId: "r1",
+          code: "REQ123",
+          requestId: "join-req-echo",
         }),
       );
     });

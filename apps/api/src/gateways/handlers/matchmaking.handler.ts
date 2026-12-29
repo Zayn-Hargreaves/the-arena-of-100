@@ -44,7 +44,7 @@ export class MatchmakingHandler extends BaseHandler {
         this.logger.error("Error handling join_matchmaking", error);
         const code = this.getErrorCode(error);
         const message = this.getErrorMessage(error);
-        this.emitError(client, code, message);
+        this.emitError(client, code, message, ClientEvent.JOIN_MATCHMAKING);
       },
     );
   }
@@ -66,7 +66,7 @@ export class MatchmakingHandler extends BaseHandler {
         this.logger.error("Error handling leave_matchmaking", error);
         const code = this.getErrorCode(error);
         const message = this.getErrorMessage(error);
-        this.emitError(client, code, message);
+        this.emitError(client, code, message, ClientEvent.LEAVE_MATCHMAKING);
       },
     );
   }

@@ -27,12 +27,52 @@
 import { ArgumentsHost, Catch, ExceptionFilter, Logger } from "@nestjs/common";
 import { Socket } from "socket.io";
 import {
+  ClientEvent,
   ServerEvent,
   ErrorCode,
   RoomError,
   ERROR_MESSAGE_KEYS,
+  JoinRoomPayloadSchema,
+  type ErrorPayload,
 } from "@arena/shared";
 import { WsValidationError } from "../pipes/ws-validation.pipe";
+
+const VALID_CLIENT_EVENTS = new Set<string>(Object.values(ClientEvent));
+
+function extractErrorMeta(
+  host: ArgumentsHost,
+): Pick<ErrorPayload, "failedEvent" | "requestId" | "roomCode"> {
+  const wsContext = host.switchToWs();
+  const rawPattern = wsContext.getPattern?.();
+  const failedEvent =
+    typeof rawPattern === "string" && VALID_CLIENT_EVENTS.has(rawPattern)
+      ? (rawPattern as ClientEvent)
+      : undefined;
+
+  if (failedEvent !== ClientEvent.JOIN_ROOM) {
+    return failedEvent !== undefined ? { failedEvent } : {};
+  }
+
+  const rawData = wsContext.getData?.();
+  const record =
+    typeof rawData === "object" && rawData !== null
+      ? (rawData as Record<string, unknown>)
+      : undefined;
+  const parsedRequestId = JoinRoomPayloadSchema.shape.requestId.safeParse(
+    record?.requestId,
+  );
+  const parsedRoomCode = JoinRoomPayloadSchema.shape.roomCode.safeParse(
+    record?.roomCode,
+  );
+  const requestId = parsedRequestId.success ? parsedRequestId.data : undefined;
+  const roomCode = parsedRoomCode.success ? parsedRoomCode.data : undefined;
+
+  return {
+    failedEvent,
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(roomCode !== undefined ? { roomCode } : {}),
+  };
+}
 
 @Catch()
 export class WsExceptionFilter implements ExceptionFilter {
@@ -46,6 +86,7 @@ export class WsExceptionFilter implements ExceptionFilter {
     }
 
     const client = host.switchToWs().getClient<Socket>();
+    const meta = extractErrorMeta(host);
 
     if (exception instanceof WsValidationError) {
       // Translate the key client-side; the wire contract is
@@ -57,6 +98,7 @@ export class WsExceptionFilter implements ExceptionFilter {
         code: ErrorCode.INVALID_PAYLOAD,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
         details: exception.message,
+        ...meta,
       });
       return;
     }
@@ -70,6 +112,7 @@ export class WsExceptionFilter implements ExceptionFilter {
         message:
           ERROR_MESSAGE_KEYS[exception.code] ??
           ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+        ...meta,
       });
       return;
     }
@@ -83,6 +126,7 @@ export class WsExceptionFilter implements ExceptionFilter {
     client.emit(ServerEvent.ERROR, {
       code: ErrorCode.INTERNAL_ERROR,
       message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      ...meta,
     });
   }
 }

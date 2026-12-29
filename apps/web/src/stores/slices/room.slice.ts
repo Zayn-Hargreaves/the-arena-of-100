@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand";
 import {
   ClientEvent,
+  ErrorCode,
   ServerEvent,
   type RoomJoinedPayload,
   type RoomType,
@@ -42,6 +43,19 @@ function getMatchLeavingResetState(): Partial<SocketState> {
     eliminationReason: null,
     ...CLEARED_ROOM_TERMINATION_STATE,
   };
+}
+
+let joinRequestSeq = 0;
+
+function nextJoinRequestId(): string {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return globalThis.crypto.randomUUID();
+  }
+  joinRequestSeq += 1;
+  return `join-${Date.now()}-${joinRequestSeq}`;
 }
 
 /**
@@ -119,6 +133,10 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       timeoutMs: 8000,
       timeoutMessage: "Create room timed out",
       mapSuccess: (data) => ({ roomId: data.roomId, code: data.code }),
+      shouldRejectOnError: (data) =>
+        data.failedEvent !== undefined
+          ? data.failedEvent === ClientEvent.CREATE_ROOM
+          : data.requestId === undefined && data.roomCode === undefined,
       getErrorMessage: (data) => data.message || "Failed to create room",
     });
 
@@ -136,29 +154,55 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
 
   joinRoom: async (roomCode: string) => {
     const socket = requireSocket(get().socket);
-    beginJoinRoomRequest(roomCode);
+    const requestId = nextJoinRequestId();
+    beginJoinRoomRequest(roomCode, requestId);
+    let rejectedByServer = false;
 
     const ack = waitForSocketAck<string, RoomJoinedPayload>({
       socket,
       successEvent: ServerEvent.ROOM_JOINED,
       timeoutMs: 8000,
       timeoutMessage: "Join room timed out",
-      matchesSuccess: (data) => data.code === roomCode,
+      matchesSuccess: (data) =>
+        data.requestId !== undefined
+          ? data.requestId === requestId
+          : data.code === roomCode,
       mapSuccess: (data) => data.roomId,
+      shouldRejectOnError: (data) => {
+        const matches =
+          data.failedEvent !== undefined
+            ? data.failedEvent === ClientEvent.JOIN_ROOM &&
+              (data.requestId !== undefined
+                ? data.requestId === requestId
+                : data.roomCode !== undefined
+                  ? data.roomCode === roomCode
+                  : true)
+            : data.requestId !== undefined
+              ? data.requestId === requestId
+              : data.roomCode !== undefined
+                ? data.roomCode === roomCode
+                : data.code === ErrorCode.UNAUTHORIZED ||
+                  data.code === ErrorCode.INVALID_TOKEN;
+        if (matches) {
+          rejectedByServer = true;
+        }
+        return matches;
+      },
       getErrorMessage: (data) => data.message || "Failed to join room",
     });
 
     try {
-      emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode });
+      emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode, requestId });
       const roomId = await ack;
       assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
     } finally {
-      finishJoinRoomRequest(roomCode);
+      finishJoinRoomRequest(roomCode, requestId, rejectedByServer);
     }
   },
 
   leaveRoom: (roomId: string) => {
     const { socket } = get();
+    supersedeAllActiveJoinRooms();
     clearTopicVoteState();
     clearCardCommandState();
     emitIfConnected(socket, ClientEvent.LEAVE_ROOM, { roomId });

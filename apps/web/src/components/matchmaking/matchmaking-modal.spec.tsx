@@ -676,6 +676,12 @@ describe("MatchmakingModal", () => {
     vi.useFakeTimers();
     mockSocketStore.matchmaking.matchedRoomCode = "ROOM_DEAD";
     mockSocketStore.matchmaking.matchedRoomId = "room_dead_id";
+    mockSocketStore.matchmaking.matchedMatchId = "match_dead_id";
+    mockClearMatchmakingMatched.mockImplementation(() => {
+      mockSocketStore.matchmaking.matchedRoomCode = null;
+      mockSocketStore.matchmaking.matchedRoomId = null;
+      mockSocketStore.matchmaking.matchedMatchId = null;
+    });
     mockJoinRoom.mockRejectedValueOnce(
       new RoomTerminatedError(
         "Room closed by admin",
@@ -684,20 +690,23 @@ describe("MatchmakingModal", () => {
       ),
     );
 
-    render(<MatchmakingModal />);
+    const { rerender } = render(<MatchmakingModal />);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(650);
     });
 
     expect(mockClearMatchmakingMatched).toHaveBeenCalledTimes(1);
+    expect(mockSocketStore.matchmaking.matchedRoomCode).toBeNull();
+    rerender(<MatchmakingModal />);
+
     expect(screen.getByText("Room closed by admin")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Thử lại" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Hủy tìm trận" }),
-    ).toBeInTheDocument();
+      screen.getAllByRole("button", { name: "Hủy tìm trận" }).length,
+    ).toBeGreaterThanOrEqual(1);
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(mockLeaveMatchmaking).toHaveBeenCalledTimes(1);

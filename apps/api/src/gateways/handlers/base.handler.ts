@@ -4,6 +4,7 @@ import {
   ErrorCode,
   RoomError,
   type ClientEvent,
+  type ErrorPayload,
 } from "@arena/shared";
 
 export abstract class BaseHandler {
@@ -24,11 +25,14 @@ export abstract class BaseHandler {
     code: ErrorCode,
     message: string,
     failedEvent?: ClientEvent,
+    meta?: Pick<ErrorPayload, "requestId" | "roomCode">,
   ) {
     client.emit(ServerEvent.ERROR, {
       code,
       message,
       ...(failedEvent !== undefined ? { failedEvent } : {}),
+      ...(meta?.requestId !== undefined ? { requestId: meta.requestId } : {}),
+      ...(meta?.roomCode !== undefined ? { roomCode: meta.roomCode } : {}),
     });
   }
 

@@ -86,7 +86,7 @@ export class MatchHandler extends BaseHandler {
           this.logger.error("Error starting match:", error);
           msg = ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR];
         }
-        this.emitError(client, code, msg);
+        this.emitError(client, code, msg, ClientEvent.START_MATCH);
       },
     );
   }
