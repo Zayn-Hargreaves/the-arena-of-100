@@ -2,9 +2,17 @@
 // Health Controller - System Health Check
 // ============================================================
 
-import { Controller, Get, NotFoundException } from "@nestjs/common";
+import {
+  Controller,
+  Get,
+  HttpStatus,
+  NotFoundException,
+  Res,
+} from "@nestjs/common";
 import { ApiBearerAuth } from "@nestjs/swagger";
+import { SkipThrottle } from "@nestjs/throttler";
 import { Role } from "@prisma/client";
+import type { FastifyReply } from "fastify";
 import { RoomStatus } from "@arena/shared";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { PrismaService } from "../prisma/prisma.service";
@@ -33,6 +41,12 @@ interface HealthCheckResponse {
     database: ServiceHealth;
     redis: ServiceHealth;
   };
+}
+
+interface LivenessResponse {
+  status: "ok";
+  timestamp: string;
+  uptime: number;
 }
 
 interface ClusterHealthResponse {
@@ -95,9 +109,27 @@ export class HealthController {
     private readonly matchOwnership: MatchOwnershipService,
   ) {}
 
+  // Liveness probe: confirms the process can handle HTTP without checking
+  // shared DB/Redis dependencies, so orchestrators (Docker/ALB/ECS) do not
+  // replace live replicas during an upstream dependency outage.
+  @Get("live")
+  @Public()
+  @SkipThrottle()
+  live(): LivenessResponse {
+    return {
+      status: "ok",
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+    };
+  }
+
+  // Readiness & dependency diagnostics endpoint (200 healthy / 503 degraded).
   @Get()
   @Public()
-  async check(): Promise<HealthCheckResponse> {
+  @SkipThrottle()
+  async check(
+    @Res({ passthrough: true }) reply?: FastifyReply,
+  ): Promise<HealthCheckResponse> {
     const [databaseHealth, redisHealth] = await Promise.all([
       this.checkDatabase(),
       this.checkRedis(),
@@ -106,6 +138,10 @@ export class HealthController {
     const allHealthy =
       databaseHealth.status === "connected" &&
       redisHealth.status === "connected";
+
+    if (!allHealthy) {
+      reply?.code(HttpStatus.SERVICE_UNAVAILABLE);
+    }
 
     return {
       status: allHealthy ? "ok" : "unhealthy",

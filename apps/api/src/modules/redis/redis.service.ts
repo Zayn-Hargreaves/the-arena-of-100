@@ -42,6 +42,7 @@ export class RedisService implements OnModuleDestroy {
   /** Last observed waiter depth used to warn only on 0→non-empty transitions. */
   private lastBlockingReaderWaiters = 0;
   private readonly handlers = new Map<string, MessageHandler[]>();
+  private readonly subscriberReadyListeners = new Set<() => void>();
   // Per-channel serialization: subscribe/unsubscribe for the same channel run
   // through a promise chain so a final unsubscribe and a fresh subscribe can
   // never interleave their Redis calls.
@@ -544,6 +545,18 @@ export class RedisService implements OnModuleDestroy {
     return pubsub.unsubscribe(this.getPubSubContext(), channel, handler);
   }
 
+  /**
+   * Registers a callback invoked whenever the dedicated Pub/Sub subscriber
+   * connection reaches `ready` (including reconnects and rebuilds).
+   * Returns a disposer function.
+   */
+  onSubscriberReady(listener: () => void): () => void {
+    this.subscriberReadyListeners.add(listener);
+    return () => {
+      this.subscriberReadyListeners.delete(listener);
+    };
+  }
+
   // Returns the refs the pubsub module needs to read/write state. The facade
   // exposes its fields through these refs instead of via direct field access.
   private getPubSubContext(): pubsub.PubSubContext {
@@ -581,6 +594,21 @@ export class RedisService implements OnModuleDestroy {
   private ensureSubscriber(): Redis {
     if (!this.subscriber) {
       this.subscriber = this.client.duplicate();
+      if (typeof this.subscriber.on === "function") {
+        this.subscriber.on("ready", () => {
+          for (const listener of this.subscriberReadyListeners) {
+            try {
+              listener();
+            } catch (err) {
+              this.logger.error(
+                `Subscriber ready listener threw: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+          }
+        });
+      }
       // Register the single dispatch listener ONCE, before any subscribe()
       // resolves, so no message is missed after a SUBSCRIBE confirmation.
       this.subscriber.on("message", (ch: string, msg: string) => {

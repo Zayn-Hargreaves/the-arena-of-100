@@ -1,11 +1,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Logger } from "@nestjs/common";
 import { AdminService } from "./admin.service";
+import { resetSystem } from "./ops/system-reset.ops";
+import {
+  QUESTION_SYNC_MAX_WAIT_MS,
+  QUESTION_SYNC_TRANSACTION_TIMEOUT_MS,
+} from "./ops/question-sync.ops";
+import { ROOM_STOP_RUNTIME_CHANNEL } from "./ops/room-termination.ops";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { RoomService } from "../room/room.service";
 import { MatchService } from "../match/match.service";
 import { GameLoopService } from "../match/game-loop.service";
+import { MatchmakingService } from "../matchmaking/matchmaking.service";
+import { MatchmakingWorkerService } from "../matchmaking/matchmaking-worker.service";
 import { ErrorCode, RoomError } from "@arena/shared";
 import { Role } from "@prisma/client";
 import type { Question } from "../../prisma-seeds/questions";
@@ -75,11 +83,16 @@ describe("AdminService", () => {
     room: { deleteMany: ReturnType<typeof vi.fn> };
     $transaction: ReturnType<typeof vi.fn>;
   };
-  let redis: { getClient: ReturnType<typeof vi.fn> };
+  let redis: {
+    getClient: ReturnType<typeof vi.fn>;
+    publish: ReturnType<typeof vi.fn>;
+  };
   let redisClient: {
     scan: ReturnType<typeof vi.fn>;
+    mget: ReturnType<typeof vi.fn>;
     del: ReturnType<typeof vi.fn>;
     srem: ReturnType<typeof vi.fn>;
+    eval: ReturnType<typeof vi.fn>;
   };
   let roomService: {
     getRoom: ReturnType<typeof vi.fn>;
@@ -92,6 +105,15 @@ describe("AdminService", () => {
     stopRoomRuntime: ReturnType<typeof vi.fn>;
     emitRoomTerminated: ReturnType<typeof vi.fn>;
     isMatchFinishing: ReturnType<typeof vi.fn>;
+  };
+  let matchmakingWorkerService: {
+    notifyQueueCanceled: ReturnType<typeof vi.fn>;
+  };
+  let matchmakingService: {
+    beginSystemReset: ReturnType<typeof vi.fn>;
+    renewSystemReset: ReturnType<typeof vi.fn>;
+    hasActiveWorkerBatches: ReturnType<typeof vi.fn>;
+    endSystemReset: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -160,11 +182,19 @@ describe("AdminService", () => {
 
     redisClient = {
       scan: vi.fn().mockResolvedValue(["0", []]),
+      mget: vi.fn().mockResolvedValue([]),
       del: vi.fn().mockResolvedValue(0),
       srem: vi.fn().mockResolvedValue(0),
+      eval: vi.fn(
+        async (_script: string, numKeys: number, ...args: unknown[]) => {
+          const keys = args.slice(1, numKeys) as string[];
+          return redisClient.del(...keys);
+        },
+      ),
     };
     redis = {
       getClient: vi.fn().mockReturnValue(redisClient),
+      publish: vi.fn().mockResolvedValue(1),
     };
 
     roomService = {
@@ -179,6 +209,15 @@ describe("AdminService", () => {
       emitRoomTerminated: vi.fn(),
       isMatchFinishing: vi.fn().mockReturnValue(false),
     };
+    matchmakingWorkerService = {
+      notifyQueueCanceled: vi.fn(),
+    };
+    matchmakingService = {
+      beginSystemReset: vi.fn().mockResolvedValue(true),
+      renewSystemReset: vi.fn().mockResolvedValue(true),
+      hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
+      endSystemReset: vi.fn().mockResolvedValue(true),
+    };
 
     service = new AdminService(
       prisma as unknown as PrismaService,
@@ -186,6 +225,8 @@ describe("AdminService", () => {
       roomService as unknown as RoomService,
       matchService as unknown as MatchService,
       gameLoopService as unknown as GameLoopService,
+      matchmakingWorkerService as unknown as MatchmakingWorkerService,
+      matchmakingService as unknown as MatchmakingService,
     );
     // Silence logger output during tests
     (service as unknown as ServiceInternals).logger = new Logger(
@@ -264,6 +305,8 @@ describe("AdminService", () => {
           roomService as unknown as RoomService,
           matchService as unknown as MatchService,
           gameLoopService as unknown as GameLoopService,
+          matchmakingWorkerService as unknown as MatchmakingWorkerService,
+          matchmakingService as unknown as MatchmakingService,
         );
 
         const result = await fresh.syncQuestions(false, "u-admin");
@@ -356,15 +399,22 @@ describe("AdminService", () => {
       expect(result.relationshipsCount).toBe(0);
     });
 
-    it("upserts the admin user after seeding", async () => {
+    it("does NOT upsert or elevate the admin user during question sync", async () => {
       prisma.tag.findMany.mockResolvedValueOnce([]);
 
       await service.syncQuestions(false, "u-admin");
 
-      expect(prisma.user.upsert).toHaveBeenCalledWith({
-        where: { username: "admin" },
-        update: { role: Role.ADMIN },
-        create: { username: "admin", role: Role.ADMIN },
+      expect(prisma.user.upsert).not.toHaveBeenCalled();
+    });
+
+    it("passes explicit maxWait and timeout options to prisma.$transaction", async () => {
+      prisma.tag.findMany.mockResolvedValueOnce([]);
+
+      await service.syncQuestions(false, "u-admin");
+
+      expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        maxWait: QUESTION_SYNC_MAX_WAIT_MS,
+        timeout: QUESTION_SYNC_TRANSACTION_TIMEOUT_MS,
       });
     });
 
@@ -443,16 +493,23 @@ describe("AdminService", () => {
       }
     });
 
-    it("scans and deletes matching room:*, match:*, and bot:* keys and audits all counters", async () => {
+    it("scans and deletes room:*, match:*, bot:*, cache:match:*, matchmaking:*, and health keys and audits all counters", async () => {
       redisClient.scan
         .mockResolvedValueOnce(["5", ["room:abc", "room:def"]])
         .mockResolvedValueOnce(["0", []])
         .mockResolvedValueOnce(["0", ["match:xyz"]])
-        .mockResolvedValueOnce(["0", ["bot:res:1", "bot:res:2"]]);
+        .mockResolvedValueOnce(["0", ["bot:res:1", "bot:res:2"]])
+        .mockResolvedValueOnce(["0", ["cache:match:v2:m1"]])
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
+        .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
       redisClient.del
         .mockResolvedValueOnce(2)
         .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(2);
+        .mockResolvedValueOnce(2)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1);
 
       const result = await service.resetSystem("u-admin");
 
@@ -477,15 +534,48 @@ describe("AdminService", () => {
         "COUNT",
         1000,
       );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "cache:match:*",
+        "COUNT",
+        1000,
+      );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "matchmaking:queue:*",
+        "COUNT",
+        1000,
+      );
+      expect(redisClient.scan).toHaveBeenCalledWith(
+        "0",
+        "MATCH",
+        "matchmaking:ticket:*",
+        "COUNT",
+        1000,
+      );
       expect(redisClient.del).toHaveBeenCalledWith("room:abc", "room:def");
       expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
       expect(redisClient.del).toHaveBeenCalledWith("bot:res:1", "bot:res:2");
+      expect(redisClient.del).toHaveBeenCalledWith("cache:match:v2:m1");
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:queue:zset");
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+      expect(redisClient.del).toHaveBeenCalledWith("health:active-room-count");
       expect(prisma.eventLog.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             payload: expect.objectContaining({
               success: true,
-              redisKeysDeleted: { room: 2, match: 1, bot: 2, total: 5 },
+              redisKeysDeleted: {
+                room: 2,
+                match: 1,
+                bot: 2,
+                cacheMatch: 1,
+                matchmaking: 2,
+                health: 1,
+                total: 9,
+              },
             }),
           }),
         }),
@@ -500,11 +590,18 @@ describe("AdminService", () => {
       redisClient.scan
         .mockResolvedValueOnce(["0", ["arena:room:abc"]])
         .mockResolvedValueOnce(["0", ["arena:match:xyz"]])
-        .mockResolvedValueOnce(["0", ["arena:bot:reservation:1"]]);
+        .mockResolvedValueOnce(["0", ["arena:bot:reservation:1"]])
+        .mockResolvedValueOnce(["0", ["arena:cache:match:v2:m1"]])
+        .mockResolvedValueOnce(["0", ["arena:matchmaking:queue:zset"]])
+        .mockResolvedValueOnce(["0", ["arena:matchmaking:ticket:u1"]]);
       redisClient.del
         .mockResolvedValueOnce(1)
         .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1);
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(0);
 
       try {
         await service.resetSystem("u-admin");
@@ -530,9 +627,36 @@ describe("AdminService", () => {
           "COUNT",
           1000,
         );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:cache:match:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:matchmaking:queue:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:matchmaking:ticket:*",
+          "COUNT",
+          1000,
+        );
         expect(redisClient.del).toHaveBeenCalledWith("room:abc");
         expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
         expect(redisClient.del).toHaveBeenCalledWith("bot:reservation:1");
+        expect(redisClient.del).toHaveBeenCalledWith("cache:match:v2:m1");
+        expect(redisClient.del).toHaveBeenCalledWith("matchmaking:queue:zset");
+        expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+        expect(redisClient.del).toHaveBeenCalledWith(
+          "health:active-room-count",
+        );
       } finally {
         delete (redisClient as { options?: { keyPrefix?: string } }).options;
       }
@@ -554,7 +678,15 @@ describe("AdminService", () => {
           data: expect.objectContaining({
             payload: expect.objectContaining({
               success: false,
-              redisKeysDeleted: { room: 1, match: 1, bot: 0, total: 2 },
+              redisKeysDeleted: {
+                room: 1,
+                match: 1,
+                bot: 0,
+                cacheMatch: 0,
+                matchmaking: 0,
+                health: 0,
+                total: 2,
+              },
               error: "Redis SCAN bot failed",
             }),
           }),
@@ -562,12 +694,328 @@ describe("AdminService", () => {
       );
     });
 
+    it("records keys deleted from earlier pages when a multi-page scan fails mid-way", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []]) // room:*
+        .mockResolvedValueOnce(["0", []]) // match:*
+        .mockResolvedValueOnce(["0", []]) // bot:*
+        .mockResolvedValueOnce(["7", ["cache:match:v2:m1"]]) // cache:match:* page 1
+        .mockRejectedValueOnce(new Error("Redis SCAN cache page 2 failed")); // page 2 fails
+      redisClient.del.mockResolvedValueOnce(1);
+
+      await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
+        "resetSystem failed",
+      );
+
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: false,
+              redisKeysDeleted: {
+                room: 0,
+                match: 0,
+                bot: 0,
+                cacheMatch: 1,
+                matchmaking: 0,
+                health: 0,
+                total: 1,
+              },
+              error: "Redis SCAN cache page 2 failed",
+            }),
+          }),
+        }),
+      );
+    });
+
+    it("records matchmaking keys deleted across queue and ticket pages before a ticket scan error", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []]) // room:*
+        .mockResolvedValueOnce(["0", []]) // match:*
+        .mockResolvedValueOnce(["0", []]) // bot:*
+        .mockResolvedValueOnce(["0", []]) // cache:match:*
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]]) // queue:*
+        .mockResolvedValueOnce(["9", ["matchmaking:ticket:u1"]]) // ticket:* page 1
+        .mockRejectedValueOnce(new Error("Redis SCAN ticket page 2 failed")); // page 2 fails
+      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+
+      await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
+        "resetSystem failed",
+      );
+
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: false,
+              redisKeysDeleted: {
+                room: 0,
+                match: 0,
+                bot: 0,
+                cacheMatch: 0,
+                matchmaking: 2,
+                health: 0,
+                total: 2,
+              },
+              error: "Redis SCAN ticket page 2 failed",
+            }),
+          }),
+        }),
+      );
+    });
+
+    it("notifies affected matchmaking sockets with canceled status when deleting tickets", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []]) // room:*
+        .mockResolvedValueOnce(["0", []]) // match:*
+        .mockResolvedValueOnce(["0", []]) // bot:*
+        .mockResolvedValueOnce(["0", []]) // cache:match:*
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
+        .mockResolvedValueOnce([
+          "0",
+          [
+            "matchmaking:ticket:u1",
+            "matchmaking:ticket:u2",
+            "matchmaking:ticket:bad",
+            "matchmaking:ticket:empty",
+          ],
+        ]);
+      redisClient.mget.mockResolvedValueOnce([
+        JSON.stringify({ userId: "u1", socketId: "sock-1", ticketId: "att-1" }),
+        JSON.stringify({ userId: "u2", socketId: "sock-2" }),
+        "not-json",
+        "",
+      ]);
+      redisClient.del
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(4)
+        .mockResolvedValueOnce(0);
+
+      await service.resetSystem("u-admin");
+
+      expect(redisClient.mget).toHaveBeenCalledWith(
+        "matchmaking:ticket:u1",
+        "matchmaking:ticket:u2",
+        "matchmaking:ticket:bad",
+        "matchmaking:ticket:empty",
+      );
+      expect(matchmakingWorkerService.notifyQueueCanceled).toHaveBeenCalledWith(
+        [
+          { socketId: "sock-1", queueAttemptId: "att-1" },
+          { socketId: "sock-2", queueAttemptId: null },
+        ],
+      );
+    });
+
+    it("still deletes matchmaking tickets when reading ticket socketIds via mget fails", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
+      redisClient.mget.mockRejectedValueOnce(new Error("mget failed"));
+      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+      const result = await service.resetSystem("u-admin");
+
+      expect(result.success).toBe(true);
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+      expect(
+        matchmakingWorkerService.notifyQueueCanceled,
+      ).not.toHaveBeenCalled();
+    });
+
+    it("logs non-Error mget failures and still deletes matchmaking tickets", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
+      redisClient.mget.mockRejectedValueOnce("mget string failure");
+      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+      const result = await service.resetSystem("u-admin");
+
+      expect(result.success).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("mget string failure"),
+      );
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+    });
+
+    it("acquires matchmaking reset lock before DB reset and releases it in finally", async () => {
+      await service.resetSystem("u-admin");
+
+      expect(matchmakingService.beginSystemReset).toHaveBeenCalledWith(
+        expect.any(String),
+      );
+      const token = matchmakingService.beginSystemReset.mock.calls[0][0];
+      expect(matchmakingService.endSystemReset).toHaveBeenCalledWith(token);
+      expect(
+        matchmakingService.beginSystemReset.mock.invocationCallOrder[0],
+      ).toBeLessThan(prisma.$transaction.mock.invocationCallOrder[0]);
+    });
+
+    it("releases reset lock with the acquired token when prisma.$transaction rejects", async () => {
+      prisma.$transaction.mockRejectedValueOnce(new Error("DB tx failed"));
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "resetSystem failed: DB tx failed",
+      );
+
+      const token = matchmakingService.beginSystemReset.mock.calls[0][0];
+      expect(matchmakingService.endSystemReset).toHaveBeenCalledWith(token);
+    });
+
+    it("releases reset lock with the acquired token when redisClient.scan rejects", async () => {
+      redisClient.scan.mockRejectedValueOnce(new Error("Redis scan failed"));
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "resetSystem failed: Redis scan failed",
+      );
+
+      const token = matchmakingService.beginSystemReset.mock.calls[0][0];
+      expect(matchmakingService.endSystemReset).toHaveBeenCalledWith(token);
+    });
+
+    it("aborts reset without touching DB/Redis or releasing another owner's lock when reset is already active", async () => {
+      matchmakingService.beginSystemReset.mockResolvedValueOnce(false);
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "Another system reset is already in progress",
+      );
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(redisClient.scan).not.toHaveBeenCalled();
+      expect(matchmakingService.endSystemReset).not.toHaveBeenCalled();
+    });
+
+    it("waits for active matchmaking worker batches before resetting DB and Redis", async () => {
+      matchmakingService.hasActiveWorkerBatches
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false);
+
+      await service.resetSystem("u-admin");
+
+      expect(matchmakingService.hasActiveWorkerBatches).toHaveBeenCalledTimes(
+        2,
+      );
+      expect(
+        matchmakingService.hasActiveWorkerBatches.mock.invocationCallOrder[1],
+      ).toBeLessThan(prisma.$transaction.mock.invocationCallOrder[0]);
+    });
+
+    it("renews the reset lease during long resets and aborts before Redis deletes if lease is lost", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset.mockResolvedValueOnce(false);
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock was lost",
+        );
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(1);
+
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await assertion;
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(redisClient.del).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("throws inside the interactive $transaction callback (rolling back deletes) when lease is lost mid-transaction", async () => {
+      vi.useFakeTimers();
+      try {
+        let capturedTxOptions:
+          | { maxWait?: number; timeout?: number }
+          | undefined;
+        let resolveRoomDelete!: (res: { count: number }) => void;
+        const queryRaw = vi.fn().mockResolvedValue([{ 1: 1 }]);
+        const tx = {
+          $queryRaw: queryRaw,
+          answer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          matchRound: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          matchPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          match: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          roomPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+          room: {
+            deleteMany: vi.fn(
+              () =>
+                new Promise<{ count: number }>((resolve) => {
+                  resolveRoomDelete = resolve;
+                }),
+            ),
+          },
+        };
+        let txCallbackThrew = false;
+        prisma.$transaction.mockImplementationOnce(
+          async (
+            fn: (client: typeof tx) => Promise<unknown>,
+            opts?: { maxWait?: number; timeout?: number },
+          ) => {
+            capturedTxOptions = opts;
+            try {
+              return await fn(tx);
+            } catch (err) {
+              txCallbackThrew = true;
+              throw err;
+            }
+          },
+        );
+        matchmakingService.renewSystemReset.mockResolvedValueOnce(false);
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock was lost",
+        );
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(1);
+
+        resolveRoomDelete({ count: 1 });
+        await assertion;
+
+        expect(txCallbackThrew).toBe(true);
+        expect(capturedTxOptions?.timeout).toBeLessThanOrEqual(30_000);
+        expect(queryRaw).toHaveBeenCalledTimes(2);
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("returns success message when no Redis keys are present", async () => {
       redisClient.scan.mockResolvedValue(["0", []]);
 
       const result = await service.resetSystem("u-admin");
 
-      expect(redisClient.del).not.toHaveBeenCalled();
+      expect(redisClient.del).toHaveBeenCalledWith("health:active-room-count");
+      expect(redisClient.del).toHaveBeenCalledTimes(1);
       expect(result.success).toBe(true);
       expect(result.message).toContain("System reset complete");
     });
@@ -614,12 +1062,308 @@ describe("AdminService", () => {
                 roomPlayers: 0,
                 rooms: 0,
               },
-              redisKeysDeleted: { room: 0, match: 0, bot: 0, total: 0 },
+              redisKeysDeleted: {
+                room: 0,
+                match: 0,
+                bot: 0,
+                cacheMatch: 0,
+                matchmaking: 0,
+                health: 0,
+                total: 0,
+              },
               error: "FK violation: matches.questions",
             }),
           }),
         }),
       );
+    });
+
+    it("renews the reset lease successfully during a long reset", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset.mockResolvedValue(true);
+
+        const promise = service.resetSystem("u-admin");
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(1);
+
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await expect(promise).resolves.toMatchObject({ success: true });
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("aborts when the reset lease expires because renewal stalls past the TTL", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset.mockImplementation(
+          () => new Promise<boolean>(() => {}),
+        );
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock expired before reset completed",
+        );
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(1);
+
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await assertion;
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("aborts with lease-lost reason when renewals fail past the TTL", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset
+          .mockRejectedValueOnce(new Error("renew boom"))
+          .mockRejectedValue("renew string");
+        const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock renewal failed before expiry",
+        );
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(matchmakingService.renewSystemReset).toHaveBeenCalledTimes(3);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("renew boom"),
+        );
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("renew string"),
+        );
+
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await assertion;
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("computes renewal lease deadline from send time so delayed replies cannot extend expiry", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveTx!: (rows: Array<{ count: number }>) => void;
+        prisma.$transaction.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveTx = resolve;
+            }),
+        );
+        matchmakingService.renewSystemReset
+          .mockImplementationOnce(
+            () =>
+              new Promise<boolean>((resolve) => {
+                setTimeout(() => resolve(true), 4_000);
+              }),
+          )
+          .mockRejectedValue(new Error("renew down"));
+
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "System reset lock renewal failed before expiry",
+        );
+
+        // Renew starts at t=20s and resolves at t=24s; conservative deadline is 20s + 60s = 80s.
+        await vi.advanceTimersByTimeAsync(81_000);
+        resolveTx([
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+          { count: 0 },
+        ]);
+        await assertion;
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(redisClient.del).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("times out when an active worker batch never drains", async () => {
+      vi.useFakeTimers();
+      try {
+        matchmakingService.hasActiveWorkerBatches.mockResolvedValue(true);
+        const promise = service.resetSystem("u-admin");
+        const assertion = expect(promise).rejects.toThrow(
+          "Timed out waiting for in-flight matchmaking worker batch to finish",
+        );
+        await vi.advanceTimersByTimeAsync(16_000);
+        await assertion;
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(redisClient.scan).not.toHaveBeenCalled();
+        expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("still succeeds when notifying canceled matchmaking sockets throws", async () => {
+      let scanCall = 0;
+      redisClient.scan.mockImplementation(async () => {
+        scanCall += 1;
+        return scanCall % 6 === 0
+          ? ["0", ["matchmaking:ticket:u1"]]
+          : ["0", []];
+      });
+      redisClient.mget.mockResolvedValue([
+        JSON.stringify({ socketId: "sock-1" }),
+      ]);
+      redisClient.del.mockResolvedValue(1);
+      matchmakingWorkerService.notifyQueueCanceled
+        .mockImplementationOnce(() => {
+          throw new Error("notify boom");
+        })
+        .mockImplementationOnce(() => {
+          throw "notify string";
+        });
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+      await expect(service.resetSystem("u-admin")).resolves.toMatchObject({
+        success: true,
+      });
+      await expect(service.resetSystem("u-admin")).resolves.toMatchObject({
+        success: true,
+      });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("notify boom"),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("notify string"),
+      );
+    });
+
+    it("returns success even when releasing the reset lock fails", async () => {
+      matchmakingService.endSystemReset
+        .mockRejectedValueOnce(new Error("release boom"))
+        .mockRejectedValueOnce("release string");
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+      await expect(service.resetSystem("u-admin")).resolves.toMatchObject({
+        success: true,
+      });
+      await expect(service.resetSystem("u-admin")).resolves.toMatchObject({
+        success: true,
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("release boom"),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("release string"),
+      );
+    });
+
+    it("skips reading ticket socketIds when resetSystem has no cancel notifier", async () => {
+      let scanCall = 0;
+      redisClient.scan.mockImplementation(async () => {
+        scanCall += 1;
+        return scanCall === 6 ? ["0", ["matchmaking:ticket:u1"]] : ["0", []];
+      });
+      redisClient.del.mockResolvedValue(1);
+
+      const result = await resetSystem(
+        {
+          prisma: prisma as unknown as PrismaService,
+          redis: redis as unknown as RedisService,
+          logger: (service as any).logger,
+        },
+        "u-admin",
+      );
+
+      expect(result.success).toBe(true);
+      expect(redisClient.mget).not.toHaveBeenCalled();
+      expect(
+        matchmakingWorkerService.notifyQueueCanceled,
+      ).not.toHaveBeenCalled();
+      expect(redisClient.del).toHaveBeenCalledWith("matchmaking:ticket:u1");
+    });
+
+    it("handles non-Error transaction failures with stringified error in audit", async () => {
+      prisma.$transaction.mockRejectedValueOnce("db string failure");
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "resetSystem failed: db string failure",
+      );
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              success: false,
+              error: "db string failure",
+            }),
+          }),
+        }),
+      );
+    });
+
+    it("refuses to delete Redis keys when lease token is no longer held at Redis (Lua returns -1)", async () => {
+      redisClient.scan
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", []])
+        .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
+        .mockResolvedValueOnce(["0", []]);
+      redisClient.eval.mockResolvedValueOnce(-1);
+
+      await expect(service.resetSystem("u-admin")).rejects.toThrow(
+        "System reset lock was lost before Redis delete",
+      );
+      expect(redisClient.del).not.toHaveBeenCalled();
     });
   });
 
@@ -856,6 +1600,86 @@ describe("AdminService", () => {
       );
       // Lobby countdowns index SREM runs unconditionally
       expect(redisClient.srem).toHaveBeenCalledWith("room:countdowns", "r4");
+    });
+
+    it("prepends keyPrefix when SCANning presence keys and strips it before DEL", async () => {
+      (redisClient as { options?: { keyPrefix?: string } }).options = {
+        keyPrefix: "arena:",
+      };
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r4-prefixed",
+        currentMatchId: null,
+      });
+      redisClient.scan.mockResolvedValueOnce([
+        "0",
+        ["arena:room:presence:r4-prefixed:u1"],
+      ]);
+
+      try {
+        await service.terminateRoom("r4-prefixed", "u-admin", undefined);
+
+        expect(redisClient.scan).toHaveBeenCalledWith(
+          "0",
+          "MATCH",
+          "arena:room:presence:r4-prefixed:*",
+          "COUNT",
+          1000,
+        );
+        expect(redisClient.del).toHaveBeenCalledWith(
+          "room:r4-prefixed",
+          "room:r4-prefixed:players",
+          "room:countdown:r4-prefixed",
+          "room:presence:r4-prefixed:u1",
+        );
+      } finally {
+        delete (redisClient as { options?: { keyPrefix?: string } }).options;
+      }
+    });
+
+    it("keeps presence keys unchanged when SCAN returns a key without the configured prefix", async () => {
+      (redisClient as { options?: { keyPrefix?: string } }).options = {
+        keyPrefix: "arena:",
+      };
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r4-mismatch",
+        currentMatchId: null,
+      });
+      redisClient.scan.mockResolvedValueOnce([
+        "0",
+        ["room:presence:r4-mismatch:u1"],
+      ]);
+
+      try {
+        await service.terminateRoom("r4-mismatch", "u-admin", undefined);
+
+        expect(redisClient.del).toHaveBeenCalledWith(
+          "room:r4-mismatch",
+          "room:r4-mismatch:players",
+          "room:countdown:r4-mismatch",
+          "room:presence:r4-mismatch:u1",
+        );
+      } finally {
+        delete (redisClient as { options?: { keyPrefix?: string } }).options;
+      }
+    });
+
+    it("publishes a best-effort multi-node stop runtime signal", async () => {
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r-pub",
+        currentMatchId: "m-pub",
+      });
+
+      const result = await service.terminateRoom("r-pub", "u-admin", undefined);
+
+      expect(result.success).toBe(true);
+      expect(redis.publish).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.stringContaining('"roomId":"r-pub"'),
+      );
+      expect(redis.publish).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.stringContaining('"matchId":"m-pub"'),
+      );
     });
 
     it("recursively paginates Redis SCAN when collecting presence keys across multiple cursors", async () => {
@@ -1268,6 +2092,59 @@ describe("AdminService", () => {
       // srem failure is best-effort — must not abort the kill-switch.
       expect(result.success).toBe(true);
       expect(result.partial).toBe(false);
+    });
+
+    it("continues termination when publishing the stop signal fails", async () => {
+      roomService.getRoom
+        .mockResolvedValueOnce({ id: "r-pub-err", currentMatchId: null })
+        .mockResolvedValueOnce({ id: "r-pub-str", currentMatchId: null });
+      redis.publish
+        .mockRejectedValueOnce(new Error("publish boom"))
+        .mockRejectedValueOnce("publish string");
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+      const first = await service.terminateRoom(
+        "r-pub-err",
+        "u-admin",
+        undefined,
+      );
+      const second = await service.terminateRoom(
+        "r-pub-str",
+        "u-admin",
+        undefined,
+      );
+
+      expect(first.success).toBe(true);
+      expect(second.success).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("publish boom"),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("publish string"),
+      );
+    });
+
+    it("records null audit message for ALREADY_FINISHING without a message", async () => {
+      roomService.getRoom.mockResolvedValueOnce({
+        id: "r-finishing-nomsg",
+        currentMatchId: "m-finishing-nomsg",
+      });
+      gameLoopService.isMatchFinishing.mockReturnValueOnce(true);
+
+      const result = await service.terminateRoom(
+        "r-finishing-nomsg",
+        "u-admin",
+        undefined,
+      );
+
+      expect(result.reason).toBe("ALREADY_FINISHING");
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({ message: null }),
+          }),
+        }),
+      );
     });
   });
 

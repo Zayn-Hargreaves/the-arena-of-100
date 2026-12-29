@@ -8,10 +8,14 @@ import {
   type Mocked,
 } from "vitest";
 import type { Server } from "socket.io";
-import { MatchmakingWorkerService } from "./matchmaking-worker.service";
-import type {
-  MatchmakingQueueStore,
-  MatchmakingTicket,
+import {
+  MAX_PENDING_MATCH_RECONCILIATIONS,
+  MatchmakingWorkerService,
+} from "./matchmaking-worker.service";
+import {
+  MATCHMAKING_RESET_PAUSED_MESSAGE,
+  type MatchmakingQueueStore,
+  type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import type { BotService } from "./bot.service";
 import type { RoomService } from "../room/room.service";
@@ -19,14 +23,27 @@ import type { GameLoopService } from "../match/game-loop.service";
 import type { PrismaService } from "../prisma/prisma.service";
 import type { RedisService } from "../redis/redis.service";
 import type { ClusterService } from "../cluster/cluster.service";
-import { MATCHMAKING_CONFIG, RoomStatus, ServerEvent } from "@arena/shared";
+import {
+  ErrorCode,
+  MATCHMAKING_CONFIG,
+  RoomError,
+  RoomStatus,
+  ServerEvent,
+} from "@arena/shared";
 
 describe("MatchmakingWorkerService", () => {
   let worker: MatchmakingWorkerService;
   let mockQueueStore: Mocked<
     Pick<
       MatchmakingQueueStore,
-      "getAllTickets" | "atomicPopTickets" | "addTicket" | "getQueueCount"
+      | "getAllTickets"
+      | "atomicPopTickets"
+      | "addTicket"
+      | "getQueueCount"
+      | "isResetInProgress"
+      | "tryEnterWorkerBatch"
+      | "renewWorkerBatch"
+      | "leaveWorkerBatch"
     >
   >;
   let mockBotService: Mocked<Pick<BotService, "ensureBotUsers">>;
@@ -39,6 +56,9 @@ describe("MatchmakingWorkerService", () => {
       create: ReturnType<typeof vi.fn>;
       findUnique: ReturnType<typeof vi.fn>;
       deleteMany: ReturnType<typeof vi.fn>;
+    };
+    match: {
+      findUnique: ReturnType<typeof vi.fn>;
     };
   };
   let mockRedis: Mocked<
@@ -74,6 +94,10 @@ describe("MatchmakingWorkerService", () => {
       ),
       addTicket: vi.fn().mockResolvedValue(true),
       getQueueCount: vi.fn().mockResolvedValue(1),
+      isResetInProgress: vi.fn().mockResolvedValue(false),
+      tryEnterWorkerBatch: vi.fn().mockResolvedValue(true),
+      renewWorkerBatch: vi.fn().mockResolvedValue(true),
+      leaveWorkerBatch: vi.fn().mockResolvedValue(undefined),
     };
 
     mockBotService = {
@@ -103,6 +127,9 @@ describe("MatchmakingWorkerService", () => {
         findUnique: vi.fn().mockResolvedValue(null),
         deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
       },
+      match: {
+        findUnique: vi.fn().mockResolvedValue(null),
+      },
     };
 
     mockRedis = {
@@ -123,13 +150,26 @@ describe("MatchmakingWorkerService", () => {
     socketEmitters = new Map();
     const joinedByChannel = new Map<string, Set<string>>();
     mockServer = {
-      to: vi.fn().mockImplementation((socketId: string) => {
-        let emitter = socketEmitters.get(socketId);
-        if (!emitter) {
-          emitter = { emit: vi.fn() };
-          socketEmitters.set(socketId, emitter);
+      to: vi.fn().mockImplementation((target: string | string[]) => {
+        const targets = Array.isArray(target) ? target : [target];
+        const emitters = targets.map((t) => {
+          let emitter = socketEmitters.get(t);
+          if (!emitter) {
+            emitter = { emit: vi.fn() };
+            socketEmitters.set(t, emitter);
+          }
+          return emitter;
+        });
+        if (emitters.length === 1) {
+          return emitters[0];
         }
-        return emitter;
+        return {
+          emit: (...args: unknown[]) => {
+            for (const emitter of emitters) {
+              emitter.emit(...args);
+            }
+          },
+        };
       }),
       in: vi.fn().mockImplementation((target: string) => ({
         socketsJoin: vi.fn().mockImplementation(async (channel: string) => {
@@ -221,6 +261,7 @@ describe("MatchmakingWorkerService", () => {
     expect(mockGameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(
       "room_123",
       mockServer,
+      expect.objectContaining({ assertCanLaunch: expect.any(Function) }),
     );
   });
 
@@ -322,6 +363,7 @@ describe("MatchmakingWorkerService", () => {
     expect(mockGameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(
       "room_123",
       mockServer,
+      expect.objectContaining({ assertCanLaunch: expect.any(Function) }),
     );
   });
 
@@ -514,6 +556,7 @@ describe("MatchmakingWorkerService", () => {
     expect(mockGameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(
       "room_123",
       mockServer,
+      expect.objectContaining({ assertCanLaunch: expect.any(Function) }),
     );
   });
 
@@ -593,6 +636,7 @@ describe("MatchmakingWorkerService", () => {
     expect(mockGameLoopService.forceStartRoomMatch).toHaveBeenCalledWith(
       "room_123",
       mockServer,
+      expect.objectContaining({ assertCanLaunch: expect.any(Function) }),
     );
   });
 
@@ -1396,5 +1440,699 @@ describe("MatchmakingWorkerService", () => {
       { target: "s1", channel: "room:room_ver" },
       { target: "s2", channel: "room:room_ver" },
     ]);
+  });
+
+  it("notifyQueueCanceled emits canceled MATCHMAKING_STATUS with explicit queueAttemptId or null", () => {
+    worker.notifyQueueCanceled([
+      { socketId: "s1", queueAttemptId: "attempt-a" },
+      { socketId: "s1", queueAttemptId: "attempt-a" },
+      "",
+      "   ",
+      "s2",
+    ]);
+
+    expect(mockServer.to).toHaveBeenCalledTimes(2);
+    expect(mockServer.to).toHaveBeenNthCalledWith(1, "s1");
+    expect(mockServer.to).toHaveBeenNthCalledWith(2, "s2");
+    expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      {
+        isQueued: false,
+        queuedAt: null,
+        elapsedSeconds: 0,
+        estimatedWaitSeconds: Math.floor(
+          MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
+        ),
+        playersInQueue: 0,
+        queueAttemptId: "attempt-a",
+      },
+    );
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      {
+        isQueued: false,
+        queuedAt: null,
+        elapsedSeconds: 0,
+        estimatedWaitSeconds: Math.floor(
+          MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
+        ),
+        playersInQueue: 0,
+        queueAttemptId: null,
+      },
+    );
+  });
+
+  it("skips queue processing while system reset is in progress", async () => {
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
+
+    await worker.tick();
+
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+    expect(mockQueueStore.atomicPopTickets).not.toHaveBeenCalled();
+  });
+
+  it("emits canceled MATCHMAKING_STATUS when reset blocks requeue of popped tickets", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const poppedTickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "User_u1",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+        ticketId: "attempt-1",
+      },
+      {
+        userId: "u2",
+        username: "User_u2",
+        elo: 1200,
+        socketId: "s2",
+        joinedAt: oldTime,
+        ticketId: "attempt-2",
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(poppedTickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(poppedTickets);
+    mockRoomService.createRoomWithMembership.mockRejectedValueOnce(
+      new Error("DB reset in progress"),
+    );
+    mockQueueStore.addTicket.mockRejectedValue(
+      new RoomError(ErrorCode.INTERNAL_ERROR, MATCHMAKING_RESET_PAUSED_MESSAGE),
+    );
+
+    await worker.tick();
+
+    expect(mockQueueStore.tryEnterWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(mockQueueStore.leaveWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({
+        isQueued: false,
+        queueAttemptId: "attempt-1",
+      }),
+    );
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({
+        isQueued: false,
+        queueAttemptId: "attempt-2",
+      }),
+    );
+  });
+
+  it("notifyQueueCanceled returns early when socket list is empty or server is unset", () => {
+    worker.notifyQueueCanceled([]);
+    expect(mockServer.to).not.toHaveBeenCalled();
+
+    (worker as any).server = undefined;
+    worker.notifyQueueCanceled(["s1"]);
+    expect(mockServer.to).not.toHaveBeenCalled();
+  });
+
+  it("notifyQueueCanceled logs emit failures and continues notifying other sockets", () => {
+    const warnSpy = vi.spyOn((worker as any).logger, "warn");
+    const emitted: string[] = [];
+    (mockServer.to as any).mockImplementation((socketId: string) => ({
+      emit: vi.fn(() => {
+        emitted.push(socketId);
+        if (socketId === "s-boom") throw new Error("emit boom");
+        if (socketId === "s-string") throw "emit string";
+      }),
+    }));
+
+    worker.notifyQueueCanceled(["s-boom", "s-string", "s-ok"]);
+
+    expect(emitted).toEqual(["s-boom", "s-string", "s-ok"]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("emit boom"));
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("emit string"),
+    );
+  });
+
+  it("halts queue processing without popping tickets when worker batch entry is blocked by reset", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: oldTime,
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.tryEnterWorkerBatch.mockResolvedValueOnce(false);
+    const warnSpy = vi.spyOn((worker as any).logger, "warn");
+
+    await worker.tick();
+
+    expect(mockQueueStore.tryEnterWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(mockQueueStore.atomicPopTickets).not.toHaveBeenCalled();
+    expect(mockQueueStore.leaveWorkerBatch).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("System reset in progress"),
+    );
+  });
+
+  it("logs and swallows leaveWorkerBatch failures with Error and non-Error reasons", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: oldTime,
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValue(tickets);
+    mockQueueStore.leaveWorkerBatch
+      .mockRejectedValueOnce(new Error("leave boom"))
+      .mockRejectedValueOnce("leave string");
+    const warnSpy = vi.spyOn((worker as any).logger, "warn");
+
+    await worker.tick();
+    await worker.tick();
+
+    expect(mockQueueStore.atomicPopTickets).toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("leave boom"));
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("leave string"),
+    );
+  });
+
+  it("continues rollback when isResetInProgress fails after requeue addTicket failure", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+    mockPrisma.roomPlayer.create.mockRejectedValueOnce(
+      new Error("RoomPlayer create DB error"),
+    );
+    mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
+    mockQueueStore.addTicket.mockRejectedValueOnce(
+      new Error("Redis addTicket error"),
+    );
+    mockQueueStore.isResetInProgress
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("redis timeout"));
+
+    await worker.tick();
+
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.ERROR,
+      expect.objectContaining({ message: "Failed to join matched room" }),
+    );
+    expect(socketEmitters.get("s2")?.emit).not.toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.anything(),
+    );
+  });
+
+  it("notifies canceled status when requeue fails while reset is in progress but error is not reset-shaped", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 2000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+    mockPrisma.roomPlayer.create.mockRejectedValueOnce(
+      new Error("RoomPlayer create DB error"),
+    );
+    mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
+    mockQueueStore.addTicket.mockRejectedValueOnce(
+      new Error("generic redis write failure"),
+    );
+    mockQueueStore.isResetInProgress
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    await worker.tick();
+
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({ isQueued: false }),
+    );
+  });
+
+  it("renews worker batch marker during long batches and skips room creation/requeue after marker loss", async () => {
+    vi.useFakeTimers();
+    try {
+      const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+      const tickets: MatchmakingTicket[] = [
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: oldTime,
+          ticketId: "t1",
+        },
+        {
+          userId: "u2",
+          username: "Bob",
+          elo: 1250,
+          socketId: "s2",
+          joinedAt: oldTime,
+          ticketId: "t2",
+        },
+      ];
+      mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+      let resolvePop!: (popped: MatchmakingTicket[]) => void;
+      mockQueueStore.atomicPopTickets.mockImplementationOnce(
+        () =>
+          new Promise<MatchmakingTicket[]>((resolve) => {
+            resolvePop = resolve;
+          }),
+      );
+      mockQueueStore.renewWorkerBatch.mockResolvedValueOnce(false);
+
+      const tickPromise = worker.tick();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(mockQueueStore.renewWorkerBatch).toHaveBeenCalledTimes(1);
+
+      resolvePop(tickets);
+      await tickPromise;
+
+      expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
+      expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+      expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_STATUS,
+        expect.objectContaining({ isQueued: false, queueAttemptId: "t1" }),
+      );
+      expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_STATUS,
+        expect.objectContaining({ isQueued: false, queueAttemptId: "t2" }),
+      );
+      expect(mockQueueStore.leaveWorkerBatch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips Redis sadd, bot fill, socket join, and match start when lease is lost while roomPlayer.create is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+      const tickets: MatchmakingTicket[] = [
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: oldTime,
+          ticketId: "t1",
+        },
+        {
+          userId: "u2",
+          username: "Bob",
+          elo: 1250,
+          socketId: "s2",
+          joinedAt: oldTime,
+          ticketId: "t2",
+        },
+      ];
+      mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+      mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+
+      let resolveCreate!: (val: { id: string }) => void;
+      mockPrisma.roomPlayer.create.mockImplementationOnce(
+        () =>
+          new Promise<{ id: string }>((resolve) => {
+            resolveCreate = resolve;
+          }),
+      );
+      mockQueueStore.renewWorkerBatch.mockResolvedValueOnce(false);
+
+      const tickPromise = worker.tick();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(mockQueueStore.renewWorkerBatch).toHaveBeenCalledTimes(1);
+
+      resolveCreate({ id: "rp-late" });
+      await tickPromise;
+
+      expect(mockRedis.sadd).not.toHaveBeenCalled();
+      expect(mockBotService.ensureBotUsers).not.toHaveBeenCalled();
+      expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
+      expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+      expect(mockPrisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
+        where: { roomId: "room_123" },
+      });
+      expect(mockRedis.srem).toHaveBeenCalled();
+      expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
+        "room_123",
+        RoomStatus.FINISHED,
+      );
+      expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_STATUS,
+        expect.objectContaining({ isQueued: false, queueAttemptId: "t1" }),
+      );
+      expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_STATUS,
+        expect.objectContaining({ isQueued: false, queueAttemptId: "t2" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enters worker batch before getAllTickets and leaves in finally even when queue is empty", async () => {
+    mockQueueStore.getAllTickets.mockResolvedValueOnce([]);
+    await worker.tick();
+
+    expect(mockQueueStore.tryEnterWorkerBatch).toHaveBeenCalledTimes(1);
+    expect(mockQueueStore.getAllTickets).toHaveBeenCalledTimes(1);
+    expect(
+      mockQueueStore.tryEnterWorkerBatch.mock.invocationCallOrder[0],
+    ).toBeLessThan(mockQueueStore.getAllTickets.mock.invocationCallOrder[0]);
+    expect(mockQueueStore.leaveWorkerBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reconciles match state after lease loss during forceStartRoomMatch (active emits MATCHED, deleted emits canceled)", async () => {
+    const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: oldTime,
+        ticketId: "t1",
+      },
+      {
+        userId: "u2",
+        username: "Bob",
+        elo: 1250,
+        socketId: "s2",
+        joinedAt: oldTime,
+        ticketId: "t2",
+      },
+    ];
+
+    // Case A: match row still active -> emit MATCHMAKING_MATCHED
+    {
+      vi.useFakeTimers();
+      try {
+        mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+        mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+        mockQueueStore.renewWorkerBatch.mockResolvedValueOnce(false);
+        mockPrisma.match.findUnique.mockResolvedValueOnce({
+          id: "match_active",
+          status: "ROUND_ACTIVE",
+        });
+        let resolveStart!: (val: { id: string }) => void;
+        mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveStart = resolve;
+            }),
+        );
+
+        const p = worker.tick();
+        await vi.advanceTimersByTimeAsync(20_000);
+        resolveStart({ id: "match_active" });
+        await p;
+
+        expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+          ServerEvent.MATCHMAKING_MATCHED,
+          expect.objectContaining({
+            matchId: "match_active",
+            queueAttemptId: "t1",
+          }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    socketEmitters.get("s1")?.emit.mockClear();
+    socketEmitters.get("s2")?.emit.mockClear();
+
+    // Case B: match row deleted by reset -> emit canceled with queueAttemptId
+    {
+      vi.useFakeTimers();
+      try {
+        mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+        mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+        mockQueueStore.renewWorkerBatch.mockResolvedValueOnce(false);
+        mockPrisma.match.findUnique.mockResolvedValueOnce(null);
+        let resolveStart!: (val: { id: string }) => void;
+        mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveStart = resolve;
+            }),
+        );
+
+        const p = worker.tick();
+        await vi.advanceTimersByTimeAsync(20_000);
+        resolveStart({ id: "match_gone" });
+        await p;
+
+        expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+          ServerEvent.MATCHMAKING_STATUS,
+          expect.objectContaining({ isQueued: false, queueAttemptId: "t1" }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("retains pending match reconciliation on DB read error instead of falsely canceling, and retries on next tick", async () => {
+    vi.useFakeTimers();
+    try {
+      const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+      const tickets: MatchmakingTicket[] = [
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: oldTime,
+          ticketId: "t1",
+        },
+        {
+          userId: "u2",
+          username: "Bob",
+          elo: 1250,
+          socketId: "s2",
+          joinedAt: oldTime,
+          ticketId: "t2",
+        },
+      ];
+      mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+      mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+      mockQueueStore.renewWorkerBatch.mockResolvedValueOnce(false);
+      mockPrisma.match.findUnique
+        .mockRejectedValueOnce(new Error("db timeout"))
+        .mockResolvedValueOnce({ id: "match_retry", status: "ROUND_ACTIVE" });
+      let resolveStart!: (val: { id: string }) => void;
+      mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+
+      const firstTick = worker.tick();
+      await vi.advanceTimersByTimeAsync(20_000);
+      resolveStart({ id: "match_retry" });
+      await firstTick;
+
+      expect(socketEmitters.get("s1")).toBeUndefined();
+      expect(socketEmitters.get("s2")).toBeUndefined();
+
+      mockQueueStore.getAllTickets.mockResolvedValueOnce([]);
+      await worker.tick();
+
+      expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_MATCHED,
+        expect.objectContaining({
+          matchId: "match_retry",
+          queueAttemptId: "t1",
+        }),
+      );
+      expect(socketEmitters.get("player:u1")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_MATCHED,
+        expect.objectContaining({
+          matchId: "match_retry",
+          queueAttemptId: "t1",
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries pending match reconciliations even without leadership when reset is not in progress, and skips during reset", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now(),
+        ticketId: "t1",
+      },
+    ];
+    (worker as any).pendingMatchReconciliations.set("m-non-leader", {
+      room: { id: "r1", code: "CODE1" },
+      players: tickets,
+    });
+
+    // Without leadership while reset is in progress -> defer retry.
+    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.renewLease.mockResolvedValueOnce(false);
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
+
+    await worker.tick();
+
+    expect(mockPrisma.match.findUnique).not.toHaveBeenCalled();
+    expect((worker as any).pendingMatchReconciliations.size).toBe(1);
+
+    // Without leadership once reset ends -> still reconciles and notifies player channel for reconnected sockets.
+    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.renewLease.mockResolvedValueOnce(false);
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(false);
+    mockPrisma.match.findUnique.mockResolvedValueOnce(null);
+
+    await worker.tick();
+
+    expect(mockPrisma.match.findUnique).toHaveBeenCalledWith({
+      where: { id: "m-non-leader" },
+      select: { id: true, status: true },
+    });
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+    expect((worker as any).pendingMatchReconciliations.size).toBe(0);
+    expect(socketEmitters.get("player:u1")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({
+        isQueued: false,
+        queueAttemptId: "t1",
+      }),
+    );
+  });
+
+  it("applies backpressure before processQueue when pendingMatchReconciliations reaches the limit without dropping entries", async () => {
+    const pending = (worker as any).pendingMatchReconciliations as Map<
+      string,
+      { room: { id: string; code: string }; players: MatchmakingTicket[] }
+    >;
+    for (let i = 0; i < MAX_PENDING_MATCH_RECONCILIATIONS; i++) {
+      pending.set(`m-bp-${i}`, {
+        room: { id: `r-${i}`, code: `C${i}` },
+        players: [
+          {
+            userId: `u-${i}`,
+            username: `User_${i}`,
+            elo: 1200,
+            socketId: `s-${i}`,
+            joinedAt: Date.now(),
+            ticketId: `t-${i}`,
+          },
+        ],
+      });
+    }
+    mockPrisma.match.findUnique.mockRejectedValue(new Error("db read down"));
+
+    await worker.tick();
+
+    expect(pending.size).toBe(MAX_PENDING_MATCH_RECONCILIATIONS);
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+    expect(mockQueueStore.tryEnterWorkerBatch).not.toHaveBeenCalled();
+  });
+
+  it("does not run compensateLostLeaseRoom when joinPlayerSocketsToRoom already rolled back and requeued tickets", async () => {
+    vi.useFakeTimers();
+    try {
+      const oldTime = Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000);
+      const tickets: MatchmakingTicket[] = [
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: oldTime,
+          ticketId: "t1",
+        },
+        {
+          userId: "u2",
+          username: "Bob",
+          elo: 1250,
+          socketId: "s2",
+          joinedAt: oldTime,
+          ticketId: "t2",
+        },
+      ];
+      mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+      mockQueueStore.atomicPopTickets.mockResolvedValueOnce(tickets);
+      mockQueueStore.renewWorkerBatch.mockResolvedValueOnce(false);
+      (mockServer.in as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+        socketsJoin: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("socket join err")),
+        fetchSockets: vi.fn().mockResolvedValue([]),
+      }));
+      // Delay addTicket slightly so renewWorkerBatch flips leaseLost during rollbackMatchedRoom.
+      mockQueueStore.addTicket.mockImplementation(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      await worker.tick();
+
+      // Tickets were re-queued and must NOT receive a second lost-lease cancel event.
+      expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
+      expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_STATUS,
+        expect.objectContaining({ isQueued: true, queueAttemptId: "t1" }),
+      );
+      expect(socketEmitters.get("s1")?.emit).not.toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_STATUS,
+        expect.objectContaining({ isQueued: false, queueAttemptId: "t1" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

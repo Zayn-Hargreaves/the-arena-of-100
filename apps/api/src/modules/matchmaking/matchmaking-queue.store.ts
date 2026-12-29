@@ -3,6 +3,7 @@
 // ============================================================
 
 import { Injectable, Logger } from "@nestjs/common";
+import { ErrorCode, RoomError } from "@arena/shared";
 import { RedisService } from "../redis/redis.service";
 
 export interface MatchmakingTicket {
@@ -20,6 +21,20 @@ export const MATCHMAKING_QUEUE_ZSET = "matchmaking:queue:zset";
 export const MATCHMAKING_TICKET_PREFIX = "matchmaking:ticket:";
 export const MATCHMAKING_TICKET_SEQ_PREFIX = "matchmaking:ticket-seq:";
 export const MATCHMAKING_TICKET_TTL_SEC = 300; // 5 minutes
+export const MATCHMAKING_RESET_LOCK_KEY = "matchmaking:reset:in-progress";
+export const MATCHMAKING_RESET_LOCK_TTL_SEC = 60;
+export const MATCHMAKING_WORKER_BATCHES_ZSET = "matchmaking:worker:batches";
+export const MATCHMAKING_WORKER_BATCH_TTL_MS = 60_000;
+export const MATCHMAKING_RESET_PAUSED_MESSAGE =
+  "System reset in progress; matchmaking is temporarily paused";
+
+export function isMatchmakingResetError(error: unknown): boolean {
+  return (
+    error instanceof RoomError &&
+    error.code === ErrorCode.INTERNAL_ERROR &&
+    error.message === MATCHMAKING_RESET_PAUSED_MESSAGE
+  );
+}
 
 export function matchmakingTicketSeqKey(userId: string): string {
   return `${MATCHMAKING_TICKET_SEQ_PREFIX}${userId}`;
@@ -27,6 +42,60 @@ export function matchmakingTicketSeqKey(userId: string): string {
 
 const NEXT_JOIN_SEQ_COMMAND = "mmNextJoinSeq";
 const ADD_TICKET_IF_LATEST_COMMAND = "mmAddTicketIfLatest";
+const TRY_ENTER_WORKER_BATCH_COMMAND = "mmTryEnterWorkerBatch";
+const RENEW_WORKER_BATCH_COMMAND = "mmRenewWorkerBatch";
+const HAS_ACTIVE_WORKER_BATCHES_COMMAND = "mmHasActiveWorkerBatches";
+const ADD_TICKET_COMMAND = "mmAddTicket";
+
+const TRY_ENTER_WORKER_BATCH_SCRIPT = `
+  if redis.call('EXISTS', KEYS[1]) == 1 then
+    return 0
+  end
+  local t = redis.call('TIME')
+  local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+  local ttlMs = tonumber(ARGV[1])
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', nowMs)
+  redis.call('ZADD', KEYS[2], nowMs + ttlMs, ARGV[2])
+  redis.call('PEXPIRE', KEYS[2], ttlMs)
+  return 1
+`;
+
+const RENEW_WORKER_BATCH_SCRIPT = `
+  local t = redis.call('TIME')
+  local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+  local ttlMs = tonumber(ARGV[1])
+  local score = redis.call('ZSCORE', KEYS[1], ARGV[2])
+  if not score or tonumber(score) <= nowMs then
+    return 0
+  end
+  redis.call('ZADD', KEYS[1], nowMs + ttlMs, ARGV[2])
+  redis.call('PEXPIRE', KEYS[1], ttlMs)
+  return 1
+`;
+
+const HAS_ACTIVE_WORKER_BATCHES_SCRIPT = `
+  local t = redis.call('TIME')
+  local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+  return redis.call('ZCARD', KEYS[1]) > 0 and 1 or 0
+`;
+
+const ADD_TICKET_SCRIPT = `
+  if redis.call('EXISTS', KEYS[1]) == 1 then
+    return 0
+  end
+  local zsetType = redis.call('TYPE', KEYS[3]).ok
+  if zsetType ~= 'none' and zsetType ~= 'zset' then
+    return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
+  end
+  local score = tonumber(ARGV[3])
+  if not score then
+    return redis.error_reply('ERR value is not a valid float')
+  end
+  redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+  redis.call('ZADD', KEYS[3], score, ARGV[4])
+  return 1
+`;
 
 const NEXT_JOIN_SEQ_SCRIPT = `
   local ttl = tonumber(ARGV[1])
@@ -45,6 +114,9 @@ const NEXT_JOIN_SEQ_SCRIPT = `
 `;
 
 const ADD_TICKET_IF_LATEST_SCRIPT = `
+  if redis.call('EXISTS', KEYS[4]) == 1 then
+    return -1
+  end
   local nextSeq = tonumber(ARGV[3])
   local currentSeq = tonumber(redis.call('GET', KEYS[3]) or '0')
   if nextSeq and nextSeq < currentSeq then
@@ -80,6 +152,17 @@ type DefineCommandClient = {
 
 const registeredNextJoinSeqClients = new WeakSet<object>();
 const registeredAddTicketIfLatestClients = new WeakSet<object>();
+const registeredTryEnterWorkerBatchClients = new WeakSet<object>();
+const registeredRenewWorkerBatchClients = new WeakSet<object>();
+const registeredHasActiveWorkerBatchesClients = new WeakSet<object>();
+const registeredAddTicketClients = new WeakSet<object>();
+
+function assertBinaryLuaReply(operation: string, result: unknown): boolean {
+  if (result !== 0 && result !== 1) {
+    throw new Error(`Unexpected ${operation} Lua reply: ${String(result)}`);
+  }
+  return result === 1;
+}
 
 function ensureCommandRegistered(
   client: DefineCommandClient,
@@ -103,41 +186,172 @@ export class MatchmakingQueueStore {
 
   constructor(private readonly redis: RedisService) {}
 
+  async isResetInProgress(): Promise<boolean> {
+    return this.redis.exists(MATCHMAKING_RESET_LOCK_KEY);
+  }
+
+  async acquireResetLock(
+    token: string,
+    ttlSec = MATCHMAKING_RESET_LOCK_TTL_SEC,
+  ): Promise<boolean> {
+    return this.redis.acquireLease(MATCHMAKING_RESET_LOCK_KEY, token, ttlSec);
+  }
+
+  async releaseResetLock(token: string): Promise<boolean> {
+    return this.redis.releaseLease(MATCHMAKING_RESET_LOCK_KEY, token);
+  }
+
+  async renewResetLock(
+    token: string,
+    ttlSec = MATCHMAKING_RESET_LOCK_TTL_SEC,
+  ): Promise<boolean> {
+    return this.redis.renewLease(MATCHMAKING_RESET_LOCK_KEY, token, ttlSec);
+  }
+
+  async tryEnterWorkerBatch(
+    batchId: string,
+    ttlMs = MATCHMAKING_WORKER_BATCH_TTL_MS,
+  ): Promise<boolean> {
+    const client = this.redis.getClient();
+    const useCommand = ensureCommandRegistered(
+      client,
+      registeredTryEnterWorkerBatchClients,
+      TRY_ENTER_WORKER_BATCH_COMMAND,
+      TRY_ENTER_WORKER_BATCH_SCRIPT,
+      2,
+    );
+    const result = useCommand
+      ? await (
+          client as unknown as {
+            mmTryEnterWorkerBatch: (...args: string[]) => Promise<unknown>;
+          }
+        ).mmTryEnterWorkerBatch(
+          MATCHMAKING_RESET_LOCK_KEY,
+          MATCHMAKING_WORKER_BATCHES_ZSET,
+          String(ttlMs),
+          batchId,
+        )
+      : await client.eval(
+          TRY_ENTER_WORKER_BATCH_SCRIPT,
+          2,
+          MATCHMAKING_RESET_LOCK_KEY,
+          MATCHMAKING_WORKER_BATCHES_ZSET,
+          String(ttlMs),
+          batchId,
+        );
+    return assertBinaryLuaReply("tryEnterWorkerBatch", result);
+  }
+
+  async renewWorkerBatch(
+    batchId: string,
+    ttlMs = MATCHMAKING_WORKER_BATCH_TTL_MS,
+  ): Promise<boolean> {
+    const client = this.redis.getClient();
+    const useCommand = ensureCommandRegistered(
+      client,
+      registeredRenewWorkerBatchClients,
+      RENEW_WORKER_BATCH_COMMAND,
+      RENEW_WORKER_BATCH_SCRIPT,
+      1,
+    );
+    const result = useCommand
+      ? await (
+          client as unknown as {
+            mmRenewWorkerBatch: (...args: string[]) => Promise<unknown>;
+          }
+        ).mmRenewWorkerBatch(
+          MATCHMAKING_WORKER_BATCHES_ZSET,
+          String(ttlMs),
+          batchId,
+        )
+      : await client.eval(
+          RENEW_WORKER_BATCH_SCRIPT,
+          1,
+          MATCHMAKING_WORKER_BATCHES_ZSET,
+          String(ttlMs),
+          batchId,
+        );
+    return assertBinaryLuaReply("renewWorkerBatch", result);
+  }
+
+  async leaveWorkerBatch(batchId: string): Promise<void> {
+    const client = this.redis.getClient();
+    await client.zrem(MATCHMAKING_WORKER_BATCHES_ZSET, batchId);
+  }
+
+  async hasActiveWorkerBatches(): Promise<boolean> {
+    const client = this.redis.getClient();
+    const useCommand = ensureCommandRegistered(
+      client,
+      registeredHasActiveWorkerBatchesClients,
+      HAS_ACTIVE_WORKER_BATCHES_COMMAND,
+      HAS_ACTIVE_WORKER_BATCHES_SCRIPT,
+      1,
+    );
+    const result = useCommand
+      ? await (
+          client as unknown as {
+            mmHasActiveWorkerBatches: (...args: string[]) => Promise<unknown>;
+          }
+        ).mmHasActiveWorkerBatches(MATCHMAKING_WORKER_BATCHES_ZSET)
+      : await client.eval(
+          HAS_ACTIVE_WORKER_BATCHES_SCRIPT,
+          1,
+          MATCHMAKING_WORKER_BATCHES_ZSET,
+        );
+    return assertBinaryLuaReply("hasActiveWorkerBatches", result);
+  }
+
   /**
-   * Add or update a player's matchmaking ticket in Redis.
+   * Add or update a player's matchmaking ticket in Redis atomically.
+   * Checks the shared system-reset lock before writing so a ticket and its
+   * sorted-set entry can never be written during reset or left behind by a
+   * failed post-write check.
    */
   async addTicket(ticket: MatchmakingTicket): Promise<void> {
     const client = this.redis.getClient();
     const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${ticket.userId}`;
     const payload = JSON.stringify(ticket);
+    const useCommand = ensureCommandRegistered(
+      client,
+      registeredAddTicketClients,
+      ADD_TICKET_COMMAND,
+      ADD_TICKET_SCRIPT,
+      3,
+    );
 
-    const pipeline = client.pipeline();
-    pipeline.set(ticketKey, payload, "EX", MATCHMAKING_TICKET_TTL_SEC);
-    pipeline.zadd(MATCHMAKING_QUEUE_ZSET, ticket.elo, ticket.userId);
-    const results = await pipeline.exec();
-    if (results) {
-      const [setResult, zaddResult] = results;
-      const setErr = setResult?.[0];
-      const zaddErr = zaddResult?.[0];
+    const result = useCommand
+      ? await (
+          client as unknown as {
+            mmAddTicket: (...args: string[]) => Promise<unknown>;
+          }
+        ).mmAddTicket(
+          MATCHMAKING_RESET_LOCK_KEY,
+          ticketKey,
+          MATCHMAKING_QUEUE_ZSET,
+          payload,
+          String(MATCHMAKING_TICKET_TTL_SEC),
+          String(ticket.elo),
+          ticket.userId,
+        )
+      : await client.eval(
+          ADD_TICKET_SCRIPT,
+          3,
+          MATCHMAKING_RESET_LOCK_KEY,
+          ticketKey,
+          MATCHMAKING_QUEUE_ZSET,
+          payload,
+          String(MATCHMAKING_TICKET_TTL_SEC),
+          String(ticket.elo),
+          ticket.userId,
+        );
 
-      if (setErr || zaddErr) {
-        const cleanupPipeline = client.pipeline();
-        if (!setErr) {
-          cleanupPipeline.del(ticketKey);
-        }
-        if (!zaddErr) {
-          cleanupPipeline.zrem(MATCHMAKING_QUEUE_ZSET, ticket.userId);
-        }
-        try {
-          await cleanupPipeline.exec();
-        } catch (cleanupErr) {
-          this.logger.warn(
-            `Failed compensating cleanup in addTicket for user ${ticket.userId}`,
-            cleanupErr,
-          );
-        }
-        throw setErr ?? zaddErr;
-      }
+    const added = assertBinaryLuaReply("addTicket", result);
+    if (!added) {
+      throw new RoomError(
+        ErrorCode.INTERNAL_ERROR,
+        MATCHMAKING_RESET_PAUSED_MESSAGE,
+      );
     }
   }
 
@@ -198,7 +412,7 @@ export class MatchmakingQueueStore {
       registeredAddTicketIfLatestClients,
       ADD_TICKET_IF_LATEST_COMMAND,
       ADD_TICKET_IF_LATEST_SCRIPT,
-      3,
+      4,
     );
 
     const result = useCommand
@@ -210,6 +424,7 @@ export class MatchmakingQueueStore {
           ticketKey,
           MATCHMAKING_QUEUE_ZSET,
           seqKey,
+          MATCHMAKING_RESET_LOCK_KEY,
           payload,
           String(ticket.elo),
           incomingSeq,
@@ -218,16 +433,23 @@ export class MatchmakingQueueStore {
         )
       : await client.eval(
           ADD_TICKET_IF_LATEST_SCRIPT,
-          3,
+          4,
           ticketKey,
           MATCHMAKING_QUEUE_ZSET,
           seqKey,
+          MATCHMAKING_RESET_LOCK_KEY,
           payload,
           ticket.elo,
           incomingSeq,
           MATCHMAKING_TICKET_TTL_SEC,
           ticket.userId,
         );
+    if (result === -1) {
+      throw new RoomError(
+        ErrorCode.INTERNAL_ERROR,
+        MATCHMAKING_RESET_PAUSED_MESSAGE,
+      );
+    }
     if (result !== 0 && result !== 1) {
       throw new Error(
         `Unexpected addTicketIfLatest Lua reply: ${String(result)}`,

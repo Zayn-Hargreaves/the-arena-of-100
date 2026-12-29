@@ -150,6 +150,49 @@ describe("Sidebar — desktop", () => {
   });
 });
 
+describe("Sidebar — avatar seed resolution", () => {
+  beforeEach(() => {
+    localStorage.removeItem("avatarSeed");
+  });
+
+  it("uses a valid avatarSeed prop without reading localStorage", () => {
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    try {
+      render(<Sidebar nickname="Alice" avatarSeed="dario" />);
+      expect(getItemSpy).not.toHaveBeenCalled();
+      expect(
+        document.querySelector('[style*="dario_spritesheet.webp"]'),
+      ).not.toBeNull();
+    } finally {
+      getItemSpy.mockRestore();
+    }
+  });
+
+  it("reads a valid stored seed when no prop is provided", () => {
+    localStorage.setItem("avatarSeed", "tux");
+    render(<Sidebar nickname="Alice" />);
+    expect(
+      document.querySelector('[style*="tux_spritesheet.webp"]'),
+    ).not.toBeNull();
+  });
+
+  it("falls back to the default avatar when localStorage access throws", () => {
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+    try {
+      render(<Sidebar nickname="Alice" />);
+      expect(
+        document.querySelector('[style*="jellyfrog_spritesheet.webp"]'),
+      ).not.toBeNull();
+    } finally {
+      getItemSpy.mockRestore();
+    }
+  });
+});
+
 describe("Sidebar — mobile", () => {
   it("does not render the mobile overlay by default", () => {
     render(<Sidebar nickname="Alice" />);

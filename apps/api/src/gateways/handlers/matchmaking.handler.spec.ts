@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MatchmakingHandler } from "./matchmaking.handler";
 import type { MatchmakingService } from "../../modules/matchmaking/matchmaking.service";
-import { ServerEvent } from "@arena/shared";
+import {
+  ClientEvent,
+  ERROR_MESSAGE_KEYS,
+  ErrorCode,
+  RoomError,
+  ServerEvent,
+} from "@arena/shared";
 
 describe("MatchmakingHandler", () => {
   let handler: MatchmakingHandler;
@@ -127,17 +133,44 @@ describe("MatchmakingHandler", () => {
     );
   });
 
-  it("contains joinQueue rejection and emits error event", async () => {
+  it("contains joinQueue rejection and masks raw error message", async () => {
     mockMatchmakingService.joinQueue.mockRejectedValueOnce(
-      new Error("Queue error"),
+      new Error("Redis ECONNREFUSED internal-host:6379"),
     );
     await expect(
       handler.handleJoinMatchmaking(mockSocket),
     ).resolves.toBeUndefined();
-    expect(mockSocket.emit).toHaveBeenCalledWith(
-      ServerEvent.ERROR,
-      expect.objectContaining({ message: "Queue error" }),
+    expect(mockSocket.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INTERNAL_ERROR,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      failedEvent: ClientEvent.JOIN_MATCHMAKING,
+    });
+  });
+
+  it("preserves RoomError code and message on joinQueue rejection", async () => {
+    mockMatchmakingService.joinQueue.mockRejectedValueOnce(
+      new RoomError(ErrorCode.UNAUTHORIZED, "Not allowed"),
     );
+    await handler.handleJoinMatchmaking(mockSocket);
+    expect(mockSocket.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.UNAUTHORIZED,
+      message: "Not allowed",
+      failedEvent: ClientEvent.JOIN_MATCHMAKING,
+    });
+  });
+
+  it("contains leaveQueue rejection and masks raw error message", async () => {
+    mockMatchmakingService.leaveQueue.mockRejectedValueOnce(
+      new Error("Sensitive internal stack detail"),
+    );
+    await expect(
+      handler.handleLeaveMatchmaking(mockSocket),
+    ).resolves.toBeUndefined();
+    expect(mockSocket.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INTERNAL_ERROR,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      failedEvent: ClientEvent.LEAVE_MATCHMAKING,
+    });
   });
 
   it("cleans up on socket disconnect with socketId", async () => {

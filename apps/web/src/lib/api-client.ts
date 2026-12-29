@@ -29,7 +29,7 @@ export class TimeoutError extends ApiError {
   }
 }
 
-function createHeaders(token?: string) {
+export function createHeaders(token?: string) {
   return {
     "Content-Type": "application/json",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -93,7 +93,7 @@ export interface ApiGetOptions {
   timeoutMs?: number;
 }
 
-function buildRequestSignal(
+export function buildRequestSignal(
   externalSignal: AbortSignal | undefined,
   timeoutMs: number,
 ): { signal: AbortSignal; cancel: () => void; wasTimeout: () => boolean } {
@@ -129,7 +129,7 @@ export function isAbortError(error: unknown): boolean {
   );
 }
 
-async function parseError(response: Response) {
+export async function parseError(response: Response) {
   const fallback = `Request failed with status ${response.status}`;
 
   try {

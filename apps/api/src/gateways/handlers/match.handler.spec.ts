@@ -804,6 +804,24 @@ describe("MatchHandler", () => {
       expect(roomOperators.get("room:r1")).toBeUndefined();
     });
 
+    it("rejects an unauthenticated socket before any state lookup or forwarding", async () => {
+      client.data = {};
+      vi.mocked(matchService.getStateMachine).mockClear();
+      vi.mocked(matchCommand.forward).mockClear();
+
+      await handler.handleCardPick(client, server, pickPayload);
+
+      expect(client.emit).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({
+          code: ErrorCode.UNAUTHORIZED,
+          failedEvent: ClientEvent.CARD_PICK,
+        }),
+      );
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(matchCommand.forward).not.toHaveBeenCalled();
+    });
+
     it("emits MATCH_NOT_FOUND when the match has no roomId", async () => {
       vi.mocked(matchService.getRoomIdByMatchId).mockResolvedValueOnce(
         undefined,
@@ -1010,6 +1028,24 @@ describe("MatchHandler", () => {
       offerSeqNo: 1,
       commandId: "cmd-play-1",
     };
+
+    it("rejects an unauthenticated socket before any state lookup or forwarding", async () => {
+      client.data = {};
+      vi.mocked(matchService.getStateMachine).mockClear();
+      vi.mocked(matchCommand.forward).mockClear();
+
+      await handler.handleCardPlay(client, server, playPayload);
+
+      expect(client.emit).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({
+          code: ErrorCode.UNAUTHORIZED,
+          failedEvent: ClientEvent.CARD_PLAY,
+        }),
+      );
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(matchCommand.forward).not.toHaveBeenCalled();
+    });
 
     it("forwards a well-formed card_play envelope to the owner command channel (no local mutation/broadcast)", async () => {
       // B4b-style single-writer: the boundary forwards the command

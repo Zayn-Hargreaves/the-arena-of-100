@@ -5,12 +5,15 @@
 import { randomUUID } from "node:crypto";
 import { Injectable, Logger } from "@nestjs/common";
 import {
+  MATCHMAKING_RESET_PAUSED_MESSAGE,
   MatchmakingQueueStore,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import {
   DEFAULT_ELO,
+  ErrorCode,
   MATCHMAKING_CONFIG,
+  RoomError,
   type MatchmakingStatusPayload,
 } from "@arena/shared";
 import { PrismaService } from "../prisma/prisma.service";
@@ -24,6 +27,22 @@ export class MatchmakingService {
     private readonly prisma: PrismaService,
   ) {}
 
+  beginSystemReset(token: string): Promise<boolean> {
+    return this.queueStore.acquireResetLock(token);
+  }
+
+  renewSystemReset(token: string): Promise<boolean> {
+    return this.queueStore.renewResetLock(token);
+  }
+
+  hasActiveWorkerBatches(): Promise<boolean> {
+    return this.queueStore.hasActiveWorkerBatches();
+  }
+
+  endSystemReset(token: string): Promise<boolean> {
+    return this.queueStore.releaseResetLock(token);
+  }
+
   /**
    * Add a player to the matchmaking queue.
    */
@@ -33,6 +52,13 @@ export class MatchmakingService {
     category?: string,
     queueAttemptId?: string,
   ): Promise<MatchmakingStatusPayload> {
+    if (await this.queueStore.isResetInProgress()) {
+      throw new RoomError(
+        ErrorCode.INTERNAL_ERROR,
+        MATCHMAKING_RESET_PAUSED_MESSAGE,
+      );
+    }
+
     const joinSeq = await this.queueStore.nextJoinSeq(user.id);
 
     let playerElo = user.elo;

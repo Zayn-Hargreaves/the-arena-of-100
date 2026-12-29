@@ -1,9 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { ErrorCode, RoomError } from "@arena/shared";
 import {
   MatchmakingQueueStore,
   MATCHMAKING_QUEUE_ZSET,
+  MATCHMAKING_RESET_LOCK_KEY,
+  MATCHMAKING_RESET_PAUSED_MESSAGE,
+  isMatchmakingResetError,
+  MATCHMAKING_RESET_LOCK_TTL_SEC,
   MATCHMAKING_TICKET_PREFIX,
   matchmakingTicketSeqKey,
+  MATCHMAKING_WORKER_BATCHES_ZSET,
+  MATCHMAKING_WORKER_BATCH_TTL_MS,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import type { RedisService } from "../redis/redis.service";
@@ -67,49 +74,44 @@ describe("MatchmakingQueueStore", () => {
         socketId: "s1",
         joinedAt: 1000,
       }),
+      exists: vi.fn().mockResolvedValue(false),
+      acquireLease: vi.fn().mockResolvedValue(true),
+      renewLease: vi.fn().mockResolvedValue(true),
+      releaseLease: vi.fn().mockResolvedValue(true),
     };
 
     store = new MatchmakingQueueStore(mockRedis as unknown as RedisService);
   });
 
-  it("adds a ticket to Redis", async () => {
+  it("adds a ticket to Redis atomically via Lua", async () => {
+    mockClient.eval.mockResolvedValueOnce(1);
     const ticket: MatchmakingTicket = {
       userId: "u1",
       username: "Alice",
       elo: 1200,
       socketId: "s1",
       joinedAt: 1000,
+      ticketId: "t1",
     };
 
     await store.addTicket(ticket);
-    expect(mockPipeline.set).toHaveBeenCalledWith(
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("redis.call('EXISTS', KEYS[1])"),
+      3,
+      MATCHMAKING_RESET_LOCK_KEY,
       `${MATCHMAKING_TICKET_PREFIX}u1`,
+      MATCHMAKING_QUEUE_ZSET,
       JSON.stringify(ticket),
-      "EX",
-      300,
-    );
-    expect(mockPipeline.zadd).toHaveBeenCalledWith(
-      MATCHMAKING_QUEUE_ZSET,
-      1200,
+      "300",
+      "1200",
       "u1",
     );
-    expect(mockPipeline.exec).toHaveBeenCalled();
+    expect(mockRedis.exists).not.toHaveBeenCalled();
+    expect(mockClient.pipeline).not.toHaveBeenCalled();
   });
 
-  it("throws and removes sorted-set member when SET command fails and ZADD succeeds", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([[null, 1]]),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [new Error("SET failed"), null],
-      [null, 1],
-    ]);
+  it("propagates Redis Lua errors from addTicket without separate rollback calls", async () => {
+    mockClient.eval.mockRejectedValueOnce(new Error("WRONGTYPE"));
 
     const ticket: MatchmakingTicket = {
       userId: "u1",
@@ -119,98 +121,8 @@ describe("MatchmakingQueueStore", () => {
       joinedAt: 1000,
     };
 
-    await expect(store.addTicket(ticket)).rejects.toThrow("SET failed");
-    expect(cleanupPipeline.zrem).toHaveBeenCalledWith(
-      MATCHMAKING_QUEUE_ZSET,
-      "u1",
-    );
-    expect(cleanupPipeline.del).not.toHaveBeenCalled();
-    expect(cleanupPipeline.exec).toHaveBeenCalled();
-  });
-
-  it("throws and deletes ticket key when SET command succeeds and ZADD fails", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([[null, 1]]),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [null, "OK"],
-      [new Error("ZADD failed"), null],
-    ]);
-
-    const ticket: MatchmakingTicket = {
-      userId: "u1",
-      username: "Alice",
-      elo: 1200,
-      socketId: "s1",
-      joinedAt: 1000,
-    };
-
-    await expect(store.addTicket(ticket)).rejects.toThrow("ZADD failed");
-    expect(cleanupPipeline.del).toHaveBeenCalledWith(
-      `${MATCHMAKING_TICKET_PREFIX}u1`,
-    );
-    expect(cleanupPipeline.zrem).not.toHaveBeenCalled();
-    expect(cleanupPipeline.exec).toHaveBeenCalled();
-  });
-
-  it("throws without compensating cleanup when both SET and ZADD fail", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockResolvedValue([]),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [new Error("SET failed"), null],
-      [new Error("ZADD failed"), null],
-    ]);
-
-    const ticket: MatchmakingTicket = {
-      userId: "u1",
-      username: "Alice",
-      elo: 1200,
-      socketId: "s1",
-      joinedAt: 1000,
-    };
-
-    await expect(store.addTicket(ticket)).rejects.toThrow("SET failed");
-    expect(cleanupPipeline.del).not.toHaveBeenCalled();
-    expect(cleanupPipeline.zrem).not.toHaveBeenCalled();
-  });
-
-  it("handles cleanup execution errors gracefully and rethrows original error", async () => {
-    const cleanupPipeline = {
-      del: vi.fn().mockReturnThis(),
-      zrem: vi.fn().mockReturnThis(),
-      exec: vi.fn().mockRejectedValue(new Error("Cleanup pipeline failed")),
-    };
-    mockClient.pipeline
-      .mockReturnValueOnce(mockPipeline)
-      .mockReturnValueOnce(cleanupPipeline);
-
-    mockPipeline.exec.mockResolvedValueOnce([
-      [null, "OK"],
-      [new Error("ZADD failed"), null],
-    ]);
-
-    const ticket: MatchmakingTicket = {
-      userId: "u1",
-      username: "Alice",
-      elo: 1200,
-      socketId: "s1",
-      joinedAt: 1000,
-    };
-
-    await expect(store.addTicket(ticket)).rejects.toThrow("ZADD failed");
+    await expect(store.addTicket(ticket)).rejects.toThrow("WRONGTYPE");
+    expect(mockClient.pipeline).not.toHaveBeenCalled();
   });
 
   it("removes a ticket from Redis", async () => {
@@ -377,14 +289,14 @@ describe("MatchmakingQueueStore", () => {
     };
     mockClient.pipeline.mockImplementation(makePipeline);
     mockClient.eval.mockImplementation(
-      async (
-        _script: string,
-        _numKeys: number,
-        ticketKey: string,
-        _zsetKey: string,
-        userId: string,
-        socketId: string,
-      ) => {
+      async (_script: string, numKeys: number, ...args: string[]) => {
+        if (numKeys === 3) {
+          const [, ticketKey, , payload, , , userId] = args;
+          kv.set(ticketKey, payload);
+          zset.add(userId);
+          return 1;
+        }
+        const [ticketKey, , userId, socketId] = args;
         const raw = kv.get(ticketKey);
         if (!raw) return 0;
         const parsed = JSON.parse(raw) as MatchmakingTicket;
@@ -450,17 +362,24 @@ describe("MatchmakingQueueStore", () => {
     mockClient.eval.mockResolvedValueOnce(0);
     await expect(store.addTicketIfLatest(ticket)).resolves.toBe(false);
     expect(mockClient.eval).toHaveBeenLastCalledWith(
-      expect.stringContaining("KEYS[3]"),
-      3,
+      expect.stringContaining("KEYS[4]"),
+      4,
       `${MATCHMAKING_TICKET_PREFIX}u1`,
       MATCHMAKING_QUEUE_ZSET,
       matchmakingTicketSeqKey("u1"),
+      MATCHMAKING_RESET_LOCK_KEY,
       JSON.stringify(ticket),
       ticket.elo,
       "1",
       300,
       "u1",
     );
+
+    mockClient.eval.mockResolvedValueOnce(-1);
+    await expect(store.addTicketIfLatest(ticket)).rejects.toMatchObject({
+      code: ErrorCode.INTERNAL_ERROR,
+      message: MATCHMAKING_RESET_PAUSED_MESSAGE,
+    });
 
     mockClient.eval.mockResolvedValueOnce(1);
     await expect(store.addTicketIfLatest(ticket)).resolves.toBe(true);
@@ -530,8 +449,8 @@ describe("MatchmakingQueueStore", () => {
       numberOfKeys: 2,
     });
     expect(defineCommand).toHaveBeenNthCalledWith(2, "mmAddTicketIfLatest", {
-      lua: expect.stringContaining("KEYS[3]"),
-      numberOfKeys: 3,
+      lua: expect.stringContaining("KEYS[4]"),
+      numberOfKeys: 4,
     });
     expect(mmNextJoinSeq).toHaveBeenNthCalledWith(
       1,
@@ -544,6 +463,7 @@ describe("MatchmakingQueueStore", () => {
       `${MATCHMAKING_TICKET_PREFIX}u1`,
       MATCHMAKING_QUEUE_ZSET,
       matchmakingTicketSeqKey("u1"),
+      MATCHMAKING_RESET_LOCK_KEY,
       JSON.stringify(ticket),
       "1200",
       "2",
@@ -551,5 +471,186 @@ describe("MatchmakingQueueStore", () => {
       "u1",
     );
     expect(mockClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("renews an active worker batch marker only while unexpired using Redis TIME", async () => {
+    mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+    await expect(store.renewWorkerBatch("batch-1", 60_000)).resolves.toBe(true);
+    expect(mockClient.eval).toHaveBeenLastCalledWith(
+      expect.stringContaining("redis.call('TIME')"),
+      1,
+      "matchmaking:worker:batches",
+      "60000",
+      "batch-1",
+    );
+    await expect(store.renewWorkerBatch("batch-1", 60_000)).resolves.toBe(
+      false,
+    );
+  });
+
+  it("throws on unknown Lua replies from addTicket and worker batch operations", async () => {
+    const ticket: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+    };
+
+    for (const badReply of [2, -1, null, "1", true]) {
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.addTicket(ticket)).rejects.toThrow(
+        `Unexpected addTicket Lua reply: ${String(badReply)}`,
+      );
+
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.tryEnterWorkerBatch("batch-1")).rejects.toThrow(
+        `Unexpected tryEnterWorkerBatch Lua reply: ${String(badReply)}`,
+      );
+
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.renewWorkerBatch("batch-1")).rejects.toThrow(
+        `Unexpected renewWorkerBatch Lua reply: ${String(badReply)}`,
+      );
+
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.hasActiveWorkerBatches()).rejects.toThrow(
+        `Unexpected hasActiveWorkerBatches Lua reply: ${String(badReply)}`,
+      );
+    }
+  });
+
+  it("registers addTicket and worker batch scripts via defineCommand when supported", async () => {
+    const mmAddTicket = vi.fn().mockResolvedValueOnce(1);
+    const mmTryEnterWorkerBatch = vi.fn().mockResolvedValueOnce(1);
+    const mmRenewWorkerBatch = vi.fn().mockResolvedValueOnce(1);
+    const mmHasActiveWorkerBatches = vi.fn().mockResolvedValueOnce(0);
+    const defineCommand = vi.fn();
+    mockClient.defineCommand = defineCommand;
+    mockClient.mmAddTicket = mmAddTicket;
+    mockClient.mmTryEnterWorkerBatch = mmTryEnterWorkerBatch;
+    mockClient.mmRenewWorkerBatch = mmRenewWorkerBatch;
+    mockClient.mmHasActiveWorkerBatches = mmHasActiveWorkerBatches;
+
+    const ticket: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+    };
+
+    await store.addTicket(ticket);
+    await expect(store.tryEnterWorkerBatch("b1", 30_000)).resolves.toBe(true);
+    await expect(store.renewWorkerBatch("b1", 30_000)).resolves.toBe(true);
+    await expect(store.hasActiveWorkerBatches()).resolves.toBe(false);
+
+    expect(defineCommand).toHaveBeenCalledWith("mmAddTicket", {
+      lua: expect.stringContaining("redis.call('EXISTS', KEYS[1])"),
+      numberOfKeys: 3,
+    });
+    expect(defineCommand).toHaveBeenCalledWith("mmTryEnterWorkerBatch", {
+      lua: expect.stringContaining("redis.call('TIME')"),
+      numberOfKeys: 2,
+    });
+    expect(defineCommand).toHaveBeenCalledWith("mmRenewWorkerBatch", {
+      lua: expect.stringContaining("redis.call('TIME')"),
+      numberOfKeys: 1,
+    });
+    expect(defineCommand).toHaveBeenCalledWith("mmHasActiveWorkerBatches", {
+      lua: expect.stringContaining("redis.call('TIME')"),
+      numberOfKeys: 1,
+    });
+    expect(mockClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("rejects addTicket atomically without writing when system reset is in progress", async () => {
+    mockClient.eval.mockResolvedValueOnce(0);
+
+    await expect(
+      store.addTicket({
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: 1000,
+        ticketId: "t-join-a",
+      }),
+    ).rejects.toThrow("System reset in progress");
+
+    expect(mockRedis.exists).not.toHaveBeenCalled();
+    expect(mockClient.pipeline).not.toHaveBeenCalled();
+  });
+
+  it("delegates reset lock acquisition, renewal, release, and worker batch tracking to Redis", async () => {
+    expect(await store.acquireResetLock("tok-1")).toBe(true);
+    expect(mockRedis.acquireLease).toHaveBeenCalledWith(
+      MATCHMAKING_RESET_LOCK_KEY,
+      "tok-1",
+      MATCHMAKING_RESET_LOCK_TTL_SEC,
+    );
+
+    expect(await store.renewResetLock("tok-1")).toBe(true);
+    expect(mockRedis.renewLease).toHaveBeenCalledWith(
+      MATCHMAKING_RESET_LOCK_KEY,
+      "tok-1",
+      MATCHMAKING_RESET_LOCK_TTL_SEC,
+    );
+
+    expect(await store.releaseResetLock("tok-1")).toBe(true);
+    expect(mockRedis.releaseLease).toHaveBeenCalledWith(
+      MATCHMAKING_RESET_LOCK_KEY,
+      "tok-1",
+    );
+
+    mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+    expect(await store.tryEnterWorkerBatch("batch-1", 30_000)).toBe(true);
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("redis.call('TIME')"),
+      2,
+      MATCHMAKING_RESET_LOCK_KEY,
+      MATCHMAKING_WORKER_BATCHES_ZSET,
+      "30000",
+      "batch-1",
+    );
+    expect(await store.hasActiveWorkerBatches()).toBe(false);
+    await store.leaveWorkerBatch("batch-1");
+    expect(mockClient.zrem).toHaveBeenCalledWith(
+      MATCHMAKING_WORKER_BATCHES_ZSET,
+      "batch-1",
+    );
+    expect(MATCHMAKING_WORKER_BATCH_TTL_MS).toBeGreaterThan(0);
+  });
+
+  it("checks reset-in-progress via the reset lock key", async () => {
+    mockRedis.exists.mockResolvedValueOnce(true);
+    await expect(store.isResetInProgress()).resolves.toBe(true);
+    expect(mockRedis.exists).toHaveBeenCalledWith(MATCHMAKING_RESET_LOCK_KEY);
+  });
+
+  it("recognizes only the exact reset-paused RoomError as a matchmaking reset error", () => {
+    const resetError = new RoomError(
+      ErrorCode.INTERNAL_ERROR,
+      MATCHMAKING_RESET_PAUSED_MESSAGE,
+    );
+    expect(isMatchmakingResetError(resetError)).toBe(true);
+    expect(
+      isMatchmakingResetError(
+        new RoomError(ErrorCode.INTERNAL_ERROR, "different message"),
+      ),
+    ).toBe(false);
+    expect(
+      isMatchmakingResetError(
+        new RoomError(
+          ErrorCode.ROOM_NOT_FOUND,
+          MATCHMAKING_RESET_PAUSED_MESSAGE,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isMatchmakingResetError(new Error(MATCHMAKING_RESET_PAUSED_MESSAGE)),
+    ).toBe(false);
+    expect(isMatchmakingResetError(null)).toBe(false);
   });
 });

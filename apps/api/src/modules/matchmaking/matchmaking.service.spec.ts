@@ -17,6 +17,11 @@ describe("MatchmakingService", () => {
       removeTicket: vi.fn().mockResolvedValue(true),
       getTicket: vi.fn().mockResolvedValue(null),
       getQueueCount: vi.fn().mockResolvedValue(3),
+      isResetInProgress: vi.fn().mockResolvedValue(false),
+      acquireResetLock: vi.fn().mockResolvedValue(true),
+      releaseResetLock: vi.fn().mockResolvedValue(true),
+      renewResetLock: vi.fn().mockResolvedValue(true),
+      hasActiveWorkerBatches: vi.fn().mockResolvedValue(true),
     };
 
     mockPrisma = {
@@ -213,5 +218,30 @@ describe("MatchmakingService", () => {
     expect(status.estimatedWaitSeconds).toBe(
       Math.floor(MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000),
     );
+  });
+
+  it("rejects joinQueue before querying DB when system reset is in progress", async () => {
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
+
+    await expect(
+      service.joinQueue({ id: "u1", username: "Alice" }, "s1"),
+    ).rejects.toThrow("System reset in progress");
+
+    expect(mockPrisma.user.findUnique).not.toHaveBeenCalled();
+    expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+  });
+
+  it("forwards reset lock coordination helpers to queueStore", async () => {
+    expect(await service.beginSystemReset("tok-reset")).toBe(true);
+    expect(mockQueueStore.acquireResetLock).toHaveBeenCalledWith("tok-reset");
+
+    expect(await service.renewSystemReset("tok-reset")).toBe(true);
+    expect(mockQueueStore.renewResetLock).toHaveBeenCalledWith("tok-reset");
+
+    expect(await service.hasActiveWorkerBatches()).toBe(true);
+    expect(mockQueueStore.hasActiveWorkerBatches).toHaveBeenCalledTimes(1);
+
+    expect(await service.endSystemReset("tok-reset")).toBe(true);
+    expect(mockQueueStore.releaseResetLock).toHaveBeenCalledWith("tok-reset");
   });
 });
