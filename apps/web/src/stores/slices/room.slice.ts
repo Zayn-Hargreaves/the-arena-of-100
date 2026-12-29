@@ -16,14 +16,17 @@ import {
   CLEARED_ROOM_TERMINATION_STATE,
   RoomTerminatedError,
   emitIfConnected,
+  nextJoinRequestId,
   requireSocket,
   waitForSocketAck,
 } from "../socket-store.helpers";
 import {
+  beginCreateRoomRequest,
   beginJoinRoomRequest,
   clearCardCommandState,
   clearPendingJoinMatchmakingEpoch,
   clearTopicVoteState,
+  finishCreateRoomRequest,
   finishJoinRoomRequest,
   markJoinMatchmakingEpoch,
   supersedeAllActiveJoinRooms,
@@ -43,19 +46,6 @@ function getMatchLeavingResetState(): Partial<SocketState> {
     eliminationReason: null,
     ...CLEARED_ROOM_TERMINATION_STATE,
   };
-}
-
-let joinRequestSeq = 0;
-
-function nextJoinRequestId(): string {
-  if (
-    typeof globalThis.crypto !== "undefined" &&
-    typeof globalThis.crypto.randomUUID === "function"
-  ) {
-    return globalThis.crypto.randomUUID();
-  }
-  joinRequestSeq += 1;
-  return `join-${Date.now()}-${joinRequestSeq}`;
 }
 
 /**
@@ -123,6 +113,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
   createRoom: async (config) => {
     const socket = requireSocket(get().socket);
     supersedeAllActiveJoinRooms();
+    const createRequestToken = beginCreateRoomRequest(get().room?.id ?? null);
 
     const ack = waitForSocketAck<
       { roomId: string; code: string },
@@ -140,16 +131,20 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       getErrorMessage: (data) => data.message || "Failed to create room",
     });
 
-    emitIfConnected(socket, ClientEvent.CREATE_ROOM, {
-      roomType: config.roomType,
-      maxPlayers: config.maxPlayers,
-      timeLimit: config.timeLimit,
-      category: config.category,
-    });
+    try {
+      emitIfConnected(socket, ClientEvent.CREATE_ROOM, {
+        roomType: config.roomType,
+        maxPlayers: config.maxPlayers,
+        timeLimit: config.timeLimit,
+        category: config.category,
+      });
 
-    const { roomId, code } = await ack;
-    assertRoomHydrated(get(), roomId, code, "Failed to create room");
-    return code;
+      const { roomId, code } = await ack;
+      assertRoomHydrated(get(), roomId, code, "Failed to create room");
+      return code;
+    } finally {
+      finishCreateRoomRequest(createRequestToken);
+    }
   },
 
   joinRoom: async (roomCode: string) => {

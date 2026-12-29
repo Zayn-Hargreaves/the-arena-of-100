@@ -11,6 +11,19 @@ import type { SocketState, CardState } from "./socket-store.types";
 
 export const SOCKET_NOT_CONNECTED_MESSAGE = "Socket not connected";
 
+let joinRequestSeq = 0;
+
+export function nextJoinRequestId(): string {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return globalThis.crypto.randomUUID();
+  }
+  joinRequestSeq += 1;
+  return `join-${Date.now()}-${joinRequestSeq}`;
+}
+
 export class RoomTerminatedError extends Error {
   readonly roomId: string;
   readonly roomCode: string;

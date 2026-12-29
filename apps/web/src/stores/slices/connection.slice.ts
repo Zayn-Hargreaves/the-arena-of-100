@@ -36,6 +36,8 @@ import {
 import {
   CLEARED_ROOM_TERMINATION_STATE,
   debugLog,
+  emitIfConnected,
+  nextJoinRequestId,
   waitForAuthAck,
 } from "../socket-store.helpers";
 import { AuthSupersededError } from "./auth.slice";
@@ -76,19 +78,25 @@ import {
   shouldApplyMatchStarting,
 } from "../socket-store.updaters";
 import {
+  beginJoinRoomRequest,
   bumpMatchmakingQueueEpoch,
   clearCardCommandState,
   clearJoinRoomTrackingState,
   clearPendingJoinMatchmakingEpoch,
   clearTopicVoteState,
+  consumeCompensationJoinRequest,
   consumePendingJoinMatchmakingEpoch,
   consumeSupersededJoinRequest,
   consumedSecondChanceBySubmissionId,
+  finishJoinRoomRequest,
   getMatchmakingQueueEpoch,
+  hasActiveJoinRequestForRoom,
+  hasPendingRoomTransition,
   hasPendingTopicVoteCommands,
   pendingCardCommands,
   resolvePendingCardCommand,
   setConfirmedTopicVoteBaseline,
+  trackCompensationJoinRequest,
 } from "../socket-store.state-maps";
 
 export interface ConnectionSlice {
@@ -125,7 +133,26 @@ function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
     .catch(() => undefined);
 }
 
-function handleFailedEventError(data: ErrorPayload, set: SliceSet): void {
+function handleFailedEventError(
+  data: ErrorPayload,
+  get: SliceGet,
+  set: SliceSet,
+): void {
+  if (data.failedEvent === ClientEvent.JOIN_ROOM && data.requestId) {
+    const compRoomCode = consumeCompensationJoinRequest(data.requestId);
+    if (compRoomCode) {
+      finishJoinRoomRequest(data.requestId, true);
+      const currentRoom = get().room;
+      if (
+        currentRoom?.code === compRoomCode &&
+        !hasPendingRoomTransition(currentRoom.id)
+      ) {
+        set({ room: null, error: data.message });
+      }
+    }
+    return;
+  }
+
   if (data.failedEvent === ClientEvent.SUBMIT_ANSWER) {
     const saved = data.submissionId
       ? consumedSecondChanceBySubmissionId.get(data.submissionId)
@@ -186,7 +213,7 @@ function handleSocketError(
 ): void {
   if (get().socket !== newSocket) return;
 
-  handleFailedEventError(data, set);
+  handleFailedEventError(data, get, set);
 
   if (
     data.code === ErrorCode.INVALID_TOKEN ||
@@ -556,6 +583,10 @@ export const createConnectionSlice: StateCreator<
             }
             const pendingTermination = pendingTerminatedRooms.get(data.roomId);
             if (pendingTermination) {
+              if (data.requestId !== undefined) {
+                finishJoinRoomRequest(data.requestId);
+                consumeCompensationJoinRequest(data.requestId);
+              }
               pendingTerminatedRooms.clear();
               recordTerminatedRoomId(data.roomId);
               recordTerminatedMatchId(data.currentMatchId);
@@ -579,6 +610,10 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             if (terminatedRoomIds.has(data.roomId)) {
+              if (data.requestId !== undefined) {
+                finishJoinRoomRequest(data.requestId);
+                consumeCompensationJoinRequest(data.requestId);
+              }
               recordTerminatedMatchId(data.currentMatchId);
               debugLog(
                 `⚠️ Ignoring late ROOM_JOINED event for already-terminated room ${data.code}`,
@@ -586,10 +621,43 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             if (consumeSupersededJoinRequest(data.requestId)) {
+              if (data.requestId !== undefined) {
+                finishJoinRoomRequest(data.requestId);
+                consumeCompensationJoinRequest(data.requestId);
+              }
+              const currentRoom = get().room;
+              const shouldLeaveStaleRoom =
+                data.joinedAs !== "SPECTATOR" &&
+                currentRoom?.id !== data.roomId &&
+                !hasActiveJoinRequestForRoom(data.code);
+              if (shouldLeaveStaleRoom) {
+                emitIfConnected(newSocket, ClientEvent.LEAVE_ROOM, {
+                  roomId: data.roomId,
+                });
+                if (currentRoom && !hasPendingRoomTransition(currentRoom.id)) {
+                  // A committed superseded non-spectator join auto-left
+                  // currentRoom on the server; re-join so client and server
+                  // stay aligned.
+                  const compensationRequestId = nextJoinRequestId();
+                  beginJoinRoomRequest(currentRoom.code, compensationRequestId);
+                  trackCompensationJoinRequest(
+                    compensationRequestId,
+                    currentRoom.code,
+                  );
+                  emitIfConnected(newSocket, ClientEvent.JOIN_ROOM, {
+                    roomCode: currentRoom.code,
+                    requestId: compensationRequestId,
+                  });
+                }
+              }
               debugLog(
                 `⚠️ Ignoring superseded ROOM_JOINED event for room ${data.code}`,
               );
               return;
+            }
+            if (data.requestId !== undefined) {
+              finishJoinRoomRequest(data.requestId);
+              consumeCompensationJoinRequest(data.requestId);
             }
             pendingTerminatedRooms.clear();
             clearTopicVoteState();

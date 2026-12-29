@@ -53,6 +53,9 @@ const MAX_SUPERSEDED_JOIN_REQUEST_IDS = 128;
 const MAX_ACTIVE_JOIN_REQUESTS = 128;
 const activeJoinRequests = new Map<string, string>();
 const supersededJoinRequestIds = new Set<string>();
+const compensationJoinRequests = new Map<string, string>();
+const activeCreateRoomOriginRoomIds = new Map<number, string | null>();
+let createRoomRequestSeq = 0;
 let matchmakingQueueEpoch = 0;
 let hasPendingJoinMatchmakingEpoch = false;
 
@@ -120,9 +123,79 @@ export function consumeSupersededJoinRequest(requestId?: string): boolean {
   return supersededJoinRequestIds.delete(requestId);
 }
 
+export function beginCreateRoomRequest(originRoomId: string | null): number {
+  createRoomRequestSeq += 1;
+  const token = createRoomRequestSeq;
+  if (activeCreateRoomOriginRoomIds.size >= MAX_ACTIVE_JOIN_REQUESTS) {
+    const oldestToken = activeCreateRoomOriginRoomIds.keys().next().value;
+    if (oldestToken !== undefined) {
+      activeCreateRoomOriginRoomIds.delete(oldestToken);
+    }
+  }
+  activeCreateRoomOriginRoomIds.set(token, originRoomId);
+  return token;
+}
+
+export function finishCreateRoomRequest(token: number): void {
+  activeCreateRoomOriginRoomIds.delete(token);
+}
+
+export function hasActiveJoinRequestForRoom(roomCode: string): boolean {
+  for (const [reqId, code] of activeJoinRequests.entries()) {
+    if (code === roomCode && !supersededJoinRequestIds.has(reqId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasPendingRoomTransition(
+  currentRoomId: string | null,
+): boolean {
+  for (const originRoomId of activeCreateRoomOriginRoomIds.values()) {
+    if (originRoomId === currentRoomId) {
+      return true;
+    }
+  }
+  for (const reqId of activeJoinRequests.keys()) {
+    if (!supersededJoinRequestIds.has(reqId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function trackCompensationJoinRequest(
+  requestId: string,
+  roomCode: string,
+): void {
+  if (compensationJoinRequests.has(requestId)) {
+    compensationJoinRequests.delete(requestId);
+  } else if (compensationJoinRequests.size >= MAX_ACTIVE_JOIN_REQUESTS) {
+    const oldestReqId = compensationJoinRequests.keys().next().value;
+    if (oldestReqId !== undefined) {
+      compensationJoinRequests.delete(oldestReqId);
+    }
+  }
+  compensationJoinRequests.set(requestId, roomCode);
+}
+
+export function consumeCompensationJoinRequest(
+  requestId?: string,
+): string | null {
+  if (requestId === undefined) return null;
+  const roomCode = compensationJoinRequests.get(requestId) ?? null;
+  if (roomCode !== null) {
+    compensationJoinRequests.delete(requestId);
+  }
+  return roomCode;
+}
+
 export function clearJoinRoomTrackingState(): void {
   activeJoinRequests.clear();
   supersededJoinRequestIds.clear();
+  compensationJoinRequests.clear();
+  activeCreateRoomOriginRoomIds.clear();
 }
 
 export function getMatchmakingQueueEpoch(): number {

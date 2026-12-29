@@ -2822,6 +2822,290 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     await expect(joinA).rejects.toThrow("Failed to join room");
     expect(store.getState().room?.code).toBe("ROOMB");
     expect(store.getState().room?.id).toBe("room-b");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.LEAVE_ROOM, {
+      roomId: "room-a",
+    });
+    const compensationCalls = socket.emit.mock.calls.filter(
+      ([event, payload]) =>
+        event === ClientEvent.JOIN_ROOM &&
+        (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+          "ROOMB" &&
+        (payload as { requestId?: string })?.requestId !== reqB,
+    );
+    expect(compensationCalls).toHaveLength(1);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("clears room state if compensating JOIN_ROOM fails after an out-of-order superseded ROOM_JOINED", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+
+    const compCall = socket.emit.mock.calls.filter(
+      ([event, payload]) =>
+        event === ClientEvent.JOIN_ROOM &&
+        (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+          "ROOMB" &&
+        (payload as { requestId?: string })?.requestId !== reqB,
+    )[0];
+    const compReqId = (compCall?.[1] as { requestId?: string })?.requestId;
+    expect(compReqId).toBeTruthy();
+
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.ROOM_FULL,
+      message: "Room B is full",
+      failedEvent: ClientEvent.JOIN_ROOM,
+      requestId: compReqId,
+      roomCode: "ROOMB",
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().error).toBe("Room B is full");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("does not compensate or leave when a superseded ROOM_JOINED was joinedAs SPECTATOR", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 10,
+      currentMatchId: "match-a",
+      countdownEndsAt: null,
+      joinedAs: "SPECTATOR",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+
+    expect(socket.emit).not.toHaveBeenCalledWith(
+      ClientEvent.LEAVE_ROOM,
+      expect.anything(),
+    );
+    expect(
+      socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      ),
+    ).toHaveLength(2);
+    expect(store.getState().room?.id).toBe("room-b");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("leaves a late superseded room without re-joining currentRoom while createRoom() is in flight", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    const joinA = store.getState().joinRoom("ROOMA");
+    const joinB = store.getState().joinRoom("ROOMB");
+    const joinCalls = socket.emit.mock.calls.filter(
+      ([event]) => event === ClientEvent.JOIN_ROOM,
+    );
+    const reqA = (joinCalls[0]?.[1] as { requestId?: string })?.requestId;
+    const reqB = (joinCalls[1]?.[1] as { requestId?: string })?.requestId;
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-b",
+      code: "ROOMB",
+      requestId: reqB,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinB).resolves.toBeUndefined();
+
+    const createPromise = store.getState().createRoom({
+      roomType: "PRIVATE",
+      timeLimit: 15,
+      maxPlayers: 10,
+      category: "GENERAL",
+    });
+
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-a",
+      code: "ROOMA",
+      requestId: reqA,
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    await expect(joinA).rejects.toThrow("Failed to join room");
+
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.LEAVE_ROOM, {
+      roomId: "room-a",
+    });
+    expect(
+      socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      ),
+    ).toHaveLength(2);
+
+    socket.trigger(ServerEvent.ROOM_CREATED, {
+      roomId: "room-c",
+      code: "ROOMC",
+      hostId: "alice",
+      roomType: "PRIVATE",
+      roomStatus: RoomStatus.WAITING,
+      maxPlayers: 10,
+      currentMatchId: null,
+      players: [],
+    });
+    await expect(createPromise).resolves.toBe("ROOMC");
+    expect(store.getState().room?.id).toBe("room-c");
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
@@ -3089,8 +3373,13 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().room?.id).toBe("room-a-new");
 
     // Late A1 is dropped by the connection listener, so joinA1's ACK sees an
-    // unhydrated room and rejects with "Failed to join room".
+    // unhydrated room and rejects with "Failed to join room". Because A2 is
+    // still active for ROOMA, LEAVE_ROOM must NOT be emitted.
     await expect(joinA1).rejects.toThrow("Failed to join room");
+    expect(socket.emit).not.toHaveBeenCalledWith(
+      ClientEvent.LEAVE_ROOM,
+      expect.anything(),
+    );
 
     // Cleanly reject superseded B without triggering an unhandled rejection.
     const joinBAssertion = expect(joinB).rejects.toThrow("superseded B");
@@ -3461,6 +3750,14 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     await expect(joinA).rejects.toThrow("Failed to join room");
     expect(store.getState().room).toBeNull();
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.LEAVE_ROOM, {
+      roomId: "room-a",
+    });
+    expect(
+      socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      ),
+    ).toHaveLength(1);
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
