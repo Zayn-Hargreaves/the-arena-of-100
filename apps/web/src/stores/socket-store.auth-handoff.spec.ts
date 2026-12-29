@@ -6427,6 +6427,135 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     }
   });
 
+  it("cancels pending compensation timers and ignores late compensation errors once a fresh ROOM_JOINED confirms the same room", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await expect(connectPromise).resolves.toBeUndefined();
+
+      const joinA = store.getState().joinRoom("ROOMA");
+      const joinB = store.getState().joinRoom("ROOMB");
+      const initialJoinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const reqA = (initialJoinCalls[0]?.[1] as { requestId?: string })
+        ?.requestId;
+      const reqB = (initialJoinCalls[1]?.[1] as { requestId?: string })
+        ?.requestId;
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: reqB,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.IN_GAME,
+        maxPlayers: 10,
+        currentMatchId: "match-b",
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinB).resolves.toBeUndefined();
+
+      // Late superseded ROOM_JOINED(A) triggers compensation JOIN_ROOM(B).
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-a",
+        code: "ROOMA",
+        requestId: reqA,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.WAITING,
+        maxPlayers: 10,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(joinA).rejects.toThrow("Failed to join room");
+
+      const compCall = socket.emit.mock.calls.filter(
+        ([event, payload]) =>
+          event === ClientEvent.JOIN_ROOM &&
+          (payload as { roomCode?: string; requestId?: string })?.roomCode ===
+            "ROOMB" &&
+          (payload as { requestId?: string })?.requestId !== reqB,
+      )[0];
+      const compReqId = (compCall?.[1] as { requestId?: string })?.requestId;
+      expect(compReqId).toBeTruthy();
+
+      // Fresh joinRoom("ROOMB") succeeds before the compensation timer fires.
+      const retryB = store.getState().joinRoom("ROOMB");
+      const allJoinCalls = socket.emit.mock.calls.filter(
+        ([event]) => event === ClientEvent.JOIN_ROOM,
+      );
+      const retryReqId = (allJoinCalls.at(-1)?.[1] as { requestId?: string })
+        ?.requestId;
+      expect(retryReqId).toBeTruthy();
+      expect(retryReqId).not.toBe(compReqId);
+
+      socket.trigger(ServerEvent.ROOM_JOINED, {
+        roomId: "room-b",
+        code: "ROOMB",
+        requestId: retryReqId,
+        hostId: "alice",
+        roomType: "PRIVATE",
+        roomStatus: RoomStatus.IN_GAME,
+        maxPlayers: 10,
+        currentMatchId: "match-b",
+        countdownEndsAt: null,
+        joinedAs: "PLAYER",
+        players: [],
+      });
+      await expect(retryB).resolves.toBeUndefined();
+      expect(store.getState().room?.id).toBe("room-b");
+
+      // Advance past compensation timeout + grace timer (16s -> 17s).
+      await vi.advanceTimersByTimeAsync(2 * JOIN_ROOM_TIMEOUT_MS + 1000);
+      expect(store.getState().room?.id).toBe("room-b");
+
+      // Late error for the cancelled compensation must not wipe confirmed room B.
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.ROOM_FULL,
+        message: "Room is full",
+        failedEvent: ClientEvent.JOIN_ROOM,
+        requestId: compReqId,
+        roomCode: "ROOMB",
+      });
+      expect(store.getState().room?.id).toBe("room-b");
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("handles cross-room SNAPSHOT(B) arriving before ROOM_JOINED(B) for both requested and deferred flows", async () => {
     resetSocketStateMaps();
     const store = create<SocketState>((...a) => ({

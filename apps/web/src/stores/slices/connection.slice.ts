@@ -83,6 +83,7 @@ import {
   bumpMatchmakingQueueEpoch,
   clearCancelledQueueAttempts,
   clearCardCommandState,
+  clearCompensationJoinRequestsForRoom,
   clearJoinRoomTrackingState,
   clearPendingJoinMatchmakingEpoch,
   clearRequestedSnapshotMatch,
@@ -829,6 +830,7 @@ export const createConnectionSlice: StateCreator<
             if (deferredMatchId !== undefined) {
               deferredSnapshotMatchByRoom.delete(data.roomId);
             }
+            clearCompensationJoinRequestsForRoom(data.code);
             clearTimedOutCompensationJoinRequests();
             clearRoomNeedsCompensation();
             if (data.roomId !== currentRoomIdForRestore) {

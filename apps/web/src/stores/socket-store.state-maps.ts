@@ -190,6 +190,16 @@ export function consumeCompensationJoinRequest(
   return entry.roomCode;
 }
 
+export function clearCompensationJoinRequestsForRoom(roomCode: string): void {
+  for (const [reqId, entry] of compensationJoinRequests.entries()) {
+    if (entry.roomCode === roomCode) {
+      if (entry.timeoutId !== null) clearTimeout(entry.timeoutId);
+      compensationJoinRequests.delete(reqId);
+      activeJoinRequests.delete(reqId);
+    }
+  }
+}
+
 export function markCompensationJoinRequestTimedOut(
   requestId: string,
   roomCode: string,
