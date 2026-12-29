@@ -817,6 +817,7 @@ describe("MatchStateMachine gameplay methods", () => {
     const snapshot = machine.getSnapshot(5);
 
     expect(snapshot.matchId).toBe("m1");
+    expect(snapshot.roomId).toBe("r1");
     expect(snapshot.status).toBe(MatchStatus.ROUND_ACTIVE);
     expect(snapshot.currentRoundNo).toBe(1);
     expect(snapshot.players).toHaveLength(2);

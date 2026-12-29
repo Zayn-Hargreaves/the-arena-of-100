@@ -573,6 +573,9 @@ export function applySnapshotState(
 
   const players = normalizeSnapshotPlayers(state, data);
   const selfEliminated = resolveSelfEliminated(state, data.matchId, players);
+  const resolvedRoomId =
+    data.roomId ??
+    (state.match?.id === data.matchId ? state.match.roomId : undefined);
 
   return {
     room: state.room
@@ -585,6 +588,7 @@ export function applySnapshotState(
       : null,
     match: {
       id: data.matchId,
+      ...(resolvedRoomId !== undefined ? { roomId: resolvedRoomId } : {}),
       status: matchStatus,
       currentRoundNo: data.currentRoundNo,
       players,

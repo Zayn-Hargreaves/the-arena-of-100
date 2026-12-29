@@ -1152,7 +1152,8 @@ export const createConnectionSlice: StateCreator<
                 !currentRoomId &&
                 (currentState.matchmaking.matchedRoomId === data.roomId ||
                   (Boolean(data.matchId) &&
-                    currentState.match?.id === data.matchId));
+                    currentState.match?.id === data.matchId) ||
+                  currentState.match?.roomId === data.roomId);
 
               if (!currentRoomId && !matchesActiveMatchmakingOrMatch) {
                 if (
@@ -1191,11 +1192,18 @@ export const createConnectionSlice: StateCreator<
                 currentState.matchmaking.matchedRoomId === data.roomId
                   ? currentState.matchmaking.matchedMatchId
                   : null;
+              const matchBelongsToTerminatedRoom = Boolean(
+                currentState.match?.id &&
+                ((Boolean(data.matchId) &&
+                  currentState.match.id === data.matchId) ||
+                  (matchingMatchedMatchId !== null &&
+                    currentState.match.id === matchingMatchedMatchId) ||
+                  currentState.match.roomId === data.roomId),
+              );
               const hasUnrelatedActiveMatch = Boolean(
                 !matchesActiveRoom &&
                 currentState.match?.id &&
-                currentState.match.id !== data.matchId &&
-                currentState.match.id !== matchingMatchedMatchId,
+                !matchBelongsToTerminatedRoom,
               );
               if (hasUnrelatedActiveMatch) {
                 recordTerminatedMatchId(data.matchId);

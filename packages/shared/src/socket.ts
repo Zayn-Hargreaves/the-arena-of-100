@@ -148,6 +148,7 @@ export interface ErrorPayload {
 
 export interface SnapshotPayload {
   matchId: string;
+  roomId?: string;
   status: string;
   currentRoundNo: number;
   players: Array<{

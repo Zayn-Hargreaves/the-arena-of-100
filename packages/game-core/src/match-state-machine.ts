@@ -677,6 +677,7 @@ export class MatchStateMachine {
     playerId?: string,
   ): {
     matchId: string;
+    roomId: string;
     status: MatchStatus;
     currentRoundNo: number;
     players: PlayerInfo[];
@@ -704,6 +705,7 @@ export class MatchStateMachine {
 
     return {
       matchId: this.state.id,
+      roomId: this.state.roomId,
       status: this.state.status,
       currentRoundNo: this.state.currentRoundNo,
       players: Array.from(this.state.players.values()),

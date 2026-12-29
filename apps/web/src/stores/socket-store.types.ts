@@ -47,6 +47,7 @@ export interface Room {
 
 export interface Match {
   id: string;
+  roomId?: string | null;
   status: MatchStatus;
   currentRoundNo: number;
   players: Player[];

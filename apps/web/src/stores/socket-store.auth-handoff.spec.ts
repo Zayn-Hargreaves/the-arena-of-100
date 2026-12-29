@@ -3795,6 +3795,69 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     if (hb) clearInterval(hb);
   });
 
+  it("terminates active match M using SNAPSHOT.roomId even when MATCHMAKING_MATCHED and ROOM_TERMINATED omit matchId", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+      roomId: "room-r",
+      roomCode: "ROOMR1",
+      matchId: null,
+    });
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-m",
+      roomId: "room-r",
+      status: MatchStatus.ROUND_ACTIVE,
+      currentRoundNo: 1,
+      players: [],
+      currentQuestion: null,
+      roundEndTime: null,
+      lastEventSeqNo: 1,
+    });
+    expect(store.getState().match?.roomId).toBe("room-r");
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-r",
+      matchId: null,
+      reason: "EXPIRED",
+      message: "Room R expired",
+      terminatedAt: 2000,
+    });
+
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().roomTerminated).toBe(true);
+    expect(store.getState().terminatedRoomId).toBe("room-r");
+    expect(store.getState().terminatedMatchId).toBe("match-m");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
   it.each([
     { code: ErrorCode.UNAUTHORIZED, message: "Session expired" },
     { code: ErrorCode.INVALID_TOKEN, message: "Invalid token" },
