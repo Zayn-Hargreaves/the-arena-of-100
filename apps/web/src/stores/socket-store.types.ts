@@ -183,6 +183,7 @@ export interface SocketState extends ConnectionState {
   roomTerminationMessage: string | null;
   terminatedRoomId: string | null;
   terminatedRoomCode: string | null;
+  terminatedMatchId: string | null;
 
   connect: () => Promise<void>;
   disconnect: () => void;

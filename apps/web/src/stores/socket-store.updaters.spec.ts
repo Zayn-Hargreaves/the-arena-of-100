@@ -148,6 +148,7 @@ function makeState(overrides: Partial<SocketState> = {}): SocketState {
     roomTerminationMessage: null,
     terminatedRoomId: null,
     terminatedRoomCode: null,
+    terminatedMatchId: null,
     connect: vi.fn(() => Promise.resolve()),
     disconnect: () => {},
     authenticate: () => Promise.resolve(),
@@ -600,6 +601,7 @@ describe("applyUnauthorizedErrorState", () => {
       roomTerminationMessage: null,
       terminatedRoomId: null,
       terminatedRoomCode: null,
+      terminatedMatchId: null,
       error: "nope",
     });
   });
@@ -2188,16 +2190,27 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res).toBe(state);
     });
 
-    it("applyRoomTerminatedState cleans up room and match state", () => {
+    it("applyRoomTerminatedState cleans up room, match, and matching matchmaking state", () => {
       const res = applyRoomTerminatedState(
         {
           roomId: "r1",
           reason: "ADMIN_TERMINATED",
-          matchId: null,
+          matchId: "m1",
           message: "Room closed by administrator",
           terminatedAt: 1000,
         },
         "ROOM01",
+        "m1",
+        {
+          isQueued: false,
+          queuedAt: null,
+          elapsedSeconds: 0,
+          estimatedWaitSeconds: 0,
+          playersInQueue: 3,
+          matchedRoomCode: "ROOM01",
+          matchedRoomId: "r1",
+          matchedMatchId: "m1",
+        },
       );
       expect(res.room).toBeNull();
       expect(res.match).toBeNull();
@@ -2205,6 +2218,62 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.roomTerminationMessage).toBe("Room closed by administrator");
       expect(res.terminatedRoomId).toBe("r1");
       expect(res.terminatedRoomCode).toBe("ROOM01");
+      expect(res.terminatedMatchId).toBe("m1");
+      expect(res.matchmaking).toEqual({
+        isQueued: false,
+        queuedAt: null,
+        elapsedSeconds: 0,
+        estimatedWaitSeconds: 0,
+        playersInQueue: 3,
+        matchedRoomCode: null,
+        matchedRoomId: null,
+        matchedMatchId: null,
+      });
+    });
+
+    it("applySnapshotState clears stale room termination fields on healthy match hydration", () => {
+      const state = makeState({
+        roomTerminated: true,
+        roomTerminationMessage: "Old room closed",
+        terminatedRoomId: "r-old",
+        terminatedRoomCode: "OLD001",
+        terminatedMatchId: "m-old",
+      });
+      const res = applySnapshotState(state, {
+        matchId: "m-new",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 1,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 5,
+      });
+      expect(res.match?.id).toBe("m-new");
+      expect(res.roomTerminated).toBe(false);
+      expect(res.roomTerminationMessage).toBeNull();
+      expect(res.terminatedRoomId).toBeNull();
+      expect(res.terminatedRoomCode).toBeNull();
+      expect(res.terminatedMatchId).toBeNull();
+    });
+
+    it("applySnapshotState ignores late snapshot for the currently terminated matchId and preserves termination state", () => {
+      const state = makeState({
+        roomTerminated: true,
+        roomTerminationMessage: "Match m1 terminated",
+        terminatedRoomId: "r1",
+        terminatedRoomCode: "ROOM01",
+        terminatedMatchId: "m1",
+      });
+      const res = applySnapshotState(state, {
+        matchId: "m1",
+        status: MatchStatus.ROUND_ACTIVE,
+        currentRoundNo: 2,
+        players: [],
+        currentQuestion: null,
+        roundEndTime: null,
+        lastEventSeqNo: 9,
+      });
+      expect(res).toEqual({});
     });
   });
 

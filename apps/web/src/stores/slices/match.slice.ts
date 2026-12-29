@@ -14,7 +14,11 @@ import type {
   SocketState,
   TopicVotingState,
 } from "../socket-store.types";
-import { debugLog, emitIfConnected } from "../socket-store.helpers";
+import {
+  CLEARED_ROOM_TERMINATION_STATE,
+  debugLog,
+  emitIfConnected,
+} from "../socket-store.helpers";
 import { applySnapshotState } from "../updaters/match.updaters";
 import {
   applyConsumeSecondChance,
@@ -38,6 +42,7 @@ export interface MatchSlice {
   roomTerminationMessage: string | null;
   terminatedRoomId: string | null;
   terminatedRoomCode: string | null;
+  terminatedMatchId: string | null;
 
   voteBanTopic: (matchId: string, topic: string) => void;
   submitAnswer: (
@@ -64,10 +69,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
   lastSeenSeqNo: 0,
   isEliminated: false,
   eliminationReason: null,
-  roomTerminated: false,
-  roomTerminationMessage: null,
-  terminatedRoomId: null,
-  terminatedRoomCode: null,
+  ...CLEARED_ROOM_TERMINATION_STATE,
 
   voteBanTopic: (matchId: string, topic: string) => {
     const { socket, topicVoting } = get();

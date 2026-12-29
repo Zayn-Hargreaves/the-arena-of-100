@@ -7,9 +7,11 @@ import {
 } from "../socket-store.types";
 import {
   clearCardCommandState,
+  clearJoinRoomTrackingState,
   clearTopicVoteState,
 } from "../socket-store.state-maps";
 import {
+  CLEARED_ROOM_TERMINATION_STATE,
   emitIfConnected,
   requireSocket,
   waitForAuthAck,
@@ -51,10 +53,7 @@ function buildUserSwitchResetState(): Partial<SocketState> {
     pendingAnswer: null,
     isEliminated: false,
     eliminationReason: null,
-    roomTerminated: false,
-    roomTerminationMessage: null,
-    terminatedRoomId: null,
-    terminatedRoomCode: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
     lastSeenSeqNo: 0,
     matchmaking: {
       isQueued: false,
@@ -166,6 +165,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const isUserSwitch =
         get().userId !== null && get().userId !== auth.userId;
       if (isUserSwitch) {
+        clearJoinRoomTrackingState();
         clearCardCommandState();
         clearTopicVoteState();
       }

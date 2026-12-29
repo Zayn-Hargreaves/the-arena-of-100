@@ -10,24 +10,29 @@ vi.mock("@/lib/api", () => ({
   apiFetch: apiFetchMock,
 }));
 
-vi.mock("../socket-store.helpers", () => ({
-  requireSocket: (socket: unknown) => {
-    if (!socket) {
-      throw new Error("Socket not initialized");
-    }
-    return socket;
-  },
-  waitForAuthAck: waitForAuthAckMock,
-  emitIfConnected: (
-    socket: { connected?: boolean; emit: (e: string, p: unknown) => void },
-    event: string,
-    payload: unknown,
-  ) => {
-    if (socket?.connected) {
-      socket.emit(event, payload);
-    }
-  },
-}));
+vi.mock("../socket-store.helpers", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../socket-store.helpers")>();
+  return {
+    ...actual,
+    requireSocket: (socket: unknown) => {
+      if (!socket) {
+        throw new Error("Socket not initialized");
+      }
+      return socket;
+    },
+    waitForAuthAck: waitForAuthAckMock,
+    emitIfConnected: (
+      socket: { connected?: boolean; emit: (e: string, p: unknown) => void },
+      event: string,
+      payload: unknown,
+    ) => {
+      if (socket?.connected) {
+        socket.emit(event, payload);
+      }
+    },
+  };
+});
 
 describe("auth.slice", () => {
   beforeEach(() => {

@@ -11,6 +11,7 @@
 // new ref-based guard emits `joinRoom` exactly once across a
 // rapid sequence of room updates.
 
+import React, { StrictMode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoomTerminatedError } from "@/stores/socket-store.helpers";
@@ -47,15 +48,18 @@ const store: StoreSnapshot = {
 
 vi.mock("@/stores/socket-store", () => ({
   useSocketStore: Object.assign(
-    () => ({
-      isConnected: store.isConnected,
-      roomTerminated: store.roomTerminated,
-      terminatedRoomCode: store.terminatedRoomCode,
-      userId: store.userId,
-      username: store.username,
-      room: store.room,
-      joinRoom: store.joinRoom,
-    }),
+    (selector?: (state: StoreSnapshot) => unknown) => {
+      const snapshot: StoreSnapshot = {
+        isConnected: store.isConnected,
+        roomTerminated: store.roomTerminated,
+        terminatedRoomCode: store.terminatedRoomCode,
+        userId: store.userId,
+        username: store.username,
+        room: store.room,
+        joinRoom: store.joinRoom,
+      };
+      return selector ? selector(snapshot) : snapshot;
+    },
     {
       getState: () => store,
     },
@@ -415,5 +419,110 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     rerender({ code: "ROOMA" });
     expect(result.current.isRoomTerminated).toBe(false);
     expect(store.joinRoom).toHaveBeenCalledWith("ROOMA");
+  });
+
+  it("emits joinRoom(B) immediately when roomCode switches while joinRoom(A) is still pending and ignores A's late settlement", async () => {
+    let rejectA!: (err: Error) => void;
+    let resolveB!: () => void;
+    store.joinRoom = vi.fn((code: string) => {
+      if (code === "ROOMA") {
+        return new Promise<void>((_, reject) => {
+          rejectA = reject;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveB = resolve;
+      });
+    });
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(store.joinRoom).toHaveBeenCalledWith("ROOMA");
+    expect(result.current.joining).toBe(true);
+
+    // Switch to ROOMB while ROOMA's join is still in flight.
+    rerender({ code: "ROOMB" });
+    expect(store.joinRoom).toHaveBeenCalledTimes(2);
+    expect(store.joinRoom).toHaveBeenNthCalledWith(2, "ROOMB");
+    expect(result.current.joining).toBe(true);
+
+    // ROOMA fails late; must NOT surface ROOMA's error or clear ROOMB's joining state.
+    await act(async () => {
+      rejectA(new Error("Join A timed out"));
+      await flushPromises();
+    });
+    expect(result.current.joinError).toBeNull();
+    expect(result.current.joining).toBe(true);
+
+    // ROOMB resolves cleanly.
+    await act(async () => {
+      resolveB();
+      await flushPromises();
+    });
+    expect(result.current.joining).toBe(false);
+    expect(result.current.joinError).toBeNull();
+  });
+
+  it("clears stale joinError when switching to an already-hydrated room", async () => {
+    store.joinRoom = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Join room timed out"));
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+
+    await act(async () => {
+      await flushPromises();
+    });
+    expect(result.current.joinError).toBe("Join room timed out");
+
+    store.room = {
+      id: "r-b",
+      code: "ROOMB",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+    rerender({ code: "ROOMB" });
+    expect(result.current.joinError).toBeNull();
+    expect(result.current.joining).toBe(false);
+  });
+
+  it("reuses the in-flight joinRoom promise under React StrictMode double-invoke and clears joining once resolved", async () => {
+    let resolveJoin!: () => void;
+    store.joinRoom = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveJoin = resolve;
+        }),
+    );
+
+    const { result } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      {
+        initialProps: { code: "ROOMA" },
+        wrapper: ({ children }: { children: React.ReactNode }) =>
+          React.createElement(StrictMode, null, children),
+      },
+    );
+
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(store.joinRoom).toHaveBeenCalledWith("ROOMA");
+    expect(result.current.joining).toBe(true);
+
+    await act(async () => {
+      resolveJoin();
+      await flushPromises();
+    });
+
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(result.current.joining).toBe(false);
   });
 });

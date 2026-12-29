@@ -17,9 +17,11 @@ import {
 } from "@arena/shared";
 import {
   createInitialCardState,
+  type MatchmakingState,
   type Player,
   type SocketState,
 } from "../socket-store.types";
+import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
 
 const ROOM_STATUS_BY_VALUE: Record<RoomStatusValue, RoomStatus> = {
   [RoomStatus.WAITING]: RoomStatus.WAITING,
@@ -60,10 +62,7 @@ function createRoomEnteredState(
     isEliminated: false,
     eliminationReason: null,
     // Entering a room supersedes any previous room's termination notice.
-    roomTerminated: false,
-    roomTerminationMessage: null,
-    terminatedRoomId: null,
-    terminatedRoomCode: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
     room: {
       id: data.roomId,
       code: data.code,
@@ -249,7 +248,16 @@ export function applyRoomPresenceUpdatedState(
 export function applyRoomTerminatedState(
   data: RoomTerminatedPayload,
   roomCode: string | null = null,
+  matchId: string | null = data.matchId ?? null,
+  currentMatchmaking?: MatchmakingState,
 ): Partial<SocketState> {
+  const matchesTerminatedMatchmaking = Boolean(
+    currentMatchmaking &&
+    (currentMatchmaking.matchedRoomId === data.roomId ||
+      (roomCode !== null && currentMatchmaking.matchedRoomCode === roomCode) ||
+      (matchId !== null && currentMatchmaking.matchedMatchId === matchId)),
+  );
+
   return {
     room: null,
     match: null,
@@ -265,6 +273,21 @@ export function applyRoomTerminatedState(
     roomTerminationMessage: data.message ?? null,
     terminatedRoomId: data.roomId,
     terminatedRoomCode: roomCode,
+    terminatedMatchId: matchId,
+    ...(matchesTerminatedMatchmaking && currentMatchmaking
+      ? {
+          matchmaking: {
+            ...currentMatchmaking,
+            isQueued: false,
+            queuedAt: null,
+            elapsedSeconds: 0,
+            estimatedWaitSeconds: 0,
+            matchedRoomCode: null,
+            matchedRoomId: null,
+            matchedMatchId: null,
+          },
+        }
+      : {}),
   };
 }
 

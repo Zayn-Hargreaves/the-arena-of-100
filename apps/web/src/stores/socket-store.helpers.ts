@@ -28,12 +28,14 @@ export const CLEARED_ROOM_TERMINATION_STATE = {
   roomTerminationMessage: null,
   terminatedRoomId: null,
   terminatedRoomCode: null,
+  terminatedMatchId: null,
 } as const satisfies Pick<
   SocketState,
   | "roomTerminated"
   | "roomTerminationMessage"
   | "terminatedRoomId"
   | "terminatedRoomCode"
+  | "terminatedMatchId"
 >;
 
 export function requireSocket(socket: Socket | null): Socket {
@@ -51,13 +53,15 @@ export function getClearedTerminationState(
     | "roomTerminationMessage"
     | "terminatedRoomId"
     | "terminatedRoomCode"
+    | "terminatedMatchId"
   >,
 ) {
   if (
     !state.roomTerminated &&
     !state.roomTerminationMessage &&
     !state.terminatedRoomId &&
-    !state.terminatedRoomCode
+    !state.terminatedRoomCode &&
+    !state.terminatedMatchId
   ) {
     return null;
   }

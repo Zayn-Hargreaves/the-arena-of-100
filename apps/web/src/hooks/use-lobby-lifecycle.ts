@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { RoomStatus } from "@arena/shared";
 import { useSocketStore } from "@/stores/socket-store";
 import { RoomTerminatedError } from "@/stores/socket-store.helpers";
@@ -25,7 +26,17 @@ export function useLobbyLifecycle(roomCode: string) {
     roomTerminated,
     terminatedRoomCode,
     joinRoom,
-  } = useSocketStore();
+  } = useSocketStore(
+    useShallow((state) => ({
+      room: state.room,
+      userId: state.userId,
+      username: state.username,
+      isConnected: state.isConnected,
+      roomTerminated: state.roomTerminated,
+      terminatedRoomCode: state.terminatedRoomCode,
+      joinRoom: state.joinRoom,
+    })),
+  );
 
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -50,10 +61,15 @@ export function useLobbyLifecycle(roomCode: string) {
   // single-flight across the entire `room` lifecycle, so a
   // rapid sequence of presence ticks (or React 18 strict-mode
   // double-invoke in dev) cannot double-emit.
-  const joinInFlightRef = useRef(false);
+  const inFlightJoinRef = useRef<{
+    roomCode: string;
+    attemptId: number;
+  } | null>(null);
+  const joinAttemptIdRef = useRef(0);
   const mountedRef = useRef(true);
   const activeRoomCodeRef = useRef(roomCode);
   activeRoomCodeRef.current = roomCode;
+  const prevRoomCodeRef = useRef(roomCode);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -61,6 +77,21 @@ export function useLobbyLifecycle(roomCode: string) {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (prevRoomCodeRef.current !== roomCode) {
+      prevRoomCodeRef.current = roomCode;
+      if (
+        inFlightJoinRef.current !== null &&
+        inFlightJoinRef.current.roomCode !== roomCode
+      ) {
+        joinAttemptIdRef.current += 1;
+        inFlightJoinRef.current = null;
+      }
+      setJoinError(null);
+      setJoining(false);
+    }
+  }, [roomCode]);
 
   // Scope termination suppression to the specific roomCode that was actually
   // observed in-room or explicitly confirmed terminated by the store/error so
@@ -103,22 +134,26 @@ export function useLobbyLifecycle(roomCode: string) {
     }
 
     // F8 fix: short-circuit if an auto-join is already in
-    // flight for this hook instance. This guards against the
-    // re-run-during-await race described above.
-    if (joinInFlightRef.current) {
+    // flight for this roomCode. This guards against the
+    // re-run-during-await race and StrictMode double-invoke
+    // without blocking a switch to a different roomCode.
+    if (inFlightJoinRef.current?.roomCode === roomCode) {
       return;
     }
 
     const targetRoomCode = roomCode;
-    const isStillActiveRoom = () =>
-      mountedRef.current && activeRoomCodeRef.current === targetRoomCode;
+    const attemptId = ++joinAttemptIdRef.current;
+    const isStillCurrentAttempt = () =>
+      mountedRef.current &&
+      activeRoomCodeRef.current === targetRoomCode &&
+      joinAttemptIdRef.current === attemptId;
 
     const autoJoin = async () => {
       // F8 fix: claim the in-flight slot synchronously, before
       // the await. This way, even if the effect re-runs the
-      // moment we suspend, the second run sees `current === true`
-      // and exits without emitting.
-      joinInFlightRef.current = true;
+      // moment we suspend (or StrictMode replays setup), the
+      // second run sees the same roomCode and reuses this attempt.
+      inFlightJoinRef.current = { roomCode: targetRoomCode, attemptId };
       setJoining(true);
       setJoinError(null);
 
@@ -136,20 +171,25 @@ export function useLobbyLifecycle(roomCode: string) {
           latestState?.roomTerminated &&
           latestState.terminatedRoomCode === targetRoomCode,
         );
-        if (isTerminationErrorForRoom || isStoreTerminatedForRoom) {
+        if (
+          activeRoomCodeRef.current === targetRoomCode &&
+          (isTerminationErrorForRoom || isStoreTerminatedForRoom)
+        ) {
           terminatedRoomCodeRef.current = targetRoomCode;
         }
-        if (isStillActiveRoom()) {
+        if (isStillCurrentAttempt()) {
           setJoinError(
             error instanceof Error ? error.message : "lobby.unknownError",
           );
         }
       } finally {
-        // F8 fix: always release the slot, including on unmount or
-        // roomCode switch (so a future legitimate re-join can
-        // proceed after the user has explicitly left the room).
-        joinInFlightRef.current = false;
-        if (isStillActiveRoom()) {
+        // F8 fix: always release the slot if this attempt is still current
+        // (so a future legitimate re-join can proceed after leaving, without
+        // clobbering a newer roomCode's in-flight attempt).
+        if (inFlightJoinRef.current?.attemptId === attemptId) {
+          inFlightJoinRef.current = null;
+        }
+        if (isStillCurrentAttempt()) {
           setJoining(false);
         }
       }

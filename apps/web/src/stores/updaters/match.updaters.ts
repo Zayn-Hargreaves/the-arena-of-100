@@ -21,6 +21,7 @@ import {
   type SocketState,
   type TopicVotingState,
 } from "../socket-store.types";
+import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
 import { applyConsumeSecondChance } from "./card.updaters";
 
 export function shouldApplyMatchStarting(
@@ -547,6 +548,10 @@ export function applySnapshotState(
   data: SnapshotPayload,
   options?: ApplySnapshotOptions,
 ): Partial<SocketState> {
+  if (state.roomTerminated && state.terminatedMatchId === data.matchId) {
+    return {};
+  }
+
   const matchStatus = normalizeMatchStatus(data.status);
   if (!matchStatus) {
     if (process.env.NODE_ENV !== "production") {
@@ -595,6 +600,7 @@ export function applySnapshotState(
     remainingCount: null,
     lastAnswerResult: null,
     pendingAnswer: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
     lastSeenSeqNo: data.lastEventSeqNo,
     topicVoting: resolveSnapshotTopicVoting(state, data, options),
   };

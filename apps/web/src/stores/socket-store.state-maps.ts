@@ -45,6 +45,90 @@ export const consumedSecondChanceBySubmissionId = new Map<
   PendingSecondChanceConsumption
 >();
 
+const MAX_SUPERSEDED_JOIN_CODES = 16;
+const activeJoinRoomCounts = new Map<string, number>();
+const supersededJoinRoomCodes = new Set<string>();
+let matchmakingQueueEpoch = 0;
+let hasPendingJoinMatchmakingEpoch = false;
+
+export function beginJoinRoomRequest(roomCode: string): void {
+  supersededJoinRoomCodes.delete(roomCode);
+  for (const activeCode of activeJoinRoomCounts.keys()) {
+    if (activeCode !== roomCode) {
+      if (supersededJoinRoomCodes.has(activeCode)) {
+        supersededJoinRoomCodes.delete(activeCode);
+      } else if (supersededJoinRoomCodes.size >= MAX_SUPERSEDED_JOIN_CODES) {
+        const oldest = supersededJoinRoomCodes.values().next().value;
+        if (oldest !== undefined) {
+          supersededJoinRoomCodes.delete(oldest);
+        }
+      }
+      supersededJoinRoomCodes.add(activeCode);
+    }
+  }
+  activeJoinRoomCounts.set(
+    roomCode,
+    (activeJoinRoomCounts.get(roomCode) ?? 0) + 1,
+  );
+}
+
+export function finishJoinRoomRequest(roomCode: string): void {
+  const next = (activeJoinRoomCounts.get(roomCode) ?? 0) - 1;
+  if (next <= 0) {
+    activeJoinRoomCounts.delete(roomCode);
+  } else {
+    activeJoinRoomCounts.set(roomCode, next);
+  }
+}
+
+export function supersedeAllActiveJoinRooms(): void {
+  for (const activeCode of activeJoinRoomCounts.keys()) {
+    if (supersededJoinRoomCodes.has(activeCode)) {
+      supersededJoinRoomCodes.delete(activeCode);
+    } else if (supersededJoinRoomCodes.size >= MAX_SUPERSEDED_JOIN_CODES) {
+      const oldest = supersededJoinRoomCodes.values().next().value;
+      if (oldest !== undefined) {
+        supersededJoinRoomCodes.delete(oldest);
+      }
+    }
+    supersededJoinRoomCodes.add(activeCode);
+  }
+}
+
+export function consumeSupersededJoinRoomCode(roomCode: string): boolean {
+  return supersededJoinRoomCodes.delete(roomCode);
+}
+
+export function clearJoinRoomTrackingState(): void {
+  activeJoinRoomCounts.clear();
+  supersededJoinRoomCodes.clear();
+}
+
+export function getMatchmakingQueueEpoch(): number {
+  return matchmakingQueueEpoch;
+}
+
+export function bumpMatchmakingQueueEpoch(): number {
+  matchmakingQueueEpoch += 1;
+  return matchmakingQueueEpoch;
+}
+
+export function markJoinMatchmakingEpoch(): number {
+  matchmakingQueueEpoch += 1;
+  hasPendingJoinMatchmakingEpoch = true;
+  return matchmakingQueueEpoch;
+}
+
+export function consumePendingJoinMatchmakingEpoch(): boolean {
+  if (!hasPendingJoinMatchmakingEpoch) return false;
+  hasPendingJoinMatchmakingEpoch = false;
+  return true;
+}
+
+export function clearPendingJoinMatchmakingEpoch(): void {
+  hasPendingJoinMatchmakingEpoch = false;
+}
+
 export function enqueuePendingTopicVoteCommand(
   cmd: PendingTopicVoteCommand,
   currentBaseline: string | null,
@@ -80,6 +164,10 @@ export function resetSocketStateMaps(): void {
   confirmedTopicVoteBaselineByMatch.clear();
   pendingCardCommands.clear();
   consumedSecondChanceBySubmissionId.clear();
+  activeJoinRoomCounts.clear();
+  supersededJoinRoomCodes.clear();
+  matchmakingQueueEpoch = 0;
+  hasPendingJoinMatchmakingEpoch = false;
 }
 
 export function hasPendingTopicVoteCommands(matchId: string): boolean {

@@ -1,10 +1,12 @@
 "use client";
 
 import React, { useEffect, useRef, useState, use } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { Users, AlertCircle, Eye, Trophy } from "lucide-react";
 import { useSocketStore } from "@/stores/socket-store";
+import { getClearedTerminationState } from "@/stores/socket-store.helpers";
 import { useRouter } from "@/i18n/routing";
 import { useToast } from "@/hooks/use-toast";
 import { RoomStatus, GAME_CONFIG } from "@arena/shared";
@@ -79,7 +81,15 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const router = useRouter();
   const { toast } = useToast();
   const { match, leaveRoom, startMatch, roomTerminationMessage, room } =
-    useSocketStore();
+    useSocketStore(
+      useShallow((state) => ({
+        match: state.match,
+        leaveRoom: state.leaveRoom,
+        startMatch: state.startMatch,
+        roomTerminationMessage: state.roomTerminationMessage,
+        room: state.room,
+      })),
+    );
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const t = useTranslations("lobby.page");
   const tStatus = useTranslations("lobby.status");
@@ -194,12 +204,10 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
         state.terminatedRoomCode === null ||
         state.terminatedRoomCode === roomCode
       ) {
-        useSocketStore.setState({
-          roomTerminated: false,
-          roomTerminationMessage: null,
-          terminatedRoomId: null,
-          terminatedRoomCode: null,
-        });
+        const cleared = getClearedTerminationState(state);
+        if (cleared) {
+          useSocketStore.setState(cleared);
+        }
       }
     },
     [roomCode],

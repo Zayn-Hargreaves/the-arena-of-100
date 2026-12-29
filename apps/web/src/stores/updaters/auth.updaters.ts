@@ -3,6 +3,7 @@ import {
   createInitialCardState,
   type SocketState,
 } from "../socket-store.types";
+import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
 
 export function applyAuthenticatedState(
   data: AuthenticatedPayload,
@@ -36,10 +37,7 @@ export function applyUnauthorizedErrorState(
     isEliminated: false,
     eliminationReason: null,
     heartbeatInterval: null,
-    roomTerminated: false,
-    roomTerminationMessage: null,
-    terminatedRoomId: null,
-    terminatedRoomCode: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
     lastSeenSeqNo: 0,
     matchmaking: {
       isQueued: false,

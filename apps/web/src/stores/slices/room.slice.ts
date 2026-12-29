@@ -19,8 +19,13 @@ import {
   waitForSocketAck,
 } from "../socket-store.helpers";
 import {
+  beginJoinRoomRequest,
   clearCardCommandState,
+  clearPendingJoinMatchmakingEpoch,
   clearTopicVoteState,
+  finishJoinRoomRequest,
+  markJoinMatchmakingEpoch,
+  supersedeAllActiveJoinRooms,
 } from "../socket-store.state-maps";
 
 function getMatchLeavingResetState(): Partial<SocketState> {
@@ -103,6 +108,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
 
   createRoom: async (config) => {
     const socket = requireSocket(get().socket);
+    supersedeAllActiveJoinRooms();
 
     const ack = waitForSocketAck<
       { roomId: string; code: string },
@@ -130,6 +136,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
 
   joinRoom: async (roomCode: string) => {
     const socket = requireSocket(get().socket);
+    beginJoinRoomRequest(roomCode);
 
     const ack = waitForSocketAck<string, RoomJoinedPayload>({
       socket,
@@ -141,9 +148,13 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       getErrorMessage: (data) => data.message || "Failed to join room",
     });
 
-    emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode });
-    const roomId = await ack;
-    assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
+    try {
+      emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode });
+      const roomId = await ack;
+      assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
+    } finally {
+      finishJoinRoomRequest(roomCode);
+    }
   },
 
   leaveRoom: (roomId: string) => {
@@ -165,6 +176,8 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       set({ error: "Socket is not connected" });
       return;
     }
+    supersedeAllActiveJoinRooms();
+    markJoinMatchmakingEpoch();
     clearTopicVoteState();
     clearCardCommandState();
     set(getMatchLeavingResetState());
@@ -174,6 +187,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
   },
 
   leaveMatchmaking: () => {
+    clearPendingJoinMatchmakingEpoch();
     clearTopicVoteState();
     clearCardCommandState();
     const socket = get().socket;
