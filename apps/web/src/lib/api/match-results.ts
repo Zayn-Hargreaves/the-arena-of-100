@@ -3,6 +3,7 @@ import {
   ApiError,
   TimeoutError,
   apiGetJson,
+  isAbortError,
   unwrapApiData,
 } from "@/lib/api-client";
 import type { MatchResultApiResponse } from "@/types/match-results-types";
@@ -93,7 +94,7 @@ export async function fetchResult(
     if (error instanceof TimeoutError) {
       return { status: null, data: null, wasTimeout: true };
     }
-    if (error instanceof Error && error.name === "AbortError") {
+    if (isAbortError(error)) {
       return { status: null, data: null, wasTimeout: false };
     }
     if (error instanceof ApiError && error.status > 0) {

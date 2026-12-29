@@ -353,6 +353,24 @@ describe("fetchResult", () => {
     expect(result.status).toBeNull();
   });
 
+  it("returns wasTimeout: false for a cross-realm AbortError reason (not instanceof Error)", async () => {
+    makeAbortableFetch(() => new Promise<Response>(() => undefined));
+    const controller = new AbortController();
+    const promise = fetchResult("m1", controller.signal);
+    // Simulate Node 20 + jsdom where DOMException is not instanceof Error.
+    controller.abort({
+      name: "AbortError",
+      message: "The operation was aborted.",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const result = await promise;
+    expect(result.wasTimeout).toBe(false);
+    expect(result.data).toBeNull();
+    expect(result.status).toBeNull();
+  });
+
   it("returns wasTimeout: true when fetch never resolves (network-phase timeout)", async () => {
     makeAbortableFetch(() => new Promise<Response>(() => undefined));
     const controller = new AbortController();
