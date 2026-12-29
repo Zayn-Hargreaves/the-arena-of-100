@@ -289,14 +289,14 @@ describe("MatchmakingQueueStore", () => {
     };
     mockClient.pipeline.mockImplementation(makePipeline);
     mockClient.eval.mockImplementation(
-      async (
-        _script: string,
-        _numKeys: number,
-        ticketKey: string,
-        _zsetKey: string,
-        userId: string,
-        socketId: string,
-      ) => {
+      async (_script: string, numKeys: number, ...args: string[]) => {
+        if (numKeys === 3) {
+          const [, ticketKey, , payload, , , userId] = args;
+          kv.set(ticketKey, payload);
+          zset.add(userId);
+          return 1;
+        }
+        const [ticketKey, , userId, socketId] = args;
         const raw = kv.get(ticketKey);
         if (!raw) return 0;
         const parsed = JSON.parse(raw) as MatchmakingTicket;
@@ -462,9 +462,6 @@ describe("MatchmakingQueueStore", () => {
       "300",
       "u1",
     );
-    expect(mockClient.eval).not.toHaveBeenCalled();
-  });
-
     expect(mockClient.eval).not.toHaveBeenCalled();
   });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MatchmakingHandler } from "./matchmaking.handler";
 import type { MatchmakingService } from "../../modules/matchmaking/matchmaking.service";
 import {
+  ClientEvent,
   ERROR_MESSAGE_KEYS,
   ErrorCode,
   RoomError,
@@ -142,6 +143,7 @@ describe("MatchmakingHandler", () => {
     expect(mockSocket.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
       code: ErrorCode.INTERNAL_ERROR,
       message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      failedEvent: ClientEvent.JOIN_MATCHMAKING,
     });
   });
 
@@ -153,6 +155,7 @@ describe("MatchmakingHandler", () => {
     expect(mockSocket.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
       code: ErrorCode.UNAUTHORIZED,
       message: "Not allowed",
+      failedEvent: ClientEvent.JOIN_MATCHMAKING,
     });
   });
 
@@ -166,6 +169,7 @@ describe("MatchmakingHandler", () => {
     expect(mockSocket.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
       code: ErrorCode.INTERNAL_ERROR,
       message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+      failedEvent: ClientEvent.LEAVE_MATCHMAKING,
     });
   });
 
