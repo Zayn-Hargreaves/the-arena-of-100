@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useSocketStore } from "@/stores/socket-store";
+import { RoomTerminatedError } from "@/stores/socket-store.helpers";
 import { useRouter } from "@/i18n/routing";
 import { ZapSvg, CloseSvg } from "@/components/home/home-icons";
 import { ProfessorAvatar } from "@/components/character/professor-avatar";
@@ -39,7 +40,11 @@ export function MatchmakingModal() {
     queuedAt: number | null;
     seconds: number;
   }>({ queuedAt: null, seconds: 0 });
-  const [joinError, setJoinError] = useState<string | null>(null);
+  const [joinError, setJoinError] = useState<{
+    message: string;
+    isTranslationKey: boolean;
+    retryable: boolean;
+  } | null>(null);
   const [professorLine, setProfessorLine] = useState(() =>
     tProf("dialogues.matchmaking_waiting.0"),
   );
@@ -75,7 +80,7 @@ export function MatchmakingModal() {
   }, []);
 
   const isVisible = Boolean(
-    matchmaking.isQueued || matchmaking.matchedRoomCode,
+    matchmaking.isQueued || matchmaking.matchedRoomCode || joinError,
   );
   const isMatched = Boolean(matchmaking.matchedRoomCode);
 
@@ -126,7 +131,7 @@ export function MatchmakingModal() {
     if (!isVisible) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isMatched) {
+      if (e.key === "Escape" && (!isMatched || Boolean(joinError))) {
         e.preventDefault();
         handleLeaveMatchmaking();
         return;
@@ -160,7 +165,7 @@ export function MatchmakingModal() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isVisible, isMatched, handleLeaveMatchmaking]);
+  }, [isVisible, isMatched, joinError, handleLeaveMatchmaking]);
 
   // Local ticker for smooth second counting starting from matchmaking.elapsedSeconds
   useEffect(() => {
@@ -196,10 +201,19 @@ export function MatchmakingModal() {
     return () => clearInterval(interval);
   }, [isVisible, isMatched, tProf]);
 
-  const getErrorMessage = (errorKey: string | null) => {
-    if (!errorKey) return "";
+  const getErrorMessage = (
+    error: {
+      message: string;
+      isTranslationKey: boolean;
+      retryable: boolean;
+    } | null,
+  ) => {
+    if (!error) return "";
+    if (!error.isTranslationKey) {
+      return error.message || tErrors("UNKNOWN_ERROR");
+    }
     try {
-      return tErrors(errorKey as Parameters<typeof tErrors>[0]);
+      return tErrors(error.message as Parameters<typeof tErrors>[0]);
     } catch {
       return tErrors("UNKNOWN_ERROR");
     }
@@ -222,6 +236,11 @@ export function MatchmakingModal() {
         initialMatchmaking.matchedRoomCode === targetCode
           ? initialMatchmaking.matchedRoomId
           : null;
+      const initialMatchedMatchId =
+        targetMatchId ??
+        (initialMatchmaking.matchedRoomCode === targetCode
+          ? initialMatchmaking.matchedMatchId
+          : null);
       const delayPromise = new Promise((resolve) => setTimeout(resolve, 500));
       const joinPromise = joinRoomRef.current(targetCode);
 
@@ -243,8 +262,20 @@ export function MatchmakingModal() {
             return;
           }
           const socketState = useSocketStore.getState();
+          const isTargetRoomTerminated = Boolean(
+            socketState.roomTerminated &&
+            (socketState.terminatedRoomCode === targetCode ||
+              (initialMatchedRoomId !== null &&
+                socketState.terminatedRoomId === initialMatchedRoomId) ||
+              (initialMatchedMatchId != null &&
+                socketState.terminatedMatchId === initialMatchedMatchId)),
+          );
+          if (isTargetRoomTerminated) {
+            clearMatchedRef.current();
+            return;
+          }
           const resolvedMatchId =
-            targetMatchId ??
+            initialMatchedMatchId ??
             socketState.match?.id ??
             socketState.room?.currentMatchId;
 
@@ -261,9 +292,22 @@ export function MatchmakingModal() {
           }
           console.warn("Auto-joining matched room error:", err);
           attemptedRoomCodeRef.current = null;
+          if (err instanceof RoomTerminatedError) {
+            clearMatchedRef.current();
+            setJoinError({
+              message: err.message,
+              isTranslationKey: false,
+              retryable: false,
+            });
+            return;
+          }
           const errorCode =
             err instanceof Error && err.message ? err.message : "UNKNOWN_ERROR";
-          setJoinError(errorCode);
+          setJoinError({
+            message: errorCode,
+            isTranslationKey: true,
+            retryable: true,
+          });
         })
         .finally(() => {
           if (attemptId === joinAttemptIdRef.current) {
@@ -278,9 +322,13 @@ export function MatchmakingModal() {
   useEffect(() => {
     const targetCode = matchmaking.matchedRoomCode;
     if (targetCode && attemptedRoomCodeRef.current !== targetCode) {
-      void handleJoinMatchedRoom(targetCode);
+      void handleJoinMatchedRoom(targetCode, matchmaking.matchedMatchId);
     }
-  }, [matchmaking.matchedRoomCode, handleJoinMatchedRoom]);
+  }, [
+    matchmaking.matchedRoomCode,
+    matchmaking.matchedMatchId,
+    handleJoinMatchedRoom,
+  ]);
 
   if (!isVisible) {
     return null;
@@ -317,17 +365,22 @@ export function MatchmakingModal() {
             </h3>
           </div>
           <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                if (matchmaking.matchedRoomCode) {
-                  void handleJoinMatchedRoom(matchmaking.matchedRoomCode);
-                }
-              }}
-              className="px-4 py-2 bg-candy-yellow border-2 border-candy-ink rounded-xl font-display font-black text-xs uppercase shadow-[2px_2px_0_0_#2B2D42] cursor-pointer"
-            >
-              {t("retry")}
-            </button>
+            {joinError.retryable && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (matchmaking.matchedRoomCode) {
+                    void handleJoinMatchedRoom(
+                      matchmaking.matchedRoomCode,
+                      matchmaking.matchedMatchId,
+                    );
+                  }
+                }}
+                className="px-4 py-2 bg-candy-yellow border-2 border-candy-ink rounded-xl font-display font-black text-xs uppercase shadow-[2px_2px_0_0_#2B2D42] cursor-pointer"
+              >
+                {t("retry")}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

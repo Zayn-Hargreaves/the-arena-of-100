@@ -1041,6 +1041,10 @@ describe("AuthHandler", () => {
           return { userId: "u-b", username: "Bob", role: "GUEST" as any };
         });
 
+        let markAliceWaiting!: () => void;
+        const aliceWaiting = new Promise<void>((resolve) => {
+          markAliceWaiting = resolve;
+        });
         let aliceLookupCalls = 0;
         vi.mocked(roomService.getUserActiveRooms).mockImplementation(
           async (userId) => {
@@ -1048,7 +1052,11 @@ describe("AuthHandler", () => {
               aliceLookupCalls += 1;
               // First call is Alice's syncReconnection; second call is
               // handleTrackedUserSwitchDisconnect when Bob takes over.
-              return aliceLookupCalls === 1 ? aliceRoomsPromise : [];
+              if (aliceLookupCalls === 1) {
+                markAliceWaiting();
+                return aliceRoomsPromise;
+              }
+              return [];
             }
             return [];
           },
@@ -1060,9 +1068,8 @@ describe("AuthHandler", () => {
         const aliceAuthPromise = handler.handleAuthenticate(client, {
           token: "token-a",
         });
-        // Wait until Alice emits AUTHENTICATED and suspends on getUserActiveRooms.
-        await Promise.resolve();
-        await Promise.resolve();
+        // Wait until Alice actually reaches getUserActiveRooms.
+        await aliceWaiting;
 
         // Bob authenticates on the same socket and has no active rooms.
         await handler.handleAuthenticate(client, { token: "token-b" });
@@ -1144,8 +1151,13 @@ describe("AuthHandler", () => {
           },
         );
 
+        let markAliceJoining!: () => void;
+        const aliceJoining = new Promise<void>((resolve) => {
+          markAliceJoining = resolve;
+        });
         client.join = vi.fn().mockImplementation(async (ch: string) => {
           if (ch === "room:room-a") {
+            markAliceJoining();
             await roomJoinGate;
           }
         });
@@ -1153,10 +1165,8 @@ describe("AuthHandler", () => {
         const aliceAuthPromise = handler.handleAuthenticate(client, {
           token: "token-a",
         });
-        // Flush microtasks until Alice is suspended inside client.join("room:room-a").
-        for (let i = 0; i < 6; i++) {
-          await Promise.resolve();
-        }
+        // Wait until Alice actually enters client.join("room:room-a").
+        await aliceJoining;
 
         // Bob authenticates on the same socket while Alice's room join is pending.
         await handler.handleAuthenticate(client, { token: "token-b" });
@@ -1177,6 +1187,294 @@ describe("AuthHandler", () => {
           ServerEvent.SNAPSHOT,
           expect.anything(),
         );
+      });
+
+      it("does not leave a room channel when a stale sync join resolves after a newer auth epoch joined the same channel", async () => {
+        let resolveStaleJoin!: () => void;
+        const staleJoinGate = new Promise<void>((resolve) => {
+          resolveStaleJoin = resolve;
+        });
+        let markStaleJoining!: () => void;
+        const staleJoining = new Promise<void>((resolve) => {
+          markStaleJoining = resolve;
+        });
+
+        vi.mocked(authService.verifyToken).mockReturnValue({
+          userId: "u-same",
+          username: "Same",
+          role: "GUEST" as any,
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+          {
+            id: "rp-same",
+            joinedAt: new Date("2026-01-01T10:00:00Z"),
+            room: {
+              id: "room-same",
+              code: "SAME01",
+              hostId: "u-same",
+              type: "CUSTOM",
+              status: "WAITING",
+              maxPlayers: 100,
+              currentMatchId: null,
+              players: [{ userId: "u-same", user: { username: "Same" } }],
+            },
+          },
+        ] as any);
+
+        let roomJoinCount = 0;
+        client.join = vi.fn().mockImplementation(async (ch: string) => {
+          if (ch === "room:room-same") {
+            roomJoinCount += 1;
+            if (roomJoinCount === 1) {
+              markStaleJoining();
+              await staleJoinGate;
+            }
+          }
+        });
+
+        const firstAuth = handler.handleAuthenticate(client, {
+          token: "token-1",
+        });
+        await staleJoining;
+
+        // Second auth epoch for the same user joins the same room channel.
+        await handler.handleAuthenticate(client, { token: "token-2" });
+        vi.mocked(client.leave).mockClear();
+
+        // First auth's delayed join finishes and must NOT leave the channel owned by epoch 2.
+        resolveStaleJoin();
+        await firstAuth;
+
+        expect(client.leave).not.toHaveBeenCalledWith("room:room-same");
+      });
+
+      it("keeps same-user room channel when epoch 1 resolves after epoch 2 owns it and epoch 3 starts before syncReconnection", async () => {
+        let resolveEpoch1Join!: () => void;
+        const epoch1JoinGate = new Promise<void>((resolve) => {
+          resolveEpoch1Join = resolve;
+        });
+        let markEpoch1Joining!: () => void;
+        const epoch1Joining = new Promise<void>((resolve) => {
+          markEpoch1Joining = resolve;
+        });
+        let resolveEpoch3PlayerJoin!: () => void;
+        const epoch3PlayerJoinGate = new Promise<void>((resolve) => {
+          resolveEpoch3PlayerJoin = resolve;
+        });
+        let markEpoch3PlayerJoining!: () => void;
+        const epoch3PlayerJoining = new Promise<void>((resolve) => {
+          markEpoch3PlayerJoining = resolve;
+        });
+
+        vi.mocked(authService.verifyToken).mockReturnValue({
+          userId: "u-same",
+          username: "Same",
+          role: "GUEST" as any,
+        });
+        vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+          {
+            id: "rp-same",
+            joinedAt: new Date("2026-01-01T10:00:00Z"),
+            room: {
+              id: "room-same",
+              code: "SAME01",
+              hostId: "u-same",
+              type: "CUSTOM",
+              status: "WAITING",
+              maxPlayers: 100,
+              currentMatchId: null,
+              players: [{ userId: "u-same", user: { username: "Same" } }],
+            },
+          },
+        ] as any);
+
+        let roomJoinCount = 0;
+        let playerJoinCount = 0;
+        client.join = vi.fn().mockImplementation(async (ch: string) => {
+          if (ch === "player:u-same") {
+            playerJoinCount += 1;
+            if (playerJoinCount === 3) {
+              markEpoch3PlayerJoining();
+              await epoch3PlayerJoinGate;
+            }
+          }
+          if (ch === "room:room-same") {
+            roomJoinCount += 1;
+            if (roomJoinCount === 1) {
+              markEpoch1Joining();
+              await epoch1JoinGate;
+            }
+          }
+        });
+
+        const auth1 = handler.handleAuthenticate(client, { token: "t1" });
+        await epoch1Joining;
+
+        // Epoch 2 of the same user finishes and owns room:room-same.
+        await handler.handleAuthenticate(client, { token: "t2" });
+
+        // Epoch 3 of the same user starts and waits on player:u-same before syncReconnection.
+        const auth3 = handler.handleAuthenticate(client, { token: "t3" });
+        await epoch3PlayerJoining;
+        expect(playerJoinCount).toBe(3);
+        vi.mocked(client.leave).mockClear();
+
+        // Epoch 1's delayed join finishes while epoch 3 is pending.
+        resolveEpoch1Join();
+        await auth1;
+
+        expect(client.leave).not.toHaveBeenCalledWith("room:room-same");
+
+        resolveEpoch3PlayerJoin();
+        await auth3;
+
+        expect(client.leave).not.toHaveBeenCalledWith("room:room-same");
+        expect(
+          (
+            client.data.ownedRoomChannels as Map<
+              string,
+              { epoch: number; userId: string }
+            >
+          )?.get("room:room-same"),
+        ).toEqual({ epoch: 3, userId: "u-same" });
+      });
+
+      it("leaves room channel when stale epoch 1 join resolves after user left R and epoch 3 no longer has R", async () => {
+        let resolveEpoch1Join!: () => void;
+        const epoch1JoinGate = new Promise<void>((resolve) => {
+          resolveEpoch1Join = resolve;
+        });
+        let markEpoch1Joining!: () => void;
+        const epoch1Joining = new Promise<void>((resolve) => {
+          markEpoch1Joining = resolve;
+        });
+
+        const roomsSet = new Set<string>([client.id]);
+        (client as any).rooms = roomsSet;
+
+        vi.mocked(authService.verifyToken).mockReturnValue({
+          userId: "u-same",
+          username: "Same",
+          role: "GUEST" as any,
+        });
+        const activeRoom = [
+          {
+            id: "rp-r",
+            joinedAt: new Date("2026-01-01T10:00:00Z"),
+            room: {
+              id: "r1",
+              code: "ROOMR1",
+              hostId: "u-same",
+              type: "CUSTOM",
+              status: "WAITING",
+              maxPlayers: 100,
+              currentMatchId: null,
+              players: [{ userId: "u-same", user: { username: "Same" } }],
+            },
+          },
+        ] as any;
+        vi.mocked(roomService.getUserActiveRooms)
+          .mockResolvedValueOnce(activeRoom) // epoch 1
+          .mockResolvedValueOnce(activeRoom) // epoch 2
+          .mockResolvedValueOnce([]); // epoch 3: user already left r1
+
+        let roomJoinCount = 0;
+        client.join = vi.fn().mockImplementation(async (ch: string) => {
+          if (ch === "room:r1") {
+            roomJoinCount += 1;
+            if (roomJoinCount === 1) {
+              markEpoch1Joining();
+              await epoch1JoinGate;
+            }
+          }
+          roomsSet.add(ch);
+        });
+        client.leave = vi.fn().mockImplementation(async (ch: string) => {
+          roomsSet.delete(ch);
+        });
+
+        // Epoch 1 suspends inside join("room:r1").
+        const auth1 = handler.handleAuthenticate(client, { token: "t1" });
+        await epoch1Joining;
+
+        // Epoch 2 completes and owns room:r1.
+        await handler.handleAuthenticate(client, { token: "t2" });
+        expect(roomsSet.has("room:r1")).toBe(true);
+
+        // User leaves r1 (removes ownership entry and leaves channel).
+        (client.data.ownedRoomChannels as Map<string, unknown>).delete(
+          "room:r1",
+        );
+        (client.data.ownedRoomChannels as Map<string, unknown>).delete(
+          "room-sub:r1:u-same:rp-r",
+        );
+        roomsSet.delete("room:r1");
+        roomsSet.delete("room-sub:r1:u-same:rp-r");
+
+        // Epoch 3 authenticates same userId with no active rooms.
+        await handler.handleAuthenticate(client, { token: "t3" });
+
+        // Epoch 1's delayed join completes (adds room:r1 back) and MUST leave it.
+        resolveEpoch1Join();
+        await auth1;
+
+        expect(client.leave).toHaveBeenCalledWith("room:r1");
+        expect(roomsSet.has("room:r1")).toBe(false);
+      });
+
+      it("aborts takeover without kicking active socket when pendingUserDisconnects exceeds AUTH_HANDOFF_TIMEOUT_MS", async () => {
+        vi.useFakeTimers();
+        try {
+          const oldSocket = {
+            id: "sock-old-b",
+            data: { userId: "u-b", username: "Bob" },
+            rooms: new Set<string>(["sock-old-b"]),
+            emit: vi.fn(),
+            join: vi.fn().mockResolvedValue(undefined),
+            leave: vi.fn().mockResolvedValue(undefined),
+            nsp: client.nsp,
+            disconnected: false,
+            disconnect: vi.fn(),
+          } as any;
+          (client.nsp as any).sockets = new Map([[oldSocket.id, oldSocket]]);
+
+          vi.mocked(authService.verifyToken).mockImplementation((token) => {
+            if (token === "token-a") {
+              return { userId: "u-a", username: "Alice", role: "GUEST" as any };
+            }
+            return { userId: "u-b", username: "Bob", role: "GUEST" as any };
+          });
+
+          // Authenticate Bob on oldSocket and Alice on client.
+          vi.mocked(roomService.getUserActiveRooms).mockResolvedValueOnce([]);
+          await handler.handleAuthenticate(oldSocket, { token: "token-b" });
+          vi.mocked(roomService.getUserActiveRooms).mockResolvedValueOnce([]);
+          await handler.handleAuthenticate(client, { token: "token-a" });
+
+          // Alice's disconnect cleanup hangs past 5s AUTH_HANDOFF_TIMEOUT_MS.
+          let resolveAliceDisconnect!: () => void;
+          vi.mocked(roomService.getUserActiveRooms).mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                resolveAliceDisconnect = () => resolve([]);
+              }),
+          );
+
+          const takeoverPromise = handler.handleAuthenticate(client, {
+            token: "token-b",
+          });
+          await vi.advanceTimersByTimeAsync(5_001);
+          resolveAliceDisconnect();
+          await takeoverPromise;
+
+          expect(oldSocket.disconnect).not.toHaveBeenCalled();
+          expect(client.emit).not.toHaveBeenCalledWith(
+            ServerEvent.AUTHENTICATED,
+            expect.objectContaining({ userId: "u-b" }),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it("does not drop previous user cleanup when two AUTHENTICATE calls for user B interleave on a socket previously owned by user A", async () => {

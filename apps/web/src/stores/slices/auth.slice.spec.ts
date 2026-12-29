@@ -10,24 +10,29 @@ vi.mock("@/lib/api", () => ({
   apiFetch: apiFetchMock,
 }));
 
-vi.mock("../socket-store.helpers", () => ({
-  requireSocket: (socket: unknown) => {
-    if (!socket) {
-      throw new Error("Socket not initialized");
-    }
-    return socket;
-  },
-  waitForAuthAck: waitForAuthAckMock,
-  emitIfConnected: (
-    socket: { connected?: boolean; emit: (e: string, p: unknown) => void },
-    event: string,
-    payload: unknown,
-  ) => {
-    if (socket?.connected) {
-      socket.emit(event, payload);
-    }
-  },
-}));
+vi.mock("../socket-store.helpers", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../socket-store.helpers")>();
+  return {
+    ...actual,
+    requireSocket: (socket: unknown) => {
+      if (!socket) {
+        throw new Error("Socket not initialized");
+      }
+      return socket;
+    },
+    waitForAuthAck: waitForAuthAckMock,
+    emitIfConnected: (
+      socket: { connected?: boolean; emit: (e: string, p: unknown) => void },
+      event: string,
+      payload: unknown,
+    ) => {
+      if (socket?.connected) {
+        socket.emit(event, payload);
+      }
+    },
+  };
+});
 
 describe("auth.slice", () => {
   beforeEach(() => {
@@ -41,9 +46,14 @@ describe("auth.slice", () => {
       emit: vi.fn(),
       disconnect: vi.fn(),
     };
+    const disconnect = vi.fn(() => {
+      socket.disconnect();
+      state = { ...state, socket: null, isAuthenticated: false };
+    });
     let state = {
       socket,
       connect: vi.fn(),
+      disconnect,
     } as unknown as SocketState;
 
     const set = (
@@ -368,9 +378,9 @@ describe("auth.slice", () => {
     rejectGuestAck(new Error("Authentication timed out"));
 
     await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
-    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().connect).toHaveBeenCalledTimes(1);
     expect(getState().accessToken).toBe("admin-jwt");
-    expect(getState().isAuthenticated).toBe(true);
   });
 
   it("rejects with AuthSupersededError when updateAuth is superseded while awaiting connect()", async () => {
@@ -414,7 +424,7 @@ describe("auth.slice", () => {
         }),
       )
       .mockResolvedValueOnce(undefined);
-    const { getState } = setupAuthStore();
+    const { getState, socket } = setupAuthStore();
 
     const firstUpdate = getState().updateAuth({
       accessToken: "admin-jwt",
@@ -434,9 +444,10 @@ describe("auth.slice", () => {
 
     await expect(firstUpdate).rejects.toBeInstanceOf(AuthSupersededError);
     await expect(secondUpdate).resolves.toBeUndefined();
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().connect).toHaveBeenCalledTimes(1);
     expect(getState().accessToken).toBe("user-jwt");
     expect(getState().userId).toBe("user-2");
-    expect(getState().isAuthenticated).toBe(true);
   });
 
   it("clears previous user room, match, and matchmaking state when authenticate switches user", async () => {
@@ -452,7 +463,7 @@ describe("auth.slice", () => {
       }),
     });
     waitForAuthAckMock.mockResolvedValueOnce(undefined);
-    const { getState, setState } = setupAuthStore();
+    const { getState, setState, socket } = setupAuthStore();
     setState({
       userId: "alice",
       username: "Alice",
@@ -478,6 +489,8 @@ describe("auth.slice", () => {
 
     await getState().authenticate("Bob");
 
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().connect).toHaveBeenCalledTimes(1);
     expect(getState().userId).toBe("bob");
     expect(getState().room).toBeNull();
     expect(getState().match).toBeNull();
@@ -491,11 +504,12 @@ describe("auth.slice", () => {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: null,
     });
   });
 
-  it("resets isAuthenticated to false before ACK and rejects with AuthSupersededError if superseded before ACK resolves", async () => {
-    let resolveGuestAck!: () => void;
+  it("resets isAuthenticated to false before connect and rejects with AuthSupersededError if superseded before connect resolves", async () => {
+    let resolveGuestConnect!: () => void;
     apiFetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({
@@ -507,15 +521,16 @@ describe("auth.slice", () => {
         },
       }),
     });
-    waitForAuthAckMock
-      .mockReturnValueOnce(
-        new Promise<void>((resolve) => {
-          resolveGuestAck = resolve;
-        }),
-      )
-      .mockResolvedValueOnce(undefined);
 
     const { socket, getState, setState } = setupAuthStore();
+    vi.mocked(getState().connect)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveGuestConnect = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
     setState({
       userId: "alice",
       username: "Alice",
@@ -524,13 +539,14 @@ describe("auth.slice", () => {
     });
 
     const guestAuthPromise = getState().authenticate("Bob");
-    await vi.waitFor(() => expect(waitForAuthAckMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(getState().connect).toHaveBeenCalledTimes(1));
 
-    // Must drop isAuthenticated while awaiting Bob's ACK.
+    // Must drop isAuthenticated and disconnect Alice's socket on user switch.
     expect(getState().isAuthenticated).toBe(false);
     expect(getState().userId).toBe("bob");
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
 
-    // Another session supersedes before Bob's ACK resolves.
+    // Another session supersedes before Bob's connect resolves.
     const adminUpdatePromise = getState().updateAuth({
       accessToken: "admin-jwt",
       userId: "admin-1",
@@ -538,12 +554,169 @@ describe("auth.slice", () => {
       userRole: "ADMIN",
     });
 
-    resolveGuestAck();
+    resolveGuestConnect();
 
     await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
     await expect(adminUpdatePromise).resolves.toBeUndefined();
-    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(getState().connect).toHaveBeenCalledTimes(2);
     expect(getState().userId).toBe("admin-1");
+  });
+
+  it("disconnects and resets room/match state when refreshAccessToken switches userId", async () => {
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        accessToken: "bob-jwt",
+        user: {
+          id: "bob",
+          username: "Bob",
+          role: "GUEST",
+        },
+      }),
+    } as Response);
+
+    const { socket, getState, setState } = setupAuthStore();
+    setState({
+      userId: "alice",
+      username: "Alice",
+      accessToken: "alice-jwt",
+      isAuthenticated: true,
+      room: {
+        id: "room-a",
+        code: "ROOMA",
+      } as SocketState["room"],
+      match: {
+        id: "match-a",
+      } as SocketState["match"],
+      lastSeenSeqNo: 7,
+    });
+
+    const token = await getState().refreshAccessToken();
+
+    expect(token).toBe("bob-jwt");
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().userId).toBe("bob");
+    expect(getState().accessToken).toBe("bob-jwt");
+    expect(getState().isAuthenticated).toBe(false);
+    expect(getState().room).toBeNull();
+    expect(getState().match).toBeNull();
+    expect(getState().lastSeenSeqNo).toBe(0);
+  });
+
+  it("treats TimeoutError during refreshAuthToken body read as transient without clearing auth or disconnecting", async () => {
+    vi.useFakeTimers();
+    try {
+      apiFetchMock.mockImplementationOnce(
+        (_input: unknown, init?: RequestInit) =>
+          Promise.resolve({
+            ok: true,
+            status: 200,
+            json: vi.fn().mockImplementation(
+              () =>
+                new Promise((_resolve, reject) => {
+                  init?.signal?.addEventListener(
+                    "abort",
+                    () =>
+                      reject(
+                        Object.assign(new Error("aborted"), {
+                          name: "AbortError",
+                        }),
+                      ),
+                    { once: true },
+                  );
+                }),
+            ),
+          } as unknown as Response),
+      );
+
+      const { socket, getState, setState } = setupAuthStore();
+      setState({
+        userId: "alice",
+        username: "Alice",
+        accessToken: "alice-jwt",
+        userRole: "GUEST",
+        isAuthenticated: true,
+      });
+
+      const refreshPromise = getState().refreshAccessToken();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(refreshPromise).resolves.toBeNull();
+
+      expect(getState().userId).toBe("alice");
+      expect(getState().accessToken).toBe("alice-jwt");
+      expect(getState().isAuthenticated).toBe(true);
+      expect(socket.disconnect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disconnects and clears Alice's room and match state on non-timeout refresh failure before updateAuth(Bob)", async () => {
+    apiFetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: vi.fn().mockResolvedValueOnce({ message: "Unauthorized" }),
+    } as unknown as Response);
+    waitForAuthAckMock.mockResolvedValueOnce(undefined);
+
+    const { socket, getState, setState } = setupAuthStore();
+    setState({
+      userId: "alice",
+      username: "Alice",
+      accessToken: "alice-jwt",
+      isAuthenticated: true,
+      room: { id: "room-a", code: "ROOMA" } as SocketState["room"],
+      match: { id: "match-a" } as SocketState["match"],
+      lastSeenSeqNo: 9,
+    });
+
+    await expect(getState().refreshAccessToken()).resolves.toBeNull();
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().room).toBeNull();
+    expect(getState().match).toBeNull();
+    expect(getState().lastSeenSeqNo).toBe(0);
+
+    await getState().updateAuth({
+      accessToken: "bob-jwt",
+      userId: "bob",
+      username: "Bob",
+      userRole: "GUEST",
+    });
+
+    expect(getState().userId).toBe("bob");
+    expect(getState().room).toBeNull();
+    expect(getState().match).toBeNull();
+  });
+
+  it("keeps current session, socket, room, and match on transient HTTP 503 and network errors during refresh", async () => {
+    const { socket, getState, setState } = setupAuthStore();
+    setState({
+      userId: "alice",
+      username: "Alice",
+      accessToken: "alice-jwt",
+      userRole: "GUEST",
+      isAuthenticated: true,
+      room: { id: "room-a", code: "ROOMA" } as SocketState["room"],
+      match: { id: "match-a" } as SocketState["match"],
+      lastSeenSeqNo: 7,
+    });
+
+    apiFetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      json: vi.fn().mockResolvedValueOnce({ message: "Service Unavailable" }),
+    } as unknown as Response);
+    await expect(getState().refreshAccessToken()).resolves.toBeNull();
+
+    apiFetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(getState().refreshAccessToken()).resolves.toBeNull();
+
+    expect(getState().userId).toBe("alice");
+    expect(getState().accessToken).toBe("alice-jwt");
     expect(getState().isAuthenticated).toBe(true);
+    expect(getState().room?.id).toBe("room-a");
+    expect(getState().match?.id).toBe("match-a");
+    expect(getState().lastSeenSeqNo).toBe(7);
+    expect(socket.disconnect).not.toHaveBeenCalled();
   });
 });

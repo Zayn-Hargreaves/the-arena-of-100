@@ -21,6 +21,7 @@ import {
   type SocketState,
   type TopicVotingState,
 } from "../socket-store.types";
+import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
 import { applyConsumeSecondChance } from "./card.updaters";
 
 export function shouldApplyMatchStarting(
@@ -368,6 +369,7 @@ function calculateTotalVotes(
 
 export interface ApplySnapshotOptions {
   preserveMyVotedTopic?: boolean;
+  allowRoomMismatch?: boolean;
 }
 
 function resolveSnapshotMyVotedTopic(
@@ -547,6 +549,20 @@ export function applySnapshotState(
   data: SnapshotPayload,
   options?: ApplySnapshotOptions,
 ): Partial<SocketState> {
+  if (
+    state.roomTerminated &&
+    (state.terminatedMatchId === data.matchId ||
+      (data.roomId !== undefined && state.terminatedRoomId === data.roomId))
+  ) {
+    return {};
+  }
+  const hasRoomMismatch = Boolean(
+    state.room && data.roomId && state.room.id !== data.roomId,
+  );
+  if (hasRoomMismatch && !options?.allowRoomMismatch) {
+    return {};
+  }
+
   const matchStatus = normalizeMatchStatus(data.status);
   if (!matchStatus) {
     if (process.env.NODE_ENV !== "production") {
@@ -568,18 +584,23 @@ export function applySnapshotState(
 
   const players = normalizeSnapshotPlayers(state, data);
   const selfEliminated = resolveSelfEliminated(state, data.matchId, players);
+  const resolvedRoomId =
+    data.roomId ??
+    (state.match?.id === data.matchId ? state.match.roomId : undefined);
 
   return {
-    room: state.room
-      ? {
-          ...state.room,
-          status: RoomStatus.IN_GAME,
-          currentMatchId: data.matchId,
-          countdownEndsAt: null,
-        }
-      : null,
+    room:
+      state.room && !hasRoomMismatch
+        ? {
+            ...state.room,
+            status: RoomStatus.IN_GAME,
+            currentMatchId: data.matchId,
+            countdownEndsAt: null,
+          }
+        : null,
     match: {
       id: data.matchId,
+      ...(resolvedRoomId !== undefined ? { roomId: resolvedRoomId } : {}),
       status: matchStatus,
       currentRoundNo: data.currentRoundNo,
       players,
@@ -595,6 +616,7 @@ export function applySnapshotState(
     remainingCount: null,
     lastAnswerResult: null,
     pendingAnswer: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
     lastSeenSeqNo: data.lastEventSeqNo,
     topicVoting: resolveSnapshotTopicVoting(state, data, options),
   };

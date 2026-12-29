@@ -21,6 +21,7 @@ import {
   MatchmakingQueueStore,
   MATCHMAKING_QUEUE_ZSET,
   MATCHMAKING_TICKET_PREFIX,
+  matchmakingTicketSeqKey,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import { RedisService } from "../redis/redis.service";
@@ -192,6 +193,120 @@ describe("MatchmakingQueueStore (Redis Integration)", () => {
       expect(Number(zscore)).toBe(1500);
     } finally {
       await store.removeTicket(uniqueId);
+    }
+  });
+
+  it("enforces monotonic joinSeq in addTicketIfLatest Lua script against real Redis", async () => {
+    if (!envReady) return;
+
+    const client = realRedis.getClient();
+    const uniqueId = `seq_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${uniqueId}`;
+    const seqKey = matchmakingTicketSeqKey(uniqueId);
+
+    try {
+      const t2: MatchmakingTicket = {
+        userId: uniqueId,
+        username: "Player_Seq",
+        elo: 1400,
+        socketId: "sock-2",
+        joinedAt: Date.now(),
+        ticketId: "t2",
+        joinSeq: 2,
+      };
+      await expect(store.addTicketIfLatest(t2)).resolves.toBe(true);
+
+      const t1: MatchmakingTicket = {
+        ...t2,
+        elo: 1800,
+        socketId: "sock-1",
+        ticketId: "t1",
+        joinSeq: 1,
+      };
+      await expect(store.addTicketIfLatest(t1)).resolves.toBe(false);
+      await expect(store.getTicket(uniqueId)).resolves.toMatchObject({
+        ticketId: "t2",
+        socketId: "sock-2",
+        joinSeq: 2,
+      });
+      expect(
+        Number(await client.zscore(MATCHMAKING_QUEUE_ZSET, uniqueId)),
+      ).toBe(1400);
+
+      const t3: MatchmakingTicket = {
+        ...t2,
+        elo: 1600,
+        socketId: "sock-3",
+        ticketId: "t3",
+        joinSeq: 3,
+      };
+      await expect(store.addTicketIfLatest(t3)).resolves.toBe(true);
+      await expect(store.getTicket(uniqueId)).resolves.toMatchObject({
+        ticketId: "t3",
+        socketId: "sock-3",
+        joinSeq: 3,
+      });
+      expect(
+        Number(await client.zscore(MATCHMAKING_QUEUE_ZSET, uniqueId)),
+      ).toBe(1600);
+      expect(await client.ttl(seqKey)).toBeGreaterThan(0);
+    } finally {
+      await store.removeTicket(uniqueId);
+      await client.del(ticketKey, seqKey);
+    }
+  });
+
+  it("rejects lower-seq writes against a higher sequence counter, allows equal-seq writes, and recovers when sequence key is missing", async () => {
+    if (!envReady) return;
+
+    const client = realRedis.getClient();
+    const uniqueId = `seq_rec_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${uniqueId}`;
+    const seqKey = matchmakingTicketSeqKey(uniqueId);
+
+    try {
+      const t3: MatchmakingTicket = {
+        userId: uniqueId,
+        username: "Player_SeqRecover",
+        elo: 1500,
+        socketId: "sock-3",
+        joinedAt: Date.now(),
+        ticketId: "t3",
+        joinSeq: 3,
+      };
+      await expect(store.addTicketIfLatest(t3)).resolves.toBe(true);
+
+      // Higher counter must reject a lower-seq write without regressing the counter.
+      await client.set(seqKey, "10", "EX", 300);
+      await expect(store.addTicketIfLatest(t3)).resolves.toBe(false);
+      expect(await client.get(seqKey)).toBe("10");
+
+      // Even after the ticket key is deleted, a lower-seq attempt must be rejected.
+      await client.del(ticketKey);
+      await expect(store.addTicketIfLatest(t3)).resolves.toBe(false);
+      await expect(store.getTicket(uniqueId)).resolves.toBeNull();
+      expect(await client.get(seqKey)).toBe("10");
+
+      // Equal-seq write (e.g. same-attempt requeue) must still be accepted.
+      const t10: MatchmakingTicket = {
+        ...t3,
+        socketId: "sock-10",
+        ticketId: "t10",
+        joinSeq: 10,
+      };
+      await expect(store.addTicketIfLatest(t10)).resolves.toBe(true);
+      await expect(store.getTicket(uniqueId)).resolves.toMatchObject({
+        ticketId: "t10",
+        joinSeq: 10,
+      });
+      await expect(store.nextJoinSeq(uniqueId)).resolves.toBe(11);
+
+      // Missing counter must recover from the live ticket's joinSeq = 10.
+      await client.del(seqKey);
+      await expect(store.nextJoinSeq(uniqueId)).resolves.toBe(11);
+    } finally {
+      await store.removeTicket(uniqueId);
+      await client.del(ticketKey, seqKey);
     }
   });
 });

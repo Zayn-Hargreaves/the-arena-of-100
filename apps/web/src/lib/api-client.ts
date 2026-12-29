@@ -99,10 +99,10 @@ function buildRequestSignal(
 ): { signal: AbortSignal; cancel: () => void; wasTimeout: () => boolean } {
   const controller = new AbortController();
   let timedOut = false;
-  const onAbort = () => controller.abort();
+  const onAbort = () => controller.abort(externalSignal?.reason);
   if (externalSignal) {
     if (externalSignal.aborted) {
-      controller.abort();
+      controller.abort(externalSignal.reason);
     } else {
       externalSignal.addEventListener("abort", onAbort, { once: true });
     }
@@ -209,9 +209,7 @@ export async function apiGetJson<T>(
       throw new TimeoutError();
     }
     if (request?.signal.aborted) {
-      const abortErr = new Error("Aborted");
-      abortErr.name = "AbortError";
-      throw abortErr;
+      throw request.signal.reason;
     }
 
     return await parseJsonOrThrow<T>(response);
@@ -221,6 +219,9 @@ export async function apiGetJson<T>(
     }
     if (request?.wasTimeout()) {
       throw new TimeoutError();
+    }
+    if (effectiveSignal?.aborted) {
+      throw effectiveSignal.reason;
     }
     throw error;
   } finally {
@@ -291,9 +292,7 @@ export async function apiSendJson<T>(
       throw new TimeoutError();
     }
     if (request?.signal.aborted) {
-      const abortErr = new Error("Aborted");
-      abortErr.name = "AbortError";
-      throw abortErr;
+      throw request.signal.reason;
     }
 
     return await parseJsonOrThrow<T>(response);
@@ -303,6 +302,9 @@ export async function apiSendJson<T>(
     }
     if (request?.wasTimeout()) {
       throw new TimeoutError();
+    }
+    if (effectiveSignal?.aborted) {
+      throw effectiveSignal.reason;
     }
     throw error;
   } finally {

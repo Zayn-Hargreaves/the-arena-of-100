@@ -166,6 +166,9 @@ function baseState(overrides: Record<string, unknown> = {}) {
     eliminationReason: null,
     roomTerminated: false,
     roomTerminationMessage: null,
+    terminatedRoomId: null,
+    terminatedRoomCode: null,
+    terminatedMatchId: null,
     room: null,
     requestSnapshot: vi.fn(),
     consumeSecondChance: vi.fn(),
@@ -663,6 +666,152 @@ describe("GamePage — redirects", () => {
 
     expect(h.push).toHaveBeenCalledWith("/");
     expect(h.push).not.toHaveBeenCalledWith("/result/m1");
+  });
+
+  it("ignores stale roomTerminated belonging to a different room/match and still allows FINISHED redirect", async () => {
+    h.state = baseState({
+      match: matchFixture({ id: "m2", status: "FINISHED" }),
+      room: { id: "r2", joinMode: "PLAYER" },
+      roomTerminated: true,
+      roomTerminationMessage: "Room A terminated",
+      terminatedRoomId: "r-other",
+      terminatedRoomCode: "ROOMA",
+      terminatedMatchId: "m-other",
+    });
+
+    await renderPage("m2");
+
+    expect(h.toast).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(h.push).not.toHaveBeenCalledWith("/");
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(h.push).toHaveBeenCalledWith("/result/m2");
+  });
+
+  it("cancels a pending termination redirect timer when switching to a different matchId", async () => {
+    const paramsM1 = Promise.resolve({ matchId: "m1", locale: "en" });
+    h.state = baseState({
+      match: matchFixture({ id: "m1" }),
+      roomTerminated: true,
+      roomTerminationMessage: "Match 1 closed",
+      terminatedRoomId: "r1",
+      terminatedMatchId: "m1",
+    });
+    const utils = await renderPage("m1", paramsM1);
+    expect(h.toast).toHaveBeenCalledTimes(1);
+
+    const paramsM2 = Promise.resolve({ matchId: "m2", locale: "en" });
+    h.state = baseState({
+      match: matchFixture({ id: "m2" }),
+      room: { id: "r2", joinMode: "PLAYER" },
+      roomTerminated: false,
+      roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedMatchId: null,
+    });
+    await act(async () => {
+      utils.rerender(
+        <Suspense fallback={<div data-testid="fallback" />}>
+          <GamePage params={paramsM2} />
+        </Suspense>,
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(h.push).not.toHaveBeenCalledWith("/");
+  });
+
+  it("does not bind a stale room for another match when opening /game/m-new with terminatedRoomId only", async () => {
+    h.state = baseState({
+      room: { id: "r-old", currentMatchId: "m-old", joinMode: "PLAYER" },
+      match: null,
+      roomTerminated: true,
+      roomTerminationMessage: "Old room closed",
+      terminatedRoomId: "r-old",
+      terminatedRoomCode: "OLD001",
+      terminatedMatchId: null,
+    });
+
+    await renderPage("m-new");
+
+    expect(h.toast).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(h.push).not.toHaveBeenCalledWith("/");
+  });
+
+  it("keeps per-match room tracking isolated so m1 cleanup does not wipe m2 termination state on matchId switch", async () => {
+    const paramsM1 = Promise.resolve({ matchId: "m1", locale: "en" });
+    // First render of m1 before room info arrives (null).
+    h.state = baseState({
+      match: matchFixture({ id: "m1" }),
+      room: null,
+    });
+    const utils = await renderPage("m1", paramsM1);
+
+    // Late room info arrives for m1 (r1).
+    h.state = baseState({
+      match: matchFixture({ id: "m1" }),
+      room: { id: "r1", currentMatchId: "m1", joinMode: "PLAYER" },
+    });
+    await act(async () => {
+      utils.rerender(
+        <Suspense fallback={<div data-testid="fallback" />}>
+          <GamePage params={paramsM1} />
+        </Suspense>,
+      );
+      await Promise.resolve();
+    });
+
+    // Switch to m2 while store already carries room-only termination for r2 (not r1).
+    const paramsM2 = Promise.resolve({ matchId: "m2", locale: "en" });
+    h.state = baseState({
+      match: matchFixture({ id: "m2" }),
+      room: { id: "r2", currentMatchId: "m2", joinMode: "PLAYER" },
+      roomTerminated: true,
+      roomTerminationMessage: "Room 2 closed",
+      terminatedRoomId: "r2",
+      terminatedRoomCode: "ROOM2",
+      terminatedMatchId: null,
+    });
+    h.setState.mockClear();
+
+    await act(async () => {
+      utils.rerender(
+        <Suspense fallback={<div data-testid="fallback" />}>
+          <GamePage params={paramsM2} />
+        </Suspense>,
+      );
+      await Promise.resolve();
+    });
+
+    // m1's cleanup must remember r1 (not overwrite with r2) and leave r2's termination untouched.
+    expect(h.setState).not.toHaveBeenCalled();
+    expect(h.toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        variant: "error",
+        description: "Room 2 closed",
+      }),
+    );
+
+    // Unmounting m2 (whose tracker holds r2) DOES clear r2's termination state.
+    utils.unmount();
+    expect(h.setState).toHaveBeenCalledWith({
+      roomTerminated: false,
+      roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
+      terminatedMatchId: null,
+    });
   });
 });
 

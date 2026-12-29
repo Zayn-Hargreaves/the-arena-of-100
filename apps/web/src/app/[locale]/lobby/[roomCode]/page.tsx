@@ -1,10 +1,12 @@
 "use client";
 
 import React, { useEffect, useRef, useState, use } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { Users, AlertCircle, Eye, Trophy } from "lucide-react";
 import { useSocketStore } from "@/stores/socket-store";
+import { getClearedTerminationState } from "@/stores/socket-store.helpers";
 import { useRouter } from "@/i18n/routing";
 import { useToast } from "@/hooks/use-toast";
 import { RoomStatus, GAME_CONFIG } from "@arena/shared";
@@ -17,7 +19,10 @@ import {
   LobbyStartControls,
   LobbyProfessorBriefing,
 } from "@/components/lobby";
-import { useLobbyLifecycle } from "@/hooks/use-lobby-lifecycle";
+import {
+  matchesLobbyTermination,
+  useLobbyLifecycle,
+} from "@/hooks/use-lobby-lifecycle";
 
 interface LobbyPageProps {
   params: Promise<{ roomCode: string }>;
@@ -78,14 +83,16 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const { roomCode } = use(params);
   const router = useRouter();
   const { toast } = useToast();
-  const {
-    match,
-    leaveRoom,
-    startMatch,
-    roomTerminated,
-    roomTerminationMessage,
-    room,
-  } = useSocketStore();
+  const { match, leaveRoom, startMatch, roomTerminationMessage, room } =
+    useSocketStore(
+      useShallow((state) => ({
+        match: state.match,
+        leaveRoom: state.leaveRoom,
+        startMatch: state.startMatch,
+        roomTerminationMessage: state.roomTerminationMessage,
+        room: state.room,
+      })),
+    );
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const t = useTranslations("lobby.page");
   const tStatus = useTranslations("lobby.status");
@@ -96,6 +103,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const {
     userId,
     isConnected,
+    isRoomTerminated,
     isHost,
     isPrivateRoom,
     roomStatus,
@@ -187,8 +195,72 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   // React strict-mode double-invoke and any future re-renders.
   const terminationNotifiedRef = useRef(false);
   const terminationRedirectRef = useRef<number | null>(null);
+  const lobbySessionsByCodeRef = useRef(
+    new Map<string, { roomId: string | null; matchId: string | null }>(),
+  );
+  const observedRoomId = room?.code === roomCode ? room.id : null;
+  const observedMatchId =
+    room?.code === roomCode ? (room.currentMatchId ?? null) : null;
+  let activeLobbySession = lobbySessionsByCodeRef.current.get(roomCode);
+  if (!activeLobbySession) {
+    activeLobbySession = {
+      roomId: observedRoomId,
+      matchId: observedMatchId,
+    };
+    lobbySessionsByCodeRef.current.set(roomCode, activeLobbySession);
+  } else if (room?.code === roomCode) {
+    activeLobbySession.roomId = room.id;
+    activeLobbySession.matchId = room.currentMatchId ?? null;
+  }
   useEffect(() => {
-    if (!roomTerminated || terminationNotifiedRef.current) return;
+    const capturedSessions = lobbySessionsByCodeRef.current;
+    let sessionForCode = capturedSessions.get(roomCode);
+    if (!sessionForCode) {
+      sessionForCode = {
+        roomId: observedRoomId,
+        matchId: observedMatchId,
+      };
+      capturedSessions.set(roomCode, sessionForCode);
+    }
+    return () => {
+      if (terminationRedirectRef.current !== null) {
+        window.clearTimeout(terminationRedirectRef.current);
+        terminationRedirectRef.current = null;
+      }
+      terminationNotifiedRef.current = false;
+      const state = useSocketStore.getState();
+      const { roomId: trackedRoomId, matchId: trackedMatchId } = sessionForCode;
+      const matchesThisLobby = matchesLobbyTermination({
+        roomCode,
+        observedRoomId: trackedRoomId,
+        observedMatchId: trackedMatchId,
+        terminatedRoomCode: state.terminatedRoomCode,
+        terminatedRoomId: state.terminatedRoomId,
+        terminatedMatchId: state.terminatedMatchId,
+      });
+      if (matchesThisLobby) {
+        const cleared = getClearedTerminationState(state);
+        if (cleared) {
+          useSocketStore.setState(cleared);
+        }
+      }
+      if (capturedSessions.get(roomCode) === sessionForCode) {
+        capturedSessions.delete(roomCode);
+      }
+    };
+  }, [roomCode]);
+
+  useEffect(() => {
+    const state = useSocketStore.getState();
+    if (
+      !isRoomTerminated ||
+      !state.roomTerminated ||
+      (state.terminatedRoomCode !== null &&
+        state.terminatedRoomCode !== roomCode) ||
+      terminationNotifiedRef.current
+    ) {
+      return;
+    }
     terminationNotifiedRef.current = true;
 
     toast({
@@ -200,21 +272,14 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
     terminationRedirectRef.current = window.setTimeout(() => {
       router.push("/");
     }, 1500);
-  }, [roomTerminated, roomTerminationMessage, router, toast, tTermination]);
-
-  useEffect(
-    () => () => {
-      if (terminationRedirectRef.current !== null) {
-        window.clearTimeout(terminationRedirectRef.current);
-        terminationRedirectRef.current = null;
-      }
-      useSocketStore.setState({
-        roomTerminated: false,
-        roomTerminationMessage: null,
-      });
-    },
-    [],
-  );
+  }, [
+    isRoomTerminated,
+    roomCode,
+    roomTerminationMessage,
+    router,
+    toast,
+    tTermination,
+  ]);
 
   const handleStartGame = () => {
     if (room?.id) {

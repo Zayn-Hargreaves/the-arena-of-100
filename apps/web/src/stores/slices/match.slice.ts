@@ -14,7 +14,11 @@ import type {
   SocketState,
   TopicVotingState,
 } from "../socket-store.types";
-import { debugLog, emitIfConnected } from "../socket-store.helpers";
+import {
+  CLEARED_ROOM_TERMINATION_STATE,
+  debugLog,
+  emitIfConnected,
+} from "../socket-store.helpers";
 import { applySnapshotState } from "../updaters/match.updaters";
 import {
   applyConsumeSecondChance,
@@ -23,6 +27,7 @@ import {
 import {
   enqueuePendingTopicVoteCommand,
   recordPendingSecondChanceConsumption,
+  recordRequestedSnapshotMatch,
 } from "../socket-store.state-maps";
 
 export interface MatchSlice {
@@ -36,6 +41,9 @@ export interface MatchSlice {
   eliminationReason: EliminationReason | null;
   roomTerminated: boolean;
   roomTerminationMessage: string | null;
+  terminatedRoomId: string | null;
+  terminatedRoomCode: string | null;
+  terminatedMatchId: string | null;
 
   voteBanTopic: (matchId: string, topic: string) => void;
   submitAnswer: (
@@ -62,8 +70,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
   lastSeenSeqNo: 0,
   isEliminated: false,
   eliminationReason: null,
-  roomTerminated: false,
-  roomTerminationMessage: null,
+  ...CLEARED_ROOM_TERMINATION_STATE,
 
   voteBanTopic: (matchId: string, topic: string) => {
     const { socket, topicVoting } = get();
@@ -146,6 +153,9 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     const socket = get().socket;
     if (!socket) return;
 
+    if (socket.connected) {
+      recordRequestedSnapshotMatch(matchId);
+    }
     emitIfConnected(socket, ClientEvent.REQUEST_SNAPSHOT, {
       matchId,
       lastSeenSeqNo,
@@ -196,8 +206,12 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     const handleError = (data: ErrorPayload) => {
       if (get().socket !== socket) return;
       // Only fall back on errors tied to this snapshot request.
-      // Unrelated ERRORs (e.g. SUBMIT_ANSWER) must not clobber match state.
-      if (data.failedEvent === ClientEvent.REQUEST_SNAPSHOT) {
+      // Unrelated ERRORs (e.g. SUBMIT_ANSWER or another match's REQUEST_SNAPSHOT)
+      // must not clobber match state.
+      if (
+        data.failedEvent === ClientEvent.REQUEST_SNAPSHOT &&
+        (data.matchId === undefined || data.matchId === matchId)
+      ) {
         applyFallback();
       }
     };

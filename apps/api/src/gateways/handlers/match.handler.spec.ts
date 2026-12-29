@@ -122,6 +122,7 @@ describe("MatchHandler", () => {
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.INVALID_ROOM_TYPE,
         message: ERROR_MESSAGES[ErrorCode.INVALID_ROOM_TYPE],
+        failedEvent: ClientEvent.START_MATCH,
       });
     });
 
@@ -137,6 +138,7 @@ describe("MatchHandler", () => {
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.ROOM_ALREADY_STARTED,
         message: ERROR_MESSAGES[ErrorCode.ROOM_ALREADY_STARTED],
+        failedEvent: ClientEvent.START_MATCH,
       });
     });
 
@@ -150,6 +152,7 @@ describe("MatchHandler", () => {
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.NOT_ROOM_HOST,
         message: ERROR_MESSAGES[ErrorCode.NOT_ROOM_HOST],
+        failedEvent: ClientEvent.START_MATCH,
       });
     });
 
@@ -179,6 +182,7 @@ describe("MatchHandler", () => {
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
+        failedEvent: ClientEvent.START_MATCH,
       });
     });
 
@@ -197,6 +201,7 @@ describe("MatchHandler", () => {
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.NOT_ENOUGH_PLAYERS,
         message: ERROR_MESSAGES[ErrorCode.NOT_ENOUGH_PLAYERS],
+        failedEvent: ClientEvent.START_MATCH,
       });
     });
   });
@@ -519,6 +524,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.MATCH_NOT_FOUND,
         message: ERROR_MESSAGES[ErrorCode.MATCH_NOT_FOUND],
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
     });
@@ -534,6 +540,7 @@ describe("MatchHandler", () => {
         expect.objectContaining({
           code: ErrorCode.UNAUTHORIZED,
           failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m1",
         }),
       );
     });
@@ -562,6 +569,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
     });
 
@@ -589,6 +597,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
     });
 

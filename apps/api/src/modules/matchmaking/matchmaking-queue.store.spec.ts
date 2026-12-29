@@ -3,6 +3,7 @@ import {
   MatchmakingQueueStore,
   MATCHMAKING_QUEUE_ZSET,
   MATCHMAKING_TICKET_PREFIX,
+  matchmakingTicketSeqKey,
   type MatchmakingTicket,
 } from "./matchmaking-queue.store";
 import type { RedisService } from "../redis/redis.service";
@@ -333,6 +334,222 @@ describe("MatchmakingQueueStore", () => {
       ],
     );
     expect(popped).toEqual([]);
+    expect(mockClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("scopes ticket keys by userId so two users sharing the same queueAttemptId do not collide on leave", async () => {
+    const kv = new Map<string, string>();
+    const zset = new Set<string>();
+    const makePipeline = () => {
+      const ops: Array<() => unknown> = [];
+      const pipe: any = {
+        set: (key: string, val: string) => {
+          ops.push(() => {
+            kv.set(key, val);
+            return [null, "OK"];
+          });
+          return pipe;
+        },
+        zadd: (_key: string, _score: number, member: string) => {
+          ops.push(() => {
+            zset.add(member);
+            return [null, 1];
+          });
+          return pipe;
+        },
+        del: (key: string) => {
+          ops.push(() => {
+            const existed = kv.delete(key);
+            return [null, existed ? 1 : 0];
+          });
+          return pipe;
+        },
+        zrem: (_key: string, member: string) => {
+          ops.push(() => {
+            const existed = zset.delete(member);
+            return [null, existed ? 1 : 0];
+          });
+          return pipe;
+        },
+        exec: async () => ops.map((op) => op()),
+      };
+      return pipe;
+    };
+    mockClient.pipeline.mockImplementation(makePipeline);
+    mockClient.eval.mockImplementation(
+      async (
+        _script: string,
+        _numKeys: number,
+        ticketKey: string,
+        _zsetKey: string,
+        userId: string,
+        socketId: string,
+      ) => {
+        const raw = kv.get(ticketKey);
+        if (!raw) return 0;
+        const parsed = JSON.parse(raw) as MatchmakingTicket;
+        if (parsed.socketId !== socketId) return 0;
+        kv.delete(ticketKey);
+        return zset.delete(userId) ? 1 : 0;
+      },
+    );
+    mockRedis.getJSON.mockImplementation(async (key: string) => {
+      const raw = kv.get(key);
+      return raw ? (JSON.parse(raw) as MatchmakingTicket) : null;
+    });
+
+    await store.addTicket({
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "sock-1",
+      joinedAt: 1000,
+      ticketId: "shared-attempt-id",
+    });
+    await store.addTicket({
+      userId: "u2",
+      username: "Bob",
+      elo: 1300,
+      socketId: "sock-2",
+      joinedAt: 1001,
+      ticketId: "shared-attempt-id",
+    });
+
+    await expect(store.removeTicket("u1", "sock-1")).resolves.toBe(true);
+    await expect(store.getTicket("u1")).resolves.toBeNull();
+    await expect(store.getTicket("u2")).resolves.toMatchObject({
+      userId: "u2",
+      socketId: "sock-2",
+      ticketId: "shared-attempt-id",
+    });
+  });
+
+  it("allocates joinSeq via nextJoinSeq and rejects stale joinSeq or unknown reply in addTicketIfLatest", async () => {
+    expect(matchmakingTicketSeqKey("u1")).toBe("matchmaking:ticket-seq:u1");
+
+    mockClient.eval.mockResolvedValueOnce(4);
+    await expect(store.nextJoinSeq("u1")).resolves.toBe(4);
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("math.max(currentSeq, existingSeq) + 1"),
+      2,
+      matchmakingTicketSeqKey("u1"),
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      300,
+    );
+
+    const ticket: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+      ticketId: "attempt-a",
+      joinSeq: 1,
+    };
+
+    mockClient.eval.mockResolvedValueOnce(0);
+    await expect(store.addTicketIfLatest(ticket)).resolves.toBe(false);
+    expect(mockClient.eval).toHaveBeenLastCalledWith(
+      expect.stringContaining("KEYS[3]"),
+      3,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      MATCHMAKING_QUEUE_ZSET,
+      matchmakingTicketSeqKey("u1"),
+      JSON.stringify(ticket),
+      ticket.elo,
+      "1",
+      300,
+      "u1",
+    );
+
+    mockClient.eval.mockResolvedValueOnce(1);
+    await expect(store.addTicketIfLatest(ticket)).resolves.toBe(true);
+
+    mockClient.eval.mockResolvedValueOnce("UNEXPECTED");
+    await expect(store.addTicketIfLatest(ticket)).rejects.toThrow(
+      "Unexpected addTicketIfLatest Lua reply",
+    );
+
+    // Reject coerced non-numeric replies (null, boolean, numeric strings, floats).
+    for (const badReply of [null, true, false, "1", "", 1.5]) {
+      mockClient.eval.mockResolvedValueOnce(badReply);
+      await expect(store.addTicketIfLatest(ticket)).rejects.toThrow(
+        "Unexpected addTicketIfLatest Lua reply",
+      );
+    }
+    for (const badSeq of [null, true, "4", 0, -1, 1.5]) {
+      mockClient.eval.mockResolvedValueOnce(badSeq);
+      await expect(store.nextJoinSeq("u1")).rejects.toThrow(
+        "Unexpected nextJoinSeq Lua reply",
+      );
+    }
+  });
+
+  it("disables autoResendUnfulfilledCommands in RedisService client factory", async () => {
+    const { createRedisClient } = await import("../redis/redis.core");
+    const client = createRedisClient({ REDIS_URL: "redis://127.0.0.1:6399" });
+    try {
+      expect(client.options.autoResendUnfulfilledCommands).toBe(false);
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it("registers nextJoinSeq and addTicketIfLatest once via defineCommand when supported", async () => {
+    const mmNextJoinSeq = vi
+      .fn()
+      .mockResolvedValueOnce(1)
+      .mockResolvedValueOnce(2);
+    const mmAddTicketIfLatest = vi
+      .fn()
+      .mockResolvedValueOnce(1)
+      .mockResolvedValueOnce(0);
+    const defineCommand = vi.fn();
+    mockClient.defineCommand = defineCommand;
+    mockClient.mmNextJoinSeq = mmNextJoinSeq;
+    mockClient.mmAddTicketIfLatest = mmAddTicketIfLatest;
+
+    await expect(store.nextJoinSeq("u1")).resolves.toBe(1);
+    await expect(store.nextJoinSeq("u1")).resolves.toBe(2);
+
+    const ticket: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+      ticketId: "attempt-a",
+      joinSeq: 2,
+    };
+    await expect(store.addTicketIfLatest(ticket)).resolves.toBe(true);
+    await expect(store.addTicketIfLatest(ticket)).resolves.toBe(false);
+
+    expect(defineCommand).toHaveBeenCalledTimes(2);
+    expect(defineCommand).toHaveBeenNthCalledWith(1, "mmNextJoinSeq", {
+      lua: expect.stringContaining("math.max(currentSeq, existingSeq) + 1"),
+      numberOfKeys: 2,
+    });
+    expect(defineCommand).toHaveBeenNthCalledWith(2, "mmAddTicketIfLatest", {
+      lua: expect.stringContaining("KEYS[3]"),
+      numberOfKeys: 3,
+    });
+    expect(mmNextJoinSeq).toHaveBeenNthCalledWith(
+      1,
+      matchmakingTicketSeqKey("u1"),
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      "300",
+    );
+    expect(mmAddTicketIfLatest).toHaveBeenNthCalledWith(
+      1,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      MATCHMAKING_QUEUE_ZSET,
+      matchmakingTicketSeqKey("u1"),
+      JSON.stringify(ticket),
+      "1200",
+      "2",
+      "300",
+      "u1",
+    );
     expect(mockClient.eval).not.toHaveBeenCalled();
   });
 });

@@ -33,7 +33,14 @@ import {
   createInitialCardState,
   type SocketState,
 } from "../socket-store.types";
-import { debugLog, waitForAuthAck } from "../socket-store.helpers";
+import {
+  CLEARED_ROOM_TERMINATION_STATE,
+  debugLog,
+  emitCompensationJoinRoom,
+  emitIfConnected,
+  recoverOrClearCompensatedRoom,
+  waitForAuthAck,
+} from "../socket-store.helpers";
 import { AuthSupersededError } from "./auth.slice";
 import {
   applyAnswerResultState,
@@ -43,6 +50,7 @@ import {
   applyCardPickedState,
   applyCardResolvedState,
   applyClassAssignedState,
+  applyCompensationRoomJoinedState,
   applyEventBatchState,
   applyMatchFinishedState,
   applyMatchmakingMatchedState,
@@ -72,10 +80,30 @@ import {
   shouldApplyMatchStarting,
 } from "../socket-store.updaters";
 import {
+  bumpMatchmakingQueueEpoch,
+  clearCancelledQueueAttempts,
   clearCardCommandState,
+  clearCompensationJoinRequestsForRoom,
+  clearJoinRoomTrackingState,
+  clearPendingJoinMatchmakingEpoch,
+  clearRequestedSnapshotMatch,
+  clearRoomNeedsCompensation,
+  clearTimedOutCompensationJoinRequests,
   clearTopicVoteState,
+  consumeCompensationJoinRequest,
+  consumePendingJoinMatchmakingEpoch,
+  consumeRequestedSnapshotMatch,
+  consumeSupersededJoinRequest,
+  consumeTimedOutCompensationJoinRequest,
   consumedSecondChanceBySubmissionId,
+  finishJoinRoomRequest,
+  getMatchmakingQueueEpoch,
+  hasActiveJoinRequestForRoom,
+  hasPendingRoomTransition,
   hasPendingTopicVoteCommands,
+  isQueueAttemptCancelled,
+  isRequestedSnapshotMatch,
+  markRoomNeedsCompensation,
   pendingCardCommands,
   resolvePendingCardCommand,
   setConfirmedTopicVoteBaseline,
@@ -88,7 +116,7 @@ export interface ConnectionSlice {
   error: string | null;
 
   connect: () => Promise<void>;
-  disconnect: () => void;
+  disconnect: (reason?: "auth_failure") => void;
 }
 
 type SliceGet = () => SocketState;
@@ -99,6 +127,20 @@ type SliceSet = (
     | ((state: SocketState) => SocketState | Partial<SocketState>),
 ) => void;
 
+function shouldReconnectAfterRefreshUserSwitch(
+  get: SliceGet,
+  prevUserId: string | null,
+  refreshedToken: string,
+): boolean {
+  return (
+    get().socket === null &&
+    get().accessToken === refreshedToken &&
+    prevUserId !== null &&
+    get().userId !== null &&
+    get().userId !== prevUserId
+  );
+}
+
 function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
   const stateToken = get().accessToken;
   if (stateToken) {
@@ -106,16 +148,83 @@ function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
     return;
   }
 
+  const prevUserId = get().userId;
   void get()
     .refreshAccessToken()
     .then((refreshedToken) => {
-      if (get().socket !== newSocket || !refreshedToken) return;
-      newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
+      if (!refreshedToken) return;
+      if (get().socket === newSocket) {
+        newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
+        return;
+      }
+      if (
+        shouldReconnectAfterRefreshUserSwitch(get, prevUserId, refreshedToken)
+      ) {
+        void get()
+          .connect()
+          .catch(() => undefined);
+      }
     })
     .catch(() => undefined);
 }
 
-function handleFailedEventError(data: ErrorPayload, set: SliceSet): void {
+function handleFailedEventError(
+  data: ErrorPayload,
+  newSocket: Socket,
+  get: SliceGet,
+  set: SliceSet,
+): void {
+  if (data.failedEvent === ClientEvent.JOIN_ROOM && data.requestId) {
+    const compRoomCode =
+      consumeCompensationJoinRequest(data.requestId) ??
+      consumeTimedOutCompensationJoinRequest(data.requestId);
+    if (compRoomCode) {
+      finishJoinRoomRequest(data.requestId);
+      const currentRoom = get().room;
+      if (currentRoom?.code === compRoomCode) {
+        if (hasPendingRoomTransition(currentRoom.id)) {
+          markRoomNeedsCompensation(currentRoom.id, compRoomCode);
+        } else {
+          clearRoomNeedsCompensation();
+          clearTopicVoteState();
+          clearCardCommandState();
+          set({
+            room: null,
+            match: null,
+            cardState: createInitialCardState(),
+            topicVoting: null,
+            lastAnswerResult: null,
+            pendingAnswer: null,
+            remainingCount: null,
+            lastSeenSeqNo: 0,
+            isEliminated: false,
+            eliminationReason: null,
+            error: data.message,
+          });
+        }
+      }
+      return;
+    }
+    const wasActiveRequest = finishJoinRoomRequest(data.requestId);
+    if (!wasActiveRequest) {
+      return;
+    }
+    recoverOrClearCompensatedRoom(newSocket, get, set, {
+      room: null,
+      match: null,
+      cardState: createInitialCardState(),
+      topicVoting: null,
+      lastAnswerResult: null,
+      pendingAnswer: null,
+      remainingCount: null,
+      lastSeenSeqNo: 0,
+      isEliminated: false,
+      eliminationReason: null,
+      error: data.message,
+    });
+    return;
+  }
+
   if (data.failedEvent === ClientEvent.SUBMIT_ANSWER) {
     const saved = data.submissionId
       ? consumedSecondChanceBySubmissionId.get(data.submissionId)
@@ -164,6 +273,7 @@ function applySocketDisconnectedState(
       elapsedSeconds: 0,
       estimatedWaitSeconds: 0,
       playersInQueue: 0,
+      queueAttemptId: null,
     },
   };
 }
@@ -176,7 +286,7 @@ function handleSocketError(
 ): void {
   if (get().socket !== newSocket) return;
 
-  handleFailedEventError(data, set);
+  handleFailedEventError(data, newSocket, get, set);
 
   if (
     data.code === ErrorCode.INVALID_TOKEN ||
@@ -278,6 +388,7 @@ export const createConnectionSlice: StateCreator<
 > = (set, get) => {
   let inFlightConnectPromise: Promise<void> | null = null;
   let connectGeneration = 0;
+  let authFailureDisconnectGeneration = -1;
 
   return {
     socket: null,
@@ -296,7 +407,7 @@ export const createConnectionSlice: StateCreator<
 
       const generation = ++connectGeneration;
 
-      inFlightConnectPromise = (async () => {
+      const connectPromise = (async () => {
         try {
           if (state.heartbeatInterval) {
             clearInterval(state.heartbeatInterval);
@@ -304,7 +415,12 @@ export const createConnectionSlice: StateCreator<
           if (state.socket) {
             // Mirror the disconnect listener cleanup before removeAllListeners()
             // suppresses it when replacing an unauthenticated live socket.
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
+            clearCancelledQueueAttempts();
+            clearRequestedSnapshotMatch();
             clearTopicVoteState();
+            clearCardCommandState();
             set(applySocketDisconnectedState);
             state.socket.removeAllListeners();
             state.socket.disconnect();
@@ -321,6 +437,7 @@ export const createConnectionSlice: StateCreator<
             matchId: string;
             lastSeenSeqNo: number;
           } | null = null;
+          let hasCompletedExplicitRoomEntry = false;
           let ignoringStaleAuthRestore = false;
           let authenticatedUserId: string | null = null;
           const pendingTerminatedRooms = new Map<
@@ -328,19 +445,99 @@ export const createConnectionSlice: StateCreator<
             RoomTerminatedPayload
           >();
           const terminatedRoomIds = new Set<string>();
-          let terminatedRestoreMatchId: string | null = null;
+          const terminatedMatchIds = new Set<string>();
+          const terminatedRoomQueueEpoch = new Map<string, number>();
+          const terminatedMatchQueueEpoch = new Map<string, number>();
+          const deferredSnapshotMatchByRoom = new Map<string, string>();
           const MAX_PENDING_TERMINATED_ROOMS = 16;
-          const recordTerminatedRoomId = (roomId: string): void => {
-            if (terminatedRoomIds.has(roomId)) {
-              terminatedRoomIds.delete(roomId);
-            } else if (terminatedRoomIds.size >= MAX_PENDING_TERMINATED_ROOMS) {
-              const oldestId = terminatedRoomIds.values().next().value;
-              if (oldestId !== undefined) {
-                terminatedRoomIds.delete(oldestId);
+          const recordBoundedStringEntry = (
+            target: Map<string, string>,
+            key: string,
+            value: string,
+          ): void => {
+            if (target.has(key)) {
+              target.delete(key);
+            } else if (target.size >= MAX_PENDING_TERMINATED_ROOMS) {
+              const oldestKey = target.keys().next().value;
+              if (oldestKey !== undefined) {
+                target.delete(oldestKey);
               }
             }
-            terminatedRoomIds.add(roomId);
+            target.set(key, value);
           };
+          const recordBoundedMapEntry = (
+            target: Map<string, number>,
+            id: string,
+            epoch: number,
+            preserveExisting = false,
+          ): void => {
+            const existing = target.get(id);
+            if (existing !== undefined) {
+              target.delete(id);
+              target.set(id, preserveExisting ? existing : epoch);
+              return;
+            }
+            if (target.size >= MAX_PENDING_TERMINATED_ROOMS) {
+              const oldestKey = target.keys().next().value;
+              if (oldestKey !== undefined) {
+                target.delete(oldestKey);
+              }
+            }
+            target.set(id, epoch);
+          };
+          const recordBoundedId = (target: Set<string>, id: string): void => {
+            if (target.has(id)) {
+              target.delete(id);
+            } else if (target.size >= MAX_PENDING_TERMINATED_ROOMS) {
+              const oldestId = target.values().next().value;
+              if (oldestId !== undefined) {
+                target.delete(oldestId);
+              }
+            }
+            target.add(id);
+          };
+          const recordTerminatedRoomId = (
+            roomId: string,
+            queueEpoch = getMatchmakingQueueEpoch(),
+          ): void => {
+            recordBoundedId(terminatedRoomIds, roomId);
+            recordBoundedMapEntry(
+              terminatedRoomQueueEpoch,
+              roomId,
+              queueEpoch,
+              true,
+            );
+          };
+          const recordTerminatedMatchId = (
+            matchId: string | null | undefined,
+            queueEpoch = getMatchmakingQueueEpoch(),
+          ): void => {
+            if (!matchId) return;
+            recordBoundedId(terminatedMatchIds, matchId);
+            recordBoundedMapEntry(
+              terminatedMatchQueueEpoch,
+              matchId,
+              queueEpoch,
+              true,
+            );
+          };
+          const isTerminatedRoom = (
+            roomId: string | null | undefined,
+          ): boolean =>
+            Boolean(
+              roomId &&
+              (terminatedRoomIds.has(roomId) ||
+                pendingTerminatedRooms.has(roomId) ||
+                (get().roomTerminated && get().terminatedRoomId === roomId)),
+            );
+          const isTerminatedMatch = (
+            matchId: string | null | undefined,
+          ): boolean =>
+            Boolean(
+              matchId &&
+              (terminatedMatchIds.has(matchId) ||
+                (get().roomTerminated && get().terminatedMatchId === matchId)),
+            );
           const isStaleUserRestore = (): boolean => {
             if (ignoringStaleAuthRestore) return true;
             const currentUserId = get().userId;
@@ -362,6 +559,7 @@ export const createConnectionSlice: StateCreator<
               return;
             }
 
+            hasCompletedExplicitRoomEntry = false;
             reauthenticateOnReconnect(newSocket, get);
           });
 
@@ -377,8 +575,18 @@ export const createConnectionSlice: StateCreator<
             authenticatedUserId = null;
             pendingTerminatedRooms.clear();
             terminatedRoomIds.clear();
-            terminatedRestoreMatchId = null;
+            terminatedMatchIds.clear();
+            terminatedRoomQueueEpoch.clear();
+            terminatedMatchQueueEpoch.clear();
+            deferredSnapshotMatchByRoom.clear();
+            hasCompletedExplicitRoomEntry = false;
+            pendingSnapshotRequest = null;
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
+            clearCancelledQueueAttempts();
+            clearRequestedSnapshotMatch();
             clearTopicVoteState();
+            clearCardCommandState();
             set(applySocketDisconnectedState);
             debugLog("🔌 Disconnected from game server");
           });
@@ -403,7 +611,15 @@ export const createConnectionSlice: StateCreator<
             ) {
               pendingTerminatedRooms.clear();
               terminatedRoomIds.clear();
-              terminatedRestoreMatchId = null;
+              terminatedMatchIds.clear();
+              terminatedRoomQueueEpoch.clear();
+              terminatedMatchQueueEpoch.clear();
+              deferredSnapshotMatchByRoom.clear();
+              hasCompletedExplicitRoomEntry = false;
+              clearPendingJoinMatchmakingEpoch();
+              clearJoinRoomTrackingState();
+              clearCancelledQueueAttempts();
+              clearRequestedSnapshotMatch();
             }
             authenticatedUserId = nextAuthenticatedUserId;
             set(applyAuthenticatedState(data));
@@ -423,13 +639,27 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.ROOM_CREATED, (data: RoomCreatedPayload) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore()) {
+              debugLog(
+                `⚠️ Ignoring stale ROOM_CREATED event for room ${data.code} after user switch or stale AUTHENTICATED`,
+              );
+              return;
+            }
             const pendingTermination = pendingTerminatedRooms.get(data.roomId);
             if (pendingTermination) {
               pendingTerminatedRooms.clear();
               recordTerminatedRoomId(data.roomId);
-              terminatedRestoreMatchId = null;
+              recordTerminatedMatchId(pendingTermination.matchId);
+              clearTopicVoteState();
               clearCardCommandState();
-              set(applyRoomTerminatedState(pendingTermination));
+              set((state) =>
+                applyRoomTerminatedState(
+                  pendingTermination,
+                  data.code,
+                  pendingTermination.matchId ?? null,
+                  state.matchmaking,
+                ),
+              );
               console.warn(
                 "🛑 Room terminated before ROOM_CREATED:",
                 pendingTermination,
@@ -442,8 +672,14 @@ export const createConnectionSlice: StateCreator<
               );
               return;
             }
+            clearTimedOutCompensationJoinRequests();
+            clearRoomNeedsCompensation();
+            clearRequestedSnapshotMatch();
+            pendingSnapshotRequest = null;
+            hasCompletedExplicitRoomEntry = true;
             pendingTerminatedRooms.clear();
-            terminatedRestoreMatchId = null;
+            clearTopicVoteState();
+            clearCardCommandState();
             set(applyRoomCreatedState(data));
             debugLog("🏠 Room created", { code: data.code });
           });
@@ -458,11 +694,27 @@ export const createConnectionSlice: StateCreator<
             }
             const pendingTermination = pendingTerminatedRooms.get(data.roomId);
             if (pendingTermination) {
+              if (data.requestId !== undefined) {
+                finishJoinRoomRequest(data.requestId);
+                consumeCompensationJoinRequest(data.requestId);
+                consumeTimedOutCompensationJoinRequest(data.requestId);
+              }
               pendingTerminatedRooms.clear();
               recordTerminatedRoomId(data.roomId);
-              terminatedRestoreMatchId = data.currentMatchId ?? null;
+              recordTerminatedMatchId(data.currentMatchId);
+              recordTerminatedMatchId(pendingTermination.matchId);
+              clearTopicVoteState();
               clearCardCommandState();
-              set(applyRoomTerminatedState(pendingTermination));
+              const terminatedMatchId =
+                data.currentMatchId ?? pendingTermination.matchId ?? null;
+              set((state) =>
+                applyRoomTerminatedState(
+                  pendingTermination,
+                  data.code,
+                  terminatedMatchId,
+                  state.matchmaking,
+                ),
+              );
               console.warn(
                 "🛑 Room terminated during session restore:",
                 pendingTermination,
@@ -470,17 +722,170 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             if (terminatedRoomIds.has(data.roomId)) {
-              if (!get().room && data.currentMatchId) {
-                terminatedRestoreMatchId = data.currentMatchId;
+              if (data.requestId !== undefined) {
+                finishJoinRoomRequest(data.requestId);
+                consumeCompensationJoinRequest(data.requestId);
+                consumeTimedOutCompensationJoinRequest(data.requestId);
               }
+              recordTerminatedMatchId(data.currentMatchId);
               debugLog(
                 `⚠️ Ignoring late ROOM_JOINED event for already-terminated room ${data.code}`,
               );
               return;
             }
+            let compRoomCode: string | null = null;
+            if (consumeSupersededJoinRequest(data.requestId)) {
+              const timedOutCompRoomCode =
+                consumeTimedOutCompensationJoinRequest(data.requestId);
+              const currentRoom = get().room;
+              const canApplyLateCompensation =
+                timedOutCompRoomCode !== null &&
+                currentRoom?.code === timedOutCompRoomCode &&
+                currentRoom.id === data.roomId &&
+                !hasPendingRoomTransition(currentRoom.id);
+              if (!canApplyLateCompensation) {
+                if (data.requestId !== undefined) {
+                  consumeCompensationJoinRequest(data.requestId);
+                }
+                const shouldLeaveStaleRoom =
+                  data.joinedAs !== "SPECTATOR" &&
+                  currentRoom?.id !== data.roomId &&
+                  !hasActiveJoinRequestForRoom(data.code);
+                if (shouldLeaveStaleRoom) {
+                  emitIfConnected(newSocket, ClientEvent.LEAVE_ROOM, {
+                    roomId: data.roomId,
+                  });
+                  if (currentRoom && newSocket.connected) {
+                    if (!hasPendingRoomTransition(currentRoom.id)) {
+                      // A committed superseded non-spectator join auto-left
+                      // currentRoom on the server; re-join so client and server
+                      // stay aligned. Bound the tracked request with
+                      // JOIN_ROOM_TIMEOUT_MS so an unanswered emit cannot freeze
+                      // future recovery, while keeping the timed-out requestId
+                      // addressable for late ERROR/ROOM_JOINED replies.
+                      emitCompensationJoinRoom(
+                        newSocket,
+                        currentRoom.code,
+                        get,
+                        () => {
+                          clearTopicVoteState();
+                          clearCardCommandState();
+                          set({
+                            room: null,
+                            match: null,
+                            cardState: createInitialCardState(),
+                            topicVoting: null,
+                            lastAnswerResult: null,
+                            pendingAnswer: null,
+                            remainingCount: null,
+                            lastSeenSeqNo: 0,
+                            isEliminated: false,
+                            eliminationReason: null,
+                          });
+                        },
+                      );
+                    } else {
+                      // Another join/create transition is still in flight; if it
+                      // fails, recover membership in currentRoom (or clear it)
+                      // instead of displaying stale membership after eviction.
+                      markRoomNeedsCompensation(
+                        currentRoom.id,
+                        currentRoom.code,
+                      );
+                    }
+                  }
+                }
+                debugLog(
+                  `⚠️ Ignoring superseded ROOM_JOINED event for room ${data.code}`,
+                );
+                return;
+              }
+              compRoomCode = timedOutCompRoomCode;
+            } else if (data.requestId !== undefined) {
+              compRoomCode = consumeCompensationJoinRequest(data.requestId);
+            }
+            const currentRoomIdForRestore =
+              get().room?.id ?? get().match?.roomId ?? null;
+            const isRequestedSnapshotRoom = Boolean(
+              data.currentMatchId &&
+              isRequestedSnapshotMatch(data.currentMatchId),
+            );
+            if (
+              data.requestId === undefined &&
+              hasCompletedExplicitRoomEntry &&
+              currentRoomIdForRestore !== data.roomId &&
+              !isRequestedSnapshotRoom
+            ) {
+              debugLog(
+                `⚠️ Ignoring late server-initiated ROOM_JOINED for room ${data.code} after an explicit room entry completed`,
+              );
+              return;
+            }
+            if (data.requestId !== undefined) {
+              hasCompletedExplicitRoomEntry = true;
+            }
+            const deferredMatchId = deferredSnapshotMatchByRoom.get(
+              data.roomId,
+            );
+            if (deferredMatchId !== undefined) {
+              deferredSnapshotMatchByRoom.delete(data.roomId);
+            }
+            clearCompensationJoinRequestsForRoom(data.code);
+            clearTimedOutCompensationJoinRequests();
+            clearRoomNeedsCompensation();
+            if (data.roomId !== currentRoomIdForRestore) {
+              clearRequestedSnapshotMatch();
+            } else if (data.currentMatchId) {
+              consumeRequestedSnapshotMatch(data.currentMatchId);
+            }
+            if (
+              pendingSnapshotRequest &&
+              pendingSnapshotRequest.matchId !== data.currentMatchId
+            ) {
+              pendingSnapshotRequest = null;
+            }
             pendingTerminatedRooms.clear();
-            terminatedRestoreMatchId = null;
+            if (compRoomCode !== null) {
+              const currentState = get();
+              const sameRoom = currentState.room?.id === data.roomId;
+              const sameMatch =
+                (currentState.match?.id ?? null) ===
+                (data.currentMatchId ?? null);
+              const sameJoinMode =
+                (currentState.room?.joinMode ?? "PLAYER") ===
+                (data.joinedAs ?? "PLAYER");
+              if (sameRoom && sameMatch && sameJoinMode) {
+                set(applyCompensationRoomJoinedState(data));
+                if (data.currentMatchId) {
+                  get().requestSnapshot(
+                    data.currentMatchId,
+                    currentState.lastSeenSeqNo,
+                  );
+                }
+              } else {
+                clearTopicVoteState();
+                clearCardCommandState();
+                set(applyRoomJoinedState(data));
+                if (data.currentMatchId) {
+                  get().requestSnapshot(data.currentMatchId, 0);
+                }
+              }
+              debugLog("🏠 Room joined (compensation)", {
+                code: data.code,
+                joinedAs: data.joinedAs,
+                preservedMatch: sameRoom && sameMatch && sameJoinMode,
+              });
+              return;
+            }
+            clearTopicVoteState();
+            clearCardCommandState();
             set(applyRoomJoinedState(data));
+            if (
+              data.currentMatchId &&
+              deferredMatchId === data.currentMatchId
+            ) {
+              get().requestSnapshot(data.currentMatchId, 0);
+            }
             debugLog("🏠 Room joined", {
               code: data.code,
               joinedAs: data.joinedAs,
@@ -541,6 +946,12 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.TOPIC_VOTING_STARTED,
             (data: TopicVotingStartedPayload) => {
               if (get().socket !== newSocket) return;
+              if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+                debugLog(
+                  `⚠️ Ignoring stale/terminated TOPIC_VOTING_STARTED for match ${data.matchId}`,
+                );
+                return;
+              }
               clearTopicVoteState(data.matchId);
               set((state) => applyTopicVotingStartedState(state, data));
               debugLog("🗳️ Topic voting started", { matchId: data.matchId });
@@ -570,6 +981,53 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.MATCHMAKING_STATUS,
             (data: MatchmakingStatusPayload) => {
               if (get().socket !== newSocket) return;
+              if (isStaleUserRestore()) {
+                debugLog(
+                  "⚠️ Ignoring stale MATCHMAKING_STATUS after user switch or stale AUTHENTICATED",
+                );
+                return;
+              }
+              if (isQueueAttemptCancelled(data.queueAttemptId)) {
+                debugLog(
+                  `⚠️ Ignoring cancelled MATCHMAKING_STATUS for queueAttemptId ${data.queueAttemptId}`,
+                );
+                return;
+              }
+              const prevMatchmaking = get().matchmaking;
+              if (
+                !data.isQueued &&
+                data.queueAttemptId === null &&
+                prevMatchmaking.queueAttemptId != null
+              ) {
+                debugLog(
+                  `⚠️ Ignoring unattributed idle MATCHMAKING_STATUS while queueAttemptId ${prevMatchmaking.queueAttemptId} is active`,
+                );
+                return;
+              }
+              if (
+                data.queueAttemptId != null &&
+                prevMatchmaking.queueAttemptId != null &&
+                data.queueAttemptId !== prevMatchmaking.queueAttemptId
+              ) {
+                debugLog(
+                  `⚠️ Ignoring stale MATCHMAKING_STATUS for queueAttemptId ${data.queueAttemptId}`,
+                );
+                return;
+              }
+              if (data.isQueued) {
+                const consumedJoinEpoch = consumePendingJoinMatchmakingEpoch();
+                if (
+                  !consumedJoinEpoch &&
+                  (!prevMatchmaking.isQueued ||
+                    (data.queuedAt !== null &&
+                      prevMatchmaking.queuedAt !== null &&
+                      data.queuedAt !== prevMatchmaking.queuedAt))
+                ) {
+                  bumpMatchmakingQueueEpoch();
+                }
+              } else {
+                clearPendingJoinMatchmakingEpoch();
+              }
               set((state) => applyMatchmakingStatusState(state, data));
               debugLog("🎯 Matchmaking status");
             },
@@ -579,6 +1037,79 @@ export const createConnectionSlice: StateCreator<
             ServerEvent.MATCHMAKING_MATCHED,
             (data: MatchmakingMatchedPayload) => {
               if (get().socket !== newSocket) return;
+              if (isStaleUserRestore()) {
+                debugLog(
+                  `⚠️ Ignoring stale MATCHMAKING_MATCHED for room ${data.roomCode}`,
+                );
+                return;
+              }
+              if (isQueueAttemptCancelled(data.queueAttemptId)) {
+                debugLog(
+                  `⚠️ Ignoring cancelled MATCHMAKING_MATCHED for queueAttemptId ${data.queueAttemptId}`,
+                );
+                return;
+              }
+              const currentQueueAttemptId = get().matchmaking.queueAttemptId;
+              if (
+                data.queueAttemptId != null &&
+                currentQueueAttemptId != null &&
+                data.queueAttemptId !== currentQueueAttemptId
+              ) {
+                debugLog(
+                  `⚠️ Ignoring stale MATCHMAKING_MATCHED for queueAttemptId ${data.queueAttemptId}`,
+                );
+                return;
+              }
+              if (
+                isTerminatedRoom(data.roomId) ||
+                isTerminatedMatch(data.matchId)
+              ) {
+                const currentEpoch = getMatchmakingQueueEpoch();
+                const terminatedEpoch =
+                  terminatedRoomQueueEpoch.get(data.roomId) ??
+                  (data.matchId
+                    ? terminatedMatchQueueEpoch.get(data.matchId)
+                    : undefined) ??
+                  currentEpoch;
+                recordTerminatedRoomId(data.roomId, terminatedEpoch);
+                recordTerminatedMatchId(data.matchId, terminatedEpoch);
+                set((state) => {
+                  const matchesMatchedTarget =
+                    state.matchmaking.matchedRoomId === data.roomId ||
+                    state.matchmaking.matchedRoomCode === data.roomCode ||
+                    (Boolean(data.matchId) &&
+                      state.matchmaking.matchedMatchId === data.matchId);
+                  const hasNewerActiveQueue =
+                    (state.matchmaking.isQueued ||
+                      state.matchmaking.queueAttemptId != null) &&
+                    currentEpoch > terminatedEpoch;
+                  return {
+                    matchmaking: {
+                      ...state.matchmaking,
+                      ...(!hasNewerActiveQueue
+                        ? {
+                            isQueued: false,
+                            queuedAt: null,
+                            elapsedSeconds: 0,
+                            estimatedWaitSeconds: 0,
+                            queueAttemptId: null,
+                          }
+                        : {}),
+                      ...(matchesMatchedTarget
+                        ? {
+                            matchedRoomCode: null,
+                            matchedRoomId: null,
+                            matchedMatchId: null,
+                          }
+                        : {}),
+                    },
+                  };
+                });
+                debugLog(
+                  `⚠️ Ignoring MATCHMAKING_MATCHED for terminated room ${data.roomCode}`,
+                );
+                return;
+              }
               set((state) => applyMatchmakingMatchedState(state, data));
               debugLog("🎉 Matchmaking matched", { roomCode: data.roomCode });
             },
@@ -586,6 +1117,31 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTING, (data) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore()) {
+              debugLog(
+                `⚠️ Ignoring stale MATCH_STARTING for match ${data.matchId}`,
+              );
+              return;
+            }
+            if (isTerminatedRoom(data.roomId)) {
+              const roomQueueEpoch = data.roomId
+                ? terminatedRoomQueueEpoch.get(data.roomId)
+                : undefined;
+              if (data.roomId) {
+                recordTerminatedRoomId(data.roomId, roomQueueEpoch);
+              }
+              recordTerminatedMatchId(data.matchId, roomQueueEpoch);
+              debugLog(
+                `⚠️ Ignoring MATCH_STARTING for terminated room ${data.roomId}`,
+              );
+              return;
+            }
+            if (isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring terminated MATCH_STARTING for match ${data.matchId}`,
+              );
+              return;
+            }
             if (!shouldApplyMatchStarting(get(), data)) return;
             clearCardCommandState();
             set((state) => applyMatchStartingState(state, data));
@@ -594,6 +1150,31 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.MATCH_STARTED, (data) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore()) {
+              debugLog(
+                `⚠️ Ignoring stale MATCH_STARTED for match ${data.matchId}`,
+              );
+              return;
+            }
+            if (isTerminatedRoom(data.roomId)) {
+              const roomQueueEpoch = data.roomId
+                ? terminatedRoomQueueEpoch.get(data.roomId)
+                : undefined;
+              if (data.roomId) {
+                recordTerminatedRoomId(data.roomId, roomQueueEpoch);
+              }
+              recordTerminatedMatchId(data.matchId, roomQueueEpoch);
+              debugLog(
+                `⚠️ Ignoring MATCH_STARTED for terminated room ${data.roomId}`,
+              );
+              return;
+            }
+            if (isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring terminated MATCH_STARTED for match ${data.matchId}`,
+              );
+              return;
+            }
             const currentRoomId = get().room?.id;
             if (currentRoomId && currentRoomId !== data.roomId) return;
             set((state) => applyMatchStartedState(state, data));
@@ -666,14 +1247,90 @@ export const createConnectionSlice: StateCreator<
               return;
             }
             if (
-              terminatedRestoreMatchId &&
-              data.matchId === terminatedRestoreMatchId
+              isTerminatedMatch(data.matchId) ||
+              isTerminatedRoom(data.roomId)
             ) {
+              if (isTerminatedRoom(data.roomId)) {
+                const roomQueueEpoch = data.roomId
+                  ? terminatedRoomQueueEpoch.get(data.roomId)
+                  : undefined;
+                recordTerminatedMatchId(data.matchId, roomQueueEpoch);
+              }
+              let bufferedTermination: RoomTerminatedPayload | null = null;
+              for (const [
+                bufferedRoomId,
+                payload,
+              ] of pendingTerminatedRooms.entries()) {
+                if (
+                  payload.matchId === data.matchId ||
+                  (data.roomId !== undefined && bufferedRoomId === data.roomId)
+                ) {
+                  bufferedTermination = payload;
+                  pendingTerminatedRooms.delete(bufferedRoomId);
+                  recordTerminatedRoomId(bufferedRoomId);
+                  break;
+                }
+              }
+              if (bufferedTermination) {
+                const currentState = get();
+                const hasOtherActiveSession = Boolean(
+                  (currentState.match?.id &&
+                    currentState.match.id !== data.matchId) ||
+                  (currentState.room?.id &&
+                    currentState.room.id !== bufferedTermination.roomId),
+                );
+                if (!hasOtherActiveSession) {
+                  clearTopicVoteState(data.matchId);
+                  clearCardCommandState(data.matchId);
+                  set((state) =>
+                    applyRoomTerminatedState(
+                      bufferedTermination,
+                      null,
+                      data.matchId,
+                      state.matchmaking,
+                    ),
+                  );
+                }
+              }
               debugLog(
                 `⚠️ Ignoring SNAPSHOT for match ${data.matchId} belonging to a terminated room`,
               );
               return;
             }
+
+            const currentRoom = get().room;
+            const activeRoomId = currentRoom?.id ?? get().match?.roomId ?? null;
+            const isCrossRoomSnapshot = Boolean(
+              activeRoomId && data.roomId && activeRoomId !== data.roomId,
+            );
+            const isExpectedCrossRoomSnapshot =
+              isCrossRoomSnapshot &&
+              (isRequestedSnapshotMatch(data.matchId) ||
+                get().matchmaking.matchedRoomId === data.roomId ||
+                get().matchmaking.matchedMatchId === data.matchId ||
+                get().match?.id === data.matchId ||
+                pendingSnapshotRequest?.matchId === data.matchId);
+            if (isCrossRoomSnapshot && !isExpectedCrossRoomSnapshot) {
+              if (data.roomId) {
+                recordBoundedStringEntry(
+                  deferredSnapshotMatchByRoom,
+                  data.roomId,
+                  data.matchId,
+                );
+              }
+              debugLog(
+                `⚠️ Deferring cross-room SNAPSHOT for match ${data.matchId} (room ${data.roomId}) while room ${activeRoomId} is active`,
+              );
+              return;
+            }
+            if (isExpectedCrossRoomSnapshot && data.roomId) {
+              recordBoundedStringEntry(
+                deferredSnapshotMatchByRoom,
+                data.roomId,
+                data.matchId,
+              );
+            }
+            consumeRequestedSnapshotMatch(data.matchId);
 
             const hasPendingVote = hasPendingTopicVoteCommands(data.matchId);
             if (data.myVotedTopic !== undefined) {
@@ -685,6 +1342,7 @@ export const createConnectionSlice: StateCreator<
             ): Partial<SocketState> =>
               applySnapshotState(state, data, {
                 preserveMyVotedTopic: hasPendingVote,
+                allowRoomMismatch: isExpectedCrossRoomSnapshot,
               });
 
             const pending = pendingSnapshotRequest;
@@ -707,6 +1365,13 @@ export const createConnectionSlice: StateCreator<
 
           newSocket.on(ServerEvent.EVENT_BATCH, (data: EventBatchPayload) => {
             if (get().socket !== newSocket) return;
+            if (isStaleUserRestore() || isTerminatedMatch(data.matchId)) {
+              debugLog(
+                `⚠️ Ignoring stale/terminated EVENT_BATCH for match ${data.matchId}`,
+              );
+              return;
+            }
+            consumeRequestedSnapshotMatch(data.matchId);
             set((state) => applyEventBatchState(state, data));
             debugLog(`🔁 Event batch received (${data.events.length} events)`);
           });
@@ -781,11 +1446,20 @@ export const createConnectionSlice: StateCreator<
             (data: RoomTerminatedPayload) => {
               if (get().socket !== newSocket) return;
               if (isStaleUserRestore()) return;
-              const currentRoomId = get().room?.id;
-              if (!currentRoomId) {
+              const currentState = get();
+              const currentRoomId = currentState.room?.id ?? null;
+              const matchesActiveRoom = currentRoomId === data.roomId;
+              const matchesActiveMatchmakingOrMatch =
+                !currentRoomId &&
+                (currentState.matchmaking.matchedRoomId === data.roomId ||
+                  (Boolean(data.matchId) &&
+                    currentState.match?.id === data.matchId) ||
+                  currentState.match?.roomId === data.roomId);
+
+              if (!currentRoomId && !matchesActiveMatchmakingOrMatch) {
                 if (
                   authenticatedUserId !== null &&
-                  authenticatedUserId === get().userId
+                  authenticatedUserId === currentState.userId
                 ) {
                   if (
                     !pendingTerminatedRooms.has(data.roomId) &&
@@ -799,17 +1473,117 @@ export const createConnectionSlice: StateCreator<
                     }
                   }
                   pendingTerminatedRooms.set(data.roomId, data);
+                  if (!terminatedRoomQueueEpoch.has(data.roomId)) {
+                    recordBoundedMapEntry(
+                      terminatedRoomQueueEpoch,
+                      data.roomId,
+                      getMatchmakingQueueEpoch(),
+                    );
+                  }
+                  recordTerminatedMatchId(data.matchId);
                 }
                 return;
               }
-              if (currentRoomId !== data.roomId) return;
+              if (!matchesActiveRoom && !matchesActiveMatchmakingOrMatch) {
+                if (
+                  currentRoomId !== null &&
+                  currentState.matchmaking.matchedRoomId === data.roomId
+                ) {
+                  const matchingMatchedMatchId =
+                    currentState.matchmaking.matchedMatchId;
+                  pendingTerminatedRooms.delete(data.roomId);
+                  recordTerminatedRoomId(data.roomId);
+                  recordTerminatedMatchId(data.matchId);
+                  recordTerminatedMatchId(matchingMatchedMatchId);
+                  set((state) => ({
+                    matchmaking: {
+                      ...state.matchmaking,
+                      matchedRoomCode: null,
+                      matchedRoomId: null,
+                      matchedMatchId: null,
+                    },
+                  }));
+                  console.warn(
+                    "🛑 Matched room terminated while in another room:",
+                    data,
+                  );
+                }
+                return;
+              }
               pendingTerminatedRooms.delete(data.roomId);
               recordTerminatedRoomId(data.roomId);
+              const matchingMatchedMatchId =
+                currentState.matchmaking.matchedRoomId === data.roomId
+                  ? currentState.matchmaking.matchedMatchId
+                  : null;
+              const matchBelongsToTerminatedRoom = Boolean(
+                currentState.match?.id &&
+                ((Boolean(data.matchId) &&
+                  currentState.match.id === data.matchId) ||
+                  (matchingMatchedMatchId !== null &&
+                    currentState.match.id === matchingMatchedMatchId) ||
+                  currentState.match.roomId === data.roomId),
+              );
+              const hasUnrelatedActiveMatch = Boolean(
+                !matchesActiveRoom &&
+                currentState.match?.id &&
+                !matchBelongsToTerminatedRoom,
+              );
+              if (hasUnrelatedActiveMatch) {
+                recordTerminatedMatchId(data.matchId);
+                recordTerminatedMatchId(matchingMatchedMatchId);
+                set((state) => ({
+                  matchmaking: {
+                    ...state.matchmaking,
+                    matchedRoomCode: null,
+                    matchedRoomId: null,
+                    matchedMatchId: null,
+                  },
+                }));
+                console.warn(
+                  "🛑 Matched room terminated while in another match:",
+                  data,
+                );
+                return;
+              }
               pendingSnapshotRequest = null;
-              terminatedRestoreMatchId =
-                get().match?.id ?? get().room?.currentMatchId ?? null;
+              const activeMatchBelongsToOtherMatchedRoom = Boolean(
+                currentState.match?.id &&
+                currentState.matchmaking.matchedRoomId &&
+                currentState.matchmaking.matchedRoomId !== data.roomId &&
+                currentState.matchmaking.matchedMatchId ===
+                  currentState.match.id,
+              );
+              const currentMatchIdForRoom = activeMatchBelongsToOtherMatchedRoom
+                ? null
+                : (currentState.match?.id ?? null);
+              const terminatedMatchId =
+                data.matchId ??
+                currentState.room?.currentMatchId ??
+                currentMatchIdForRoom ??
+                matchingMatchedMatchId ??
+                null;
+              recordTerminatedMatchId(data.matchId);
+              recordTerminatedMatchId(currentState.room?.currentMatchId);
+              recordTerminatedMatchId(currentMatchIdForRoom);
+              recordTerminatedMatchId(matchingMatchedMatchId);
+              clearTopicVoteState();
               clearCardCommandState();
-              set(applyRoomTerminatedState(data));
+              clearRoomNeedsCompensation();
+              clearRequestedSnapshotMatch();
+              const terminatedRoomCode =
+                currentState.room?.code ??
+                (currentState.matchmaking.matchedRoomId === data.roomId
+                  ? currentState.matchmaking.matchedRoomCode
+                  : null);
+              set((state) =>
+                applyRoomTerminatedState(
+                  data,
+                  terminatedRoomCode,
+                  terminatedMatchId,
+                  state.matchmaking,
+                ),
+              );
               console.warn("🛑 Room terminated by server:", data);
             },
           );
@@ -818,8 +1592,28 @@ export const createConnectionSlice: StateCreator<
             handleSocketError(data, newSocket, get, set);
           });
 
+          const prevUserIdAtConnect = get().userId;
           const tokenResult = await resolveConnectToken(get);
           if (get().socket !== newSocket || connectGeneration !== generation) {
+            if (
+              tokenResult.status === "token" &&
+              shouldReconnectAfterRefreshUserSwitch(
+                get,
+                prevUserIdAtConnect,
+                tokenResult.token,
+              )
+            ) {
+              return get().connect();
+            }
+            if (
+              tokenResult.status === "missing" &&
+              authFailureDisconnectGeneration === generation &&
+              get().socket === null
+            ) {
+              authFailureDisconnectGeneration = -1;
+              set({ error: "Authentication required" });
+              throw new Error("Authentication required");
+            }
             return;
           }
 
@@ -942,18 +1736,30 @@ export const createConnectionSlice: StateCreator<
         }
       })();
 
-      return inFlightConnectPromise;
+      if (connectGeneration === generation) {
+        inFlightConnectPromise = connectPromise;
+      }
+
+      return connectPromise;
     },
 
-    disconnect: () => {
+    disconnect: (reason?: "auth_failure") => {
+      const disconnectedGeneration = connectGeneration;
       connectGeneration++;
       inFlightConnectPromise = null;
+      if (reason === "auth_failure") {
+        authFailureDisconnectGeneration = disconnectedGeneration;
+      }
 
       const { socket, heartbeatInterval } = get();
       if (heartbeatInterval) {
         clearInterval(heartbeatInterval);
       }
       if (socket) {
+        clearPendingJoinMatchmakingEpoch();
+        clearJoinRoomTrackingState();
+        clearCancelledQueueAttempts();
+        clearRequestedSnapshotMatch();
         clearTopicVoteState();
         clearCardCommandState();
         socket.removeAllListeners();
@@ -976,8 +1782,7 @@ export const createConnectionSlice: StateCreator<
           isEliminated: false,
           eliminationReason: null,
           heartbeatInterval: null,
-          roomTerminated: false,
-          roomTerminationMessage: null,
+          ...CLEARED_ROOM_TERMINATION_STATE,
           matchmaking: {
             isQueued: false,
             queuedAt: null,
@@ -987,6 +1792,7 @@ export const createConnectionSlice: StateCreator<
             matchedRoomCode: state.matchmaking.matchedRoomCode,
             matchedRoomId: state.matchmaking.matchedRoomId,
             matchedMatchId: state.matchmaking.matchedMatchId,
+            queueAttemptId: null,
           },
           lastSeenSeqNo: 0,
         }));

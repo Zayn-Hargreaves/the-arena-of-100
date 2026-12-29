@@ -14,7 +14,7 @@ export type SettingsState = {
   autoFocus: boolean;
 };
 
-export const defaultSettings = {
+export const defaultSettings: SettingsState = {
   sfxEnabled: true,
   sfxVolume: 80,
   bgmEnabled: true,
@@ -24,6 +24,6 @@ export const defaultSettings = {
   hapticsEnabled: true,
   quickAnswers: true,
   autoFocus: true,
-} as const satisfies SettingsState;
+};
 
 export const STORAGE_KEY = "arena-settings";

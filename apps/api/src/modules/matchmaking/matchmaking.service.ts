@@ -31,7 +31,10 @@ export class MatchmakingService {
     user: { id: string; username: string; elo?: number },
     socketId: string,
     category?: string,
+    queueAttemptId?: string,
   ): Promise<MatchmakingStatusPayload> {
+    const joinSeq = await this.queueStore.nextJoinSeq(user.id);
+
     let playerElo = user.elo;
     if (playerElo === undefined) {
       const dbUser = await this.prisma.user.findUnique({
@@ -51,15 +54,22 @@ export class MatchmakingService {
       socketId,
       category,
       joinedAt,
-      ticketId: randomUUID(),
+      ticketId: queueAttemptId ?? randomUUID(),
+      joinSeq,
     };
 
-    await this.queueStore.addTicket(ticket);
-    this.logger.log(
-      `Player ${user.id} joined matchmaking queue [ELO: ${playerElo}]`,
-    );
+    const written = await this.queueStore.addTicketIfLatest(ticket);
+    if (written) {
+      this.logger.log(
+        `Player ${user.id} joined matchmaking queue [ELO: ${playerElo}]`,
+      );
+    }
 
-    return this.getQueueStatus(user.id);
+    const status = await this.getQueueStatus(user.id);
+    if (!written && !status.isQueued && status.queueAttemptId === null) {
+      return { ...status, queueAttemptId: ticket.ticketId };
+    }
+    return status;
   }
 
   /**
@@ -89,6 +99,7 @@ export class MatchmakingService {
           MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000,
         ),
         playersInQueue: count,
+        queueAttemptId: null,
       };
     }
 
@@ -104,6 +115,7 @@ export class MatchmakingService {
         Math.floor(MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS / 1000) - elapsedSeconds,
       ),
       playersInQueue: count,
+      queueAttemptId: ticket.ticketId,
     };
   }
 }

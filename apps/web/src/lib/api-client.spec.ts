@@ -484,4 +484,107 @@ describe("apiSendJson timeout handling", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves caller AbortSignal reason when aborted before or during apiSendJson", async () => {
+    const preAbortReason = new DOMException("Caller stopped", "AbortError");
+    const preAborted = new AbortController();
+    preAborted.abort(preAbortReason);
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ ok: true }),
+    } as unknown as Response);
+
+    await expect(
+      apiSendJson(
+        "/api/v1/test",
+        "POST",
+        {},
+        {
+          signal: preAborted.signal,
+          timeoutMs: 1000,
+        },
+      ),
+    ).rejects.toBe(preAbortReason);
+
+    const liveReason = new Error("Custom cancel reason");
+    const controller = new AbortController();
+    apiFetchMock.mockImplementationOnce(async () => {
+      controller.abort(liveReason);
+      return {
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({ ok: true }),
+      } as unknown as Response;
+    });
+
+    await expect(
+      apiSendJson(
+        "/api/v1/test",
+        "POST",
+        {},
+        {
+          signal: controller.signal,
+          timeoutMs: 1000,
+        },
+      ),
+    ).rejects.toBe(liveReason);
+  });
+
+  it("preserves custom abort reason when aborted while response.json() is pending for GET and SEND", async () => {
+    const getReason = new Error("GET body cancel");
+    const getController = new AbortController();
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            getController.signal.addEventListener(
+              "abort",
+              () => reject(getController.signal.reason),
+              { once: true },
+            );
+            queueMicrotask(() => getController.abort(getReason));
+          }),
+      ),
+    } as unknown as Response);
+
+    await expect(
+      apiGetJson("/api/v1/test", {
+        signal: getController.signal,
+        timeoutMs: 1000,
+      }),
+    ).rejects.toBe(getReason);
+
+    const sendReason = new Error("SEND body cancel");
+    const sendController = new AbortController();
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            sendController.signal.addEventListener(
+              "abort",
+              () => reject(sendController.signal.reason),
+              { once: true },
+            );
+            queueMicrotask(() => sendController.abort(sendReason));
+          }),
+      ),
+    } as unknown as Response);
+
+    await expect(
+      apiSendJson(
+        "/api/v1/test",
+        "POST",
+        {},
+        {
+          signal: sendController.signal,
+          timeoutMs: 1000,
+        },
+      ),
+    ).rejects.toBe(sendReason);
+  });
 });

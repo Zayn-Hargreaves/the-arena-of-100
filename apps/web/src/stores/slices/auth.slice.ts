@@ -1,15 +1,21 @@
 import type { StateCreator } from "zustand";
 import { ClientEvent } from "@arena/shared";
 import { loginAsGuest, refreshAuthToken } from "@/lib/api/auth";
+import { ApiError } from "@/lib/api-client";
 import {
   createInitialCardState,
   type SocketState,
 } from "../socket-store.types";
 import {
+  clearCancelledQueueAttempts,
   clearCardCommandState,
+  clearJoinRoomTrackingState,
+  clearPendingJoinMatchmakingEpoch,
+  clearRequestedSnapshotMatch,
   clearTopicVoteState,
 } from "../socket-store.state-maps";
 import {
+  CLEARED_ROOM_TERMINATION_STATE,
   emitIfConnected,
   requireSocket,
   waitForAuthAck,
@@ -51,8 +57,7 @@ function buildUserSwitchResetState(): Partial<SocketState> {
     pendingAnswer: null,
     isEliminated: false,
     eliminationReason: null,
-    roomTerminated: false,
-    roomTerminationMessage: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
     lastSeenSeqNo: 0,
     matchmaking: {
       isQueued: false,
@@ -63,6 +68,7 @@ function buildUserSwitchResetState(): Partial<SocketState> {
       matchedRoomCode: null,
       matchedRoomId: null,
       matchedMatchId: null,
+      queueAttemptId: null,
     },
   };
 }
@@ -123,22 +129,48 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
             return null;
           }
 
+          const isUserSwitch =
+            get().userId !== null && get().userId !== data.user.id;
+          if (isUserSwitch) {
+            get().disconnect();
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
+            clearCancelledQueueAttempts();
+            clearCardCommandState();
+            clearTopicVoteState();
+          }
+
           set({
             accessToken: data.accessToken,
             userId: data.user.id,
             username: data.user.username,
             userRole: data.user.role,
+            ...(isUserSwitch ? buildUserSwitchResetState() : {}),
           });
 
           return data.accessToken;
-        } catch {
+        } catch (error) {
+          const isDefinitiveAuthFailure =
+            error instanceof ApiError &&
+            (error.status === 401 || error.status === 403);
+          if (!isDefinitiveAuthFailure) {
+            return null;
+          }
           if (generation === authGeneration) {
+            get().disconnect("auth_failure");
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
+            clearCancelledQueueAttempts();
+            clearCardCommandState();
+            clearTopicVoteState();
+            clearRequestedSnapshotMatch();
             set({
               accessToken: null,
               isAuthenticated: false,
               userId: null,
               username: null,
               userRole: null,
+              ...buildUserSwitchResetState(),
             });
           }
           return null;
@@ -164,6 +196,13 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const isUserSwitch =
         get().userId !== null && get().userId !== auth.userId;
       if (isUserSwitch) {
+        // Disconnect and recreate the socket across user identity switches
+        // (Alice → Bob) so late events on the prior user's stream cannot bleed
+        // into the new user's session.
+        get().disconnect();
+        clearPendingJoinMatchmakingEpoch();
+        clearJoinRoomTrackingState();
+        clearCancelledQueueAttempts();
         clearCardCommandState();
         clearTopicVoteState();
       }
@@ -177,7 +216,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       });
 
       const socket = get().socket;
-      if (socket?.connected) {
+      if (!isUserSwitch && socket?.connected) {
         const ack = waitForAuthAck(socket, auth.userId);
 
         socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
@@ -229,6 +268,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const avatar = getStoredAvatarSeed();
       let token: string;
       let userId: string;
+      let isUserSwitch = false;
       try {
         const data = await loginAsGuest(nickname, avatar);
         if (generation !== authGeneration) {
@@ -236,9 +276,12 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         }
         persistGuestIdentity(data.user.id, data.user.username);
 
-        const isUserSwitch =
-          get().userId !== null && get().userId !== data.user.id;
+        isUserSwitch = get().userId !== null && get().userId !== data.user.id;
         if (isUserSwitch) {
+          get().disconnect();
+          clearPendingJoinMatchmakingEpoch();
+          clearJoinRoomTrackingState();
+          clearCancelledQueueAttempts();
           clearCardCommandState();
           clearTopicVoteState();
         }
@@ -264,6 +307,24 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         set({ error: message });
         console.error("❌ Authentication error:", err);
         throw err instanceof Error ? err : new Error(message);
+      }
+
+      if (isUserSwitch || !get().socket?.connected) {
+        try {
+          await get().connect();
+        } catch (err) {
+          if (generation !== authGeneration) {
+            throw new AuthSupersededError();
+          }
+          if (err instanceof AuthSupersededError) {
+            throw new Error("Authentication required");
+          }
+          throw err;
+        }
+        if (generation !== authGeneration) {
+          throw new AuthSupersededError();
+        }
+        return;
       }
 
       const socket = requireSocket(get().socket);

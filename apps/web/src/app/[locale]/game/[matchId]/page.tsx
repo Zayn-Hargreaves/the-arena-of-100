@@ -548,6 +548,8 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     eliminationReason,
     roomTerminated,
     roomTerminationMessage,
+    terminatedRoomId,
+    terminatedMatchId,
     room,
     requestSnapshot,
     topicVoting,
@@ -569,6 +571,8 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
       eliminationReason: state.eliminationReason,
       roomTerminated: state.roomTerminated,
       roomTerminationMessage: state.roomTerminationMessage,
+      terminatedRoomId: state.terminatedRoomId,
+      terminatedMatchId: state.terminatedMatchId,
       room: state.room,
       requestSnapshot: state.requestSnapshot,
       topicVoting: state.topicVoting,
@@ -631,6 +635,14 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     matchStatus: match?.status,
     roomTerminated,
     roomTerminationMessage,
+    terminatedRoomId,
+    terminatedMatchId,
+    currentRoomId:
+      room?.currentMatchId === matchId
+        ? room.id
+        : match?.id === matchId
+          ? (match.roomId ?? null)
+          : null,
     requestSnapshot,
     clearCountdownTimer,
   });

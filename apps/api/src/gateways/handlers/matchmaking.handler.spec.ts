@@ -55,6 +55,20 @@ describe("MatchmakingHandler", () => {
     );
   });
 
+  it("forwards queueAttemptId to joinQueue when provided", async () => {
+    await handler.handleJoinMatchmaking(mockSocket, {
+      category: "SCIENCE",
+      queueAttemptId: "attempt-abc",
+    });
+
+    expect(mockMatchmakingService.joinQueue).toHaveBeenCalledWith(
+      { id: "user-123", username: "Player1" },
+      "socket-123",
+      "SCIENCE",
+      "attempt-abc",
+    );
+  });
+
   it("handles leave_matchmaking event with socketId", async () => {
     await handler.handleLeaveMatchmaking(mockSocket);
 

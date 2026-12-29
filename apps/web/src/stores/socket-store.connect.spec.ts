@@ -150,6 +150,9 @@ describe("socket-store connect heartbeat ownership", () => {
       isEliminated: false,
       roomTerminated: false,
       roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
+      terminatedMatchId: null,
       lastSeenSeqNo: 0,
     });
   });
@@ -778,10 +781,25 @@ describe("socket-store connect heartbeat ownership", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: "fail",
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
 
       expect(useSocketStore.getState().match?.currentRoundNo).toBe(1);
       expect(useSocketStore.getState().lastSeenSeqNo).toBe(42);
+    });
+
+    it("does not apply fallback snapshot on REQUEST_SNAPSHOT error for a different matchId", () => {
+      useSocketStore.getState().requestSnapshot("m1", 0, mockFallbackSnapshot);
+
+      triggerSocketEvent(mockSocket, ServerEvent.ERROR, {
+        code: ErrorCode.INTERNAL_ERROR,
+        message: "other match fail",
+        failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m2",
+      });
+
+      expect(useSocketStore.getState().match?.currentRoundNo).toBe(0);
+      expect(useSocketStore.getState().lastSeenSeqNo).toBe(0);
     });
 
     it("does not apply fallback on unrelated ERROR", () => {
@@ -1470,7 +1488,7 @@ describe("socket-store connect heartbeat ownership", () => {
 
       expect(mockSocket.emit).toHaveBeenCalledWith(
         ClientEvent.JOIN_MATCHMAKING,
-        { category: "SCIENCE" },
+        { category: "SCIENCE", queueAttemptId: expect.any(String) },
       );
 
       // Verify state was NOT updated optimistically
@@ -2043,9 +2061,9 @@ describe("socket-store connect heartbeat ownership", () => {
 
         const updateAuthPromise = useSocketStore.getState().updateAuth({
           accessToken: "token-b",
-          userId: "user-b",
-          username: "Bob",
-          userRole: "ADMIN",
+          userId: "user-a",
+          username: "Alice",
+          userRole: "GUEST",
         });
 
         let updateResolved = false;
