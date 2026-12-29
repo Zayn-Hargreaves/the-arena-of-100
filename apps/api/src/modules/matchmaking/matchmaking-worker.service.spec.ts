@@ -8,7 +8,10 @@ import {
   type Mocked,
 } from "vitest";
 import type { Server } from "socket.io";
-import { MatchmakingWorkerService } from "./matchmaking-worker.service";
+import {
+  MAX_PENDING_MATCH_RECONCILIATIONS,
+  MatchmakingWorkerService,
+} from "./matchmaking-worker.service";
 import {
   MATCHMAKING_RESET_PAUSED_MESSAGE,
   type MatchmakingQueueStore,
@@ -147,13 +150,26 @@ describe("MatchmakingWorkerService", () => {
     socketEmitters = new Map();
     const joinedByChannel = new Map<string, Set<string>>();
     mockServer = {
-      to: vi.fn().mockImplementation((socketId: string) => {
-        let emitter = socketEmitters.get(socketId);
-        if (!emitter) {
-          emitter = { emit: vi.fn() };
-          socketEmitters.set(socketId, emitter);
+      to: vi.fn().mockImplementation((target: string | string[]) => {
+        const targets = Array.isArray(target) ? target : [target];
+        const emitters = targets.map((t) => {
+          let emitter = socketEmitters.get(t);
+          if (!emitter) {
+            emitter = { emit: vi.fn() };
+            socketEmitters.set(t, emitter);
+          }
+          return emitter;
+        });
+        if (emitters.length === 1) {
+          return emitters[0];
         }
-        return emitter;
+        return {
+          emit: (...args: unknown[]) => {
+            for (const emitter of emitters) {
+              emitter.emit(...args);
+            }
+          },
+        };
       }),
       in: vi.fn().mockImplementation((target: string) => ({
         socketsJoin: vi.fn().mockImplementation(async (channel: string) => {
@@ -1977,9 +1993,94 @@ describe("MatchmakingWorkerService", () => {
           queueAttemptId: "t1",
         }),
       );
+      expect(socketEmitters.get("player:u1")?.emit).toHaveBeenCalledWith(
+        ServerEvent.MATCHMAKING_MATCHED,
+        expect.objectContaining({
+          matchId: "match_retry",
+          queueAttemptId: "t1",
+        }),
+      );
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("retries pending match reconciliations even without leadership when reset is not in progress, and skips during reset", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now(),
+        ticketId: "t1",
+      },
+    ];
+    (worker as any).pendingMatchReconciliations.set("m-non-leader", {
+      room: { id: "r1", code: "CODE1" },
+      players: tickets,
+    });
+
+    // Without leadership while reset is in progress -> defer retry.
+    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.renewLease.mockResolvedValueOnce(false);
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
+
+    await worker.tick();
+
+    expect(mockPrisma.match.findUnique).not.toHaveBeenCalled();
+    expect((worker as any).pendingMatchReconciliations.size).toBe(1);
+
+    // Without leadership once reset ends -> still reconciles and notifies player channel for reconnected sockets.
+    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.renewLease.mockResolvedValueOnce(false);
+    mockQueueStore.isResetInProgress.mockResolvedValueOnce(false);
+    mockPrisma.match.findUnique.mockResolvedValueOnce(null);
+
+    await worker.tick();
+
+    expect(mockPrisma.match.findUnique).toHaveBeenCalledWith({
+      where: { id: "m-non-leader" },
+      select: { id: true, status: true },
+    });
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+    expect((worker as any).pendingMatchReconciliations.size).toBe(0);
+    expect(socketEmitters.get("player:u1")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({
+        isQueued: false,
+        queueAttemptId: "t1",
+      }),
+    );
+  });
+
+  it("applies backpressure before processQueue when pendingMatchReconciliations reaches the limit without dropping entries", async () => {
+    const pending = (worker as any).pendingMatchReconciliations as Map<
+      string,
+      { room: { id: string; code: string }; players: MatchmakingTicket[] }
+    >;
+    for (let i = 0; i < MAX_PENDING_MATCH_RECONCILIATIONS; i++) {
+      pending.set(`m-bp-${i}`, {
+        room: { id: `r-${i}`, code: `C${i}` },
+        players: [
+          {
+            userId: `u-${i}`,
+            username: `User_${i}`,
+            elo: 1200,
+            socketId: `s-${i}`,
+            joinedAt: Date.now(),
+            ticketId: `t-${i}`,
+          },
+        ],
+      });
+    }
+    mockPrisma.match.findUnique.mockRejectedValue(new Error("db read down"));
+
+    await worker.tick();
+
+    expect(pending.size).toBe(MAX_PENDING_MATCH_RECONCILIATIONS);
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+    expect(mockQueueStore.tryEnterWorkerBatch).not.toHaveBeenCalled();
   });
 
   it("does not run compensateLostLeaseRoom when joinPlayerSocketsToRoom already rolled back and requeued tickets", async () => {

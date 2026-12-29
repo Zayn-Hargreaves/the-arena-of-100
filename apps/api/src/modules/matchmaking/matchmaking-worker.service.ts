@@ -17,6 +17,7 @@ import {
   MatchStatus,
   RoomStatus,
   ServerEvent,
+  getPlayerChannel,
   getRoomChannel,
   type MatchmakingMatchedPayload,
   type MatchmakingStatusPayload,
@@ -50,10 +51,12 @@ const SOCKET_JOIN_POLL_INTERVAL_MS = 25;
 const WORKER_BATCH_RENEW_INTERVAL_MS = Math.floor(
   MATCHMAKING_WORKER_BATCH_TTL_MS / 3,
 );
+export const MAX_PENDING_MATCH_RECONCILIATIONS = 100;
 
 export interface CanceledQueueNotification {
   socketId: string;
   queueAttemptId?: string | null;
+  userId?: string | null;
 }
 
 @Injectable()
@@ -103,8 +106,17 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     const seen = new Set<string>();
 
     for (const target of targets) {
-      const socketId = typeof target === "string" ? target : target.socketId;
-      if (typeof socketId !== "string" || socketId.trim().length === 0) {
+      const rawSocketId = typeof target === "string" ? target : target.socketId;
+      const socketId =
+        typeof rawSocketId === "string" && rawSocketId.trim().length > 0
+          ? rawSocketId
+          : "";
+      const rawUserId = typeof target === "string" ? null : target.userId;
+      const userId =
+        typeof rawUserId === "string" && rawUserId.trim().length > 0
+          ? rawUserId
+          : null;
+      if (!socketId && !userId) {
         continue;
       }
       const rawAttemptId =
@@ -113,7 +125,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         typeof rawAttemptId === "string" && rawAttemptId.trim().length > 0
           ? rawAttemptId
           : null;
-      const dedupeKey = `${socketId}\0${queueAttemptId ?? ""}`;
+      const dedupeKey = `${socketId}\0${userId ?? ""}\0${queueAttemptId ?? ""}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
 
@@ -125,18 +137,32 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         playersInQueue: 0,
         queueAttemptId,
       };
+      const emitTarget = userId
+        ? this.buildPlayerEmitTargets(socketId, userId)
+        : socketId;
       try {
         this.server
-          .to(socketId)
+          .to(emitTarget)
           .emit(ServerEvent.MATCHMAKING_STATUS, canceledStatus);
       } catch (err) {
         this.logger.warn(
-          `Failed to emit canceled MATCHMAKING_STATUS to socket ${socketId}: ${
+          `Failed to emit canceled MATCHMAKING_STATUS to socket ${socketId || getPlayerChannel(userId!)}: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
       }
     }
+  }
+
+  private buildPlayerEmitTargets(
+    socketId: string,
+    userId: string,
+  ): string | string[] {
+    const playerChannel = getPlayerChannel(userId);
+    if (!socketId || socketId === playerChannel) {
+      return playerChannel;
+    }
+    return [socketId, playerChannel];
   }
 
   onModuleInit() {
@@ -195,12 +221,32 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     this.isProcessing = true;
     try {
       const token = await this.acquireOrRenewLeadership();
-      if (!token) return;
+      if (!token) {
+        // Pending reconciliations live in this node's local T0 map and are
+        // read-only DB lookups + socket emits, so keep draining them even if
+        // another node took leadership.
+        if (
+          this.pendingMatchReconciliations.size > 0 &&
+          !(await this.queueStore.isResetInProgress())
+        ) {
+          await this.retryPendingMatchReconciliations();
+        }
+        return;
+      }
 
       if (await this.queueStore.isResetInProgress()) return;
 
       await this.retryPendingBotCleanups();
       await this.retryPendingMatchReconciliations();
+      if (
+        this.pendingMatchReconciliations.size >=
+        MAX_PENDING_MATCH_RECONCILIATIONS
+      ) {
+        this.logger.warn(
+          `Pending match reconciliations reached limit (${this.pendingMatchReconciliations.size}/${MAX_PENDING_MATCH_RECONCILIATIONS}); applying backpressure before processing new batches`,
+        );
+        return;
+      }
       await this.processQueue();
     } catch (err) {
       this.logger.error("Error during matchmaking worker tick", err);
@@ -647,6 +693,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private cancelTicketsForLostLease(
     players: MatchmakingTicket[],
     stage: string,
+    includePlayerChannel = false,
   ): void {
     this.logger.warn(
       `Worker batch lease lost ${stage}; halting launch and canceling affected tickets`,
@@ -655,6 +702,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       players.map((player) => ({
         socketId: player.socketId,
         queueAttemptId: player.ticketId ?? null,
+        ...(includePlayerChannel ? { userId: player.userId } : {}),
       })),
     );
   }
@@ -763,13 +811,16 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
     this.pendingMatchReconciliations.delete(matchId);
     if (matchRow && matchRow.status !== MatchStatus.FINISHED) {
-      this.notifyPlayersMatched(server, room, matchId, successfulPlayers);
+      this.notifyPlayersMatched(server, room, matchId, successfulPlayers, {
+        includePlayerChannel: true,
+      });
       return;
     }
 
     this.cancelTicketsForLostLease(
       successfulPlayers,
       `after forceStartRoomMatch reconciliation for room ${room.id}`,
+      true,
     );
   }
 
@@ -1265,6 +1316,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     room: { id: string; code: string },
     matchId: string,
     successfulPlayers: MatchmakingTicket[],
+    options?: { includePlayerChannel?: boolean },
   ): void {
     for (const player of successfulPlayers) {
       const payload: MatchmakingMatchedPayload = {
@@ -1273,7 +1325,10 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         matchId,
         queueAttemptId: player.ticketId,
       };
-      server.to(player.socketId).emit(ServerEvent.MATCHMAKING_MATCHED, payload);
+      const target = options?.includePlayerChannel
+        ? this.buildPlayerEmitTargets(player.socketId, player.userId)
+        : player.socketId;
+      server.to(target).emit(ServerEvent.MATCHMAKING_MATCHED, payload);
     }
 
     this.logger.log(

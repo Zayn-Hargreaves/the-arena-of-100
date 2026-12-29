@@ -1,8 +1,10 @@
 import {
   MatchService,
   matchCacheKey,
+  matchRoomCacheKey,
   matchGenerationKey,
   INCR_MATCH_GENERATION_SCRIPT,
+  DELETE_MATCH_STATE_IF_UNOWNED_SCRIPT,
   MATCH_CACHE_TTL_SEC,
   GENERATION_INVALIDATION_TIMEOUT_MS,
 } from "./match.service";
@@ -3253,6 +3255,49 @@ describe("MatchService", () => {
         expect.stringContaining(
           "Failed to delete Redis read caches for match m-clean-2: non-error-cache-del",
         ),
+      );
+    });
+
+    it("cleanupMatchRedisState preserves canonical state, revision, and read caches when preserveIfOwned is true and another node holds the lease", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(0);
+      vi.mocked(redis.del).mockClear();
+
+      await service.cleanupMatchRedisState("m-owned-by-b", {
+        preserveIfOwned: true,
+      });
+
+      expect(redis.eval).toHaveBeenCalledWith(
+        DELETE_MATCH_STATE_IF_UNOWNED_SCRIPT,
+        [
+          "match:owner:m-owned-by-b",
+          "match:state:m-owned-by-b",
+          "match:state-revision:m-owned-by-b",
+        ],
+        [],
+      );
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+
+    it("cleanupMatchRedisState deletes bootstrap state, revision, and read caches when preserveIfOwned is true and no owner lease exists", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      vi.mocked(redis.del).mockClear();
+
+      await service.cleanupMatchRedisState("m-unowned-orphan", {
+        preserveIfOwned: true,
+      });
+
+      expect(redis.eval).toHaveBeenCalledWith(
+        DELETE_MATCH_STATE_IF_UNOWNED_SCRIPT,
+        [
+          "match:owner:m-unowned-orphan",
+          "match:state:m-unowned-orphan",
+          "match:state-revision:m-unowned-orphan",
+        ],
+        [],
+      );
+      expect(redis.del).toHaveBeenCalledWith(matchCacheKey("m-unowned-orphan"));
+      expect(redis.del).toHaveBeenCalledWith(
+        matchRoomCacheKey("m-unowned-orphan"),
       );
     });
 

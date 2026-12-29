@@ -49,6 +49,20 @@ redis.call('expire', KEYS[1], tonumber(ARGV[1]))
 return v
 `;
 
+/**
+ * Atomic Lua script to delete canonical match state + revision ONLY when no
+ * owner lease exists. Returns 1 when deleted, 0 when an active owner lease
+ * must be preserved.
+ */
+export const DELETE_MATCH_STATE_IF_UNOWNED_SCRIPT = `
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return 0
+end
+redis.call('DEL', KEYS[2])
+redis.call('DEL', KEYS[3])
+return 1
+`;
+
 const MAX_GENERATION_INVALIDATION_ATTEMPTS = 5;
 export const GENERATION_INVALIDATION_TIMEOUT_MS = 2_000;
 
@@ -957,7 +971,11 @@ export class MatchService implements OnModuleDestroy {
   // one-shot match query. This keeps the transaction list short
   // and avoids a `findUnique` inside `$transaction` (which is
   // awkward in Prisma's typed transaction API).
-  private async cleanupMatchRedisState(matchId: string): Promise<void> {
+  async cleanupMatchRedisState(
+    matchId: string,
+    opts: { preserveIfOwned?: boolean } = {},
+  ): Promise<void> {
+    let shouldClearReadCaches = true;
     try {
       const snapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
       if (snapshot) {
@@ -972,8 +990,24 @@ export class MatchService implements OnModuleDestroy {
           { leaseValue: snapshot.leaseValue, expectedFence: snapshot.fence },
         );
         if (!deleted) {
+          shouldClearReadCaches = false;
           this.logger.warn(
             `finishMatch: fenced state cleanup for ${matchId} was a no-op (ownership moved on); leaving canonical state for the current owner`,
+          );
+        }
+      } else if (opts.preserveIfOwned) {
+        // Launch-rollback cleanup without a local ownership snapshot: delete
+        // bootstrap state/revision only if no other node currently holds the
+        // owner lease.
+        const deleted = await this.redis.eval(
+          DELETE_MATCH_STATE_IF_UNOWNED_SCRIPT,
+          [ownerKey(matchId), stateKey(matchId), revisionKey(matchId)],
+          [],
+        );
+        if (deleted !== 1) {
+          shouldClearReadCaches = false;
+          this.logger.warn(
+            `cleanupMatchRedisState: skipped Redis state cleanup for ${matchId} because an owner lease exists`,
           );
         }
       } else {
@@ -988,6 +1022,10 @@ export class MatchService implements OnModuleDestroy {
       this.logger.warn(
         `Failed to delete Redis state for match ${matchId} (will be cleaned on next Redis flush): ${message}`,
       );
+    }
+
+    if (!shouldClearReadCaches) {
+      return;
     }
 
     try {

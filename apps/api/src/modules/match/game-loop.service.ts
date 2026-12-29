@@ -715,6 +715,26 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           disposeError instanceof Error ? disposeError.stack : undefined,
         );
       }
+    }
+
+    // Dọn bootstrap Redis (match:state / revision / caches) TRƯỚC khi release
+    // lease để nhánh đã acquire ownership đi qua fencedStateDelete; khi không
+    // có snapshot cục bộ, preserveIfOwned chỉ xóa nếu chưa có node khác giữ lease.
+    try {
+      await this.matchService.cleanupMatchRedisState(match.id, {
+        preserveIfOwned: true,
+      });
+    } catch (redisCleanupError) {
+      this.logger.error(
+        `Failed to clean up Redis state for orphaned match ${match.id} during launch rollback.`,
+        redisCleanupError instanceof Error
+          ? redisCleanupError.stack
+          : undefined,
+      );
+    }
+    this.matchService.evictStateMachine(match.id);
+
+    if (ownershipAcquired) {
       try {
         await this.matchOwnership.release(match.id);
       } catch (releaseError) {

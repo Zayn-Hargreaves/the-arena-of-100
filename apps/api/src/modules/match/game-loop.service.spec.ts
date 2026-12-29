@@ -67,6 +67,7 @@ describe("GameLoopService", () => {
     // pattern used throughout this file).
     matchService = {
       evictStateMachine: vi.fn(),
+      cleanupMatchRedisState: vi.fn().mockResolvedValue(undefined),
     } as unknown as MatchService;
 
     questionService = {} as unknown as QuestionService;
@@ -1295,6 +1296,11 @@ describe("GameLoopService", () => {
       expect(startLoopSpy).not.toHaveBeenCalled();
       // Lease was never acquired → release is not part of this rollback path.
       expect(ownership.release).not.toHaveBeenCalled();
+      // createMatch already wrote T0 + Redis bootstrap state → both must be cleaned up.
+      expect(matchService.cleanupMatchRedisState).toHaveBeenCalledWith("m1", {
+        preserveIfOwned: true,
+      });
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("m1");
     });
 
     it("releases ownership when startMatchLoop fails after a successful acquire", async () => {
@@ -2599,7 +2605,66 @@ describe("GameLoopService", () => {
       );
 
       expect(release).toHaveBeenCalledWith("m-orphan");
+      expect(matchService.cleanupMatchRedisState).toHaveBeenCalledWith(
+        "m-orphan",
+        { preserveIfOwned: true },
+      );
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("m-orphan");
       expect(deleteMatch).toHaveBeenCalledWith({ where: { id: "m-orphan" } });
+    });
+
+    it("cleans up Redis bootstrap state before releasing ownership and evicts T0 state machine even when Redis cleanup throws", async () => {
+      const order: string[] = [];
+      const release = vi.fn(async () => {
+        order.push("release");
+      });
+      const deleteMatch = vi.fn(async () => {
+        order.push("deleteMatch");
+        return {};
+      });
+      const cleanupMatchRedisState = vi.fn(async () => {
+        order.push("cleanupRedis");
+        throw new Error("redis down");
+      });
+      const evictStateMachine = vi.fn(() => {
+        order.push("evictT0");
+      });
+      const { svc } = buildStopService({
+        ownership: { ...createMockMatchOwnership(), release },
+        prisma: { match: { delete: deleteMatch } },
+      });
+      (svc as any).matchService = {
+        ...matchService,
+        cleanupMatchRedisState,
+        evictStateMachine,
+      };
+      (svc as any).matchCommand = {
+        registerMatch: vi.fn(),
+        deregisterMatch: vi.fn(),
+        disposeStream: vi.fn().mockResolvedValue(undefined),
+      };
+      (svc as any).roundRunner.cancelMatchLoop = vi.fn();
+
+      await (svc as any).cleanupOrphanedMatch(
+        { id: "m-owned-orphan" },
+        "r-orphan",
+        true,
+      );
+
+      expect(order).toEqual([
+        "cleanupRedis",
+        "evictT0",
+        "release",
+        "deleteMatch",
+      ]);
+      expect(cleanupMatchRedisState).toHaveBeenCalledWith("m-owned-orphan", {
+        preserveIfOwned: true,
+      });
+      expect(evictStateMachine).toHaveBeenCalledWith("m-owned-orphan");
+      expect(release).toHaveBeenCalledWith("m-owned-orphan");
+      expect(deleteMatch).toHaveBeenCalledWith({
+        where: { id: "m-owned-orphan" },
+      });
     });
 
     it("does not call createMatch when lease is lost while getRoom is pending", async () => {
