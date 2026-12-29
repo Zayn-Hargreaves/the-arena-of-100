@@ -694,15 +694,29 @@ export const createConnectionSlice: StateCreator<
             }
             const pendingTermination = pendingTerminatedRooms.get(data.roomId);
             if (pendingTermination) {
+              const wasActiveRequest =
+                data.requestId !== undefined
+                  ? finishJoinRoomRequest(data.requestId)
+                  : true;
               if (data.requestId !== undefined) {
-                finishJoinRoomRequest(data.requestId);
                 consumeCompensationJoinRequest(data.requestId);
                 consumeTimedOutCompensationJoinRequest(data.requestId);
               }
-              pendingTerminatedRooms.clear();
+              pendingTerminatedRooms.delete(data.roomId);
               recordTerminatedRoomId(data.roomId);
               recordTerminatedMatchId(data.currentMatchId);
               recordTerminatedMatchId(pendingTermination.matchId);
+              const activeMatch = get().match;
+              const hasOtherActiveMatch = Boolean(
+                activeMatch &&
+                activeMatch.roomId !== data.roomId &&
+                activeMatch.id !== data.currentMatchId &&
+                activeMatch.id !== pendingTermination.matchId,
+              );
+              if (!wasActiveRequest && hasOtherActiveMatch) {
+                return;
+              }
+              pendingTerminatedRooms.clear();
               clearTopicVoteState();
               clearCardCommandState();
               const terminatedMatchId =

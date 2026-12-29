@@ -87,6 +87,7 @@ export function useGamePageLifecycle({
       1500,
     );
   }, [
+    matchId,
     isCurrentMatchTerminated,
     roomTerminationMessage,
     router,

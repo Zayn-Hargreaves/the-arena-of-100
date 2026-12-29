@@ -719,4 +719,27 @@ describe("auth.slice", () => {
     expect(getState().lastSeenSeqNo).toBe(7);
     expect(socket.disconnect).not.toHaveBeenCalled();
   });
+
+  it("authenticates and calls connect() when socket is null", async () => {
+    const { getState, setState } = setupAuthStore();
+    const connectMock = vi.fn().mockResolvedValue(undefined);
+    setState({ socket: null, connect: connectMock });
+
+    apiFetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        accessToken: "access-jwt-null-socket",
+        user: {
+          id: "user-null",
+          username: "Hero",
+          role: "GUEST",
+        },
+      }),
+    } as unknown as Response);
+
+    await expect(getState().authenticate("Hero")).resolves.toBeUndefined();
+    expect(connectMock).toHaveBeenCalledTimes(1);
+    expect(getState().userId).toBe("user-null");
+    expect(getState().accessToken).toBe("access-jwt-null-socket");
+  });
 });

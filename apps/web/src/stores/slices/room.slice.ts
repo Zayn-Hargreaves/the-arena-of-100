@@ -224,9 +224,10 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
   },
 
   leaveRoom: (roomId: string) => {
-    const { socket, room } = get();
+    const { socket, room, match } = get();
     emitIfConnected(socket, ClientEvent.LEAVE_ROOM, { roomId });
-    if (room && room.id !== roomId) {
+    const activeRoomId = room?.id ?? match?.roomId;
+    if (activeRoomId && activeRoomId !== roomId) {
       return;
     }
     supersedeAllActiveJoinRooms();

@@ -261,8 +261,6 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
     },
 
     authenticate: async (nickname: string): Promise<void> => {
-      requireSocket(get().socket);
-
       const generation = ++authGeneration;
       inFlightRefresh = null;
       const avatar = getStoredAvatarSeed();
