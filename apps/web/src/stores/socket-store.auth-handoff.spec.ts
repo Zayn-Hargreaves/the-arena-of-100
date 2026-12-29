@@ -88,7 +88,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     ioState.nextSocket = null;
   });
 
-  it("keeps the socket alive after Bob's AUTHENTICATED ACK succeeds and Alice's pending waitForAuthAck times out", async () => {
+  it("disconnects Alice's socket and opens a new socket for Bob while Alice's pending waitForAuthAck times out", async () => {
     const store = create<SocketState>((...a) => ({
       ...createConnectionSlice(...a),
       ...createAuthSlice(...a),
@@ -107,34 +107,39 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       error: null,
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const connectPromise = store.getState().connect();
     await Promise.resolve();
 
-    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+    expect(aliceSocket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
       token: "alice-token",
     });
 
     // Bob supersedes Alice while Alice's real waitForAuthAck is still pending.
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobAuthPromise = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "ADMIN",
     });
+    await Promise.resolve();
 
-    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+    expect(bobSocket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
       token: "bob-token",
     });
 
-    // Bob's AUTHENTICATED event arrives and succeeds.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    // Bob's AUTHENTICATED event arrives on Bob's new socket and succeeds.
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
     await bobAuthPromise;
 
-    expect(store.getState().socket).toBe(socket);
+    expect(store.getState().socket).toBe(bobSocket);
     expect(store.getState().isAuthenticated).toBe(true);
     expect(store.getState().userId).toBe("bob");
 
@@ -142,8 +147,8 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 100);
     await connectPromise;
 
-    expect(socket.disconnect).not.toHaveBeenCalled();
-    expect(store.getState().socket).toBe(socket);
+    expect(bobSocket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(bobSocket);
     expect(store.getState().isAuthenticated).toBe(true);
     expect(store.getState().userId).toBe("bob");
     expect(store.getState().heartbeatInterval).not.toBeNull();
@@ -219,27 +224,32 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       lastSeenSeqNo: 7,
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const connectPromise = store.getState().connect();
     await Promise.resolve();
 
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobAuthPromise = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "GUEST",
     });
+    await Promise.resolve();
 
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
     expect(store.getState().room).toBeNull();
     expect(store.getState().match).toBeNull();
     expect(store.getState().lastSeenSeqNo).toBe(0);
 
-    // Stale events for Alice arrive after Bob replaced Alice in store.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    // Stale events for Alice arrive on Alice's disconnected socket.
+    aliceSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "alice",
       username: "Alice",
     });
-    socket.trigger(ServerEvent.ROOM_JOINED, {
+    aliceSocket.trigger(ServerEvent.ROOM_JOINED, {
       roomId: "room-alice",
       code: "ALICE1",
       hostId: "alice",
@@ -251,7 +261,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       joinedAs: "PLAYER",
       players: [],
     });
-    socket.trigger(ServerEvent.SNAPSHOT, {
+    aliceSocket.trigger(ServerEvent.SNAPSHOT, {
       matchId: "match-alice",
       status: "ROUND_ACTIVE",
       seqNo: 5,
@@ -263,13 +273,16 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().lastSeenSeqNo).toBe(0);
     expect(store.getState().userId).toBe("bob");
 
-    // Bob's AUTHENTICATED arrives and completes normally.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    // Bob's AUTHENTICATED arrives on Bob's new socket and completes normally.
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
-    await Promise.all([connectPromise, bobAuthPromise]);
+    await bobAuthPromise;
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 100);
+    await connectPromise;
 
+    expect(store.getState().socket).toBe(bobSocket);
     expect(store.getState().isAuthenticated).toBe(true);
     expect(store.getState().userId).toBe("bob");
 
@@ -362,7 +375,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     if (hb) clearInterval(hb);
   });
 
-  it("rejects updateAuth() when INVALID_TOKEN clears socket during a superseded connect() attempt", async () => {
+  it("rejects updateAuth() when INVALID_TOKEN clears Bob's new socket after disconnecting Alice's socket", async () => {
     const store = create<SocketState>((...a) => ({
       ...createConnectionSlice(...a),
       ...createAuthSlice(...a),
@@ -381,24 +394,31 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       error: null,
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const aliceConnectPromise = store.getState().connect();
     await Promise.resolve();
 
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobAuthPromise = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "GUEST",
     });
+    await Promise.resolve();
 
-    socket.trigger(ServerEvent.ERROR, {
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+
+    bobSocket.trigger(ServerEvent.ERROR, {
       code: ErrorCode.INVALID_TOKEN,
       message: "Invalid token",
     });
 
-    await expect(aliceConnectPromise).rejects.toThrow("Invalid token");
     await expect(bobAuthPromise).rejects.toThrow("Invalid token");
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 100);
+    await expect(aliceConnectPromise).resolves.toBeUndefined();
     expect(store.getState().socket).toBeNull();
     expect(store.getState().isAuthenticated).toBe(false);
   });
@@ -432,17 +452,22 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       },
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const connectPromise = store.getState().connect();
     await Promise.resolve();
 
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobAuthPromise = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "GUEST",
     });
+    await Promise.resolve();
 
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
     expect(store.getState().matchmaking).toEqual({
       isQueued: false,
       queuedAt: null,
@@ -454,7 +479,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       matchedMatchId: null,
     });
 
-    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+    aliceSocket.trigger(ServerEvent.ROOM_TERMINATED, {
       roomId: "room-alice",
       reason: "EXPIRED",
       message: "Room closed",
@@ -462,15 +487,17 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().roomTerminated).toBe(false);
     expect(store.getState().roomTerminationMessage).toBeNull();
 
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "alice",
       username: "Alice",
     });
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
-    await Promise.all([connectPromise, bobAuthPromise]);
+    await bobAuthPromise;
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 100);
+    await connectPromise;
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
@@ -495,29 +522,35 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       error: null,
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const connectPromise = store.getState().connect();
     await Promise.resolve();
 
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobAuthPromise = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "GUEST",
     });
+    await Promise.resolve();
 
-    // Bob's AUTHENTICATED completes first on the reused socket.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+
+    // Bob's AUTHENTICATED completes first on Bob's new socket.
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
     // Alice's stale AUTHENTICATED arrives afterwards (out of order).
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "alice",
       username: "Alice",
     });
     // Bob's restore and lifecycle events must still be processed.
-    socket.trigger(ServerEvent.ROOM_JOINED, {
+    bobSocket.trigger(ServerEvent.ROOM_JOINED, {
       roomId: "room-bob",
       code: "BOB123",
       hostId: "bob",
@@ -529,7 +562,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       joinedAs: "PLAYER",
       players: [],
     });
-    socket.trigger(ServerEvent.SNAPSHOT, {
+    bobSocket.trigger(ServerEvent.SNAPSHOT, {
       matchId: "match-bob",
       status: "ROUND_ACTIVE",
       seqNo: 3,
@@ -538,7 +571,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().room?.id).toBe("room-bob");
     expect(store.getState().match?.id).toBe("match-bob");
 
-    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+    bobSocket.trigger(ServerEvent.ROOM_TERMINATED, {
       roomId: "room-bob",
       reason: "EXPIRED",
       message: "Bob room closed",
@@ -603,27 +636,33 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       error: null,
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const connectPromise = store.getState().connect();
     await Promise.resolve();
 
     // Alice's AUTHENTICATED arrived BEFORE switching to Bob.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    aliceSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "alice",
       username: "Alice",
     });
     await expect(connectPromise).resolves.toBeUndefined();
 
-    // Switch to Bob on the same socket.
+    // Switch to Bob: Alice's socket is disconnected and Bob opens a new socket.
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobAuthPromise = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "GUEST",
     });
+    await Promise.resolve();
 
-    // Alice's in-flight restore events arrive before Bob's AUTHENTICATED.
-    socket.trigger(ServerEvent.ROOM_JOINED, {
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+
+    // Alice's in-flight restore events arrive on Alice's disconnected socket.
+    aliceSocket.trigger(ServerEvent.ROOM_JOINED, {
       roomId: "room-alice",
       code: "ALICE1",
       hostId: "alice",
@@ -635,7 +674,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       joinedAs: "PLAYER",
       players: [],
     });
-    socket.trigger(ServerEvent.SNAPSHOT, {
+    aliceSocket.trigger(ServerEvent.SNAPSHOT, {
       matchId: "match-alice",
       status: "TOPIC_VOTING",
       seqNo: 5,
@@ -643,8 +682,8 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       players: [],
     });
 
-    // Bob's AUTHENTICATED arrives; Bob has no active room.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    // Bob's AUTHENTICATED arrives on Bob's new socket; Bob has no active room.
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
@@ -1365,9 +1404,9 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     const connectPromise = store.getState().connect();
     await Promise.resolve();
 
-    // A newer guest login bumps authGeneration while the old ACK is pending,
-    // then the token is cleared (e.g. failed refresh in the new generation).
-    const authPromise = store.getState().authenticate("Bob");
+    // A newer guest login for the same user bumps authGeneration while the old
+    // ACK is pending, then the token is cleared (e.g. failed refresh).
+    const authPromise = store.getState().authenticate("Alice");
     store.setState({ accessToken: null });
 
     const connectRejection =
@@ -1378,22 +1417,22 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(socket.disconnect).not.toHaveBeenCalled();
 
     resolveLogin({
-      accessToken: "bob-token",
-      user: { id: "bob", username: "Bob", role: "GUEST" },
+      accessToken: "alice-token-2",
+      user: { id: "alice", username: "Alice", role: "GUEST" },
     });
     await vi.advanceTimersByTimeAsync(0);
 
     expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
-      token: "bob-token",
+      token: "alice-token-2",
     });
     socket.trigger(ServerEvent.AUTHENTICATED, {
-      userId: "bob",
-      username: "Bob",
+      userId: "alice",
+      username: "Alice",
     });
 
     await expect(authPromise).resolves.toBeUndefined();
     expect(store.getState().isAuthenticated).toBe(true);
-    expect(store.getState().userId).toBe("bob");
+    expect(store.getState().userId).toBe("alice");
     expect(store.getState().socket).toBe(socket);
     expect(socket.disconnect).not.toHaveBeenCalled();
 
@@ -1427,22 +1466,22 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       .catch(() => undefined);
     await Promise.resolve();
 
-    // Socket not yet connected -> updateAuth() joins the shared connect() promise.
+    // Socket not yet connected -> same-user updateAuth() joins the shared connect() promise.
     socket.connected = false;
     const updatePromise = store.getState().updateAuth({
-      accessToken: "bob-token",
-      userId: "bob",
-      username: "Bob",
+      accessToken: "alice-token-2",
+      userId: "alice",
+      username: "Alice",
       userRole: "GUEST",
     });
 
     await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
     expect(socket.emit).toHaveBeenLastCalledWith(ClientEvent.AUTHENTICATE, {
-      token: "bob-token",
+      token: "alice-token-2",
     });
     socket.trigger(ServerEvent.AUTHENTICATED, {
-      userId: "bob",
-      username: "Bob",
+      userId: "alice",
+      username: "Alice",
     });
 
     await expect(updatePromise).resolves.toBeUndefined();
@@ -1481,9 +1520,9 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     socket.connected = false;
     const updatePromise = store.getState().updateAuth({
-      accessToken: "bob-token",
-      userId: "bob",
-      username: "Bob",
+      accessToken: "alice-token-2",
+      userId: "alice",
+      username: "Alice",
       userRole: "GUEST",
     });
     // Failed refresh within updateAuth's (still current) generation clears the token.
@@ -1516,25 +1555,30 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       error: null,
     });
 
-    const socket = ioState.nextSocket!;
+    const aliceSocket = ioState.nextSocket!;
     const connectPromise = store.getState().connect();
     await Promise.resolve();
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    aliceSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "alice",
       username: "Alice",
     });
     await expect(connectPromise).resolves.toBeUndefined();
 
-    // Switch local store to Bob while Alice's in-flight events are still arriving
-    // before Bob's AUTHENTICATED completes.
+    // Switch to Bob: Alice's socket is disconnected and Bob opens a new socket.
+    const bobSocket = createFakeSocket();
+    ioState.nextSocket = bobSocket;
     const bobUpdate = store.getState().updateAuth({
       accessToken: "bob-token",
       userId: "bob",
       username: "Bob",
       userRole: "GUEST",
     });
+    await Promise.resolve();
 
-    socket.trigger(ServerEvent.ROOM_CREATED, {
+    expect(aliceSocket.removeAllListeners).toHaveBeenCalled();
+    expect(aliceSocket.disconnect).toHaveBeenCalled();
+
+    aliceSocket.trigger(ServerEvent.ROOM_CREATED, {
       roomId: "room-alice-late",
       code: "ALC001",
       hostId: "alice",
@@ -1544,30 +1588,30 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       currentMatchId: null,
       players: [],
     });
-    socket.trigger(ServerEvent.MATCHMAKING_STATUS, {
+    aliceSocket.trigger(ServerEvent.MATCHMAKING_STATUS, {
       isQueued: true,
       queuedAt: 1000,
       elapsedSeconds: 5,
       estimatedWaitSeconds: 15,
       playersInQueue: 3,
     });
-    socket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
+    aliceSocket.trigger(ServerEvent.MATCHMAKING_MATCHED, {
       roomId: "room-alice-mm",
       roomCode: "ALCMM1",
       matchId: "match-alice-mm",
     });
-    socket.trigger(ServerEvent.MATCH_STARTING, {
+    aliceSocket.trigger(ServerEvent.MATCH_STARTING, {
       roomId: "room-alice-late",
       matchId: "match-alice-1",
       countdown: 5,
     });
-    socket.trigger(ServerEvent.MATCH_STARTED, {
+    aliceSocket.trigger(ServerEvent.MATCH_STARTED, {
       roomId: "room-alice-late",
       matchId: "match-alice-1",
       status: MatchStatus.COUNTDOWN,
       countdownMs: 3000,
     });
-    socket.trigger(ServerEvent.TOPIC_VOTING_STARTED, {
+    aliceSocket.trigger(ServerEvent.TOPIC_VOTING_STARTED, {
       matchId: "match-alice-1",
       candidateTopics: ["SCIENCE", "HISTORY"],
       endsAt: Date.now() + 10000,
@@ -1579,14 +1623,14 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().matchmaking.isQueued).toBe(false);
     expect(store.getState().matchmaking.matchedRoomCode).toBeNull();
 
-    // Once Bob authenticates, Bob's own events hydrate normally.
-    socket.trigger(ServerEvent.AUTHENTICATED, {
+    // Once Bob authenticates on Bob's new socket, Bob's own events hydrate normally.
+    bobSocket.trigger(ServerEvent.AUTHENTICATED, {
       userId: "bob",
       username: "Bob",
     });
     await expect(bobUpdate).resolves.toBeUndefined();
 
-    socket.trigger(ServerEvent.ROOM_CREATED, {
+    bobSocket.trigger(ServerEvent.ROOM_CREATED, {
       roomId: "room-bob-1",
       code: "BOB001",
       hostId: "bob",

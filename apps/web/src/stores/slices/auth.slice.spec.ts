@@ -46,9 +46,14 @@ describe("auth.slice", () => {
       emit: vi.fn(),
       disconnect: vi.fn(),
     };
+    const disconnect = vi.fn(() => {
+      socket.disconnect();
+      state = { ...state, socket: null, isAuthenticated: false };
+    });
     let state = {
       socket,
       connect: vi.fn(),
+      disconnect,
     } as unknown as SocketState;
 
     const set = (
@@ -373,9 +378,9 @@ describe("auth.slice", () => {
     rejectGuestAck(new Error("Authentication timed out"));
 
     await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
-    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().connect).toHaveBeenCalledTimes(1);
     expect(getState().accessToken).toBe("admin-jwt");
-    expect(getState().isAuthenticated).toBe(true);
   });
 
   it("rejects with AuthSupersededError when updateAuth is superseded while awaiting connect()", async () => {
@@ -419,7 +424,7 @@ describe("auth.slice", () => {
         }),
       )
       .mockResolvedValueOnce(undefined);
-    const { getState } = setupAuthStore();
+    const { getState, socket } = setupAuthStore();
 
     const firstUpdate = getState().updateAuth({
       accessToken: "admin-jwt",
@@ -439,9 +444,10 @@ describe("auth.slice", () => {
 
     await expect(firstUpdate).rejects.toBeInstanceOf(AuthSupersededError);
     await expect(secondUpdate).resolves.toBeUndefined();
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().connect).toHaveBeenCalledTimes(1);
     expect(getState().accessToken).toBe("user-jwt");
     expect(getState().userId).toBe("user-2");
-    expect(getState().isAuthenticated).toBe(true);
   });
 
   it("clears previous user room, match, and matchmaking state when authenticate switches user", async () => {
@@ -457,7 +463,7 @@ describe("auth.slice", () => {
       }),
     });
     waitForAuthAckMock.mockResolvedValueOnce(undefined);
-    const { getState, setState } = setupAuthStore();
+    const { getState, setState, socket } = setupAuthStore();
     setState({
       userId: "alice",
       username: "Alice",
@@ -483,6 +489,8 @@ describe("auth.slice", () => {
 
     await getState().authenticate("Bob");
 
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
+    expect(getState().connect).toHaveBeenCalledTimes(1);
     expect(getState().userId).toBe("bob");
     expect(getState().room).toBeNull();
     expect(getState().match).toBeNull();
@@ -499,8 +507,8 @@ describe("auth.slice", () => {
     });
   });
 
-  it("resets isAuthenticated to false before ACK and rejects with AuthSupersededError if superseded before ACK resolves", async () => {
-    let resolveGuestAck!: () => void;
+  it("resets isAuthenticated to false before connect and rejects with AuthSupersededError if superseded before connect resolves", async () => {
+    let resolveGuestConnect!: () => void;
     apiFetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({
@@ -512,15 +520,16 @@ describe("auth.slice", () => {
         },
       }),
     });
-    waitForAuthAckMock
-      .mockReturnValueOnce(
-        new Promise<void>((resolve) => {
-          resolveGuestAck = resolve;
-        }),
-      )
-      .mockResolvedValueOnce(undefined);
 
     const { socket, getState, setState } = setupAuthStore();
+    vi.mocked(getState().connect)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveGuestConnect = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
     setState({
       userId: "alice",
       username: "Alice",
@@ -529,13 +538,14 @@ describe("auth.slice", () => {
     });
 
     const guestAuthPromise = getState().authenticate("Bob");
-    await vi.waitFor(() => expect(waitForAuthAckMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(getState().connect).toHaveBeenCalledTimes(1));
 
-    // Must drop isAuthenticated while awaiting Bob's ACK.
+    // Must drop isAuthenticated and disconnect Alice's socket on user switch.
     expect(getState().isAuthenticated).toBe(false);
     expect(getState().userId).toBe("bob");
+    expect(socket.disconnect).toHaveBeenCalledTimes(1);
 
-    // Another session supersedes before Bob's ACK resolves.
+    // Another session supersedes before Bob's connect resolves.
     const adminUpdatePromise = getState().updateAuth({
       accessToken: "admin-jwt",
       userId: "admin-1",
@@ -543,12 +553,11 @@ describe("auth.slice", () => {
       userRole: "ADMIN",
     });
 
-    resolveGuestAck();
+    resolveGuestConnect();
 
     await expect(guestAuthPromise).rejects.toBeInstanceOf(AuthSupersededError);
     await expect(adminUpdatePromise).resolves.toBeUndefined();
-    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(getState().connect).toHaveBeenCalledTimes(2);
     expect(getState().userId).toBe("admin-1");
-    expect(getState().isAuthenticated).toBe(true);
   });
 });

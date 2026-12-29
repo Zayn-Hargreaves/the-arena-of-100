@@ -2061,9 +2061,9 @@ describe("socket-store connect heartbeat ownership", () => {
 
         const updateAuthPromise = useSocketStore.getState().updateAuth({
           accessToken: "token-b",
-          userId: "user-b",
-          username: "Bob",
-          userRole: "ADMIN",
+          userId: "user-a",
+          username: "Alice",
+          userRole: "GUEST",
         });
 
         let updateResolved = false;

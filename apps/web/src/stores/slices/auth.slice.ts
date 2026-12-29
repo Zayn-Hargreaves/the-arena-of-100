@@ -166,6 +166,10 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const isUserSwitch =
         get().userId !== null && get().userId !== auth.userId;
       if (isUserSwitch) {
+        // Disconnect and recreate the socket across user identity switches
+        // (Alice → Bob) so late events on the prior user's stream cannot bleed
+        // into the new user's session.
+        get().disconnect();
         clearPendingJoinMatchmakingEpoch();
         clearJoinRoomTrackingState();
         clearCardCommandState();
@@ -181,7 +185,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       });
 
       const socket = get().socket;
-      if (socket?.connected) {
+      if (!isUserSwitch && socket?.connected) {
         const ack = waitForAuthAck(socket, auth.userId);
 
         socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
@@ -233,6 +237,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const avatar = getStoredAvatarSeed();
       let token: string;
       let userId: string;
+      let isUserSwitch = false;
       try {
         const data = await loginAsGuest(nickname, avatar);
         if (generation !== authGeneration) {
@@ -240,9 +245,11 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         }
         persistGuestIdentity(data.user.id, data.user.username);
 
-        const isUserSwitch =
-          get().userId !== null && get().userId !== data.user.id;
+        isUserSwitch = get().userId !== null && get().userId !== data.user.id;
         if (isUserSwitch) {
+          get().disconnect();
+          clearPendingJoinMatchmakingEpoch();
+          clearJoinRoomTrackingState();
           clearCardCommandState();
           clearTopicVoteState();
         }
@@ -268,6 +275,24 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
         set({ error: message });
         console.error("❌ Authentication error:", err);
         throw err instanceof Error ? err : new Error(message);
+      }
+
+      if (isUserSwitch || !get().socket?.connected) {
+        try {
+          await get().connect();
+        } catch (err) {
+          if (generation !== authGeneration) {
+            throw new AuthSupersededError();
+          }
+          if (err instanceof AuthSupersededError) {
+            throw new Error("Authentication required");
+          }
+          throw err;
+        }
+        if (generation !== authGeneration) {
+          throw new AuthSupersededError();
+        }
+        return;
       }
 
       const socket = requireSocket(get().socket);
