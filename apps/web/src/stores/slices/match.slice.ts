@@ -202,8 +202,12 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     const handleError = (data: ErrorPayload) => {
       if (get().socket !== socket) return;
       // Only fall back on errors tied to this snapshot request.
-      // Unrelated ERRORs (e.g. SUBMIT_ANSWER) must not clobber match state.
-      if (data.failedEvent === ClientEvent.REQUEST_SNAPSHOT) {
+      // Unrelated ERRORs (e.g. SUBMIT_ANSWER or another match's REQUEST_SNAPSHOT)
+      // must not clobber match state.
+      if (
+        data.failedEvent === ClientEvent.REQUEST_SNAPSHOT &&
+        (data.matchId === undefined || data.matchId === matchId)
+      ) {
         applyFallback();
       }
     };

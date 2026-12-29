@@ -15,7 +15,7 @@ class TestHandler extends BaseHandler {
     code: ErrorCode,
     message: string,
     failedEvent?: ClientEvent,
-    meta?: Pick<ErrorPayload, "requestId" | "roomCode">,
+    meta?: Pick<ErrorPayload, "requestId" | "roomCode" | "matchId">,
   ) {
     this.emitError(client, code, message, failedEvent, meta);
   }
@@ -87,6 +87,21 @@ describe("BaseHandler", () => {
       message: "not found",
       failedEvent: ClientEvent.JOIN_ROOM,
       roomCode: "XYZ999",
+    });
+
+    vi.mocked(client.emit).mockClear();
+    handler.testEmitError(
+      client,
+      ErrorCode.MATCH_NOT_FOUND,
+      "not found",
+      ClientEvent.REQUEST_SNAPSHOT,
+      { matchId: "m-1" },
+    );
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.MATCH_NOT_FOUND,
+      message: "not found",
+      failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+      matchId: "m-1",
     });
   });
 

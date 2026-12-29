@@ -25,12 +25,13 @@ export abstract class BaseHandler {
     code: ErrorCode,
     message: string,
     failedEvent?: ClientEvent,
-    meta?: Pick<ErrorPayload, "requestId" | "roomCode">,
+    meta?: Pick<ErrorPayload, "requestId" | "roomCode" | "matchId">,
   ) {
     client.emit(ServerEvent.ERROR, {
       code,
       message,
       ...(failedEvent !== undefined ? { failedEvent } : {}),
+      ...(meta?.matchId !== undefined ? { matchId: meta.matchId } : {}),
       ...(meta?.requestId !== undefined ? { requestId: meta.requestId } : {}),
       ...(meta?.roomCode !== undefined ? { roomCode: meta.roomCode } : {}),
     });

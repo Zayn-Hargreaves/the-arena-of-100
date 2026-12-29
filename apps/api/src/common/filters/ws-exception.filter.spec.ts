@@ -1,4 +1,5 @@
 import { ArgumentsHost } from "@nestjs/common";
+import { ExecutionContextHost } from "@nestjs/core/helpers/execution-context-host";
 import { Socket } from "socket.io";
 import {
   ClientEvent,
@@ -252,6 +253,98 @@ describe("WsExceptionFilter", () => {
       failedEvent: ClientEvent.JOIN_ROOM,
       requestId: "req-room-err",
       roomCode: "ABC123",
+    });
+  });
+
+  it("echoes correlation IDs for REQUEST_SNAPSHOT, SUBMIT_ANSWER, CARD_PICK, CARD_PLAY, and VOTE_BAN_TOPIC while omitting invalid values", () => {
+    const err = new WsValidationError("invalid");
+
+    const cases = [
+      {
+        pattern: ClientEvent.REQUEST_SNAPSHOT,
+        data: { matchId: "m-1", lastSeenSeqNo: -1 },
+        expected: { failedEvent: ClientEvent.REQUEST_SNAPSHOT, matchId: "m-1" },
+      },
+      {
+        pattern: ClientEvent.SUBMIT_ANSWER,
+        data: { matchId: "m-1", submissionId: "sub-1", answer: "" },
+        expected: {
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          matchId: "m-1",
+          submissionId: "sub-1",
+        },
+      },
+      {
+        pattern: ClientEvent.CARD_PICK,
+        data: { matchId: "m-1", commandId: "cmd-pick-1", cardId: "" },
+        expected: {
+          failedEvent: ClientEvent.CARD_PICK,
+          matchId: "m-1",
+          commandId: "cmd-pick-1",
+        },
+      },
+      {
+        pattern: ClientEvent.CARD_PLAY,
+        data: { matchId: "m-1", commandId: "cmd-play-1", cardId: "" },
+        expected: {
+          failedEvent: ClientEvent.CARD_PLAY,
+          matchId: "m-1",
+          commandId: "cmd-play-1",
+        },
+      },
+      {
+        pattern: ClientEvent.VOTE_BAN_TOPIC,
+        data: { matchId: "m-1", commandId: "cmd-vote-1", topic: "" },
+        expected: {
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+          matchId: "m-1",
+          commandId: "cmd-vote-1",
+        },
+      },
+      {
+        pattern: ClientEvent.VOTE_BAN_TOPIC,
+        data: { matchId: "", commandId: 123, topic: "" },
+        expected: {
+          failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      vi.mocked(client.emit).mockClear();
+      filter.catch(
+        err,
+        buildWsHost(
+          testCase.pattern,
+          testCase.data,
+        ) as unknown as ArgumentsHost,
+      );
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_PAYLOAD,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+        details: "invalid",
+        ...testCase.expected,
+      });
+    }
+  });
+
+  it("extracts pattern and payload from Nest's real ExecutionContextHost", () => {
+    const nestHost = new ExecutionContextHost([
+      client,
+      { matchId: "m-real", submissionId: "sub-real", answer: "" },
+      ClientEvent.SUBMIT_ANSWER,
+    ]);
+    nestHost.setType("ws");
+
+    filter.catch(new WsValidationError("answer: invalid"), nestHost);
+
+    expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_PAYLOAD,
+      message: ERROR_MESSAGE_KEYS[ErrorCode.INVALID_PAYLOAD],
+      details: "answer: invalid",
+      failedEvent: ClientEvent.SUBMIT_ANSWER,
+      matchId: "m-real",
+      submissionId: "sub-real",
     });
   });
 });

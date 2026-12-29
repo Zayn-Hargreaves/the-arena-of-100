@@ -134,6 +134,7 @@ export interface AuthenticatedPayload {
 export interface ErrorPayload {
   code: string;
   message: string;
+  matchId?: string;
   submissionId?: string;
   commandId?: string;
   requestId?: string;
