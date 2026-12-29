@@ -1796,4 +1796,140 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
   });
+
+  it("retains terminated match protection across multiple terminated rooms without blocking a healthy room", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+      room: {
+        id: "room-term-a",
+        code: "TRMA01",
+        status: RoomStatus.WAITING,
+        hostId: "alice",
+        roomType: "CUSTOM",
+        maxPlayers: 100,
+        currentMatchId: null,
+        countdownEndsAt: null,
+        joinMode: "PLAYER",
+        players: [],
+      },
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Room A terminates before its match ID is seen.
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-term-a",
+      reason: "EXPIRED",
+      message: "Room A terminated",
+    });
+    expect(store.getState().room).toBeNull();
+
+    // Player joins Room B with an active match, then Room B also terminates.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-term-b",
+      code: "TRMB01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 100,
+      currentMatchId: "match-term-b",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-term-b");
+
+    socket.trigger(ServerEvent.ROOM_TERMINATED, {
+      roomId: "room-term-b",
+      reason: "EXPIRED",
+      message: "Room B terminated",
+    });
+    expect(store.getState().room).toBeNull();
+
+    // Late MATCH_STARTING for Room A records match-term-a without evicting match-term-b.
+    socket.trigger(ServerEvent.MATCH_STARTING, {
+      roomId: "room-term-a",
+      matchId: "match-term-a",
+      countdown: 5,
+    });
+
+    // Trailing SNAPSHOT and TOPIC_VOTING_STARTED for BOTH match-term-b and match-term-a stay blocked.
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-term-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      seqNo: 2,
+      players: [],
+    });
+    socket.trigger(ServerEvent.TOPIC_VOTING_STARTED, {
+      matchId: "match-term-b",
+      candidateTopics: ["SCIENCE", "HISTORY"],
+      endsAt: Date.now() + 10000,
+    });
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-term-a",
+      status: MatchStatus.COUNTDOWN,
+      seqNo: 1,
+      players: [],
+    });
+    expect(store.getState().room).toBeNull();
+    expect(store.getState().match).toBeNull();
+    expect(store.getState().topicVoting).toBeNull();
+
+    // Joining a healthy Room C still hydrates Room C and Match C normally,
+    // while late SNAPSHOT for match-term-b remains blocked from clobbering Room C.
+    socket.trigger(ServerEvent.ROOM_JOINED, {
+      roomId: "room-healthy-c",
+      code: "HLTC01",
+      hostId: "alice",
+      roomType: "CUSTOM",
+      roomStatus: RoomStatus.IN_GAME,
+      maxPlayers: 100,
+      currentMatchId: "match-healthy-c",
+      countdownEndsAt: null,
+      joinedAs: "PLAYER",
+      players: [],
+    });
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-healthy-c",
+      status: MatchStatus.ROUND_ACTIVE,
+      seqNo: 1,
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-healthy-c");
+    expect(store.getState().match?.id).toBe("match-healthy-c");
+    expect(store.getState().roomTerminated).toBe(false);
+
+    socket.trigger(ServerEvent.SNAPSHOT, {
+      matchId: "match-term-b",
+      status: MatchStatus.ROUND_ACTIVE,
+      seqNo: 3,
+      players: [],
+    });
+    expect(store.getState().room?.id).toBe("room-healthy-c");
+    expect(store.getState().match?.id).toBe("match-healthy-c");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
 });
