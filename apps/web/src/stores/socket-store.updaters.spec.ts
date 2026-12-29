@@ -146,6 +146,8 @@ function makeState(overrides: Partial<SocketState> = {}): SocketState {
     eliminationReason: null,
     roomTerminated: false,
     roomTerminationMessage: null,
+    terminatedRoomId: null,
+    terminatedRoomCode: null,
     connect: vi.fn(() => Promise.resolve()),
     disconnect: () => {},
     authenticate: () => Promise.resolve(),
@@ -596,6 +598,8 @@ describe("applyUnauthorizedErrorState", () => {
       heartbeatInterval: null,
       roomTerminated: false,
       roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
       error: "nope",
     });
   });
@@ -2185,17 +2189,22 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
     });
 
     it("applyRoomTerminatedState cleans up room and match state", () => {
-      const res = applyRoomTerminatedState({
-        roomId: "r1",
-        reason: "ADMIN_TERMINATED",
-        matchId: null,
-        message: "Room closed by administrator",
-        terminatedAt: 1000,
-      });
+      const res = applyRoomTerminatedState(
+        {
+          roomId: "r1",
+          reason: "ADMIN_TERMINATED",
+          matchId: null,
+          message: "Room closed by administrator",
+          terminatedAt: 1000,
+        },
+        "ROOM01",
+      );
       expect(res.room).toBeNull();
       expect(res.match).toBeNull();
       expect(res.roomTerminated).toBe(true);
       expect(res.roomTerminationMessage).toBe("Room closed by administrator");
+      expect(res.terminatedRoomId).toBe("r1");
+      expect(res.terminatedRoomCode).toBe("ROOM01");
     });
   });
 

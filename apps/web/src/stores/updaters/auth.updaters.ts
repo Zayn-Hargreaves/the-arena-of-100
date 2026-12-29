@@ -38,6 +38,8 @@ export function applyUnauthorizedErrorState(
     heartbeatInterval: null,
     roomTerminated: false,
     roomTerminationMessage: null,
+    terminatedRoomId: null,
+    terminatedRoomCode: null,
     lastSeenSeqNo: 0,
     matchmaking: {
       isQueued: false,

@@ -76,6 +76,8 @@ export function useGamePageLifecycle({
       useSocketStore.setState({
         roomTerminated: false,
         roomTerminationMessage: null,
+        terminatedRoomId: null,
+        terminatedRoomCode: null,
       });
     },
     [],

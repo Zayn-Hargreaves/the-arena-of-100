@@ -13,6 +13,7 @@
 
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RoomTerminatedError } from "@/stores/socket-store.helpers";
 
 // We use a mutable holder for the mocked store state so the test
 // can flip `room` between null and an object to simulate presence
@@ -20,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 type StoreSnapshot = {
   isConnected: boolean;
   roomTerminated: boolean;
+  terminatedRoomCode: string | null;
   userId: string | null;
   username: string | null;
   room: {
@@ -36,6 +38,7 @@ type StoreSnapshot = {
 const store: StoreSnapshot = {
   isConnected: true,
   roomTerminated: false,
+  terminatedRoomCode: null,
   userId: "u1",
   username: "Alice",
   room: null,
@@ -47,6 +50,7 @@ vi.mock("@/stores/socket-store", () => ({
     () => ({
       isConnected: store.isConnected,
       roomTerminated: store.roomTerminated,
+      terminatedRoomCode: store.terminatedRoomCode,
       userId: store.userId,
       username: store.username,
       room: store.room,
@@ -66,6 +70,7 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
   beforeEach(() => {
     store.isConnected = true;
     store.roomTerminated = false;
+    store.terminatedRoomCode = null;
     store.userId = "u1";
     store.username = "Alice";
     store.room = null;
@@ -250,7 +255,12 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     store.joinRoom = vi.fn().mockImplementation(async (code: string) => {
       if (code === "DEAD") {
         store.roomTerminated = true;
-        throw new Error("Room terminated before join ACK");
+        store.terminatedRoomCode = "DEAD";
+        throw new RoomTerminatedError(
+          "Room terminated before join ACK",
+          "room-dead",
+          "DEAD",
+        );
       }
     });
     store.room = null;
@@ -276,5 +286,134 @@ describe("useLobbyLifecycle — F8 auto-join guard", () => {
     expect(result.current.isRoomTerminated).toBe(false);
     expect(store.joinRoom).toHaveBeenCalledTimes(2);
     expect(store.joinRoom).toHaveBeenNthCalledWith(2, "ALIVE");
+  });
+
+  it("keeps timeout error in joinError and does NOT inherit room A termination when joinRoom(B) times out with stale roomTerminated", async () => {
+    store.joinRoom = vi
+      .fn()
+      .mockRejectedValue(new Error("Join room timed out"));
+    store.room = null;
+    store.roomTerminated = true;
+    store.terminatedRoomCode = "ROOMA";
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMB" } },
+    );
+
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+    expect(store.joinRoom).toHaveBeenCalledWith("ROOMB");
+
+    await act(async () => {
+      await flushPromises();
+    });
+    rerender({ code: "ROOMB" });
+
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(result.current.joinError).toBe("Join room timed out");
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+  });
+
+  it("does NOT mark room B terminated on timeout even when stale roomTerminated has null terminatedRoomCode", async () => {
+    store.joinRoom = vi
+      .fn()
+      .mockRejectedValue(new Error("Join room timed out"));
+    store.room = null;
+    store.roomTerminated = true;
+    store.terminatedRoomCode = null;
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMB" } },
+    );
+
+    await act(async () => {
+      await flushPromises();
+    });
+    rerender({ code: "ROOMB" });
+
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(result.current.joinError).toBe("Join room timed out");
+    expect(store.joinRoom).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks room B terminated when B itself terminates during joinRoom(B) despite stale room A termination flag", async () => {
+    store.joinRoom = vi.fn().mockImplementation(async (code: string) => {
+      if (code === "ROOMB") {
+        store.roomTerminated = true;
+        store.terminatedRoomCode = "ROOMB";
+        throw new RoomTerminatedError(
+          "Room B terminated before join ACK",
+          "room-b",
+          "ROOMB",
+        );
+      }
+    });
+    store.room = null;
+    store.roomTerminated = true;
+    store.terminatedRoomCode = "ROOMA";
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMB" } },
+    );
+
+    await act(async () => {
+      await flushPromises();
+    });
+    rerender({ code: "ROOMB" });
+
+    expect(result.current.isRoomTerminated).toBe(true);
+    expect(result.current.joinError).toBe("Room B terminated before join ACK");
+
+    // Navigating onward to room C still emits joinRoom(C).
+    rerender({ code: "ROOMC" });
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(store.joinRoom).toHaveBeenCalledTimes(2);
+    expect(store.joinRoom).toHaveBeenNthCalledWith(2, "ROOMC");
+  });
+
+  it("does not inherit room B termination when navigating back to previously observed room A", async () => {
+    store.joinRoom = vi.fn().mockResolvedValue(undefined);
+    store.room = {
+      id: "r-a",
+      code: "ROOMA",
+      status: "WAITING",
+      hostId: "u1",
+      joinMode: "PLAYER",
+      players: [],
+    };
+
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string }) => useLobbyLifecycle(code),
+      { initialProps: { code: "ROOMA" } },
+    );
+    expect(result.current.isRoomTerminated).toBe(false);
+
+    // Move to room B and observe B, then B terminates.
+    await act(async () => {
+      store.room = {
+        id: "r-b",
+        code: "ROOMB",
+        status: "WAITING",
+        hostId: "u1",
+        joinMode: "PLAYER",
+        players: [],
+      };
+    });
+    rerender({ code: "ROOMB" });
+
+    await act(async () => {
+      store.room = null;
+      store.roomTerminated = true;
+      store.terminatedRoomCode = "ROOMB";
+    });
+    rerender({ code: "ROOMB" });
+    expect(result.current.isRoomTerminated).toBe(true);
+
+    // Navigate back to ROOMA while ROOMB's termination flag is still set.
+    rerender({ code: "ROOMA" });
+    expect(result.current.isRoomTerminated).toBe(false);
+    expect(store.joinRoom).toHaveBeenCalledWith("ROOMA");
   });
 });

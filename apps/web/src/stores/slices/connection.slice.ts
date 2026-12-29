@@ -454,7 +454,7 @@ export const createConnectionSlice: StateCreator<
               pendingTerminatedRooms.clear();
               recordTerminatedRoomId(data.roomId);
               clearCardCommandState();
-              set(applyRoomTerminatedState(pendingTermination));
+              set(applyRoomTerminatedState(pendingTermination, data.code));
               console.warn(
                 "🛑 Room terminated before ROOM_CREATED:",
                 pendingTermination,
@@ -486,7 +486,7 @@ export const createConnectionSlice: StateCreator<
               recordTerminatedRoomId(data.roomId);
               recordTerminatedMatchId(data.currentMatchId);
               clearCardCommandState();
-              set(applyRoomTerminatedState(pendingTermination));
+              set(applyRoomTerminatedState(pendingTermination, data.code));
               console.warn(
                 "🛑 Room terminated during session restore:",
                 pendingTermination,
@@ -890,7 +890,7 @@ export const createConnectionSlice: StateCreator<
               recordTerminatedMatchId(get().match?.id);
               recordTerminatedMatchId(get().room?.currentMatchId);
               clearCardCommandState();
-              set(applyRoomTerminatedState(data));
+              set(applyRoomTerminatedState(data, get().room?.code ?? null));
               console.warn("🛑 Room terminated by server:", data);
             },
           );
@@ -1059,6 +1059,8 @@ export const createConnectionSlice: StateCreator<
           heartbeatInterval: null,
           roomTerminated: false,
           roomTerminationMessage: null,
+          terminatedRoomId: null,
+          terminatedRoomCode: null,
           matchmaking: {
             isQueued: false,
             queuedAt: null,

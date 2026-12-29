@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { RoomStatus } from "@arena/shared";
 import { useSocketStore } from "@/stores/socket-store";
+import { RoomTerminatedError } from "@/stores/socket-store.helpers";
 
 /**
  * Encapsulates lobby lifecycle wiring for the room page.
@@ -16,8 +17,15 @@ import { useSocketStore } from "@/stores/socket-store";
  * `useTranslations("lobby.status")` so the hook stays a pure domain adapter.
  */
 export function useLobbyLifecycle(roomCode: string) {
-  const { room, userId, username, isConnected, roomTerminated, joinRoom } =
-    useSocketStore();
+  const {
+    room,
+    userId,
+    username,
+    isConnected,
+    roomTerminated,
+    terminatedRoomCode,
+    joinRoom,
+  } = useSocketStore();
 
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -43,12 +51,22 @@ export function useLobbyLifecycle(roomCode: string) {
   // rapid sequence of presence ticks (or React 18 strict-mode
   // double-invoke in dev) cannot double-emit.
   const joinInFlightRef = useRef(false);
-  const roomTerminatedRef = useRef(roomTerminated);
-  roomTerminatedRef.current = roomTerminated;
+  const mountedRef = useRef(true);
+  const activeRoomCodeRef = useRef(roomCode);
+  activeRoomCodeRef.current = roomCode;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   // Scope termination suppression to the specific roomCode that was actually
-  // joined or failed due to termination so navigating client-side from a
-  // terminated room A to a new room B still emits joinRoom(B) even if A's
-  // `roomTerminated` flag has not been cleared yet.
+  // observed in-room or explicitly confirmed terminated by the store/error so
+  // navigating from a terminated room A to a new room B still emits joinRoom(B)
+  // and never inherits A's termination state when joinRoom(B) fails for another
+  // reason (e.g. timeout or server error).
   const observedRoomCodeRef = useRef<string | null>(
     room?.code === roomCode ? roomCode : null,
   );
@@ -56,15 +74,27 @@ export function useLobbyLifecycle(roomCode: string) {
 
   if (room?.code === roomCode) {
     observedRoomCodeRef.current = roomCode;
+  } else if (observedRoomCodeRef.current !== roomCode) {
+    observedRoomCodeRef.current = null;
   }
-  if (roomTerminated && observedRoomCodeRef.current === roomCode) {
+
+  const isStoreTerminatedForCurrentRoom =
+    roomTerminated && terminatedRoomCode === roomCode;
+  const isObservedRoomTerminated =
+    roomTerminated &&
+    observedRoomCodeRef.current === roomCode &&
+    (terminatedRoomCode == null || terminatedRoomCode === roomCode);
+
+  if (isStoreTerminatedForCurrentRoom || isObservedRoomTerminated) {
     terminatedRoomCodeRef.current = roomCode;
   } else if (!roomTerminated && terminatedRoomCodeRef.current === roomCode) {
     terminatedRoomCodeRef.current = null;
   }
 
   const isCurrentRoomTerminated =
-    roomTerminated && terminatedRoomCodeRef.current === roomCode;
+    roomTerminated &&
+    (terminatedRoomCode === roomCode ||
+      terminatedRoomCodeRef.current === roomCode);
 
   // Auto-join when the socket is ready and we are not already in the room.
   useEffect(() => {
@@ -79,7 +109,9 @@ export function useLobbyLifecycle(roomCode: string) {
       return;
     }
 
-    let cancelled = false;
+    const targetRoomCode = roomCode;
+    const isStillActiveRoom = () =>
+      mountedRef.current && activeRoomCodeRef.current === targetRoomCode;
 
     const autoJoin = async () => {
       // F8 fix: claim the in-flight slot synchronously, before
@@ -91,36 +123,39 @@ export function useLobbyLifecycle(roomCode: string) {
       setJoinError(null);
 
       try {
-        await joinRoom(roomCode);
+        await joinRoom(targetRoomCode);
       } catch (error) {
-        const latestRoomTerminated =
+        const latestState =
           typeof useSocketStore.getState === "function"
-            ? useSocketStore.getState().roomTerminated
-            : roomTerminatedRef.current;
-        if (latestRoomTerminated) {
-          terminatedRoomCodeRef.current = roomCode;
+            ? useSocketStore.getState()
+            : null;
+        const isTerminationErrorForRoom =
+          error instanceof RoomTerminatedError &&
+          error.roomCode === targetRoomCode;
+        const isStoreTerminatedForRoom = Boolean(
+          latestState?.roomTerminated &&
+          latestState.terminatedRoomCode === targetRoomCode,
+        );
+        if (isTerminationErrorForRoom || isStoreTerminatedForRoom) {
+          terminatedRoomCodeRef.current = targetRoomCode;
         }
-        if (!cancelled) {
+        if (isStillActiveRoom()) {
           setJoinError(
             error instanceof Error ? error.message : "lobby.unknownError",
           );
         }
       } finally {
-        // F8 fix: always release the slot, including on the
-        // cancelled path (so a future legitimate re-join can
+        // F8 fix: always release the slot, including on unmount or
+        // roomCode switch (so a future legitimate re-join can
         // proceed after the user has explicitly left the room).
         joinInFlightRef.current = false;
-        if (!cancelled) {
+        if (isStillActiveRoom()) {
           setJoining(false);
         }
       }
     };
 
     void autoJoin();
-
-    return () => {
-      cancelled = true;
-    };
   }, [isConnected, isCurrentRoomTerminated, roomCode, room, joinRoom]);
 
   // Drive the countdown display from the server-authoritative

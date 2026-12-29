@@ -62,6 +62,8 @@ function createRoomEnteredState(
     // Entering a room supersedes any previous room's termination notice.
     roomTerminated: false,
     roomTerminationMessage: null,
+    terminatedRoomId: null,
+    terminatedRoomCode: null,
     room: {
       id: data.roomId,
       code: data.code,
@@ -246,6 +248,7 @@ export function applyRoomPresenceUpdatedState(
 
 export function applyRoomTerminatedState(
   data: RoomTerminatedPayload,
+  roomCode: string | null = null,
 ): Partial<SocketState> {
   return {
     room: null,
@@ -260,6 +263,8 @@ export function applyRoomTerminatedState(
     eliminationReason: null,
     roomTerminated: true,
     roomTerminationMessage: data.message ?? null,
+    terminatedRoomId: data.roomId,
+    terminatedRoomCode: roomCode,
   };
 }
 

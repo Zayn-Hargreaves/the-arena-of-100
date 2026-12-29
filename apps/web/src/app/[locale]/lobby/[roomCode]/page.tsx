@@ -189,18 +189,29 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
         terminationRedirectRef.current = null;
       }
       terminationNotifiedRef.current = false;
-      useSocketStore.setState({
-        roomTerminated: false,
-        roomTerminationMessage: null,
-      });
+      const state = useSocketStore.getState();
+      if (
+        state.terminatedRoomCode === null ||
+        state.terminatedRoomCode === roomCode
+      ) {
+        useSocketStore.setState({
+          roomTerminated: false,
+          roomTerminationMessage: null,
+          terminatedRoomId: null,
+          terminatedRoomCode: null,
+        });
+      }
     },
     [roomCode],
   );
 
   useEffect(() => {
+    const state = useSocketStore.getState();
     if (
       !isRoomTerminated ||
-      !useSocketStore.getState().roomTerminated ||
+      !state.roomTerminated ||
+      (state.terminatedRoomCode !== null &&
+        state.terminatedRoomCode !== roomCode) ||
       terminationNotifiedRef.current
     ) {
       return;
@@ -216,7 +227,14 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
     terminationRedirectRef.current = window.setTimeout(() => {
       router.push("/");
     }, 1500);
-  }, [isRoomTerminated, roomTerminationMessage, router, toast, tTermination]);
+  }, [
+    isRoomTerminated,
+    roomCode,
+    roomTerminationMessage,
+    router,
+    toast,
+    tTermination,
+  ]);
 
   const handleStartGame = () => {
     if (room?.id) {

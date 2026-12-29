@@ -11,6 +11,31 @@ import type { SocketState, CardState } from "./socket-store.types";
 
 export const SOCKET_NOT_CONNECTED_MESSAGE = "Socket not connected";
 
+export class RoomTerminatedError extends Error {
+  readonly roomId: string;
+  readonly roomCode: string;
+
+  constructor(message: string, roomId: string, roomCode: string) {
+    super(message);
+    this.name = "RoomTerminatedError";
+    this.roomId = roomId;
+    this.roomCode = roomCode;
+  }
+}
+
+export const CLEARED_ROOM_TERMINATION_STATE = {
+  roomTerminated: false,
+  roomTerminationMessage: null,
+  terminatedRoomId: null,
+  terminatedRoomCode: null,
+} as const satisfies Pick<
+  SocketState,
+  | "roomTerminated"
+  | "roomTerminationMessage"
+  | "terminatedRoomId"
+  | "terminatedRoomCode"
+>;
+
 export function requireSocket(socket: Socket | null): Socket {
   if (!socket?.connected) {
     throw new Error(SOCKET_NOT_CONNECTED_MESSAGE);
@@ -20,16 +45,24 @@ export function requireSocket(socket: Socket | null): Socket {
 }
 
 export function getClearedTerminationState(
-  state: Pick<SocketState, "roomTerminated" | "roomTerminationMessage">,
+  state: Pick<
+    SocketState,
+    | "roomTerminated"
+    | "roomTerminationMessage"
+    | "terminatedRoomId"
+    | "terminatedRoomCode"
+  >,
 ) {
-  if (!state.roomTerminated && !state.roomTerminationMessage) {
+  if (
+    !state.roomTerminated &&
+    !state.roomTerminationMessage &&
+    !state.terminatedRoomId &&
+    !state.terminatedRoomCode
+  ) {
     return null;
   }
 
-  return {
-    roomTerminated: false,
-    roomTerminationMessage: null,
-  };
+  return { ...CLEARED_ROOM_TERMINATION_STATE };
 }
 
 export function applyClearedTerminationState(

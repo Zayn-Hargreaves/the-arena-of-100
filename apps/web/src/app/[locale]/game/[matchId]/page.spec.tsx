@@ -166,6 +166,8 @@ function baseState(overrides: Record<string, unknown> = {}) {
     eliminationReason: null,
     roomTerminated: false,
     roomTerminationMessage: null,
+    terminatedRoomId: null,
+    terminatedRoomCode: null,
     room: null,
     requestSnapshot: vi.fn(),
     consumeSecondChance: vi.fn(),

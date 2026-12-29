@@ -53,6 +53,8 @@ function buildUserSwitchResetState(): Partial<SocketState> {
     eliminationReason: null,
     roomTerminated: false,
     roomTerminationMessage: null,
+    terminatedRoomId: null,
+    terminatedRoomCode: null,
     lastSeenSeqNo: 0,
     matchmaking: {
       isQueued: false,

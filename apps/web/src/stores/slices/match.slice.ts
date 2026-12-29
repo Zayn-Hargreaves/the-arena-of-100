@@ -36,6 +36,8 @@ export interface MatchSlice {
   eliminationReason: EliminationReason | null;
   roomTerminated: boolean;
   roomTerminationMessage: string | null;
+  terminatedRoomId: string | null;
+  terminatedRoomCode: string | null;
 
   voteBanTopic: (matchId: string, topic: string) => void;
   submitAnswer: (
@@ -64,6 +66,8 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
   eliminationReason: null,
   roomTerminated: false,
   roomTerminationMessage: null,
+  terminatedRoomId: null,
+  terminatedRoomCode: null,
 
   voteBanTopic: (matchId: string, topic: string) => {
     const { socket, topicVoting } = get();

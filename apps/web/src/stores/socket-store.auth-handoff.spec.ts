@@ -13,7 +13,7 @@ import { createRoomSlice } from "./slices/room.slice";
 import { createMatchSlice } from "./slices/match.slice";
 import { createCardSlice } from "./slices/card.slice";
 import type { SocketState } from "./socket-store.types";
-import { AUTH_TIMEOUT_MS } from "./socket-store.helpers";
+import { AUTH_TIMEOUT_MS, RoomTerminatedError } from "./socket-store.helpers";
 
 type Listener = (...args: unknown[]) => void;
 
@@ -1104,14 +1104,20 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       players: [],
     });
 
-    await expect(createPromise).rejects.toThrow(
-      "Room terminated before create ACK",
+    await expect(createPromise).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof RoomTerminatedError &&
+        err.message === "Room terminated before create ACK" &&
+        err.roomId === "room-create-1" &&
+        err.roomCode === "CRT001",
     );
     expect(store.getState().room).toBeNull();
     expect(store.getState().roomTerminated).toBe(true);
     expect(store.getState().roomTerminationMessage).toBe(
       "Room terminated before create ACK",
     );
+    expect(store.getState().terminatedRoomId).toBe("room-create-1");
+    expect(store.getState().terminatedRoomCode).toBe("CRT001");
 
     // Creating a healthy room B afterwards must succeed despite room A's stale
     // termination flag, and the flag must be cleared before the promise settles.
@@ -1136,6 +1142,8 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().room?.id).toBe("room-create-2");
     expect(store.getState().roomTerminated).toBe(false);
     expect(store.getState().roomTerminationMessage).toBeNull();
+    expect(store.getState().terminatedRoomId).toBeNull();
+    expect(store.getState().terminatedRoomCode).toBeNull();
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
@@ -1188,14 +1196,20 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       players: [],
     });
 
-    await expect(terminatedJoin).rejects.toThrow(
-      "Room terminated before join ACK",
+    await expect(terminatedJoin).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof RoomTerminatedError &&
+        err.message === "Room terminated before join ACK" &&
+        err.roomId === "room-join-1" &&
+        err.roomCode === "JNT001",
     );
     expect(store.getState().room).toBeNull();
     expect(store.getState().roomTerminated).toBe(true);
     expect(store.getState().roomTerminationMessage).toBe(
       "Room terminated before join ACK",
     );
+    expect(store.getState().terminatedRoomId).toBe("room-join-1");
+    expect(store.getState().terminatedRoomCode).toBe("JNT001");
 
     // Subsequent join to a healthy room hydrates and clears the previous termination notice.
     const healthyJoin = store.getState().joinRoom("OK0001");
@@ -1216,6 +1230,8 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().room?.id).toBe("room-ok-1");
     expect(store.getState().roomTerminated).toBe(false);
     expect(store.getState().roomTerminationMessage).toBeNull();
+    expect(store.getState().terminatedRoomId).toBeNull();
+    expect(store.getState().terminatedRoomCode).toBeNull();
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);

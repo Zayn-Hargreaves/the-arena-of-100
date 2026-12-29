@@ -12,6 +12,8 @@ import {
   type SocketState,
 } from "../socket-store.types";
 import {
+  CLEARED_ROOM_TERMINATION_STATE,
+  RoomTerminatedError,
   emitIfConnected,
   requireSocket,
   waitForSocketAck,
@@ -33,8 +35,7 @@ function getMatchLeavingResetState(): Partial<SocketState> {
     lastSeenSeqNo: 0,
     isEliminated: false,
     eliminationReason: null,
-    roomTerminated: false,
-    roomTerminationMessage: null,
+    ...CLEARED_ROOM_TERMINATION_STATE,
   };
 }
 
@@ -48,12 +49,22 @@ function getMatchLeavingResetState(): Partial<SocketState> {
 function assertRoomHydrated(
   state: SocketState,
   roomId: string,
+  roomCode: string,
   fallbackMessage: string,
 ): void {
   if (state.room?.id === roomId) return;
-  throw new Error(
-    (state.roomTerminated && state.roomTerminationMessage) || fallbackMessage,
-  );
+  const matchesTerminatedRoom =
+    state.roomTerminated &&
+    (state.terminatedRoomId === roomId ||
+      state.terminatedRoomCode === roomCode);
+  if (matchesTerminatedRoom) {
+    throw new RoomTerminatedError(
+      state.roomTerminationMessage || fallbackMessage,
+      roomId,
+      roomCode,
+    );
+  }
+  throw new Error(fallbackMessage);
 }
 
 export interface RoomSlice {
@@ -113,7 +124,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     });
 
     const { roomId, code } = await ack;
-    assertRoomHydrated(get(), roomId, "Failed to create room");
+    assertRoomHydrated(get(), roomId, code, "Failed to create room");
     return code;
   },
 
@@ -132,7 +143,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
 
     emitIfConnected(socket, ClientEvent.JOIN_ROOM, { roomCode });
     const roomId = await ack;
-    assertRoomHydrated(get(), roomId, "Failed to join room");
+    assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
   },
 
   leaveRoom: (roomId: string) => {

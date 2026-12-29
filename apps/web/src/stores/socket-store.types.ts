@@ -181,6 +181,8 @@ export interface SocketState extends ConnectionState {
   eliminationReason: EliminationReason | null;
   roomTerminated: boolean;
   roomTerminationMessage: string | null;
+  terminatedRoomId: string | null;
+  terminatedRoomCode: string | null;
 
   connect: () => Promise<void>;
   disconnect: () => void;

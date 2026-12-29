@@ -150,6 +150,8 @@ describe("socket-store connect heartbeat ownership", () => {
       isEliminated: false,
       roomTerminated: false,
       roomTerminationMessage: null,
+      terminatedRoomId: null,
+      terminatedRoomCode: null,
       lastSeenSeqNo: 0,
     });
   });
