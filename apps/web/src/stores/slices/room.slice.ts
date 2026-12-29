@@ -196,7 +196,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
       const roomId = await ack;
       assertRoomHydrated(get(), roomId, roomCode, "Failed to join room");
     } finally {
-      finishJoinRoomRequest(roomCode, requestId, rejectedByServer);
+      finishJoinRoomRequest(requestId, rejectedByServer);
     }
   },
 

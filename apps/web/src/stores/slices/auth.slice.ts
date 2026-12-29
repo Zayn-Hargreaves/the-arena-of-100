@@ -8,6 +8,7 @@ import {
 import {
   clearCardCommandState,
   clearJoinRoomTrackingState,
+  clearPendingJoinMatchmakingEpoch,
   clearTopicVoteState,
 } from "../socket-store.state-maps";
 import {
@@ -165,6 +166,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
       const isUserSwitch =
         get().userId !== null && get().userId !== auth.userId;
       if (isUserSwitch) {
+        clearPendingJoinMatchmakingEpoch();
         clearJoinRoomTrackingState();
         clearCardCommandState();
         clearTopicVoteState();

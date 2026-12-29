@@ -314,6 +314,8 @@ export const createConnectionSlice: StateCreator<
           if (state.socket) {
             // Mirror the disconnect listener cleanup before removeAllListeners()
             // suppresses it when replacing an unauthenticated live socket.
+            clearPendingJoinMatchmakingEpoch();
+            clearJoinRoomTrackingState();
             clearTopicVoteState();
             clearCardCommandState();
             set(applySocketDisconnectedState);
@@ -483,6 +485,7 @@ export const createConnectionSlice: StateCreator<
               terminatedMatchIds.clear();
               terminatedRoomQueueEpoch.clear();
               terminatedMatchQueueEpoch.clear();
+              clearPendingJoinMatchmakingEpoch();
               clearJoinRoomTrackingState();
             }
             authenticatedUserId = nextAuthenticatedUserId;
@@ -582,7 +585,7 @@ export const createConnectionSlice: StateCreator<
               );
               return;
             }
-            if (consumeSupersededJoinRequest(data.code, data.requestId)) {
+            if (consumeSupersededJoinRequest(data.requestId)) {
               debugLog(
                 `⚠️ Ignoring superseded ROOM_JOINED event for room ${data.code}`,
               );
