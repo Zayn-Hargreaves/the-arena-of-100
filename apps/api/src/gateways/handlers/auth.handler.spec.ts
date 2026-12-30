@@ -652,6 +652,62 @@ describe("AuthHandler", () => {
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.SNAPSHOT, snapshot);
     });
 
+    it("skips presence lookup when most recent room has no players", async () => {
+      vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+        {
+          joinedAt: new Date(),
+          room: {
+            id: "r-empty",
+            code: "EMP",
+            currentMatchId: null,
+            players: [],
+          },
+        },
+      ] as any);
+
+      await handler.handleAuthenticate(client, { token: "t" });
+
+      expect(presenceService.arePresent).not.toHaveBeenCalled();
+      expect(client.emit).toHaveBeenCalledWith(
+        ServerEvent.ROOM_JOINED,
+        expect.objectContaining({
+          roomId: "r-empty",
+          players: [],
+        }),
+      );
+    });
+
+    it("aborts snapshot emit if socket auth changes while waitForApplied is pending", async () => {
+      vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+        {
+          joinedAt: new Date(),
+          room: {
+            id: "r1",
+            code: "ABC",
+            currentMatchId: "m1",
+            players: [{ userId: "u1", user: { username: "Alice" } }],
+          },
+        },
+      ] as any);
+      vi.mocked(matchCommand.waitForApplied).mockImplementationOnce(
+        async () => {
+          // Simulate socket re-authentication / disconnect during waitForApplied.
+          client.data.userId = "other-user";
+          return true;
+        },
+      );
+
+      await handler.handleAuthenticate(client, { token: "t" });
+
+      expect(matchCommand.waitForApplied).toHaveBeenCalled();
+      expect(matchService.evictStateMachine).not.toHaveBeenCalled();
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(client.emit).not.toHaveBeenCalledWith(
+        ServerEvent.SNAPSHOT,
+        expect.anything(),
+      );
+    });
+
     it("handles reconnection errors gracefully", async () => {
       vi.mocked(roomService.getUserActiveRooms).mockRejectedValue(
         new Error("db error"),

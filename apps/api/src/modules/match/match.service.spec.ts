@@ -1270,6 +1270,55 @@ describe("MatchService", () => {
       expect(redis.set).not.toHaveBeenCalled();
     });
 
+    it("returns undefined or roomId from cached state machine without hitting DB", async () => {
+      const smMap = (
+        service as unknown as {
+          stateMachines: Map<
+            string,
+            { getState: () => { roomId: string; status: MatchStatus } }
+          >;
+        }
+      ).stateMachines;
+      smMap.set("m-sm-done", {
+        getState: () => ({ roomId: "r-done", status: MatchStatus.FINISHED }),
+      } as never);
+      smMap.set("m-sm-live", {
+        getState: () => ({
+          roomId: "r-live",
+          status: MatchStatus.ROUND_ACTIVE,
+        }),
+      } as never);
+
+      await expect(service.getActiveRoomIdByMatchId("m-sm-done")).resolves.toBe(
+        undefined,
+      );
+      await expect(service.getActiveRoomIdByMatchId("m-sm-live")).resolves.toBe(
+        "r-live",
+      );
+      expect(prisma.match.findUnique).not.toHaveBeenCalled();
+    });
+
+    it("logs a warning and still returns roomId when warming the shared cache fails", async () => {
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        roomId: "r-live-cache-fail",
+        status: MatchStatus.ROUND_ACTIVE,
+      } as never);
+      vi.mocked(redis.set).mockRejectedValueOnce(new Error("redis set fail"));
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: { warn: (...a: unknown[]) => void } })
+          .logger,
+        "warn",
+      );
+
+      await expect(
+        service.getActiveRoomIdByMatchId("m-live-cache-fail"),
+      ).resolves.toBe("r-live-cache-fail");
+      expect(warnSpy).toHaveBeenCalledWith(
+        "Failed to set match room cache for m-live-cache-fail",
+        expect.any(Error),
+      );
+    });
+
     it("returns roomId and caches it when DB match is active", async () => {
       vi.mocked(redis.get).mockResolvedValue(null);
       vi.mocked(prisma.match.findUnique).mockResolvedValue({
@@ -2825,6 +2874,49 @@ describe("MatchService", () => {
           "m-inv-fail",
         ),
       ).toBe(false);
+    });
+
+    it("cleans orphaned lastAccess entries and expires unowned botPlayerIdsCache entries", async () => {
+      const botCache = (service as any).botPlayerIdsCache as Map<
+        string,
+        Set<string>
+      >;
+      const botAccess = (service as any).botPlayerIdsLastAccess as Map<
+        string,
+        number
+      >;
+      const smAccess = (service as any).stateMachineLastAccess as Map<
+        string,
+        number
+      >;
+
+      // Orphaned access entry with no backing map entry.
+      smAccess.set("m-orphan", Date.now());
+      service.sweepCacheMaps();
+      expect(smAccess.has("m-orphan")).toBe(false);
+
+      // Expired unowned botPlayerIdsCache entry triggers a fresh DB query.
+      botCache.set("m-bot-exp", new Set(["old-bot"]));
+      botAccess.set("m-bot-exp", Date.now() - 31 * 60 * 1000);
+      vi.mocked(prisma.matchPlayer.findMany).mockResolvedValueOnce([
+        { userId: "new-bot" },
+      ] as never);
+
+      const refreshed = await service.getBotPlayerIds("m-bot-exp");
+      expect(refreshed).toEqual(new Set(["new-bot"]));
+      expect(prisma.matchPlayer.findMany).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears invalidation timers in onModuleDestroy", () => {
+      const timer = setTimeout(() => undefined, 60_000);
+      const timers = (service as any).invalidationTimers as Map<
+        string,
+        NodeJS.Timeout
+      >;
+      timers.set("m-timer", timer);
+
+      service.onModuleDestroy();
+      expect(timers.size).toBe(0);
     });
 
     it("unpins bootstrap state machine and updates revisions when initial write takes the fenced APPLIED path", async () => {

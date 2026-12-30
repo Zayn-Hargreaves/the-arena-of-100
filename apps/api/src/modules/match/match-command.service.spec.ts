@@ -615,6 +615,50 @@ describe("MatchCommandService (B4a)", () => {
     service.deregisterMatch("m1");
   });
 
+  describe("waitForApplied", () => {
+    it("returns true immediately when eventId is already in the applied set", async () => {
+      redis.sismember.mockResolvedValueOnce(true);
+
+      await expect(
+        service.waitForApplied("m1", "evt-1", 100, 10),
+      ).resolves.toBe(true);
+      expect(redis.sismember).toHaveBeenCalledWith("match:applied:m1", "evt-1");
+    });
+
+    it("polls until eventId appears in the applied set", async () => {
+      redis.sismember.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+      await expect(service.waitForApplied("m1", "evt-2", 200, 1)).resolves.toBe(
+        true,
+      );
+      expect(redis.sismember).toHaveBeenCalledTimes(2);
+    });
+
+    it("returns false after timeout when eventId is never applied", async () => {
+      redis.sismember.mockResolvedValue(false);
+
+      await expect(service.waitForApplied("m1", "evt-3", 0, 1)).resolves.toBe(
+        false,
+      );
+      expect(redis.sismember).toHaveBeenCalledTimes(1);
+    });
+
+    it("logs a warning and returns false when sismember throws", async () => {
+      redis.sismember.mockRejectedValueOnce(new Error("redis read error"));
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
+
+      await expect(service.waitForApplied("m1", "evt-4", 100, 1)).resolves.toBe(
+        false,
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("redis read error"),
+      );
+    });
+  });
+
   describe("applyAnswerAuthoritative (B4b single-writer)", () => {
     const owner = { fence: 5, leaseValue: "node-a:5" };
     let sideEffects: {
@@ -1562,6 +1606,39 @@ describe("MatchCommandService (B4a)", () => {
       });
       expect(invalidNoCmdPayload.commandId).toBeUndefined();
       expect("commandId" in invalidNoCmdPayload).toBe(false);
+    });
+
+    it("rejects vote_ban_topic from a DISCONNECTED player with PLAYER_DISCONNECTED and acks as DUPLICATE_SUBMISSION", async () => {
+      const sm = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.DISCONNECTED,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: false,
+        },
+      ]);
+      sm.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"], 10_000);
+      matchService.getStateMachine.mockResolvedValue(sm);
+
+      const recorder = makeMockServer();
+      const outcome = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-disc", "p1", "SCIENCE", "cmd-vote-disc"),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_SUBMISSION");
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      const errorCalls = recorder.callsByEvent(ServerEvent.ERROR);
+      expect(errorCalls).toHaveLength(1);
+      expect(errorCalls[0]?.[1]).toMatchObject({
+        code: ErrorCode.PLAYER_DISCONNECTED,
+        failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        commandId: "cmd-vote-disc",
+      });
     });
 
     it("DUPLICATE_EVENT: a redelivered canonical vote emits summary during active voting, and suppresses broadcast after deadline", async () => {
