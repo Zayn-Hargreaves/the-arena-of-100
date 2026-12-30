@@ -1001,7 +1001,24 @@ describe("AdminService", () => {
 
         expect(txCallbackThrew).toBe(true);
         expect(capturedTxOptions?.timeout).toBeLessThanOrEqual(30_000);
-        expect(queryRaw).toHaveBeenCalledTimes(2);
+        expect(queryRaw).toHaveBeenCalledTimes(3);
+        const querySqlCalls = queryRaw.mock.calls.map(
+          ([strings, ...values]) => ({
+            sql: (strings as readonly string[]).join("?"),
+            values,
+          }),
+        );
+        expect(querySqlCalls[0]?.sql).toContain("set_config('lock_timeout'");
+        expect(querySqlCalls[0]?.values).toEqual([
+          `${capturedTxOptions?.timeout}ms`,
+        ]);
+        expect(querySqlCalls[1]?.sql).toContain(
+          "set_config('statement_timeout'",
+        );
+        expect(querySqlCalls[1]?.values).toEqual([
+          `${capturedTxOptions?.timeout}ms`,
+        ]);
+        expect(querySqlCalls[2]?.sql).toContain("pg_advisory_xact_lock");
         expect(redisClient.scan).not.toHaveBeenCalled();
         expect(matchmakingService.endSystemReset).toHaveBeenCalledTimes(1);
       } finally {

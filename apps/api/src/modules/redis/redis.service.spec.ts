@@ -1611,7 +1611,7 @@ describe("RedisService", () => {
       );
     });
 
-    it("evalLeaseCommand falls back to redis.eval when getClient is unavailable", async () => {
+    it("evalLeaseCommand falls back to redis.eval when getClient is unavailable or defineCommand does not attach the command", async () => {
       const redisWithoutGetClient = {
         eval: vi.fn().mockResolvedValueOnce(1),
       } as unknown as RedisService;
@@ -1623,6 +1623,25 @@ describe("RedisService", () => {
         expect.stringContaining("PEXPIRE"),
         ["k"],
         ["v", "10000"],
+      );
+
+      const noopClient = { defineCommand: vi.fn() };
+      const redisWithNoopDefine = {
+        getClient: vi.fn(() => noopClient),
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+
+      await expect(
+        renewLease(redisWithNoopDefine, "k2", "v2", 10),
+      ).resolves.toBe(true);
+      expect(noopClient.defineCommand).toHaveBeenCalledWith(
+        "renewLease",
+        expect.objectContaining({ numberOfKeys: 1 }),
+      );
+      expect(redisWithNoopDefine.eval).toHaveBeenCalledWith(
+        expect.stringContaining("PEXPIRE"),
+        ["k2"],
+        ["v2", "10000"],
       );
     });
 
@@ -1674,6 +1693,24 @@ describe("RedisService", () => {
           },
         ),
       ).resolves.toBe("FINALIZED");
+      await expect(
+        service.finalizeMatchTombstone(
+          "owner",
+          "fence",
+          "tomb",
+          "active",
+          "dlq",
+          "m2",
+          {
+            leaseValue: "n:2",
+            expectedFence: 2,
+            reason: "dead-letter",
+            ttlSec: 3600,
+          },
+        ),
+      ).resolves.toBe("FINALIZED");
+      expect(setupFinalize).toHaveBeenCalledTimes(1);
+      expect(generated.finalizeMatchTombstone).toHaveBeenCalledTimes(2);
       const finalizeDef = setupFinalize.mock.calls[0]?.[1] as {
         lua: string;
         numberOfKeys: number;

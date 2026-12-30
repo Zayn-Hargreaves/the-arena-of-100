@@ -196,6 +196,7 @@ describe("AuthService.guestLogin", () => {
 
   it("creates a new user with role GUEST and guestSecret when username does not exist", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
     vi.mocked(prisma.user.create).mockResolvedValueOnce({
       id: "u-1",
       username: "guest_player",
@@ -205,7 +206,9 @@ describe("AuthService.guestLogin", () => {
 
     const result = await service.guestLogin("guest_player");
 
-    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({
+      where: { username: "guest_player" },
+    });
     expect(prisma.user.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         username: "guest_player",
@@ -226,6 +229,7 @@ describe("AuthService.guestLogin", () => {
 
   it("sanitizes profanity before creating a guest user", async () => {
     const { service, prisma } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
     vi.mocked(prisma.user.create).mockResolvedValueOnce({
       id: "u-1",
       username: "bad****",
@@ -235,7 +239,9 @@ describe("AuthService.guestLogin", () => {
 
     const result = await service.guestLogin("badshit");
 
-    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({
+      where: { username: "bad****" },
+    });
     expect(prisma.user.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ username: "bad****" }),
     });
@@ -248,18 +254,20 @@ describe("AuthService.guestLogin", () => {
       Object.create(Prisma.PrismaClientKnownRequestError.prototype),
       { code: "P2002" },
     );
+    vi.mocked(prisma.user.findUnique)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        id: "u-existing",
+        username: "regular_user",
+        guestId: "gid-123456",
+        role: Role.GUEST,
+      } as never);
     vi.mocked(prisma.user.create).mockRejectedValueOnce(raceError as never);
-    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
-      id: "u-existing",
-      username: "regular_user",
-      guestId: "gid-123456",
-      role: Role.GUEST,
-    } as never);
 
     const result = await service.guestLogin("regular_user", "gid-123456");
 
     expect(prisma.user.create).toHaveBeenCalledTimes(1);
-    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(2);
     expect(redis.eval).toHaveBeenCalledTimes(1);
     expect(result.user.role).toBe(Role.GUEST);
     expect(result.guestSecret).toBe("gid-123456");
@@ -267,11 +275,6 @@ describe("AuthService.guestLogin", () => {
 
   it("returns existing guest user when guestSecret matches", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "u-existing",
       username: "regular_user",
@@ -281,7 +284,7 @@ describe("AuthService.guestLogin", () => {
 
     const result = await service.guestLogin("regular_user", "gid-123456");
 
-    expect(prisma.user.create).toHaveBeenCalledTimes(1);
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
     expect(redis.eval).toHaveBeenCalledTimes(1);
     expect(result.user.role).toBe(Role.GUEST);
@@ -290,11 +293,6 @@ describe("AuthService.guestLogin", () => {
 
   it("rejects login when username is taken and guestSecret does not match", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "u-existing",
       username: "regular_user",
@@ -306,16 +304,12 @@ describe("AuthService.guestLogin", () => {
       service.guestLogin("regular_user", "wrong-secret-654321"),
     ).rejects.toThrow("USERNAME_TAKEN");
 
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
 
   it("rejects login when username is taken and guestSecret is omitted", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "u-existing",
       username: "regular_user",
@@ -327,16 +321,12 @@ describe("AuthService.guestLogin", () => {
       "USERNAME_TAKEN",
     );
 
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
 
   it("rejects legacy guest user without guestId (no claim/backfill)", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "u-legacy",
       username: "legacy_user",
@@ -348,12 +338,14 @@ describe("AuthService.guestLogin", () => {
       service.guestLogin("legacy_user", "any-secret-12345"),
     ).rejects.toThrow(UnauthorizedException);
 
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(prisma.user.update).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
 
   it("ignores client-supplied guestSecret when creating a new user", async () => {
     const { service, prisma } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
     vi.mocked(prisma.user.create).mockImplementation((async ({
       data,
     }: Prisma.UserCreateArgs) => {
@@ -382,11 +374,6 @@ describe("AuthService.guestLogin", () => {
 
   it("updates avatar and invalidates leaderboard cache for existing user with valid new avatar", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "u-existing",
       username: "regular_user",
@@ -418,11 +405,6 @@ describe("AuthService.guestLogin", () => {
 
   it("rejects existing non-guest users from guest login", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "u-existing",
       username: "regular_user",
@@ -433,6 +415,7 @@ describe("AuthService.guestLogin", () => {
     await expect(service.guestLogin("regular_user")).rejects.toThrow(
       UnauthorizedException,
     );
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
 
@@ -442,23 +425,26 @@ describe("AuthService.guestLogin", () => {
       Object.create(Prisma.PrismaClientKnownRequestError.prototype),
       { code: "P2002" },
     );
+    vi.mocked(prisma.user.findUnique)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
     vi.mocked(prisma.user.create).mockRejectedValueOnce(raceError as never);
-    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
 
     await expect(service.guestLogin("regular_user")).rejects.toThrow(
       UnauthorizedException,
     );
-    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(2);
     expect(redis.set).not.toHaveBeenCalled();
   });
 
   it("rethrows non-unique create errors", async () => {
     const { service, prisma, redis } = buildServiceWithPrisma();
     const error = new Error("database unavailable");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
     vi.mocked(prisma.user.create).mockRejectedValueOnce(error as never);
 
     await expect(service.guestLogin("regular_user")).rejects.toThrow(error);
-    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
     expect(redis.set).not.toHaveBeenCalled();
   });
 
@@ -496,11 +482,6 @@ describe("AuthService.guestLogin", () => {
 
   it("rejects login attempts for bot accounts (isBot=true)", async () => {
     const { service, prisma } = buildServiceWithPrisma();
-    const p2002 = Object.assign(
-      Object.create(Prisma.PrismaClientKnownRequestError.prototype),
-      { code: "P2002" },
-    );
-    vi.mocked(prisma.user.create).mockRejectedValueOnce(p2002 as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
       id: "bot-1",
       username: "Bot_Pro_99",
@@ -512,11 +493,13 @@ describe("AuthService.guestLogin", () => {
     await expect(
       service.guestLogin("Bot_Pro_99", "bot_secret_123"),
     ).rejects.toThrow(UnauthorizedException);
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(prisma.user.update).not.toHaveBeenCalled();
   });
 
   it("retries guest secret generation when nanoid emits a bot-prefixed secret", async () => {
     const { service, prisma } = buildServiceWithPrisma();
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
     vi.mocked(prisma.user.create).mockImplementation(async ({ data }: any) => ({
       id: "guest-non-bot",
       username: data.username,
@@ -848,6 +831,33 @@ describe("AuthService.refreshAccessToken", () => {
     );
     // Only CREATE_REFRESH_TOKEN_SCRIPT uses redis.eval; rotation goes through defineCommand.
     expect(redis.eval).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to redis.eval when defineCommand does not attach rotateRefreshToken", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    const noopClient: Record<string, unknown> = {
+      defineCommand: vi.fn(),
+    };
+    (redis as unknown as { getClient: ReturnType<typeof vi.fn> }).getClient = vi
+      .fn()
+      .mockReturnValue(noopClient);
+    vi.mocked(redis.get).mockResolvedValueOnce("u-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(noopClient.defineCommand).toHaveBeenCalledWith(
+      "rotateRefreshToken",
+      expect.objectContaining({ numberOfKeys: 5 }),
+    );
+    // Both rotation and CREATE_REFRESH_TOKEN_SCRIPT fall back to redis.eval.
+    expect(redis.eval).toHaveBeenCalledTimes(2);
+    expect(result.refreshToken).toBeTruthy();
   });
 
   it("omits guestSecret on refresh for non-GUEST users", async () => {

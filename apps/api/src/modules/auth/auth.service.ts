@@ -300,11 +300,17 @@ export class AuthService {
       throw new UnauthorizedException("Cannot use reserved username");
     }
 
-    const { user: initialUser, isNewUser } = await this.createNewGuestUser(
-      safeUsername,
-      avatar,
-    );
-    let user = initialUser;
+    let user = await this.prisma.user.findUnique({
+      where: { username: safeUsername },
+    });
+
+    let isNewUser = false;
+    if (!user) {
+      ({ user, isNewUser } = await this.createNewGuestUser(
+        safeUsername,
+        avatar,
+      ));
+    }
 
     if (user?.role !== Role.GUEST || user.isBot) {
       throw new UnauthorizedException("Cannot use reserved username");
