@@ -1098,6 +1098,180 @@ describe("RoomCacheStore", () => {
         [String(ROOM_CACHE_GEN_TTL_SECONDS)],
       );
     });
+
+    it("handles defineCommand that does not attach a function by falling back to eval", async () => {
+      const brokenClient: any = {
+        defineCommand: vi.fn(),
+      };
+      const localRedis = {
+        getClient: () => brokenClient,
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      const localStore = new RoomCacheStore(localRedis);
+
+      await expect(
+        localStore.setRoomDetails("r1", baseRoom, "0"),
+      ).resolves.toBe(true);
+      expect(brokenClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(localRedis.eval).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["missing gen", { data: baseRoom }],
+      ["missing data", { gen: "0" }],
+      ["non-string gen", { gen: 123, data: baseRoom }],
+    ])(
+      "returns error for malformed guarded cache envelope (%s)",
+      async (_label, envelope) => {
+        vi.mocked(redis.mget).mockResolvedValueOnce([
+          JSON.stringify(envelope),
+          "0",
+        ]);
+        const result = await store.getRoomDetails("r1");
+        expect(result.status).toBe("error");
+      },
+    );
+
+    it("returns false when writeGuardedCache gets an unexpected Lua reply", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(42);
+      await expect(store.setRoomDetails("r1", baseRoom, "0")).resolves.toBe(
+        false,
+      );
+    });
+
+    it("returns false when invalidateGuardedCache gets an unexpected reply or throws", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(0);
+      await expect(store.invalidateRoomDetails("r1")).resolves.toBe(false);
+
+      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("redis down"));
+      await expect(store.invalidateRoomDetails("r1")).resolves.toBe(false);
+    });
+
+    it("forwards hostVersion in syncRoomState and clampGen in incrementPlayerCount", async () => {
+      vi.mocked(redis.eval).mockResolvedValue(1);
+      await store.syncRoomState(
+        { ...baseRoom, hostVersion: 7, players: [] } as any,
+        0,
+      );
+      expect(redis.eval).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        [roomSnapshotKey(baseRoom.id)],
+        [
+          baseRoom.id,
+          baseRoom.code,
+          baseRoom.status,
+          baseRoom.hostId,
+          baseRoom.currentMatchId ?? "",
+          String(baseRoom.timeLimit),
+          baseRoom.category,
+          "0",
+          String(ROOM_CACHE_TTL_SECONDS),
+          "0",
+          expect.any(String),
+          "7",
+        ],
+      );
+
+      await store.incrementPlayerCount(baseRoom.id, {
+        expectedBaseline: {
+          exists: true,
+          snapshotGen: "g1",
+          reconcileGen: 2,
+          clampGen: 3,
+        },
+      });
+      expect(redis.eval).toHaveBeenNthCalledWith(
+        2,
+        expect.any(String),
+        [roomSnapshotKey(baseRoom.id)],
+        [
+          String(ROOM_CACHE_TTL_SECONDS),
+          expect.any(String),
+          "1",
+          "g1",
+          "2",
+          "3",
+        ],
+      );
+    });
+
+    it("returns conflict when rebuildMissingSnapshot receives null reply", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, {
+          exists: false,
+          uninitGen: "",
+          countVer: 0,
+          pendingDelta: 0,
+          fence: "0",
+        }),
+      ).resolves.toEqual({ status: "conflict" });
+    });
+
+    it("covers missing guarded cache, string numeric invalidate reply, no-defineCommand client, and hostVersion/exists=false paths", async () => {
+      // ensureRoomLuaCommand: client without defineCommand falls back to eval
+      const noDefineClient = {};
+      const noDefineRedis = {
+        getClient: () => noDefineClient,
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      const noDefineStore = new RoomCacheStore(noDefineRedis);
+      await expect(
+        noDefineStore.setRoomDetails("r1", baseRoom, "0"),
+      ).resolves.toBe(true);
+
+      // toRoomHashFields with hostVersion defined
+      await store.setSnapshot({ ...baseRoom, hostVersion: 3 }, 1);
+      expect(redis.hset).toHaveBeenCalledWith(
+        roomSnapshotKey(baseRoom.id),
+        expect.objectContaining({ hostVersion: "3" }),
+        expect.any(Number),
+      );
+
+      // readGuardedCache missing raw value returns missing status
+      vi.mocked(redis.mget).mockResolvedValueOnce([null, "2"]);
+      await expect(store.getRoomIdByCode("ABC123")).resolves.toEqual({
+        status: "missing",
+        generation: "2",
+      });
+
+      // setRoomCodeIndex + invalidateGuardedCache string numeric reply ("3")
+      vi.mocked(redis.eval).mockResolvedValueOnce(1).mockResolvedValueOnce("3");
+      await expect(store.setRoomCodeIndex("ABC123", "r1", "2")).resolves.toBe(
+        true,
+      );
+      await expect(store.invalidateRoomDetails("r1")).resolves.toBe(true);
+
+      // decrementPlayerCountClamped & incrementPlayerCount with expectedBaseline.exists = false
+      vi.mocked(redis.eval).mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+      await store.decrementPlayerCountClamped("r1", 1, {
+        expectedBaseline: {
+          exists: false,
+          snapshotGen: "",
+          reconcileGen: 0,
+        },
+      });
+      await store.incrementPlayerCount("r1", {
+        expectedBaseline: {
+          exists: false,
+          snapshotGen: "",
+          reconcileGen: 0,
+        },
+      });
+
+      // rebuildMissingSnapshot with hostVersion defined
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      await expect(
+        store.rebuildMissingSnapshot({ ...baseRoom, hostVersion: 5 }, 2, {
+          exists: false,
+          uninitGen: "",
+          countVer: 0,
+          pendingDelta: 0,
+          fence: "0",
+        }),
+      ).resolves.toEqual({ status: "rebuilt", count: 1 });
+    });
   });
 });
 

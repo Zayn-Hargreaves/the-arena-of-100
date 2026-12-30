@@ -1664,5 +1664,142 @@ describe("PresenceService", () => {
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
       expect((service as any).leaderToken).toBeUndefined();
     });
+
+    it("prunes hostStaleStrikes when a room disappears or its host changes", () => {
+      (service as any).hostStaleStrikes.set("rGone", {
+        hostId: "h1",
+        count: 1,
+      });
+      (service as any).hostStaleStrikes.set("rNewHost", {
+        hostId: "h1",
+        count: 2,
+      });
+      (service as any).hostStaleStrikes.set("rKeep", {
+        hostId: "h3",
+        count: 1,
+      });
+
+      (service as any).cleanupObsoleteHostStrikes([
+        makeActiveRoom({ id: "rNewHost", hostId: "h2" }),
+        makeActiveRoom({ id: "rKeep", hostId: "h3" }),
+      ]);
+
+      expect((service as any).hostStaleStrikes.has("rGone")).toBe(false);
+      expect((service as any).hostStaleStrikes.has("rNewHost")).toBe(false);
+      expect((service as any).hostStaleStrikes.has("rKeep")).toBe(true);
+    });
+
+    it("skips mutation when fresh presence re-check shows all stale players reconnected", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rRecheck",
+          type: "PRIVATE",
+          hostId: "h1",
+          players: [{ userId: "h1" }, { userId: "p2" }],
+        }),
+      ]);
+      // Initial read phase says p2 is stale; pre-mutation re-check says p2 is back online.
+      vi.mocked(roomService.checkPresenceBatch)
+        .mockResolvedValueOnce(
+          new Map([
+            ["h1", true],
+            ["p2", false],
+          ]),
+        )
+        .mockResolvedValueOnce(new Map([["p2", true]]));
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+      expect((service as any).hostStaleStrikes.has("rRecheck")).toBe(false);
+    });
+
+    it("aborts mutation when leadership is lost after fresh presence re-check", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rLostAfterRecheck",
+          players: [{ userId: "h1" }, { userId: "p2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresenceBatch).mockResolvedValue(
+        new Map([
+          ["h1", true],
+          ["p2", false],
+        ]),
+      );
+      // Chunk check -> true, pre-recheck stillLeader -> true, post-recheck stillLeader -> false.
+      redis.renewLease
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false);
+      (service as any).leaderToken = "node-a:5";
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+      expect((service as any).leaderToken).toBeUndefined();
+    });
+
+    it("logs unexpected outer error in disconnectStaleInGamePlayers", async () => {
+      const errorSpy = vi
+        .spyOn((service as any).logger, "error")
+        .mockImplementation(() => {});
+      const badIds = {
+        reduce: () => {
+          throw new Error("unexpected reduce boom");
+        },
+      };
+
+      await (service as any).handleStaleInGamePlayers(
+        makeActiveRoom({
+          id: "rOuterErr",
+          status: RoomStatus.IN_GAME,
+          currentMatchId: "m1",
+        }),
+        badIds,
+      );
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Unexpected error during stale players disconnection sweep",
+        ),
+        expect.any(Error),
+      );
+      errorSpy.mockRestore();
+    });
+
+    it("stops processing subsequent rooms in the reduce chain after mid-sweep demotion", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rDemote1",
+          code: "D1",
+          players: [{ userId: "h1" }, { userId: "p2" }],
+        }),
+        makeActiveRoom({
+          id: "rDemote2",
+          code: "D2",
+          players: [{ userId: "h2" }, { userId: "p3" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresenceBatch).mockResolvedValue(
+        new Map([
+          ["h1", true],
+          ["p2", false],
+          ["h2", true],
+          ["p3", false],
+        ]),
+      );
+      // Read phase chunk check -> true, then mutation phase room 1 -> false (demoted).
+      redis.renewLease.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      (service as any).leaderToken = "node-a:5";
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+      expect((service as any).leaderToken).toBeUndefined();
+    });
   });
 });

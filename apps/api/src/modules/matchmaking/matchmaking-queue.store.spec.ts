@@ -792,4 +792,65 @@ describe("MatchmakingQueueStore", () => {
     expect(brokenClient.defineCommand).toHaveBeenCalledTimes(1);
     expect(brokenClient.eval).toHaveBeenCalledTimes(1);
   });
+
+  it("returns false when removeTicket Lua script throws", async () => {
+    mockClient.eval.mockRejectedValueOnce(new Error("lua boom"));
+    await expect(store.removeTicket("u1", "s1")).resolves.toBe(false);
+  });
+
+  it("returns empty array when getAllTickets finds an empty queue", async () => {
+    mockClient.zrange.mockResolvedValueOnce([]);
+    await expect(store.getAllTickets()).resolves.toEqual([]);
+    expect(mockClient.mget).not.toHaveBeenCalled();
+  });
+
+  it("uses defineCommand for pruneStaleTickets when available", async () => {
+    const definedCommands: Record<string, ReturnType<typeof vi.fn>> = {};
+    const evalShaClient: any = {
+      zrange: vi.fn().mockResolvedValueOnce(["u-stale"]),
+      mget: vi.fn().mockResolvedValueOnce([null]),
+      defineCommand: vi.fn((name: string) => {
+        definedCommands[name] = vi.fn().mockResolvedValueOnce(1);
+        evalShaClient[name] = definedCommands[name];
+      }),
+      eval: vi.fn(),
+    };
+    mockRedis.getClient.mockReturnValue(evalShaClient);
+
+    const tickets = await store.getAllTickets();
+    expect(tickets).toEqual([]);
+    expect(evalShaClient.defineCommand).toHaveBeenCalledWith(
+      "mmPruneStaleTicket",
+      expect.objectContaining({ lua: expect.any(String) }),
+    );
+    expect(definedCommands.mmPruneStaleTicket).toHaveBeenCalledWith(
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u-stale`,
+      "u-stale",
+      "missing",
+      "",
+    );
+    expect(evalShaClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("handles non-array, malformed JSON, and thrown errors in atomicPopTickets", async () => {
+    mockClient.eval.mockResolvedValueOnce(null);
+    await expect(store.atomicPopTickets(["u1"])).resolves.toEqual([]);
+
+    const valid = JSON.stringify({
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+    });
+    mockClient.eval.mockResolvedValueOnce(["not-json", valid]);
+    await expect(store.atomicPopTickets(["u1", "u2"])).resolves.toEqual([
+      JSON.parse(valid),
+    ]);
+
+    mockClient.eval.mockRejectedValueOnce(new Error("pop boom"));
+    await expect(store.atomicPopTickets(["u1"])).resolves.toEqual([]);
+  });
 });

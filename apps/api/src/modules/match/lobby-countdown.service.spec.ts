@@ -2126,4 +2126,371 @@ describe("LobbyCountdownService", () => {
       });
     });
   });
+
+  describe("busy-lock retry & shutdown restoration", () => {
+    it("logs error when restorePersistedCountdownAfterDestroy rejects", async () => {
+      vi.spyOn(service as any, "persistLobbyCountdown").mockRejectedValueOnce(
+        new Error("restore boom"),
+      );
+      const errorSpy = vi.spyOn((service as any).logger, "error");
+
+      await (service as any).restorePersistedCountdownAfterDestroy(
+        "rRestore",
+        Date.now() + 5000,
+      );
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Failed to restore persisted countdown"),
+        expect.any(Error),
+      );
+    });
+
+    it("clears recoveryRetryTimers and filters pendingRecovery in clearRecoveryRetryState", () => {
+      const timer = setTimeout(() => {}, 60_000);
+      (service as any).recoveryRetryTimers.set("rClear", timer);
+      (service as any).activeRecoveryRetries.add("rClear");
+      (service as any).pendingRecovery.push(
+        { roomId: "rClear", countdownEndsAt: 1000, expired: true },
+        { roomId: "rKeep", countdownEndsAt: 2000, expired: false },
+      );
+
+      (service as any).clearRecoveryRetryState("rClear");
+
+      expect((service as any).recoveryRetryTimers.has("rClear")).toBe(false);
+      expect((service as any).activeRecoveryRetries.has("rClear")).toBe(false);
+      expect((service as any).pendingRecovery).toEqual([
+        { roomId: "rKeep", countdownEndsAt: 2000, expired: false },
+      ]);
+    });
+
+    it("skips scheduleBusyLockRetry when a retry is already active", () => {
+      (service as any).activeRecoveryRetries.add("rBusy");
+      const logSpy = vi.spyOn((service as any).logger, "log");
+
+      (service as any).scheduleBusyLockRetry(
+        "rBusy",
+        mockServer as unknown as Server,
+        { roomId: "rBusy", countdownEndsAt: Date.now() - 100, expired: true },
+      );
+
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringContaining("already has a pending retry"),
+      );
+    });
+
+    it("delegates to scheduleRecoveryRetry and drops expectedEntry when busy-lock retries hit max", () => {
+      const entry = { countdownEndsAt: Date.now() + 5000 };
+      (service as any).lobbyCountdowns.set("rMax", entry);
+      const retrySpy = vi
+        .spyOn(service as any, "scheduleRecoveryRetry")
+        .mockImplementation(() => {});
+
+      (service as any).scheduleBusyLockRetry(
+        "rMax",
+        mockServer as unknown as Server,
+        {
+          roomId: "rMax",
+          countdownEndsAt: entry.countdownEndsAt,
+          expired: true,
+          retryCount: 5,
+        },
+        entry,
+      );
+
+      expect((service as any).lobbyCountdowns.has("rMax")).toBe(false);
+      expect(retrySpy).toHaveBeenCalledWith(
+        expect.objectContaining({ roomId: "rMax", retryCount: 5 }),
+      );
+    });
+
+    it("skips busy-lock retry timer callback when room status is no longer COUNTDOWN", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.mocked(roomService.getRoom).mockResolvedValueOnce({
+          id: "rStatus",
+          status: RoomStatus.WAITING,
+          currentMatchId: null,
+        } as any);
+        const launchSpy = vi.spyOn(service as any, "launchWithLock");
+
+        (service as any).scheduleBusyLockRetry(
+          "rStatus",
+          mockServer as unknown as Server,
+          {
+            roomId: "rStatus",
+            countdownEndsAt: Date.now() + 5000,
+            expired: true,
+            retryCount: 0,
+          },
+        );
+
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(launchSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("skips busy-lock retry and deletes expectedEntry when persisted countdown changed", async () => {
+      vi.useFakeTimers();
+      try {
+        const endsAt = Date.now() + 5000;
+        const entry = { countdownEndsAt: endsAt };
+        (service as any).lobbyCountdowns.set("rChanged", entry);
+        vi.mocked(roomService.getRoom).mockResolvedValueOnce({
+          id: "rChanged",
+          status: RoomStatus.COUNTDOWN,
+          currentMatchId: null,
+        } as any);
+        vi.mocked((service as any).redis.getClient().get).mockResolvedValueOnce(
+          String(endsAt + 99_999),
+        );
+        const launchSpy = vi.spyOn(service as any, "launchWithLock");
+
+        (service as any).scheduleBusyLockRetry(
+          "rChanged",
+          mockServer as unknown as Server,
+          {
+            roomId: "rChanged",
+            countdownEndsAt: endsAt,
+            expired: true,
+            retryCount: 0,
+          },
+          entry,
+        );
+
+        await vi.advanceTimersByTimeAsync(32_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect((service as any).lobbyCountdowns.has("rChanged")).toBe(false);
+        expect(launchSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("launches and re-schedules busy-lock retry on error", async () => {
+      vi.useFakeTimers();
+      try {
+        const endsAt = Date.now() + 5000;
+        vi.mocked(roomService.getRoom)
+          .mockRejectedValueOnce(new Error("transient getRoom error"))
+          .mockResolvedValueOnce({
+            id: "rRetryOk",
+            status: RoomStatus.COUNTDOWN,
+            currentMatchId: null,
+          } as any);
+        vi.mocked((service as any).redis.getClient().get).mockResolvedValueOnce(
+          String(endsAt),
+        );
+        const launchSpy = vi
+          .spyOn(service as any, "launchWithLock")
+          .mockResolvedValueOnce(undefined);
+
+        (service as any).scheduleBusyLockRetry(
+          "rRetryOk",
+          mockServer as unknown as Server,
+          {
+            roomId: "rRetryOk",
+            countdownEndsAt: endsAt,
+            expired: true,
+            retryCount: 0,
+          },
+        );
+
+        // First timer fires -> getRoom throws -> schedules retry #2.
+        await vi.advanceTimersByTimeAsync(32_000);
+        await Promise.resolve();
+        expect(launchSpy).not.toHaveBeenCalled();
+        // Second timer fires -> getRoom succeeds & persistedEnd matches -> calls launchWithLock.
+        await vi.advanceTimersByTimeAsync(32_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(launchSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("restores persisted countdown in launchWithLock when destroyed before acquiring lock", async () => {
+      const restoreSpy = vi
+        .spyOn(service as any, "restorePersistedCountdownAfterDestroy")
+        .mockResolvedValueOnce(undefined);
+      const acquireSpy = vi.spyOn(service as any, "acquireLaunchLock");
+      (service as any).isDestroyed = true;
+
+      await (service as any).launchWithLock(
+        "rDestroyed",
+        mockServer as unknown as Server,
+        {
+          retryEntry: {
+            roomId: "rDestroyed",
+            countdownEndsAt: 12345,
+            expired: true,
+          },
+        },
+      );
+
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect(restoreSpy).toHaveBeenCalledWith("rDestroyed", 12345);
+    });
+
+    it("releases acquired lock and restores persisted countdown if destroyed mid-acquire", async () => {
+      const restoreSpy = vi
+        .spyOn(service as any, "restorePersistedCountdownAfterDestroy")
+        .mockResolvedValueOnce(undefined);
+      const releaseSpy = vi
+        .spyOn(service as any, "releaseLaunchLock")
+        .mockResolvedValueOnce(undefined);
+      vi.spyOn(service as any, "acquireLaunchLock").mockImplementationOnce(
+        async () => {
+          (service as any).isDestroyed = true;
+          return { status: "acquired", token: "tok-1" };
+        },
+      );
+
+      await (service as any).launchWithLock(
+        "rDestroyedMid",
+        mockServer as unknown as Server,
+        {
+          retryEntry: {
+            roomId: "rDestroyedMid",
+            countdownEndsAt: 67890,
+            expired: true,
+          },
+        },
+      );
+
+      expect(releaseSpy).toHaveBeenCalledWith("rDestroyedMid", "tok-1");
+      expect(restoreSpy).toHaveBeenCalledWith("rDestroyedMid", 67890);
+    });
+
+    it("bails out of onModuleInit expired recovery when cancel generation changed during clear", async () => {
+      service.setServer(mockServer as unknown as Server);
+      const launchSpy = vi.spyOn(service as any, "launchWithLock");
+      vi.mocked(
+        (service as any).redis.getClient().smembers,
+      ).mockResolvedValueOnce(["rCancelInit"] as any);
+      vi.mocked((service as any).redis.getClient().get).mockResolvedValueOnce(
+        String(Date.now() - 1000),
+      );
+      vi.spyOn(
+        service as any,
+        "clearPersistedCountdown",
+      ).mockImplementationOnce(async () => {
+        (service as any).clearRecoveryRetryState("rCancelInit");
+        return true;
+      });
+
+      await (service as any).onModuleInit();
+      expect(launchSpy).not.toHaveBeenCalled();
+    });
+
+    it("replaces an existing retry timer and bails out on destroyed, cancelGen, and replaced entry guards", async () => {
+      vi.useFakeTimers();
+      try {
+        const existingTimer = setTimeout(() => {}, 99_999);
+        (service as any).recoveryRetryTimers.set("rReplace", existingTimer);
+        const launchSpy = vi.spyOn(service as any, "launchWithLock");
+        const endsAt = Date.now() + 5000;
+
+        // 1) Destroyed before timer fires
+        (service as any).scheduleBusyLockRetry(
+          "rReplace",
+          mockServer as unknown as Server,
+          { roomId: "rReplace", countdownEndsAt: endsAt, expired: true },
+        );
+        (service as any).isDestroyed = true;
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(launchSpy).not.toHaveBeenCalled();
+        (service as any).isDestroyed = false;
+
+        // 2) Cancel generation bumped before timer fires
+        (service as any).scheduleBusyLockRetry(
+          "rGen",
+          mockServer as unknown as Server,
+          { roomId: "rGen", countdownEndsAt: endsAt, expired: true },
+        );
+        (service as any).cancelGenerations.set("rGen", 99);
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(launchSpy).not.toHaveBeenCalled();
+
+        // 3) expectedEntry replaced before timer fires
+        const origEntry = { countdownEndsAt: endsAt };
+        (service as any).lobbyCountdowns.set("rEntry", origEntry);
+        (service as any).scheduleBusyLockRetry(
+          "rEntry",
+          mockServer as unknown as Server,
+          { roomId: "rEntry", countdownEndsAt: endsAt, expired: true },
+          origEntry,
+        );
+        (service as any).lobbyCountdowns.set("rEntry", {
+          countdownEndsAt: endsAt + 1000,
+        });
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(launchSpy).not.toHaveBeenCalled();
+
+        // 4) Cancelled while awaiting getRoom
+        vi.mocked(roomService.getRoom).mockImplementationOnce(async () => {
+          (service as any).clearRecoveryRetryState("rAfterRoom");
+          return {
+            id: "rAfterRoom",
+            status: RoomStatus.COUNTDOWN,
+            currentMatchId: null,
+          } as any;
+        });
+        (service as any).scheduleBusyLockRetry(
+          "rAfterRoom",
+          mockServer as unknown as Server,
+          { roomId: "rAfterRoom", countdownEndsAt: endsAt, expired: true },
+        );
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(launchSpy).not.toHaveBeenCalled();
+
+        // 5) Cancelled while awaiting readPersistedCountdownEnd
+        vi.mocked(roomService.getRoom).mockResolvedValueOnce({
+          id: "rAfterPersist",
+          status: RoomStatus.COUNTDOWN,
+          currentMatchId: null,
+        } as any);
+        vi.mocked(
+          (service as any).redis.getClient().get,
+        ).mockImplementationOnce(async () => {
+          (service as any).clearRecoveryRetryState("rAfterPersist");
+          return String(endsAt);
+        });
+        (service as any).scheduleBusyLockRetry(
+          "rAfterPersist",
+          mockServer as unknown as Server,
+          { roomId: "rAfterPersist", countdownEndsAt: endsAt, expired: true },
+        );
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(launchSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("returns early in launchWithLock when cancelGeneration or expectedEntry mismatches", async () => {
+      const acquireSpy = vi.spyOn(service as any, "acquireLaunchLock");
+
+      await (service as any).launchWithLock(
+        "rStaleGen",
+        mockServer as unknown as Server,
+        { cancelGeneration: 42 },
+      );
+      expect(acquireSpy).not.toHaveBeenCalled();
+
+      const expected = { countdownEndsAt: Date.now() + 5000 };
+      (service as any).lobbyCountdowns.set("rStaleEntry", {
+        countdownEndsAt: Date.now() + 9000,
+      });
+      await (service as any).launchWithLock(
+        "rStaleEntry",
+        mockServer as unknown as Server,
+        { expectedEntry: expected },
+      );
+      expect(acquireSpy).not.toHaveBeenCalled();
+    });
+  });
 });
