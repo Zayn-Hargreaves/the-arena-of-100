@@ -833,6 +833,51 @@ describe("GameLoopService", () => {
         expect((svc as any).matchCommand.disposeStream).not.toHaveBeenCalled();
       });
 
+      it("skips cleanup when ownership lease changed while awaiting finish (resolve & reject)", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 1, leaseValue: "lease-old" })
+          .mockReturnValueOnce({ fence: 2, leaseValue: "lease-new" });
+
+        let resolveFinish!: () => void;
+        const finishPromise = new Promise<void>((r) => {
+          resolveFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-reacq-ok");
+        runner.timers.registerFinishPromise("m-reacq-ok", finishPromise);
+
+        const okTask = svc.forceFinishMatchForDisband("m-reacq-ok", "r-1");
+        resolveFinish();
+        expect(await okTask).toBeNull();
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(
+          (svc as any).matchCommand.deregisterMatch,
+        ).not.toHaveBeenCalled();
+        expect((svc as any).matchCommand.disposeStream).not.toHaveBeenCalled();
+
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 3, leaseValue: "lease-old-2" })
+          .mockReturnValueOnce({ fence: 4, leaseValue: "lease-new-2" });
+        let rejectFinish!: (err: Error) => void;
+        const failingPromise = new Promise<void>((_, r) => {
+          rejectFinish = r;
+        });
+        runner.timers.beginFinish("m-reacq-err");
+        runner.timers.registerFinishPromise("m-reacq-err", failingPromise);
+        runner.timers.beginRuntime("m-reacq-err");
+
+        const errTask = svc.forceFinishMatchForDisband("m-reacq-err", "r-1");
+        rejectFinish(new Error("old finish failed"));
+        await expect(errTask).rejects.toThrow("old finish failed");
+        expect(runner.timers.getRuntimeGeneration("m-reacq-err")).toBe(1);
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(
+          (svc as any).matchCommand.deregisterMatch,
+        ).not.toHaveBeenCalled();
+      });
+
       it("skips canTransition + transition when state machine is already FINISHED", async () => {
         // The SM reached FINISHED before this method ran (e.g. rapid
         // double-disband). We must not call transition() again (it would

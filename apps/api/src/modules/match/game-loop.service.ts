@@ -632,10 +632,19 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         select: { code: true },
       });
     });
-    await Promise.all([
-      this.roomCache.invalidateRoomDetails(roomId, updatedRoom?.code),
-      this.roomCache.invalidatePublicRooms(),
-    ]);
+    try {
+      await Promise.all([
+        this.roomCache.invalidateRoomDetails(roomId, updatedRoom?.code),
+        this.roomCache.invalidatePublicRooms(),
+      ]);
+    } catch (error) {
+      // Room.status=STARTING is already committed; failing cache invalidation
+      // must not abort launch and strand the room if Redis is briefly degraded.
+      this.logger.warn(
+        `Failed to invalidate room cache after acquiring launch lock for room ${roomId}`,
+        error,
+      );
+    }
   }
 
   private isRaceLostError(error: unknown): boolean {
@@ -878,19 +887,37 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       // so we do not revoke ownership out from under the natural finish.
       // Return null: the in-flight natural finish already broadcast its
       // own MATCH_FINISHED, so the caller MUST NOT re-emit.
+      const ownerBeforeWait = this.matchOwnership.getOwnershipSnapshot(matchId);
+      const canCleanupAfterAwait = (): boolean => {
+        const current = this.matchOwnership.getOwnershipSnapshot(matchId);
+        if (ownerBeforeWait === undefined) {
+          return current === undefined;
+        }
+        return (
+          current !== undefined &&
+          current.fence === ownerBeforeWait.fence &&
+          current.leaseValue === ownerBeforeWait.leaseValue
+        );
+      };
       try {
         await this.roundRunner.awaitFinish(matchId);
       } catch (err) {
-        // Clean up in-memory runtime bookkeeping (question IDs, expected
-        // answers, runtime generation) after natural finish fails. Keep
-        // disposeStream out of the error path so the stream stays available
-        // for recovery.
-        this.roundRunner.cancelMatchLoop(matchId);
-        // Release the lease and stop the consumer so another node can take
-        // over if natural finish failed during DB persistence (preserve the
-        // stream for recovery).
-        await this.matchOwnership.release(matchId);
-        this.matchCommand.deregisterMatch(matchId);
+        if (canCleanupAfterAwait()) {
+          // Clean up in-memory runtime bookkeeping (question IDs, expected
+          // answers, runtime generation) after natural finish fails. Keep
+          // disposeStream out of the error path so the stream stays available
+          // for recovery.
+          this.roundRunner.cancelMatchLoop(matchId);
+          // Release the lease and stop the consumer so another node can take
+          // over if natural finish failed during DB persistence (preserve the
+          // stream for recovery).
+          await this.matchOwnership.release(matchId);
+          this.matchCommand.deregisterMatch(matchId);
+        } else {
+          this.logger.warn(
+            `forceFinishMatchForDisband: ownership changed while awaiting failed finish for ${matchId}; skipping cleanup to protect new runtime`,
+          );
+        }
         throw err;
       }
       this.logger.log(
@@ -898,9 +925,12 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       );
       // Defence-in-depth: natural finish should have cleaned the lease and
       // stream; if it aborted early (lease lost) release/drop residuals here.
-      await this.matchOwnership.release(matchId);
-      this.matchCommand.deregisterMatch(matchId);
-      await this.matchCommand.disposeStream(matchId);
+      // Only run if we still hold the exact same lease captured before waiting.
+      if (ownerBeforeWait !== undefined && canCleanupAfterAwait()) {
+        await this.matchOwnership.release(matchId);
+        this.matchCommand.deregisterMatch(matchId);
+        await this.matchCommand.disposeStream(matchId);
+      }
       return null;
     }
 

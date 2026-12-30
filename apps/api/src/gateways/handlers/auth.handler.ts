@@ -751,23 +751,32 @@ export class AuthHandler extends BaseHandler {
           }
 
           if (room.currentMatchId) {
-            // B4b single-writer: forward `player_reconnect` to the owner's
-            // durable command stream instead of mutating stateMachine and
-            // blind-persisting from a potentially non-owner node.
-            const reconnectEnv = makeCommandEnvelope({
-              matchId: room.currentMatchId,
-              emittedByNodeId: this.cluster.nodeId,
-              body: {
-                type: "player_reconnect",
-                userId,
-              },
-            });
-            if (room.id === mostRecent.room.id) {
-              mostRecentReconnectEventId = reconnectEnv.eventId;
-            }
-            await this.matchCommand.forward(reconnectEnv);
+            const activeRoomId =
+              await this.matchService.getActiveRoomIdByMatchId(
+                room.currentMatchId,
+              );
             if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
               return;
+            }
+            if (activeRoomId === room.id) {
+              // B4b single-writer: forward `player_reconnect` to the owner's
+              // durable command stream instead of mutating stateMachine and
+              // blind-persisting from a potentially non-owner node.
+              const reconnectEnv = makeCommandEnvelope({
+                matchId: room.currentMatchId,
+                emittedByNodeId: this.cluster.nodeId,
+                body: {
+                  type: "player_reconnect",
+                  userId,
+                },
+              });
+              if (room.id === mostRecent.room.id) {
+                mostRecentReconnectEventId = reconnectEnv.eventId;
+              }
+              await this.matchCommand.forward(reconnectEnv);
+              if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+                return;
+              }
             }
           }
         }),

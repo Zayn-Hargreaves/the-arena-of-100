@@ -2875,7 +2875,7 @@ describe("MatchService", () => {
       ).toBe(false);
     });
 
-    it("unpins and evicts bootstrap state machine if room cache invalidation fails in createMatch", async () => {
+    it("logs warning and continues bootstrap when room cache invalidation fails in createMatch", async () => {
       vi.mocked(prisma.room.findUnique).mockResolvedValue({
         id: "r-inv-fail",
         players: [
@@ -2897,12 +2897,23 @@ describe("MatchService", () => {
         (service as any).roomCache,
         "invalidateRoomDetails",
       ).mockRejectedValueOnce(new Error("cache down"));
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
 
-      await expect(service.createMatch("r-inv-fail")).rejects.toThrow(
-        "cache down",
+      const created = await service.createMatch("r-inv-fail");
+
+      expect(created.id).toBe("m-inv-fail");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to invalidate room cache after createMatch for room r-inv-fail (match m-inv-fail)",
+        ),
+        expect.any(Error),
       );
-
-      expect((service as any).stateMachines.has("m-inv-fail")).toBe(false);
+      expect((service as any).stateMachines.has("m-inv-fail")).toBe(true);
+      expect(redis.set).toHaveBeenCalledWith(
+        "match:state:m-inv-fail",
+        expect.any(String),
+        expect.any(Number),
+      );
       expect(
         ((service as any).bootstrapPinnedMatches as Set<string>).has(
           "m-inv-fail",

@@ -300,8 +300,13 @@ export class MatchService implements OnModuleDestroy {
         this.roomCache.invalidatePublicRooms(),
       ]);
     } catch (error) {
-      this.evictStateMachine(match.id);
-      throw error;
+      // DB transaction already committed (Match row + Room.status=STARTING +
+      // currentMatchId). Throwing here would hide `match` from launchRoomMatch
+      // and skip orphaned-match rollback, stranding the room in STARTING.
+      this.logger.warn(
+        `Failed to invalidate room cache after createMatch for room ${roomId} (match ${match.id})`,
+        error,
+      );
     }
 
     // Persist state machine to Redis for crash recovery. This is the explicit

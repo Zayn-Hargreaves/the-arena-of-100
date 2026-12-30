@@ -36,6 +36,17 @@ describe("AuthHandler", () => {
     } as unknown as RoomService;
     matchService = {
       getStateMachine: vi.fn(),
+      getActiveRoomIdByMatchId: vi
+        .fn()
+        .mockImplementation(async (matchId: string) => {
+          const activeRooms =
+            (await roomService.getUserActiveRooms("any")) ?? [];
+          const found = activeRooms.find(
+            (rp: { room?: { currentMatchId?: string | null; id?: string } }) =>
+              rp.room?.currentMatchId === matchId,
+          );
+          return found?.room?.id;
+        }),
       persistStateMachine: vi.fn(),
       isOwnedMatch: vi.fn().mockReturnValue(false),
       evictStateMachine: vi.fn(),
@@ -739,6 +750,31 @@ describe("AuthHandler", () => {
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("skipping stale SNAPSHOT"),
       );
+    });
+
+    it("skips forwarding player_reconnect when match is no longer active", async () => {
+      vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+        {
+          joinedAt: new Date(),
+          room: {
+            id: "r1",
+            code: "ABC",
+            currentMatchId: "m-finished",
+            players: [{ userId: "u1", user: { username: "Alice" } }],
+          },
+        },
+      ] as any);
+      vi.mocked(matchService.getActiveRoomIdByMatchId).mockResolvedValueOnce(
+        undefined,
+      );
+
+      await handler.handleAuthenticate(client, { token: "t" });
+
+      expect(matchService.getActiveRoomIdByMatchId).toHaveBeenCalledWith(
+        "m-finished",
+      );
+      expect(matchCommand.forward).not.toHaveBeenCalled();
+      expect(matchCommand.waitForApplied).not.toHaveBeenCalled();
     });
 
     it("handles reconnection errors gracefully", async () => {
