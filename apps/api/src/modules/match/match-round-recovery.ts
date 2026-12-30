@@ -5,8 +5,14 @@ import {
   type RoundStartingPlayers,
   UNAVAILABLE,
 } from "@arena/game-core";
-import type { RoundState } from "@arena/shared";
+import type { EliminationReason, RoundState } from "@arena/shared";
 import type { QuestionService } from "../question/question.service";
+
+const VALID_ELIMINATION_REASONS = new Set<EliminationReason>([
+  "WRONG_ANSWER",
+  "TIMEOUT",
+  "AFK",
+]);
 
 export type RecoveryRound = Pick<
   RoundState,
@@ -26,6 +32,7 @@ export interface RoundEndContext {
   survivingIds: string[];
   eliminatedIds: string[];
   correctAnswer: string;
+  eliminatedReasons?: Record<string, EliminationReason>;
 }
 
 export interface RoundRecoveryContext {
@@ -125,6 +132,10 @@ export async function recoverRoundEnd(
       survivingIds,
       eliminatedIds: recoveredEliminatedIds,
       correctAnswer,
+      eliminatedReasons: extractRecoveryEliminatedReasons(
+        roundEvaluatedEvents[0]?.payload,
+        recoveredEliminatedIds,
+      ),
     };
   }
 
@@ -245,4 +256,36 @@ export function getRecoveryEliminatedIdsFromEventLog(
   }
 
   return [...eliminatedIds];
+}
+
+function extractRecoveryEliminatedReasons(
+  payload: unknown,
+  eliminatedIds: string[],
+): Record<string, EliminationReason> | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const raw = (payload as { eliminatedReasons?: unknown }).eliminatedReasons;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+
+  const record = raw as Record<string, unknown>;
+  if (Object.keys(record).length !== eliminatedIds.length) {
+    return undefined;
+  }
+
+  const reasons: Record<string, EliminationReason> = {};
+  for (const playerId of eliminatedIds) {
+    if (!Object.prototype.hasOwnProperty.call(record, playerId)) {
+      return undefined;
+    }
+    const reason = record[playerId];
+    if (
+      typeof reason !== "string" ||
+      !VALID_ELIMINATION_REASONS.has(reason as EliminationReason)
+    ) {
+      return undefined;
+    }
+    reasons[playerId] = reason as EliminationReason;
+  }
+  return reasons;
 }

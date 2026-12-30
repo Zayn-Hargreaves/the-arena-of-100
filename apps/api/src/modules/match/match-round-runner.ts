@@ -1514,11 +1514,9 @@ export class MatchRoundRunner {
 
       // 8. Broadcast trimmed ROUND_ENDED delta with batched eliminatedReasons
       // (KHÔNG gửi correctAnswer trong question object)
-      const eliminatedReasons = this.buildEliminatedReasons(
-        stateMachine,
-        state,
-        eliminatedIds,
-      );
+      const eliminatedReasons =
+        roundEndContext.eliminatedReasons ??
+        this.buildEliminatedReasons(stateMachine, state, eliminatedIds);
       emitRoundEnded({
         server,
         roomId,

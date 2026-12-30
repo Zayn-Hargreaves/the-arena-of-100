@@ -361,4 +361,58 @@ describe("MatchRoundRunner recovery event validation", () => {
       expect.objectContaining({ eliminatedPlayerIds: [] }),
     );
   });
+
+  it("uses eliminatedReasons from validated ROUND_EVALUATED during recovery even if player online state later changed", async () => {
+    const { state, round, stateMachine } = buildRecoveryContext([
+      {
+        type: "ROUND_EVALUATED",
+        payload: {
+          roundNo: 1,
+          eliminatedIds: ["p2"],
+          eliminatedReasons: { p2: "AFK" },
+        },
+        timestamp: 1,
+      },
+    ]);
+    round.answers.delete("p2");
+    // Simulate p2 disconnecting after ROUND_EVALUATED was logged on the prior node.
+    state.players.get("p2")!.isOnline = false;
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({
+        eliminatedPlayerIds: ["p2"],
+        eliminatedReasons: { p2: "AFK" },
+      }),
+    );
+  });
+
+  it("falls back to buildEliminatedReasons when ROUND_EVALUATED lacks eliminatedReasons", async () => {
+    const { state, round, stateMachine } = buildRecoveryContext([
+      {
+        type: "ROUND_EVALUATED",
+        payload: {
+          roundNo: 1,
+          eliminatedIds: ["p2"],
+        },
+        timestamp: 1,
+      },
+    ]);
+    round.answers.delete("p2");
+    state.players.get("p2")!.isOnline = false;
+    const { runner } = buildRunner(stateMachine, questionService, roomService);
+
+    await (runner as any).endRound("match-1", "room-1", mockServer);
+
+    expect(emitSpy).toHaveBeenCalledWith(
+      ServerEvent.ROUND_ENDED,
+      expect.objectContaining({
+        eliminatedPlayerIds: ["p2"],
+        eliminatedReasons: { p2: "TIMEOUT" },
+      }),
+    );
+  });
 });

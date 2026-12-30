@@ -303,6 +303,14 @@
     "optionD": "D) Quay lại trang chủ làm trận mới!",
     "timeRemaining": "HẾT GIỜ SAU:"
   },
+  "ErrorPage": {
+    "badge": "Lỗi không mong muốn",
+    "title": "Đã xảy ra sự cố",
+    "description": "Đã có lỗi bất ngờ khi hiển thị trang này. Bạn có thể thử lại hoặc quay về trang chủ đấu trường.",
+    "reference": "Mã tham chiếu: {digest}",
+    "tryAgain": "Thử lại",
+    "goHome": "Về trang chủ"
+  },
   "Game": {
     "professorSupervisorLabel": "Bàn Giám Sát Của Giáo Sư",
     "matchingTitle": "Trận Đấu Đang Diễn Ra",
