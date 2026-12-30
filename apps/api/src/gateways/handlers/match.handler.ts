@@ -98,14 +98,14 @@ export class MatchHandler extends BaseHandler {
         const userId = this.requireAuth(client);
 
         // Batch 4: avoid calling getStateMachine() on non-owner nodes so they
-        // do not hydrate and retain state machines they do not own. If the
-        // machine is already cached locally (owner / warm cache), run fast
-        // roster and DISCONNECTED pre-checks. Otherwise verify match existence
-        // via lightweight room lookup and let the owner authoritatively check
-        // roster/status when consuming the forwarded command.
-        const stateMachine = this.matchService.getCachedStateMachine(
-          payload.matchId,
-        );
+        // do not hydrate and retain state machines they do not own. Only run
+        // the fast immutable-roster pre-check from local cache when this node
+        // owns the match. Do NOT reject DISCONNECTED here — a player_reconnect
+        // command may already be ahead of SUBMIT_ANSWER in the stream; the
+        // owner's consumer checks DISCONNECTED authoritatively in order.
+        const stateMachine = this.matchService.isOwnedMatch(payload.matchId)
+          ? this.matchService.getCachedStateMachine(payload.matchId)
+          : undefined;
         if (stateMachine) {
           // Drop-in spectating baseline: gate answer submission on the
           // server so a late-joiner who is not a registered player in the
@@ -114,17 +114,6 @@ export class MatchHandler extends BaseHandler {
           const isPlayerInMatch = stateMachine.getState().players.has(userId);
           if (!isPlayerInMatch) {
             throw new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER);
-          }
-
-          // M6 fix: emit a distinct error code for DISCONNECTED players.
-          // Without this, a player who just lost their socket (e.g.
-          // brief network blip) would see "Bạn không ở trong phòng này"
-          // — confusing because they ARE in the room, just temporarily
-          // offline. The frontend can use PLAYER_DISCONNECTED to drive
-          // a reconnect flow instead of an error toast.
-          const player = stateMachine.getState().players.get(userId);
-          if (player?.status === PlayerStatus.DISCONNECTED) {
-            throw new RoomError(ErrorCode.PLAYER_DISCONNECTED);
           }
         } else {
           const roomId = await this.matchService.getRoomIdByMatchId(

@@ -46,6 +46,7 @@ describe("MatchHandler", () => {
     matchService = {
       getStateMachine: vi.fn(),
       getCachedStateMachine: vi.fn(),
+      isOwnedMatch: vi.fn().mockReturnValue(true),
       persistStateMachine: vi.fn(),
       getRoomIdByMatchId: vi.fn().mockResolvedValue("r1"),
     } as unknown as MatchService;
@@ -253,7 +254,10 @@ describe("MatchHandler", () => {
     });
 
     it("does NOT call getStateMachine on non-owner SUBMIT_ANSWER path (avoids hydrating stateMachines)", async () => {
-      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(undefined);
+      vi.mocked(matchService.isOwnedMatch).mockReturnValue(false);
+      vi.mocked(matchService.getCachedStateMachine).mockReturnValue(
+        activeMachine(),
+      );
       vi.mocked(matchService.getRoomIdByMatchId).mockResolvedValue("r1");
 
       await handler.handleSubmitAnswer(client, {
@@ -265,6 +269,7 @@ describe("MatchHandler", () => {
       });
 
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(matchService.getCachedStateMachine).not.toHaveBeenCalled();
       expect(matchService.getRoomIdByMatchId).toHaveBeenCalledWith("m1");
       expect(matchCommand.forward).toHaveBeenCalledTimes(1);
     });
@@ -315,7 +320,7 @@ describe("MatchHandler", () => {
       );
     });
 
-    it("rejects a DISCONNECTED player with PLAYER_DISCONNECTED and does not forward", async () => {
+    it("forwards answer for a DISCONNECTED player in cache so owner checks after queued reconnect", async () => {
       const machine = {
         getState: vi.fn().mockReturnValue({
           roomId: "r1",
@@ -337,8 +342,8 @@ describe("MatchHandler", () => {
         clientTimestamp: 1234567890,
       });
 
-      expect(matchCommand.forward).not.toHaveBeenCalled();
-      expect(client.emit).toHaveBeenCalledWith(
+      expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+      expect(client.emit).not.toHaveBeenCalledWith(
         ServerEvent.ERROR,
         expect.objectContaining({ code: ErrorCode.PLAYER_DISCONNECTED }),
       );

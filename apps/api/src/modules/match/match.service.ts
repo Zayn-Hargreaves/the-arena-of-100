@@ -190,6 +190,7 @@ export class MatchService implements OnModuleDestroy {
   private readonly logger = new Logger(MatchService.name);
   private readonly stateMachines = new Map<string, MatchStateMachine>();
   private readonly stateMachineLastAccess = new Map<string, number>();
+  private readonly bootstrapPinnedMatches = new Set<string>();
   // Per-match state revision this node has applied (B2c fenced CAS), BOUND to
   // the ownership fence it was written under. A cached revision is only valid
   // for its own ownership epoch: after a takeover / handoff the fence advances
@@ -286,14 +287,22 @@ export class MatchService implements OnModuleDestroy {
     const match = txResult.created;
     const updatedRoom = txResult.updatedRoom;
 
-    // Initialize state machine only after the DB transaction commits
+    // Initialize state machine only after the DB transaction commits.
+    // Pin as bootstrap until Redis holds a copy so a full owned cache (500)
+    // cannot immediately evict the newly created match before its first persist.
     const stateMachine = new MatchStateMachine(match.id, roomId, playerInfos);
+    this.bootstrapPinnedMatches.add(match.id);
     this.setCachedStateMachine(match.id, stateMachine);
 
-    await Promise.all([
-      this.roomCache.invalidateRoomDetails(roomId, updatedRoom?.code),
-      this.roomCache.invalidatePublicRooms(),
-    ]);
+    try {
+      await Promise.all([
+        this.roomCache.invalidateRoomDetails(roomId, updatedRoom?.code),
+        this.roomCache.invalidatePublicRooms(),
+      ]);
+    } catch (error) {
+      this.evictStateMachine(match.id);
+      throw error;
+    }
 
     // Persist state machine to Redis for crash recovery. This is the explicit
     // bootstrap write: it runs BEFORE ownership is acquired (no owner/fence/
@@ -345,8 +354,14 @@ export class MatchService implements OnModuleDestroy {
     return match?.roomId;
   }
 
-  private isOwnedMatch(matchId: string): boolean {
+  isOwnedMatch(matchId: string): boolean {
     return this.matchOwnership.getOwnershipSnapshot(matchId) !== undefined;
+  }
+
+  private isStateMachinePinned(matchId: string): boolean {
+    return (
+      this.isOwnedMatch(matchId) || this.bootstrapPinnedMatches.has(matchId)
+    );
   }
 
   private ensureCacheSweepTimer(): void {
@@ -367,7 +382,7 @@ export class MatchService implements OnModuleDestroy {
       this.stateMachineLastAccess,
       STATE_MACHINE_CACHE_MAX_SIZE,
       STATE_MACHINE_CACHE_TTL_MS,
-      (id) => this.isOwnedMatch(id),
+      (id) => this.isStateMachinePinned(id),
     );
   }
 
@@ -419,7 +434,7 @@ export class MatchService implements OnModuleDestroy {
       this.stateMachineLastAccess,
       STATE_MACHINE_CACHE_MAX_SIZE,
       STATE_MACHINE_CACHE_TTL_MS,
-      (id) => this.isOwnedMatch(id),
+      (id) => this.isStateMachinePinned(id),
       now,
     );
     this.pruneMapCache(
@@ -443,7 +458,7 @@ export class MatchService implements OnModuleDestroy {
     const lastAccess = this.stateMachineLastAccess.get(matchId);
     if (
       lastAccess !== undefined &&
-      !this.isOwnedMatch(matchId) &&
+      !this.isStateMachinePinned(matchId) &&
       Date.now() - lastAccess > STATE_MACHINE_CACHE_TTL_MS
     ) {
       this.stateMachines.delete(matchId);
@@ -500,6 +515,7 @@ export class MatchService implements OnModuleDestroy {
    * observed by a later apply, resume, or presence sweep.
    */
   evictStateMachine(matchId: string): void {
+    this.bootstrapPinnedMatches.delete(matchId);
     this.stateMachines.delete(matchId);
     this.stateMachineLastAccess.delete(matchId);
     this.botPlayerIdsCache.delete(matchId);
@@ -638,6 +654,7 @@ export class MatchService implements OnModuleDestroy {
         // (broadcast must be skipped) rather than clobber.
         if (opts.allowBlindBootstrap) {
           await this.redis.set(stateKey(matchId), blob, STATE_TTL_SEC);
+          this.bootstrapPinnedMatches.delete(matchId);
           return "BLIND";
         }
         this.logger.warn(
@@ -893,6 +910,7 @@ export class MatchService implements OnModuleDestroy {
     this.pendingGenerationInvalidations.clear();
     this.stateMachines.clear();
     this.stateMachineLastAccess.clear();
+    this.bootstrapPinnedMatches.clear();
     this.botPlayerIdsCache.clear();
     this.botPlayerIdsLastAccess.clear();
     this.revisions.clear();
@@ -1344,6 +1362,7 @@ export class MatchService implements OnModuleDestroy {
     }
 
     // Only after Redis is clean do we drop the in-memory entry.
+    this.bootstrapPinnedMatches.delete(matchId);
     this.stateMachines.delete(matchId);
     this.stateMachineLastAccess.delete(matchId);
     this.botPlayerIdsCache.delete(matchId);
@@ -1459,7 +1478,7 @@ export class MatchService implements OnModuleDestroy {
 
     await tx.$executeRaw(Prisma.sql`
       UPDATE "users" AS u
-      SET "elo" = u."elo" + v."delta"
+      SET "elo" = u."elo" + v."delta", "updatedAt" = NOW()
       FROM (VALUES ${Prisma.join(valueRows)}) AS v("id", "delta")
       WHERE u."id" = v."id"
     `);

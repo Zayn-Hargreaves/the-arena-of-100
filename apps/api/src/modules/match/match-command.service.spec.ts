@@ -1969,6 +1969,33 @@ describe("MatchCommandService (B4a)", () => {
       expect(scard).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET);
       expect(spop).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 5);
     });
+
+    it("does not stick cooldown or fail dead-letter when boundDeadLetterSet scard throws", async () => {
+      const expire = vi.fn().mockResolvedValue(1);
+      const scard = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("redis timeout"))
+        .mockResolvedValueOnce(1002);
+      const spop = vi.fn().mockResolvedValue(["old-1", "old-2"]);
+      redis.getClient = vi.fn().mockReturnValue({ expire, scard, spop });
+
+      await service.processEntry("m1", { id: "1-1", data: "garbage" }, server);
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "1-1",
+      );
+      expect(spop).not.toHaveBeenCalled();
+
+      // Next dead-letter entry must retry scard immediately instead of waiting 1h
+      await service.processEntry("m1", { id: "1-2", data: "garbage" }, server);
+      expect(scard).toHaveBeenCalledTimes(2);
+      expect(spop).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 2);
+
+      // Once a sweep succeeds, the next entry within the interval skips scard
+      await service.processEntry("m1", { id: "1-3", data: "garbage" }, server);
+      expect(scard).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe("player_reconnect (B4b single-writer)", () => {
@@ -2036,6 +2063,167 @@ describe("MatchCommandService (B4a)", () => {
         "evt-rc-retry",
       );
       expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("leaves player_reconnect pending when dedup sismember throws", async () => {
+      redis.sismember.mockRejectedValueOnce(new Error("redis down"));
+
+      await service.processEntry(
+        "m1",
+        { id: "10-3", data: JSON.stringify(reconnectEnv("evt-rc-sismember")) },
+        server,
+      );
+
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("leaves player_reconnect pending when state machine is missing", async () => {
+      matchService.getStateMachine.mockResolvedValueOnce(undefined);
+
+      await service.processEntry(
+        "m1",
+        { id: "10-4", data: JSON.stringify(reconnectEnv("evt-rc-missing")) },
+        server,
+      );
+
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("still XACKs player_reconnect when sadd applied marker fails after APPLIED persist", async () => {
+      const sm = { reconnectPlayer: vi.fn() };
+      matchService.getStateMachine.mockResolvedValueOnce(sm);
+      matchService.persistStateMachine.mockResolvedValueOnce("APPLIED");
+      redis.sadd.mockRejectedValueOnce(new Error("sadd failed"));
+
+      await service.processEntry(
+        "m1",
+        { id: "10-5", data: JSON.stringify(reconnectEnv("evt-rc-sadd-fail")) },
+        server,
+      );
+
+      expect(sm.reconnectPlayer).toHaveBeenCalledWith("u1");
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "10-5",
+      );
+    });
+  });
+
+  describe("submit_answer roster and disconnected authoritative checks", () => {
+    beforeEach(() => {
+      service.setSideEffects({
+        publishAnswerResult: vi.fn(),
+        checkEarlyTermination: vi.fn().mockResolvedValue(undefined),
+      });
+    });
+
+    const answerEnv = (
+      eventId: string,
+      userId: string,
+      submissionId: string,
+    ) => ({
+      eventId,
+      schemaVersion: 1 as const,
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      emittedAt: 1000,
+      body: {
+        type: "submit_answer" as const,
+        userId,
+        answer: "A",
+        submissionId,
+        clientTs: 1000,
+        commandId: `cmd-${submissionId}`,
+      },
+    });
+
+    it("rejects spectator with SPECTATOR_CANNOT_ANSWER and XACKs without calling submitAnswer", async () => {
+      const sm = {
+        getState: () => ({
+          roomId: "r1",
+          currentRoundNo: 1,
+          players: new Map([["u-other", { status: "ACTIVE" }]]),
+        }),
+        getCurrentRound: () => ({ roundNo: 1, answers: new Map() }),
+        submitAnswer: vi.fn(),
+      };
+      matchService.getStateMachine.mockResolvedValueOnce(sm);
+      const emit = vi.fn();
+      const serverWithTo = {
+        ...server,
+        to: vi.fn().mockReturnValue({ emit }),
+      } as unknown as Server;
+
+      await service.processEntry(
+        "m1",
+        {
+          id: "11-0",
+          data: JSON.stringify(answerEnv("evt-spec", "u-spec", "sub-spec")),
+        },
+        serverWithTo,
+      );
+
+      expect(sm.submitAnswer).not.toHaveBeenCalled();
+      expect(serverWithTo.to).toHaveBeenCalledWith("player:u-spec");
+      expect(emit).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({
+          code: ErrorCode.SPECTATOR_CANNOT_ANSWER,
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          submissionId: "sub-spec",
+        }),
+      );
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "11-0",
+      );
+    });
+
+    it("rejects disconnected player with PLAYER_DISCONNECTED and XACKs without calling submitAnswer", async () => {
+      const sm = {
+        getState: () => ({
+          roomId: "r1",
+          currentRoundNo: 1,
+          players: new Map([["u-dc", { status: "DISCONNECTED" }]]),
+        }),
+        getCurrentRound: () => ({ roundNo: 1, answers: new Map() }),
+        submitAnswer: vi.fn(),
+      };
+      matchService.getStateMachine.mockResolvedValueOnce(sm);
+      const emit = vi.fn();
+      const serverWithTo = {
+        ...server,
+        to: vi.fn().mockReturnValue({ emit }),
+      } as unknown as Server;
+
+      await service.processEntry(
+        "m1",
+        {
+          id: "11-1",
+          data: JSON.stringify(answerEnv("evt-dc", "u-dc", "sub-dc")),
+        },
+        serverWithTo,
+      );
+
+      expect(sm.submitAnswer).not.toHaveBeenCalled();
+      expect(serverWithTo.to).toHaveBeenCalledWith("player:u-dc");
+      expect(emit).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({
+          code: ErrorCode.PLAYER_DISCONNECTED,
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          submissionId: "sub-dc",
+        }),
+      );
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "11-1",
+      );
     });
   });
 

@@ -878,7 +878,16 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       // so we do not revoke ownership out from under the natural finish.
       // Return null: the in-flight natural finish already broadcast its
       // own MATCH_FINISHED, so the caller MUST NOT re-emit.
-      await this.roundRunner.awaitFinish(matchId);
+      try {
+        await this.roundRunner.awaitFinish(matchId);
+      } catch (err) {
+        // Release the lease and stop the consumer so another node can take
+        // over if natural finish failed during DB persistence (preserve the
+        // stream for recovery).
+        await this.matchOwnership.release(matchId);
+        this.matchCommand.deregisterMatch(matchId);
+        throw err;
+      }
       this.logger.log(
         `forceFinishMatchForDisband: match ${matchId} awaited in-flight finish`,
       );

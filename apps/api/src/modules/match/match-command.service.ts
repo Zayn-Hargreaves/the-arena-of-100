@@ -762,11 +762,12 @@ export class MatchCommandService implements OnModuleDestroy {
       ) {
         return;
       }
-      this.lastDeadLetterSweepAt = now;
       if (
         typeof client.scard === "function" &&
         typeof client.spop === "function"
       ) {
+        // Best-effort approximate trim across nodes; advance cooldown only
+        // after Redis responds so a transient error doesn't mute sweeps for 1h.
         const count = await client.scard(CMD_DEAD_LETTER_SET);
         if (count > CMD_DEAD_LETTER_MAX_MATCHES) {
           const excess = count - CMD_DEAD_LETTER_MAX_MATCHES;
@@ -775,6 +776,7 @@ export class MatchCommandService implements OnModuleDestroy {
             `boundDeadLetterSet: trimmed ${excess} entries from ${CMD_DEAD_LETTER_SET} (cap=${CMD_DEAD_LETTER_MAX_MATCHES})`,
           );
         }
+        this.lastDeadLetterSweepAt = now;
       }
     } catch (err) {
       this.logger.warn(

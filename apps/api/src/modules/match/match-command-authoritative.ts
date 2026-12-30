@@ -133,6 +133,8 @@ export async function applyAnswerCommand(
         new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER),
         { submissionId: env.body.submissionId },
       );
+      // Terminal rejection: ack the stream entry without retrying (same
+      // ackable no-op semantics as the submitAnswer catch branch below).
       return "DUPLICATE_SUBMISSION";
     }
     if (player.status === PlayerStatus.DISCONNECTED) {
@@ -145,6 +147,8 @@ export async function applyAnswerCommand(
         new RoomError(ErrorCode.PLAYER_DISCONNECTED),
         { submissionId: env.body.submissionId },
       );
+      // Terminal rejection: ack the stream entry without retrying (same
+      // ackable no-op semantics as the submitAnswer catch branch below).
       return "DUPLICATE_SUBMISSION";
     }
   }

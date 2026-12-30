@@ -2290,24 +2290,27 @@ describe("MatchService", () => {
       expect(rawCalls).toHaveLength(2);
       // match_players rows: (matchId, userId, score, cardsPlayed, classId, eloBefore, eloAfter, eloDelta)
       expect(rawCalls[0][0].sql).toContain('UPDATE "match_players"');
-      expect(rawCalls[0][0].values).toEqual(
-        expect.arrayContaining([
-          "m1",
-          "u1",
-          149,
-          0,
-          null,
-          1200,
-          1216,
-          16,
-          "u2",
-          110,
-          1184,
-          -16,
-        ]),
-      );
-      // users rows: (id, delta)
+      expect(rawCalls[0][0].values).toEqual([
+        "m1",
+        "u1",
+        149,
+        0,
+        null,
+        1200,
+        1216,
+        16,
+        "m1",
+        "u2",
+        110,
+        0,
+        null,
+        1200,
+        1184,
+        -16,
+      ]);
+      // users rows: (id, delta) and updatedAt refresh
       expect(rawCalls[1][0].sql).toContain('UPDATE "users"');
+      expect(rawCalls[1][0].sql).toContain('"updatedAt" = NOW()');
       expect(rawCalls[1][0].values).toEqual(["u1", 16, "u2", -16]);
     });
 
@@ -2640,6 +2643,136 @@ describe("MatchService", () => {
 
       service.onModuleDestroy();
       expect(smMap.size).toBe(0);
+    });
+
+    it("getCachedStateMachine evicts expired non-owned entry but keeps expired owned entry", () => {
+      const smMap = (service as any).stateMachines as Map<string, unknown>;
+      const accessMap = (service as any).stateMachineLastAccess as Map<
+        string,
+        number
+      >;
+      const fakeOwned = { id: "owned" };
+      const fakeStale = { id: "stale" };
+      const oldTs = Date.now() - STATE_MACHINE_CACHE_TTL_MS - 1_000;
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockImplementation((id) =>
+        id === "owned-ttl"
+          ? { fence: 1, leaseValue: "node-a:1", roomId: "r1" }
+          : undefined,
+      );
+
+      smMap.set("owned-ttl", fakeOwned);
+      accessMap.set("owned-ttl", oldTs);
+      smMap.set("stale-ttl", fakeStale);
+      accessMap.set("stale-ttl", oldTs);
+
+      expect(service.getCachedStateMachine("stale-ttl")).toBeUndefined();
+      expect(smMap.has("stale-ttl")).toBe(false);
+      expect(service.getCachedStateMachine("owned-ttl")).toBe(fakeOwned);
+      expect(smMap.has("owned-ttl")).toBe(true);
+    });
+
+    it("applyUserEloIncrements skips empty and zero-delta entries without running raw SQL", async () => {
+      const executeRaw = vi.fn().mockResolvedValue(1);
+      const tx = { $executeRaw: executeRaw } as any;
+
+      await (service as any).applyUserEloIncrements([], tx);
+      await (service as any).applyUserEloIncrements(
+        [{ userId: "u1", delta: 0 }],
+        tx,
+      );
+      expect(executeRaw).not.toHaveBeenCalled();
+
+      await (service as any).applyUserEloIncrements(
+        [
+          { userId: "u1", delta: 0 },
+          { userId: "u2", delta: 12 },
+        ],
+        tx,
+      );
+      expect(executeRaw).toHaveBeenCalledTimes(1);
+      expect(executeRaw.mock.calls[0][0].sql).toContain('"updatedAt" = NOW()');
+      expect(executeRaw.mock.calls[0][0].values).toEqual(["u2", 12]);
+    });
+
+    it("pins bootstrap state machine during createMatch when cache already holds 500 owned matches", async () => {
+      const smMap = (service as any).stateMachines as Map<string, unknown>;
+      const accessMap = (service as any).stateMachineLastAccess as Map<
+        string,
+        number
+      >;
+      const now = Date.now();
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockImplementation((id) =>
+        id.startsWith("owned-")
+          ? { fence: 1, leaseValue: "node-a:1", roomId: "r-owned" }
+          : undefined,
+      );
+      for (let i = 0; i < STATE_MACHINE_CACHE_MAX_SIZE; i++) {
+        smMap.set(`owned-${i}`, {});
+        accessMap.set(`owned-${i}`, now);
+      }
+
+      vi.mocked(prisma.room.findUnique).mockResolvedValue({
+        id: "r-boot",
+        players: [
+          { user: { id: "u1", username: "Alice" } },
+          { user: { id: "u2", username: "Bob" } },
+        ],
+      } as any);
+      vi.mocked(prisma.match.create).mockResolvedValue({
+        id: "m-boot",
+        roomId: "r-boot",
+      } as any);
+      vi.mocked(prisma.matchPlayer.createMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({ code: "BOOT" } as any);
+
+      await service.createMatch("r-boot");
+
+      expect(smMap.has("m-boot")).toBe(true);
+      expect(redis.set).toHaveBeenCalledWith(
+        "match:state:m-boot",
+        expect.any(String),
+        expect.any(Number),
+      );
+      expect(
+        ((service as any).bootstrapPinnedMatches as Set<string>).has("m-boot"),
+      ).toBe(false);
+    });
+
+    it("unpins and evicts bootstrap state machine if room cache invalidation fails in createMatch", async () => {
+      vi.mocked(prisma.room.findUnique).mockResolvedValue({
+        id: "r-inv-fail",
+        players: [
+          { user: { id: "u1", username: "Alice" } },
+          { user: { id: "u2", username: "Bob" } },
+        ],
+      } as any);
+      vi.mocked(prisma.match.create).mockResolvedValue({
+        id: "m-inv-fail",
+        roomId: "r-inv-fail",
+      } as any);
+      vi.mocked(prisma.matchPlayer.createMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({
+        code: "FAIL",
+      } as any);
+      vi.spyOn(
+        (service as any).roomCache,
+        "invalidateRoomDetails",
+      ).mockRejectedValueOnce(new Error("cache down"));
+
+      await expect(service.createMatch("r-inv-fail")).rejects.toThrow(
+        "cache down",
+      );
+
+      expect((service as any).stateMachines.has("m-inv-fail")).toBe(false);
+      expect(
+        ((service as any).bootstrapPinnedMatches as Set<string>).has(
+          "m-inv-fail",
+        ),
+      ).toBe(false);
     });
   });
 

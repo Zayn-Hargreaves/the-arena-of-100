@@ -794,6 +794,7 @@ describe("GameLoopService", () => {
 
         // Let one microtask tick pass; the in-flight promise is still pending
         await Promise.resolve();
+        expect((svc as any).matchOwnership.release).not.toHaveBeenCalled();
         // Resolve the in-flight finish
         resolveFinish();
         expect(await result).toBeNull();
@@ -801,6 +802,29 @@ describe("GameLoopService", () => {
         // finishMatch must NOT have been called (the natural finish owns the emission)
         expect(matchService.finishMatch).not.toHaveBeenCalled();
         expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      });
+
+      it("releases lease and deregisters match when awaitFinish rejects", async () => {
+        const { svc } = buildService();
+        let rejectFinish!: (err: Error) => void;
+        const finishPromise = new Promise<void>((_, r) => {
+          rejectFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-fail");
+        runner.timers.registerFinishPromise("m-fail", finishPromise);
+
+        const result = svc.forceFinishMatchForDisband("m-fail", "r-fail");
+        rejectFinish(new Error("db write failed"));
+
+        await expect(result).rejects.toThrow("db write failed");
+        expect((svc as any).matchOwnership.release).toHaveBeenCalledWith(
+          "m-fail",
+        );
+        expect((svc as any).matchCommand.deregisterMatch).toHaveBeenCalledWith(
+          "m-fail",
+        );
+        expect((svc as any).matchCommand.disposeStream).not.toHaveBeenCalled();
       });
 
       it("skips canTransition + transition when state machine is already FINISHED", async () => {
