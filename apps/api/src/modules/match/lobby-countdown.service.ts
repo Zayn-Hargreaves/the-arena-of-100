@@ -402,7 +402,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     }
 
     // 2. I/O-path: Query room state only when room is not yet counting down
-    const room = await this.roomService.getRoom(roomId);
+    const room = await this.roomService.getRoom(roomId, { skipCache: true });
     if (!this.canStartPublicCountdown(room)) {
       return null;
     }
@@ -640,6 +640,35 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
               );
               return;
             }
+            const persistedEnd = await readPersistedCountdownEnd(
+              this.redis.getClient(),
+              roomId,
+            );
+            if (
+              this.isDestroyed ||
+              this.getCancelGeneration(roomId) !== cancelGen ||
+              (expectedEntry &&
+                this.lobbyCountdowns.get(roomId) !== expectedEntry)
+            ) {
+              return;
+            }
+            const retryEndsAt =
+              expectedEntry?.countdownEndsAt ?? nextEntry.countdownEndsAt;
+            if (
+              persistedEnd.kind === "present" &&
+              persistedEnd.value !== retryEndsAt
+            ) {
+              if (
+                expectedEntry &&
+                this.lobbyCountdowns.get(roomId) === expectedEntry
+              ) {
+                this.lobbyCountdowns.delete(roomId);
+              }
+              this.logger.log(
+                `Skipping busy-lock retry for room ${roomId}: persisted countdown changed (${persistedEnd.value} !== ${retryEndsAt})`,
+              );
+              return;
+            }
             await this.launchWithLock(roomId, server, {
               expectedEntry,
               retryEntry: nextEntry,
@@ -737,7 +766,11 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
           roomId,
           server,
           options?.retryEntry ??
-            makePendingRecoveryEntry(roomId, Date.now(), true),
+            makePendingRecoveryEntry(
+              roomId,
+              options?.expectedEntry?.countdownEndsAt ?? Date.now(),
+              true,
+            ),
           options?.expectedEntry,
         );
         return;
@@ -854,7 +887,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       // status=COUNTDOWN and no currentMatchId); otherwise skip the
       // status change and only clear the stale persisted countdown.
       const cancelGen = this.getCancelGeneration(entry.roomId);
-      void this.roomService
+      const rollbackPromise = this.roomService
         .updateRoomStatus(entry.roomId, RoomStatus.WAITING, null, {
           expectedStatus: RoomStatus.COUNTDOWN,
           expectedCurrentMatchId: null,
@@ -867,8 +900,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
             this.logger.warn(
               `Skipping WAITING rollback for room ${entry.roomId}: room is already active or the countdown was cleared; only clearing persisted countdown`,
             );
-            void this.clearPersistedCountdown(entry.roomId);
-            return;
+            return this.clearPersistedCountdown(entry.roomId);
           }
 
           if (this.server) {
@@ -880,7 +912,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
             });
           }
 
-          void this.clearPersistedCountdown(entry.roomId);
+          return this.clearPersistedCountdown(entry.roomId);
         })
         .catch((err) => {
           this.logger.error(
@@ -888,6 +920,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
             err,
           );
         });
+      void this.trackRecovery(rollbackPromise, entry.roomId);
       return;
     }
 
@@ -1009,7 +1042,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       this.pendingRecovery.some((e) => e.roomId === roomId);
     if (!countdown && !hasPendingRecovery) return;
 
-    const room = await this.roomService.getRoom(roomId);
+    const room = await this.roomService.getRoom(roomId, { skipCache: true });
     const leavingPlayerIdsSet = new Set(leavingPlayerIds);
     const remainingPlayersCount = room.players.filter(
       (p) => !leavingPlayerIdsSet.has(p.userId),

@@ -1073,7 +1073,9 @@ describe("RoomHandler", () => {
       expect(client.leave).toHaveBeenCalledWith("room:r-old");
       expect(client.leave).not.toHaveBeenCalledWith("room:r-new");
       expect(client.leave).not.toHaveBeenCalledWith("player:u1");
-      expect(roomService.getRoom).toHaveBeenCalledWith("r-old");
+      expect(roomService.getRoom).toHaveBeenCalledWith("r-old", {
+        skipCache: true,
+      });
       expect(roomService.getRoom).not.toHaveBeenCalledWith("r-new");
       expect(nspServer.to).toHaveBeenCalledWith("room:r-old");
       expect(prevEmit).toHaveBeenCalledWith(

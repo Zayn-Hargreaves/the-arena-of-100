@@ -1374,6 +1374,38 @@ describe("RoomService", () => {
       });
     });
 
+    it("passes skipCache: true to getRoom when replaying a pending leave transfer", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u2" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue(null);
+      (service as any).pendingLeaveTransfers.set("r1:u1", [
+        {
+          id: Symbol("pending"),
+          newHostId: "u2",
+          metadataChanged: true,
+          redisCleanupPending: false,
+          snapshotInvalidationPending: false,
+          removedCount: 0,
+          baselineVersion: 0,
+          sharedBaseline: null,
+        },
+      ]);
+      const getRoomSpy = vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u2",
+        players: [{ userId: "u2" }],
+      } as any);
+
+      const result = await service.leaveRoomWithResult("r1", "u1");
+
+      expect(getRoomSpy).toHaveBeenCalledWith("r1", { skipCache: true });
+      expect(result).toEqual({
+        room: { id: "r1", hostId: "u2", players: [{ userId: "u2" }] },
+        newHostId: "u2",
+      });
+    });
+
     it("marks PRIVATE WAITING room FINISHED and invalidates snapshot when last host leaves", async () => {
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
         { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },

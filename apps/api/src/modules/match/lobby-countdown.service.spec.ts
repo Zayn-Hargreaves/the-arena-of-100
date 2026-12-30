@@ -1998,6 +1998,132 @@ describe("LobbyCountdownService", () => {
         expect(persistSpy).not.toHaveBeenCalled();
         expect((svc as any).cancelGenerations.size).toBe(0);
       });
+
+      it("skips busy-lock retry when persisted countdown deadline changed on another node", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc, redis } = buildLobbyCountdown();
+          const svcRoomService = (svc as any).roomService;
+          const oldDeadline = Date.now() - 1000;
+          const newDeadline = Date.now() + 5000;
+          const launchSpy = vi.fn().mockResolvedValue({ id: "m-new" });
+          svc.setLauncher(launchSpy);
+          svc.setServer(mockServer);
+
+          vi.mocked(svcRoomService.getRoom).mockResolvedValueOnce({
+            id: "room-cross-node",
+            status: RoomStatus.COUNTDOWN,
+            currentMatchId: null,
+          } as any);
+          redis.getClient().get.mockResolvedValueOnce(String(newDeadline));
+
+          (svc as any).scheduleBusyLockRetry("room-cross-node", mockServer, {
+            roomId: "room-cross-node",
+            countdownEndsAt: oldDeadline,
+            expired: true,
+            retryCount: 0,
+          });
+
+          await vi.advanceTimersByTimeAsync(31_000);
+          await Promise.allSettled([...(svc as any).inFlightRecoveries]);
+
+          expect(launchSpy).not.toHaveBeenCalled();
+
+          // When expectedEntry is present and matches, delete stale RAM entry without clearing Redis.
+          const expectedEntry = { countdownEndsAt: oldDeadline };
+          (svc as any).lobbyCountdowns.set("room-cross-node", expectedEntry);
+          const clearSpy = vi.spyOn(svc as any, "clearPersistedCountdown");
+          vi.mocked(svcRoomService.getRoom).mockResolvedValueOnce({
+            id: "room-cross-node",
+            status: RoomStatus.COUNTDOWN,
+            currentMatchId: null,
+          } as any);
+          redis.getClient().get.mockResolvedValueOnce(String(newDeadline));
+
+          (svc as any).scheduleBusyLockRetry(
+            "room-cross-node",
+            mockServer,
+            {
+              roomId: "room-cross-node",
+              countdownEndsAt: oldDeadline,
+              expired: true,
+              retryCount: 0,
+            },
+            expectedEntry,
+          );
+
+          await vi.advanceTimersByTimeAsync(31_000);
+          await Promise.allSettled([...(svc as any).inFlightRecoveries]);
+
+          expect(launchSpy).not.toHaveBeenCalled();
+          expect((svc as any).lobbyCountdowns.has("room-cross-node")).toBe(
+            false,
+          );
+          expect(clearSpy).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("keeps cancelGeneration while max-retry rollback is in flight so cancellation suppresses stale rollback clear", async () => {
+        const { svc } = buildLobbyCountdown();
+        const svcRoomService = (svc as any).roomService;
+        svc.setServer(mockServer);
+
+        let resolveUpdate!: (v: unknown) => void;
+        vi.mocked(svcRoomService.updateRoomStatus).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveUpdate = resolve;
+            }),
+        );
+        const clearSpy = vi
+          .spyOn(svc as any, "clearPersistedCountdown")
+          .mockResolvedValue(true);
+
+        (svc as any).scheduleRecoveryRetry({
+          roomId: "room-rollback-gen",
+          countdownEndsAt: Date.now() - 1000,
+          expired: true,
+          retryCount: 5,
+        });
+
+        await vi.waitFor(() => {
+          expect(resolveUpdate).toBeTypeOf("function");
+        });
+
+        await svc.clearCountdown("room-rollback-gen");
+        // Generation must still be tracked while the rollback promise is in flight.
+        expect((svc as any).cancelGenerations.get("room-rollback-gen")).toBe(1);
+
+        clearSpy.mockClear();
+        resolveUpdate({ id: "room-rollback-gen" });
+        await Promise.allSettled([...(svc as any).inFlightRecoveries]);
+
+        expect(clearSpy).not.toHaveBeenCalled();
+        expect((svc as any).cancelGenerations.has("room-rollback-gen")).toBe(
+          false,
+        );
+      });
+
+      it("passes skipCache: true in handleRoomPlayerLeft", async () => {
+        const { svc } = buildLobbyCountdown();
+        const svcRoomService = (svc as any).roomService;
+        vi.mocked(svcRoomService.getRoom).mockResolvedValueOnce({
+          id: "room-skip-cache",
+          status: RoomStatus.COUNTDOWN,
+          players: [{ userId: "u1" }, { userId: "u2" }],
+        } as any);
+        (svc as any).lobbyCountdowns.set("room-skip-cache", {
+          countdownEndsAt: Date.now() + 5000,
+        });
+
+        await svc.handleRoomPlayerLeft("room-skip-cache", mockServer, ["u2"]);
+
+        expect(svcRoomService.getRoom).toHaveBeenCalledWith("room-skip-cache", {
+          skipCache: true,
+        });
+      });
     });
   });
 });

@@ -574,7 +574,9 @@ export class RoomHandler extends BaseHandler {
       removedRooms.map(
         async ({ roomId: prevRoomId, newHostId, membershipId }) => {
           try {
-            const prevRoom = await this.roomService.getRoom(prevRoomId);
+            const prevRoom = await this.roomService.getRoom(prevRoomId, {
+              skipCache: true,
+            });
             // Skip if auto-leave in RoomService failed and the user is still a member.
             if (prevRoom.players.some((p) => p.userId === userId)) {
               return;

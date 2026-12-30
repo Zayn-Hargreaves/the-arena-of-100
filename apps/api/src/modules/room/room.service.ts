@@ -834,7 +834,7 @@ export class RoomService {
         }
       }
 
-      let shouldSkipRoomCache = false;
+      let shouldSkipRoomCache = hasPending;
       if (removed) {
         const [detailsInvalidated] = await Promise.all([
           this.cache.invalidateRoomDetails(roomId),
