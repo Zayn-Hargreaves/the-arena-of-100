@@ -361,10 +361,15 @@ export class MatchService implements OnModuleDestroy {
    * disposed command stream (no TTL). Never hydrates the full state machine.
    */
   async getActiveRoomIdByMatchId(matchId: string): Promise<string | undefined> {
-    const cached = this.getCachedStateMachine(matchId);
-    if (cached) {
-      const state = cached.getState();
-      return state.status === MatchStatus.FINISHED ? undefined : state.roomId;
+    // Only trust local cached SM when this node owns the match; a non-owner
+    // node may hold a stale active SM cached by handleRequestSnapshot (30m TTL)
+    // after the owner has already finished the match and disposed its stream.
+    if (this.isOwnedMatch(matchId)) {
+      const cached = this.getCachedStateMachine(matchId);
+      if (cached) {
+        const state = cached.getState();
+        return state.status === MatchStatus.FINISHED ? undefined : state.roomId;
+      }
     }
 
     const match = await this.prisma.match.findUnique({

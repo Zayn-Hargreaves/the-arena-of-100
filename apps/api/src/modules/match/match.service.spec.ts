@@ -1270,7 +1270,11 @@ describe("MatchService", () => {
       expect(redis.set).not.toHaveBeenCalled();
     });
 
-    it("returns undefined or roomId from cached state machine without hitting DB", async () => {
+    it("returns undefined or roomId from cached state machine without hitting DB when owned", async () => {
+      matchOwnership.getOwnershipSnapshot.mockReturnValue({
+        fence: 1,
+        leaseValue: "node-a:1",
+      });
       const smMap = (
         service as unknown as {
           stateMachines: Map<
@@ -1296,6 +1300,36 @@ describe("MatchService", () => {
         "r-live",
       );
       expect(prisma.match.findUnique).not.toHaveBeenCalled();
+    });
+
+    it("ignores stale active cached SM on non-owner node when DB match is FINISHED", async () => {
+      matchOwnership.getOwnershipSnapshot.mockReturnValue(undefined);
+      const smMap = (
+        service as unknown as {
+          stateMachines: Map<
+            string,
+            { getState: () => { roomId: string; status: MatchStatus } }
+          >;
+        }
+      ).stateMachines;
+      smMap.set("m-non-owner-stale", {
+        getState: () => ({
+          roomId: "r-stale-sm",
+          status: MatchStatus.ROUND_ACTIVE,
+        }),
+      } as never);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        roomId: "r-stale-sm",
+        status: MatchStatus.FINISHED,
+      } as never);
+
+      await expect(
+        service.getActiveRoomIdByMatchId("m-non-owner-stale"),
+      ).resolves.toBe(undefined);
+      expect(prisma.match.findUnique).toHaveBeenCalledWith({
+        where: { id: "m-non-owner-stale" },
+        select: { roomId: true, status: true },
+      });
     });
 
     it("logs a warning and still returns roomId when warming the shared cache fails", async () => {

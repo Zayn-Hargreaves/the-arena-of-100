@@ -708,6 +708,39 @@ describe("AuthHandler", () => {
       );
     });
 
+    it("skips emitting SNAPSHOT when waitForApplied returns false (timeout or Redis failure)", async () => {
+      vi.mocked(roomService.getUserActiveRooms).mockResolvedValue([
+        {
+          joinedAt: new Date(),
+          room: {
+            id: "r1",
+            code: "ABC",
+            currentMatchId: "m1",
+            players: [{ userId: "u1", user: { username: "Alice" } }],
+          },
+        },
+      ] as any);
+      vi.mocked(matchCommand.waitForApplied).mockResolvedValueOnce(false);
+      const warnSpy = vi.spyOn(
+        (handler as unknown as { logger: { warn: (...a: unknown[]) => void } })
+          .logger,
+        "warn",
+      );
+
+      await handler.handleAuthenticate(client, { token: "t" });
+
+      expect(matchCommand.waitForApplied).toHaveBeenCalled();
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("m1");
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(client.emit).not.toHaveBeenCalledWith(
+        ServerEvent.SNAPSHOT,
+        expect.anything(),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("skipping stale SNAPSHOT"),
+      );
+    });
+
     it("handles reconnection errors gracefully", async () => {
       vi.mocked(roomService.getUserActiveRooms).mockRejectedValue(
         new Error("db error"),

@@ -816,7 +816,7 @@ export class AuthHandler extends BaseHandler {
       // snapshotable on demand via REQUEST_SNAPSHOT.
       if (mostRecentRoom.currentMatchId) {
         if (mostRecentReconnectEventId) {
-          await this.matchCommand.waitForApplied(
+          const applied = await this.matchCommand.waitForApplied(
             mostRecentRoom.currentMatchId,
             mostRecentReconnectEventId,
           );
@@ -827,6 +827,12 @@ export class AuthHandler extends BaseHandler {
           // snapshot reads the freshly persisted state from Redis.
           if (!this.matchService.isOwnedMatch(mostRecentRoom.currentMatchId)) {
             this.matchService.evictStateMachine(mostRecentRoom.currentMatchId);
+          }
+          if (!applied) {
+            this.logger.warn(
+              `Reconnect not yet applied for ${userId} in match ${mostRecentRoom.currentMatchId} (${mostRecentReconnectEventId}); skipping stale SNAPSHOT`,
+            );
+            return;
           }
         }
         const stateMachine = await this.matchService.getStateMachine(
