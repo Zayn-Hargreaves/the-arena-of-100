@@ -1796,7 +1796,6 @@ export const createConnectionSlice: StateCreator<
           username: null,
           accessToken: null,
           userRole: null,
-          ...getMatchLeavingResetState(),
           heartbeatInterval: null,
           ...CLEARED_ROOM_TERMINATION_STATE,
           matchmaking: {

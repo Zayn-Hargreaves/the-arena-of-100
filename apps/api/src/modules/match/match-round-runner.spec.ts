@@ -283,6 +283,7 @@ describe("MatchRoundRunner", () => {
       "match-1",
       "room-1",
       mockServer,
+      expect.any(Number),
     );
 
     vi.useRealTimers();
@@ -4479,8 +4480,9 @@ describe("MatchRoundRunner", () => {
       }
     });
 
-    it("disposes match timers when persistStateMachine returns RETRY or BLIND in endRound and finishMatchLoopInner", async () => {
+    it("disposes match timers when persistStateMachine returns RETRY or BLIND only after ownership is lost", async () => {
       const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+      const ownershipMock = (runner as any).ownership;
       const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
 
       stateMachine.transition(MatchStatus.COUNTDOWN);
@@ -4492,13 +4494,21 @@ describe("MatchRoundRunner", () => {
         correctAnswer: "A",
         difficulty: "EASY",
       });
+      // Transient BLIND while lease is still held -> preserve runtime state.
+      vi.spyOn(ownershipMock, "assertOwnership")
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true);
       vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
         "BLIND",
       );
       await (runner as any).endRound("match-1", "room-1", server);
-      expect(disposeSpy).toHaveBeenCalledWith("match-1");
+      expect(disposeSpy).not.toHaveBeenCalled();
 
+      // Ownership lost after RETRY in finishMatchLoop -> dispose timers.
       disposeSpy.mockClear();
+      vi.spyOn(ownershipMock, "assertOwnership")
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false);
       vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
         "RETRY",
       );
@@ -4510,6 +4520,8 @@ describe("MatchRoundRunner", () => {
       vi.useFakeTimers();
       try {
         const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+        const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+        const ownershipMock = (runner as any).ownership;
         stateMachine.transition(MatchStatus.COUNTDOWN);
         stateMachine.transition(MatchStatus.ROUND_ACTIVE);
         stateMachine.startRound({
@@ -4533,6 +4545,11 @@ describe("MatchRoundRunner", () => {
               resolveStalePersist = resolve;
             }),
         );
+        // Entry assertOwnership succeeds; post-persist disposeIfNotOwner sees lost lease
+        // so the generation guard itself is exercised.
+        vi.spyOn(ownershipMock, "assertOwnership")
+          .mockResolvedValueOnce(true)
+          .mockResolvedValueOnce(false);
 
         const oldEndRoundPromise = (runner as any).endRound(
           "match-1",
@@ -4553,6 +4570,106 @@ describe("MatchRoundRunner", () => {
         resolveStalePersist("RETRY");
         await oldEndRoundPromise;
 
+        expect(disposeSpy).not.toHaveBeenCalled();
+        expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("captures runtime generation when arming countdownTimerCallback so a stale callback cannot dispose a resumed runtime", async () => {
+      vi.useFakeTimers();
+      try {
+        const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+        const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+        const ownershipMock = (runner as any).ownership;
+
+        stateMachine.transition(MatchStatus.COUNTDOWN);
+        const canonicalBeforeResume = stateMachine.serialize();
+
+        (runner as any).timers.beginRuntime("match-1");
+        const staleCallback = (runner as any).countdownTimerCallback(
+          "match-1",
+          "room-1",
+          server,
+        );
+
+        // resumeMatchLoop bumps runtime generation and arms a new timer.
+        const resumedSm = MatchStateMachine.deserialize(canonicalBeforeResume);
+        await runner.resumeMatchLoop("match-1", resumedSm, "room-1", server);
+        expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+
+        vi.spyOn(ownershipMock, "assertOwnership")
+          .mockResolvedValueOnce(true)
+          .mockResolvedValueOnce(false);
+        vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
+          "RETRY",
+        );
+
+        await staleCallback();
+
+        expect(disposeSpy).not.toHaveBeenCalled();
+        expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cardOfferExpiryCallback does not evict, deregister, or hand off when runtime generation was superseded", async () => {
+      vi.useFakeTimers();
+      try {
+        const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+        const deregisterMock = vi.fn();
+        (runner as any).deregisterCommandConsumer = deregisterMock;
+        const evictSpy = vi.spyOn(matchService, "evictStateMachine");
+        const handoffSpy = vi.spyOn(
+          (runner as any).ownership,
+          "handoffForRecovery",
+        );
+        const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+
+        stateMachine.transition(MatchStatus.COUNTDOWN);
+        stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+        stateMachine.startRound({
+          id: "q-offer-gen",
+          content: "Q?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "EASY",
+        });
+        stateMachine.classAssignment(["p1", "p2"], "seed-classes-gen");
+        stateMachine.pickOffer(
+          "p1",
+          stateMachine.getCurrentRoundNo(),
+          "seed-offer-gen",
+          Date.now() + 5_000,
+        );
+
+        const oldGen = (runner as any).timers.beginRuntime("match-1");
+        const exhaustedCb = (runner as any).cardOfferExpiryCallback(
+          "match-1",
+          "room-1",
+          server,
+          stateMachine.getCurrentRoundNo(),
+          99,
+          undefined,
+          oldGen,
+        );
+
+        // Superseded by a newer runtime.
+        (runner as any).timers.beginRuntime("match-1");
+        (runner as any).armPhaseTimer("match-1", vi.fn(), 10_000);
+
+        vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
+          "RETRY",
+        );
+        await exhaustedCb();
+
+        expect(disposeSpy).not.toHaveBeenCalled();
+        // Called once for the non-APPLIED rollback; NOT a second time by the exhausted branch.
+        expect(evictSpy).toHaveBeenCalledTimes(1);
+        expect(deregisterMock).not.toHaveBeenCalled();
+        expect(handoffSpy).not.toHaveBeenCalled();
         expect((runner as any).timers.hasTimers("match-1")).toBe(true);
       } finally {
         vi.useRealTimers();
