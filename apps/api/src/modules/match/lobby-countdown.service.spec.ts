@@ -1835,6 +1835,169 @@ describe("LobbyCountdownService", () => {
           initEndsAt,
         );
       });
+
+      it("skips stale recovery launch when countdown is canceled while clearPersistedCountdown is pending", async () => {
+        const { svc } = buildLobbyCountdown();
+        const launchSpy = vi.fn().mockResolvedValue({ id: "m-new" });
+        svc.setLauncher(launchSpy);
+        svc.setServer(mockServer);
+
+        let resolveClear!: (v: boolean) => void;
+        vi.spyOn(svc as any, "clearPersistedCountdown").mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              resolveClear = resolve;
+            }),
+        );
+
+        (svc as any).pendingRecovery.push({
+          roomId: "room-cancel-mid-clear",
+          countdownEndsAt: Date.now() - 1000,
+          expired: true,
+          retryCount: 0,
+        });
+        (svc as any).drainPendingRecovery();
+
+        await vi.waitFor(() => {
+          expect(resolveClear).toBeTypeOf("function");
+        });
+
+        // Cancel the countdown while clearPersistedCountdown is still awaiting Redis.
+        await svc.clearCountdown("room-cancel-mid-clear");
+
+        // Start a fresh countdown for the same room (new generation).
+        (svc as any).lobbyCountdowns.set("room-cancel-mid-clear", {
+          countdownEndsAt: Date.now() + 5000,
+        });
+
+        resolveClear(true);
+        await Promise.allSettled([...(svc as any).inFlightRecoveries]);
+
+        expect(launchSpy).not.toHaveBeenCalled();
+      });
+
+      it("does not exit handleRoomPlayerLeft early while expired recovery is awaiting clearPersistedCountdown", async () => {
+        const { svc } = buildLobbyCountdown();
+        const svcRoomService = (svc as any).roomService;
+        vi.mocked(svcRoomService.getRoom).mockResolvedValue({
+          id: "room-leave-mid-clear",
+          status: RoomStatus.COUNTDOWN,
+          players: [{ userId: "u1" }],
+        } as any);
+        const launchSpy = vi.fn().mockResolvedValue({ id: "m-leave" });
+        svc.setLauncher(launchSpy);
+        svc.setServer(mockServer);
+
+        let resolveClear!: (v: boolean) => void;
+        vi.spyOn(svc as any, "clearPersistedCountdown")
+          .mockImplementationOnce(
+            () =>
+              new Promise<boolean>((resolve) => {
+                resolveClear = resolve;
+              }),
+          )
+          .mockResolvedValue(true);
+
+        (svc as any).pendingRecovery.push({
+          roomId: "room-leave-mid-clear",
+          countdownEndsAt: Date.now() - 1000,
+          expired: true,
+          retryCount: 0,
+        });
+        (svc as any).drainPendingRecovery();
+
+        await vi.waitFor(() => {
+          expect(resolveClear).toBeTypeOf("function");
+        });
+
+        // Player leaves while drainPendingRecovery is mid-await; must cancel recovery and roll back to WAITING.
+        await svc.handleRoomPlayerLeft("room-leave-mid-clear", mockServer, [
+          "u2",
+        ]);
+        expect(svcRoomService.updateRoomStatus).toHaveBeenCalledWith(
+          "room-leave-mid-clear",
+          RoomStatus.WAITING,
+        );
+
+        resolveClear(true);
+        await Promise.allSettled([...(svc as any).inFlightRecoveries]);
+
+        expect(launchSpy).not.toHaveBeenCalled();
+      });
+
+      it("aborts recoverRoomCountdown when canceled while readPersistedCountdownEnd is pending", async () => {
+        const { svc, redis } = buildLobbyCountdown({
+          smembers: ["room-cancel-read"],
+        });
+        const launchSpy = vi.fn().mockResolvedValue({ id: "m-read" });
+        svc.setLauncher(launchSpy);
+        svc.setServer(mockServer);
+
+        let resolveGet!: (v: string) => void;
+        redis.getClient().get.mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              resolveGet = resolve;
+            }),
+        );
+
+        const initPromise = svc.onModuleInit();
+        await vi.waitFor(() => {
+          expect(resolveGet).toBeTypeOf("function");
+        });
+
+        await svc.clearCountdown("room-cancel-read");
+        resolveGet(String(Date.now() + 5000));
+        await initPromise;
+
+        expect(launchSpy).not.toHaveBeenCalled();
+        expect((svc as any).lobbyCountdowns.has("room-cancel-read")).toBe(
+          false,
+        );
+        expect((svc as any).cancelGenerations.has("room-cancel-read")).toBe(
+          false,
+        );
+      });
+
+      it("does not restore a canceled countdown during shutdown in launchWithLock and prunes cancelGenerations when idle", async () => {
+        const { svc, redis } = buildLobbyCountdown();
+        const persistSpy = vi
+          .spyOn(svc as any, "persistLobbyCountdown")
+          .mockResolvedValue(undefined);
+        let resolveSet!: (v: string) => void;
+        redis.getClient().set.mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              resolveSet = resolve;
+            }),
+        );
+        svc.setServer(mockServer);
+
+        const launchPromise = (svc as any).launchWithLock(
+          "room-cancel-shutdown",
+          mockServer,
+          {
+            retryEntry: {
+              roomId: "room-cancel-shutdown",
+              countdownEndsAt: Date.now() - 1000,
+              expired: true,
+              retryCount: 0,
+            },
+            cancelGeneration: 0,
+          },
+        );
+        await vi.waitFor(() => {
+          expect(resolveSet).toBeTypeOf("function");
+        });
+
+        await svc.clearCountdown("room-cancel-shutdown");
+        const destroyPromise = svc.onModuleDestroy();
+        resolveSet("OK");
+        await Promise.all([launchPromise, destroyPromise]);
+
+        expect(persistSpy).not.toHaveBeenCalled();
+        expect((svc as any).cancelGenerations.size).toBe(0);
+      });
     });
   });
 });

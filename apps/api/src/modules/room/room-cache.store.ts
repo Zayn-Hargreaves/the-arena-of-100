@@ -78,6 +78,7 @@ return 1
 
 const INCR_GEN_AND_DEL_SCRIPT = `
 local nextGen = redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]))
 redis.call('DEL', KEYS[1])
 return nextGen
 `;

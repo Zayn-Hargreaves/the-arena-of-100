@@ -834,16 +834,21 @@ export class RoomService {
         }
       }
 
+      let shouldSkipRoomCache = false;
       if (removed) {
-        await Promise.all([
+        const [detailsInvalidated] = await Promise.all([
           this.cache.invalidateRoomDetails(roomId),
           this.cache.invalidatePublicRooms(),
         ]);
+        shouldSkipRoomCache = !detailsInvalidated;
       }
 
       this.logger.log(`Player ${userId} left room ${roomId}`);
 
-      room = await this.getRoom(roomId);
+      room = await this.getRoom(
+        roomId,
+        shouldSkipRoomCache ? { skipCache: true } : undefined,
+      );
       const isReplayed = !removed && hasPending;
       const userStillInRoom =
         isReplayed && Array.isArray(room.players)

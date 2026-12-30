@@ -1339,6 +1339,41 @@ describe("RoomService", () => {
       });
     });
 
+    it("passes skipCache: true to getRoom when invalidateRoomDetails fails in leaveRoomWithResult", async () => {
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([
+        { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },
+      ] as any);
+      vi.mocked(prisma.roomPlayer.findUnique).mockResolvedValue({
+        id: "rp-host",
+      } as any);
+      vi.mocked(prisma.roomPlayer.deleteMany).mockResolvedValue({
+        count: 1,
+      } as any);
+      vi.mocked(prisma.roomPlayer.findFirst).mockResolvedValue({
+        userId: "u2",
+      } as any);
+      vi.spyOn(
+        (service as any).cache,
+        "invalidateRoomDetails",
+      ).mockResolvedValue(false);
+      vi.spyOn(
+        (service as any).cache,
+        "invalidatePublicRooms",
+      ).mockResolvedValue(true);
+      const getRoomSpy = vi.spyOn(service, "getRoom").mockResolvedValue({
+        id: "r1",
+        hostId: "u2",
+      } as any);
+
+      const result = await service.leaveRoomWithResult("r1", "u1");
+
+      expect(getRoomSpy).toHaveBeenCalledWith("r1", { skipCache: true });
+      expect(result).toEqual({
+        room: { id: "r1", hostId: "u2" },
+        newHostId: "u2",
+      });
+    });
+
     it("marks PRIVATE WAITING room FINISHED and invalidates snapshot when last host leaves", async () => {
       vi.mocked(prisma.$queryRaw).mockResolvedValue([
         { type: "PRIVATE", status: RoomStatus.WAITING, hostId: "u1" },

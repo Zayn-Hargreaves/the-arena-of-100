@@ -302,7 +302,9 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     // room.
     let finishResult: FinishResult | null = null;
     if (room.currentMatchId) {
-      const currentRoom = await this.roomService.getRoom(room.id);
+      const currentRoom = await this.roomService.getRoom(room.id, {
+        skipCache: true,
+      });
       if (currentRoom.hostId !== room.hostId) {
         this.logger.log(
           `Skipping host-stale disband for room ${room.code}: host transferred from ${room.hostId} to ${currentRoom.hostId}`,

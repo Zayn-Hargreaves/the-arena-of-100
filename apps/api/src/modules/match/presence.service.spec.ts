@@ -1636,5 +1636,33 @@ describe("PresenceService", () => {
       expect(roomService.checkPresenceBatch).not.toHaveBeenCalled();
       expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
     });
+
+    it("aborts checkEligibleRoomsBounded mid-read-phase when leadership is lost between chunks", async () => {
+      service.setServer(mockServer as unknown as Server);
+      // 11 rooms -> 2 chunks (10 + 1)
+      const rooms = Array.from({ length: 11 }, (_, i) =>
+        makeActiveRoom({
+          id: `r-chunk-${i}`,
+          code: `C${i}`,
+          players: [{ userId: "p1" }, { userId: "p2" }],
+        }),
+      );
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce(rooms);
+      vi.mocked(roomService.checkPresenceBatch).mockResolvedValue(
+        new Map([
+          ["p1", false],
+          ["p2", false],
+        ]),
+      );
+      // First chunk holds leadership; second chunk loses leadership.
+      redis.renewLease.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+      await (service as any).sweep("node-a:5");
+
+      // Only the 10 rooms from chunk 1 were read; chunk 2 was skipped and no mutation ran.
+      expect(roomService.checkPresenceBatch).toHaveBeenCalledTimes(10);
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
+      expect((service as any).leaderToken).toBeUndefined();
+    });
   });
 });
