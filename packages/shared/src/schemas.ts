@@ -322,6 +322,9 @@ export const ReplayEventSchema = z.discriminatedUnion("type", [
       survivingCount: z.number().int().nonnegative(),
       eliminatedCount: z.number().int().nonnegative(),
       eliminatedIds: z.array(z.string()),
+      eliminatedReasons: z
+        .record(z.string(), z.enum(["WRONG_ANSWER", "TIMEOUT", "AFK"]))
+        .optional(),
     }),
   }),
   z.object({

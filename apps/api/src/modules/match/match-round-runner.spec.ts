@@ -3670,6 +3670,68 @@ describe("MatchRoundRunner", () => {
       }
     });
 
+    it("cardOfferExpiryCallback disposes match timers and skips retry when ownership is lost", async () => {
+      vi.useFakeTimers();
+      try {
+        const sm = new MatchStateMachine("match-offer-lost", "room-1", [
+          {
+            id: "p1",
+            name: "Player 1",
+            status: PlayerStatus.ACTIVE,
+            score: 0,
+            totalResponseTimeMs: 0,
+            correctAnswers: 0,
+            isOnline: true,
+          },
+        ]);
+        sm.transition(MatchStatus.COUNTDOWN);
+        sm.transition(MatchStatus.ROUND_ACTIVE);
+        sm.startRound({
+          id: "q5",
+          content: "Q5?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "MEDIUM",
+        });
+
+        const server = {
+          to: vi.fn(() => {
+            const emit = vi.fn();
+            return { emit, except: vi.fn(() => ({ emit })) };
+          }),
+        } as unknown as Server;
+
+        (matchService.getStateMachine as any).mockResolvedValue(sm);
+        (matchService.persistStateMachine as any).mockResolvedValue("APPLIED");
+        (matchService.getBotPlayerIds as any).mockResolvedValue(new Set());
+
+        await (runner as any).triggerMilestoneCardOffers(
+          "match-offer-lost",
+          "room-1",
+          server,
+          sm,
+          5,
+        );
+
+        const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+        (matchService.persistStateMachine as any).mockResolvedValueOnce(
+          "RETRY",
+        );
+        vi.spyOn((runner as any).ownership, "assertOwnership")
+          .mockResolvedValueOnce(true)
+          .mockResolvedValueOnce(false);
+
+        await vi.advanceTimersByTimeAsync(GAME_CONFIG.CARD_OFFER_DURATION_MS);
+
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+          "match-offer-lost",
+        );
+        expect(disposeSpy).toHaveBeenCalledWith("match-offer-lost");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("cardOfferExpiryCallback stops retrying after exhausting max retry attempts", async () => {
       vi.useFakeTimers();
       try {
@@ -4441,6 +4503,122 @@ describe("MatchRoundRunner", () => {
         "RETRY",
       );
       await (runner as any).finishMatchLoop("match-1", "room-1", server);
+      expect(disposeSpy).toHaveBeenCalledWith("match-1");
+    });
+
+    it("does not dispose timers armed by resumeMatchLoop when an older persist resolves RETRY", async () => {
+      vi.useFakeTimers();
+      try {
+        const server = { to: () => ({ emit: vi.fn() }) } as unknown as Server;
+        stateMachine.transition(MatchStatus.COUNTDOWN);
+        stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+        stateMachine.startRound({
+          id: "q-gen",
+          content: "Q?",
+          options: ["A", "B", "C", "D"],
+          correctAnswer: "A",
+          difficulty: "EASY",
+        });
+
+        // Snapshot canonical Redis state (ROUND_ACTIVE) before old endRound mutates memory.
+        const canonicalBeforeOldEnd = stateMachine.serialize();
+
+        // Hold the old runtime's eval-snapshot persist in flight.
+        let resolveStalePersist!: (
+          outcome: "APPLIED" | "RETRY" | "BLIND",
+        ) => void;
+        vi.mocked(matchService.persistStateMachine).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveStalePersist = resolve;
+            }),
+        );
+
+        const oldEndRoundPromise = (runner as any).endRound(
+          "match-1",
+          "room-1",
+          server,
+        );
+
+        // Wait until old endRound is suspended at persistStateMachine.
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Takeover / resumeMatchLoop rebuilds runtime from canonical state and arms a new phase timer.
+        const resumedSm = MatchStateMachine.deserialize(canonicalBeforeOldEnd);
+        await runner.resumeMatchLoop("match-1", resumedSm, "room-1", server);
+        expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+
+        // Stale persist finally returns RETRY — must NOT cancel the new runtime's timer.
+        resolveStalePersist("RETRY");
+        await oldEndRoundPromise;
+
+        expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("persistBotMutationOrRollback preserves round timers on RETRY/BLIND when lease is still held and disposes only when ownership is lost", async () => {
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      const round = stateMachine.startRound({
+        id: "q-bot-retry",
+        content: "Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "A",
+        difficulty: "EASY",
+      });
+      (runner as any).armPhaseTimer("match-1", vi.fn(), 10_000);
+      const disposeSpy = vi.spyOn((runner as any).timers, "disposeMatch");
+      const ownershipMock = (runner as any).ownership;
+
+      // Case 1: persist returns RETRY while node still owns lease → rollback bot, keep round timer alive.
+      vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
+        "RETRY",
+      );
+      vi.spyOn(ownershipMock, "assertOwnership").mockResolvedValueOnce(true);
+
+      const resWhileOwned = await (runner as any).persistBotMutationOrRollback(
+        "match-1",
+        "p1",
+        "bot submission callback",
+        stateMachine,
+        () =>
+          stateMachine.submitAnswer(
+            "p1",
+            "A",
+            round.startedAt + 500,
+            "bot-sub-1",
+          ),
+      );
+
+      expect(resWhileOwned).toBeNull();
+      expect(stateMachine.getCurrentRound()?.answers.has("p1")).toBe(false);
+      expect(disposeSpy).not.toHaveBeenCalled();
+      expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+
+      // Case 2: persist returns RETRY and ownership is lost → rollback and dispose timers.
+      vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
+        "RETRY",
+      );
+      vi.spyOn(ownershipMock, "assertOwnership").mockResolvedValueOnce(false);
+
+      const resWhenLost = await (runner as any).persistBotMutationOrRollback(
+        "match-1",
+        "p1",
+        "bot submission callback",
+        stateMachine,
+        () =>
+          stateMachine.submitAnswer(
+            "p1",
+            "A",
+            round.startedAt + 600,
+            "bot-sub-2",
+          ),
+      );
+
+      expect(resWhenLost).toBeNull();
       expect(disposeSpy).toHaveBeenCalledWith("match-1");
     });
   });

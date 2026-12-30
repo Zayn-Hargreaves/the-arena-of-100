@@ -899,6 +899,53 @@ describe("applyEventBatchState — Plan D delta replay", () => {
     expect(result.remainingCount).toBe(1);
   });
 
+  it("ROUND_EVALUATED replay matches live ROUND_ENDED for p2 elimination, survivingCount, and eliminationReason without PLAYER_ELIMINATED", () => {
+    const baseState = makeState({
+      userId: "p2",
+      match: makeMatch(),
+      isEliminated: false,
+      eliminationReason: null,
+      lastSeenSeqNo: 0,
+    });
+
+    const liveResult = applyRoundEndedState(baseState, {
+      matchId: "m1",
+      roundNo: 1,
+      correctAnswer: "B",
+      survivingCount: 1,
+      eliminatedPlayerIds: ["p2"],
+      eliminatedReasons: { p2: "WRONG_ANSWER" },
+    });
+
+    const replayResult = applyEventBatchState(
+      baseState,
+      makeBatch([
+        {
+          id: "m1:1",
+          type: "ROUND_EVALUATED",
+          timestamp: 1,
+          payload: {
+            roundNo: 1,
+            correctAnswer: "B",
+            survivingCount: 1,
+            eliminatedCount: 1,
+            eliminatedIds: ["p2"],
+            eliminatedReasons: { p2: "WRONG_ANSWER" },
+          },
+          seqNo: 1,
+        },
+      ]),
+    );
+
+    expect(replayResult.match?.players.find((p) => p.id === "p2")?.status).toBe(
+      PlayerStatus.ELIMINATED,
+    );
+    expect(replayResult.remainingCount).toBe(liveResult.remainingCount);
+    expect(replayResult.isEliminated).toBe(liveResult.isEliminated);
+    expect(replayResult.eliminationReason).toBe("WRONG_ANSWER");
+    expect(replayResult.eliminationReason).toBe(liveResult.eliminationReason);
+  });
+
   it("MATCH_FINISHED: status FINISHED, roundEndTime=null, other fields preserved", () => {
     const state = makeState({
       match: makeMatch({ currentRoundNo: 5 }),

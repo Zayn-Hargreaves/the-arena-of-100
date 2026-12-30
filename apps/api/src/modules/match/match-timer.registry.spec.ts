@@ -170,5 +170,19 @@ describe("MatchTimerRegistry", () => {
       // disposeMatch does not touch the finish guard (released via finally).
       expect(reg.isFinishing("m1")).toBe(true);
     });
+
+    it("uses a monotonic registry-wide generation across disposeMatch + resume so stale continuations cannot dispose a resumed runtime", () => {
+      const gen1 = reg.beginRuntime("m1");
+      reg.disposeMatch("m1");
+      expect(reg.getRuntimeGeneration("m1")).toBe(0);
+
+      const gen2 = reg.beginRuntime("m1");
+      expect(gen2).toBeGreaterThan(gen1);
+
+      const spy = vi.fn();
+      reg.addTimer("m1", setTimeout(spy, 1000) as unknown as NodeJS.Timeout);
+      expect(reg.disposeMatchIfRuntime("m1", gen1)).toBe(false);
+      expect(reg.hasTimers("m1")).toBe(true);
+    });
   });
 });

@@ -9,6 +9,7 @@ import {
   type CardId,
   type CardEffect,
   type ClassId,
+  type EliminationReason,
   type MatchState,
   type PlayerInfo,
   type RoundState,
@@ -648,6 +649,7 @@ export class MatchStateMachine {
       startingPlayers,
     });
     const eliminatedSet = new Set(eliminatedIds);
+    const eliminatedReasons: Record<string, EliminationReason> = {};
 
     // Check each surviving player
     for (const playerId of startingPlayers) {
@@ -658,6 +660,11 @@ export class MatchStateMachine {
         const player = this.state.players.get(playerId);
         if (player) {
           player.status = PlayerStatus.ELIMINATED;
+          eliminatedReasons[playerId] = answer
+            ? "WRONG_ANSWER"
+            : player.isOnline
+              ? "AFK"
+              : "TIMEOUT";
         }
       } else {
         survivingIds.push(playerId);
@@ -688,6 +695,7 @@ export class MatchStateMachine {
       survivingCount: survivingIds.length,
       eliminatedCount: eliminatedIds.length,
       eliminatedIds,
+      eliminatedReasons,
     });
 
     return { survivingIds, eliminatedIds, correctAnswer };

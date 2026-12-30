@@ -41,6 +41,22 @@ export class MatchTimerRegistry {
    * instead of returning early and racing the in-flight persist.
    */
   private readonly finishingPromises = new Map<string, Promise<void>>();
+  /** Monotonic registry-wide runtime generation counter (never resets on dispose). */
+  private nextRuntimeGen = 1;
+  /** matchId -> active runtime generation. */
+  private readonly runtimeGenerations = new Map<string, number>();
+
+  // ---- Runtime generations ------------------------------------
+
+  beginRuntime(matchId: string): number {
+    const next = this.nextRuntimeGen++;
+    this.runtimeGenerations.set(matchId, next);
+    return next;
+  }
+
+  getRuntimeGeneration(matchId: string): number {
+    return this.runtimeGenerations.get(matchId) ?? 0;
+  }
 
   // ---- Timers -------------------------------------------------
 
@@ -210,9 +226,23 @@ export class MatchTimerRegistry {
     this.clearOfferTimers(matchId);
     this.usedQuestionIds.delete(matchId);
     this.expectedAnswers.delete(matchId);
+    this.runtimeGenerations.delete(matchId);
     // NOTE: finishingPromises is intentionally NOT deleted here.
     // endFinish() is the sole method responsible for removing that entry so
     // that concurrent callers (e.g. forceFinishMatchForDisband) can still
     // awaitFinish() after disposeMatch is called during teardown.
+  }
+
+  /**
+   * Dispose timers only if `matchId` is still on `expectedGeneration`, so a
+   * stale async continuation from a superseded runtime cannot wipe timers
+   * armed by a newer `resumeMatchLoop` / `startMatchLoop`.
+   */
+  disposeMatchIfRuntime(matchId: string, expectedGeneration: number): boolean {
+    if (this.getRuntimeGeneration(matchId) !== expectedGeneration) {
+      return false;
+    }
+    this.disposeMatch(matchId);
+    return true;
   }
 }

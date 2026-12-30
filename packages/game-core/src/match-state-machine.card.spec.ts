@@ -1259,6 +1259,126 @@ describe("MatchStateMachine — captureCardMoveCheckpoint / restoreCardMoveCheck
     expect(m.serialize()).toBe(beforeSerialized);
   });
 
+  it("ignores malformed CARD_OFFER payloads when indexing", () => {
+    const m = makeMachine();
+    const logEvent = (
+      m as unknown as { logEvent: (t: string, p: unknown) => number }
+    ).logEvent.bind(m);
+    const badPlayerSeq = logEvent("CARD_OFFER", {
+      roundNo: 5,
+      playerId: 123,
+      offeredCardIds: ["CB-1", "CB-2", "CB-3"],
+      seedUsed: "bad-player",
+    });
+    const badLenSeq = logEvent("CARD_OFFER", {
+      roundNo: 5,
+      playerId: "p1",
+      offeredCardIds: ["CB-1", "CB-2"],
+      seedUsed: "bad-len",
+    });
+    expect(m.getCardOfferForPlayer("p1", badPlayerSeq)).toBeNull();
+    expect(m.getCardOfferDeadline("p1", badPlayerSeq)).toBeNull();
+    expect(m.getCardOfferForPlayer("p1", badLenSeq)).toBeNull();
+    expect(m.getCardOfferDeadline("p1", badLenSeq)).toBeNull();
+  });
+
+  it("deep-clones populated activeEffects, played/picked cards, hands, and aoeCount across capture/restore", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    m.classAssignment(["p1", "p2"], "ckpt-populated-seed");
+    const offer1 = m.pickOffer("p1", 5, "ckpt-pop-1");
+    const card1 = offer1[0]!;
+    const card2 = offer1[1]!;
+    const offerSeqNo = m.getPendingCardOffers()[0]!.offerSeqNo;
+    m.pickCard("p1", card1, offerSeqNo);
+    // Populate activeEffects, playerPlayedCards, and aoeCountByRound BEFORE capture.
+    m.playCard(
+      "p1",
+      card1,
+      offerSeqNo,
+      {
+        kind: "OPTION_DISABLE",
+        indexes: [0],
+        count: 1,
+        availableAtResolution: 3,
+        durationMs: 5_000,
+      },
+      ["p2", "p3"],
+      1_000,
+    );
+    // Also populate playerPickedCards & playerHands BEFORE capture.
+    const offer2 = m.pickOffer("p2", 5, "ckpt-pop-2");
+    const offerSeqNo2 = m
+      .getPendingCardOffers()
+      .find((o) => o.playerId === "p2")!.offerSeqNo;
+    m.pickCard("p2", offer2[0]!, offerSeqNo2);
+    // Also populate secondChancePlayers BEFORE capture.
+    m.playCard(
+      "p1",
+      "TN-1",
+      offerSeqNo,
+      { kind: "SECOND_CHANCE" },
+      ["p1"],
+      1_050,
+    );
+
+    const beforeSerialized = m.serialize();
+    const checkpoint = m.captureCardMoveCheckpoint();
+
+    // Mutate after capture: append to existing activeEffects["p2"] array,
+    // increment aoeCountByRound via multi-target play, and mutate existing
+    // playerPlayedCards["p1"] Set to catch shared mutable references.
+    m.playCard(
+      "p2",
+      offer2[0]!,
+      offerSeqNo2,
+      {
+        kind: "SEMANTIC_FLIP",
+        durationMs: 4_000,
+      },
+      ["p1", "p2"],
+      1_200,
+    );
+    m.playCard(
+      "p1",
+      card2,
+      offerSeqNo,
+      {
+        kind: "VISUAL_OVERLAY",
+        flag: "BRAIN_FOG",
+        durationMs: 3_000,
+      },
+      ["p3"],
+      1_250,
+    );
+    expect(m.getPlayedCards("p1").has(card2)).toBe(true);
+    expect(m.getPlayedCards("p2").has(offer2[0]!)).toBe(true);
+    expect(m.getActiveEffects("p1", 1_500)).toHaveLength(1);
+    expect(m.getActiveEffects("p2", 1_500)).toHaveLength(2);
+    expect(m.getAoeCountForRound(1)).toBe(2);
+
+    m.restoreCardMoveCheckpoint(checkpoint);
+
+    expect(m.getPlayedCards("p1").has(card1)).toBe(true);
+    expect(m.getPlayedCards("p1").has(card2)).toBe(false);
+    expect(m.getPlayedCards("p2").has(offer2[0]!)).toBe(false);
+    expect(m.getPickedCards("p2").has(offer2[0]!)).toBe(true);
+    expect(m.getActiveEffects("p1", 1_500)).toHaveLength(0);
+    expect(m.getActiveEffects("p2", 1_500)).toHaveLength(1);
+    expect(m.getAoeCountForRound(1)).toBe(1);
+    expect(m.serialize()).toBe(beforeSerialized);
+  });
+
+  it("captures and restores checkpoint when no round is active (currentRound is null)", () => {
+    const m = makeMachine();
+    const beforeSerialized = m.serialize();
+    const checkpoint = m.captureCardMoveCheckpoint();
+    expect(checkpoint.currentRoundRef).toBeNull();
+    expect(checkpoint.currentRoundAnswers).toBeNull();
+    m.restoreCardMoveCheckpoint(checkpoint);
+    expect(m.serialize()).toBe(beforeSerialized);
+  });
+
   it("restores pickOffer and pickCard mutations cleanly", () => {
     const m = makeMachine();
     makeActiveRound(m);
@@ -1274,6 +1394,7 @@ describe("MatchStateMachine — captureCardMoveCheckpoint / restoreCardMoveCheck
     expect(m.getHand("p1")).toHaveLength(2);
 
     m.pickOffer("p1", 12, "ckpt-pick-2");
+    const seqAfter = m.getHeadSeqNo();
     expect(m.getPendingCardOffers()).toHaveLength(1);
     expect(m.getPendingCardOffers()[0]!.roundNo).toBe(12);
 
@@ -1283,6 +1404,49 @@ describe("MatchStateMachine — captureCardMoveCheckpoint / restoreCardMoveCheck
     expect(m.getPendingCardOffers()[0]!.offerSeqNo).toBe(offerSeqNo);
     expect(m.getPendingCardOffers()[0]!.roundNo).toBe(5);
     expect(m.getHand("p1")).toEqual(offer1);
+    expect(m.getCardOfferForPlayer("p1", seqAfter)).toBeNull();
+    expect(m.getCardOfferDeadline("p1", seqAfter)).toBeNull();
+    expect(m.getCardOfferForPlayer("p1", offerSeqNo)).toEqual(offer1);
     expect(m.serialize()).toBe(beforeSerialized);
+  });
+
+  it("restores submitAnswer mutations (answers, dedup, secondChance, eventLog) cleanly", () => {
+    const m = makeMachine();
+    makeActiveRound(m); // correctAnswer is "B"
+    const startedAt = m.getCurrentRound()!.startedAt;
+    m.classAssignment(["p1"], "ckpt-ans-seed");
+    const offer1 = m.pickOffer("p1", 1, "ckpt-ans-offer");
+    const offerSeqNo = m.getPendingCardOffers()[0]!.offerSeqNo;
+    m.pickCard("p1", offer1[0]!, offerSeqNo);
+    m.playCard(
+      "p1",
+      "TN-1",
+      offerSeqNo,
+      { kind: "SECOND_CHANCE" },
+      ["p1"],
+      startedAt + 50,
+    );
+    // Initial wrong answer ("A" != "B") leaves SECOND_CHANCE active before checkpoint.
+    m.submitAnswer("p1", "A", startedAt + 100, "sub-1");
+
+    const beforeSerialized = m.serialize();
+    const checkpoint = m.captureCardMoveCheckpoint();
+
+    // Retry answer consumes secondChancePlayers and overwrites answer + eventLog.
+    m.submitAnswer("p1", "B", startedAt + 200, "sub-2");
+    expect(m.getCurrentRound()?.answers.get("p1")?.submissionId).toBe("sub-2");
+
+    m.restoreCardMoveCheckpoint(checkpoint);
+
+    expect(m.serialize()).toBe(beforeSerialized);
+    expect(m.getCurrentRound()?.answers.get("p1")?.submissionId).toBe("sub-1");
+    // Dedup check and SECOND_CHANCE retry work identically after restore.
+    expect(
+      m.submitAnswer("p1", "A", startedAt + 150, "sub-1").submissionId,
+    ).toBe("sub-1");
+    expect(m.submitAnswer("p1", "B", startedAt + 250, "sub-2").isCorrect).toBe(
+      true,
+    );
+    expect(m.getCurrentRound()?.answers.get("p1")?.submissionId).toBe("sub-2");
   });
 });

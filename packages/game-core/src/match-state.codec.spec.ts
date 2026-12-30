@@ -740,5 +740,19 @@ describe("match-state.codec v2 + back-compat (B1c)", () => {
         2000 + GAME_CONFIG.ROUND_DURATION_MS,
       );
     });
+
+    it("rejects malformed player entry tuples with non-string id or null value", () => {
+      const badId = JSON.parse(v1Blob({ status: "CREATED" }));
+      badId.state.players = [[123, badId.state.players[0][1]]];
+      expect(() => deserializeMatch(JSON.stringify(badId))).toThrow(
+        /Invalid MatchStateMachine data/,
+      );
+
+      const nullPlayer = JSON.parse(v1Blob({ status: "CREATED" }));
+      nullPlayer.state.players = [["p1", null]];
+      expect(() => deserializeMatch(JSON.stringify(nullPlayer))).toThrow(
+        /Invalid MatchStateMachine data/,
+      );
+    });
   });
 });

@@ -609,6 +609,8 @@ type ReplayAccumulator = {
   pendingAnswer: SocketState["pendingAnswer"];
   topicVoting: SocketState["topicVoting"];
   cardState: SocketState["cardState"];
+  isEliminated: boolean;
+  eliminationReason: SocketState["eliminationReason"];
 };
 
 type ReplayEvent = Extract<
@@ -636,6 +638,12 @@ function mergeAccumulator(
     topicVoting:
       res.topicVoting !== undefined ? res.topicVoting : acc.topicVoting,
     cardState: res.cardState ?? acc.cardState,
+    isEliminated:
+      res.isEliminated !== undefined ? res.isEliminated : acc.isEliminated,
+    eliminationReason:
+      res.eliminationReason !== undefined
+        ? res.eliminationReason
+        : acc.eliminationReason,
   };
 }
 
@@ -643,8 +651,10 @@ function foldReplayEvent(
   acc: ReplayAccumulator,
   event: ReplayEvent,
   matchId: string,
+  userId: SocketState["userId"],
 ): ReplayAccumulator {
   const synthState = {
+    userId,
     room: acc.room,
     match: acc.match,
     remainingCount: acc.remainingCount,
@@ -652,6 +662,8 @@ function foldReplayEvent(
     pendingAnswer: acc.pendingAnswer,
     topicVoting: acc.topicVoting,
     cardState: acc.cardState,
+    isEliminated: acc.isEliminated,
+    eliminationReason: acc.eliminationReason,
   } as SocketState;
 
   switch (event.type) {
@@ -686,6 +698,9 @@ function foldReplayEvent(
           correctAnswer: event.payload.correctAnswer,
           eliminatedPlayerIds: event.payload.eliminatedIds,
           survivingCount: event.payload.survivingCount,
+          ...(event.payload.eliminatedReasons
+            ? { eliminatedReasons: event.payload.eliminatedReasons }
+            : {}),
         },
         acc.lastAnswerResult,
       );
@@ -739,6 +754,8 @@ export function applyEventBatchState(
     pendingAnswer: state.pendingAnswer,
     topicVoting: state.topicVoting,
     cardState: state.cardState,
+    isEliminated: state.isEliminated,
+    eliminationReason: state.eliminationReason,
   };
   let cursor = state.lastSeenSeqNo;
 
@@ -764,18 +781,19 @@ export function applyEventBatchState(
       continue;
     }
     cursor = rawEvent.seqNo;
-    current = foldReplayEvent(current, parsed.data, data.matchId);
+    current = foldReplayEvent(current, parsed.data, data.matchId, state.userId);
   }
 
   const selfEliminated = computeIsEliminated(
     state.userId,
     current.match,
-    state.isEliminated,
+    current.isEliminated,
   );
 
   return {
     ...current,
     isEliminated: selfEliminated,
+    eliminationReason: selfEliminated ? current.eliminationReason : null,
     lastSeenSeqNo: cursor,
   };
 }
