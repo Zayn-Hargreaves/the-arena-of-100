@@ -9,6 +9,7 @@ import {
   GENERATION_INVALIDATION_TIMEOUT_MS,
   STATE_MACHINE_CACHE_MAX_SIZE,
   STATE_MACHINE_CACHE_TTL_MS,
+  BOOTSTRAP_PIN_TTL_MS,
 } from "./match.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
@@ -2871,7 +2872,9 @@ describe("MatchService", () => {
         expect.any(Number),
       );
       expect(
-        ((service as any).bootstrapPinnedMatches as Set<string>).has("m-boot"),
+        ((service as any).bootstrapPinnedMatches as Map<string, number>).has(
+          "m-boot",
+        ),
       ).toBe(false);
     });
 
@@ -2915,7 +2918,7 @@ describe("MatchService", () => {
         expect.any(Number),
       );
       expect(
-        ((service as any).bootstrapPinnedMatches as Set<string>).has(
+        ((service as any).bootstrapPinnedMatches as Map<string, number>).has(
           "m-inv-fail",
         ),
       ).toBe(false);
@@ -2993,7 +2996,7 @@ describe("MatchService", () => {
 
       expect(redis.fencedStateSet).toHaveBeenCalledTimes(1);
       expect(
-        ((service as any).bootstrapPinnedMatches as Set<string>).has(
+        ((service as any).bootstrapPinnedMatches as Map<string, number>).has(
           "m-fenced",
         ),
       ).toBe(false);
@@ -3031,11 +3034,31 @@ describe("MatchService", () => {
       await service.createMatch("r-fenced-retry");
 
       expect(
-        ((service as any).bootstrapPinnedMatches as Set<string>).has(
+        ((service as any).bootstrapPinnedMatches as Map<string, number>).has(
           "m-fenced-retry",
         ),
       ).toBe(true);
       expect((service as any).revisions.has("m-fenced-retry")).toBe(false);
+    });
+
+    it("expires stale bootstrap pins after BOOTSTRAP_PIN_TTL_MS during sweepCacheMaps", () => {
+      const sm = new MatchStateMachine("m-stale-pin", "r1", []);
+      const start = Date.now();
+      (service as any).bootstrapPinnedMatches.set("m-stale-pin", start);
+      (service as any).stateMachines.set("m-stale-pin", sm);
+      (service as any).stateMachineLastAccess.set("m-stale-pin", start);
+
+      service.sweepCacheMaps(start + BOOTSTRAP_PIN_TTL_MS + 1);
+      expect(
+        ((service as any).bootstrapPinnedMatches as Map<string, number>).has(
+          "m-stale-pin",
+        ),
+      ).toBe(false);
+      // Still within STATE_MACHINE_CACHE_TTL_MS until SM TTL elapses.
+      expect((service as any).stateMachines.has("m-stale-pin")).toBe(true);
+
+      service.sweepCacheMaps(start + STATE_MACHINE_CACHE_TTL_MS + 1);
+      expect((service as any).stateMachines.has("m-stale-pin")).toBe(false);
     });
   });
 

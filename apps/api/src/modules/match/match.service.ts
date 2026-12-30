@@ -80,6 +80,7 @@ function ensureIncrMatchGenerationCommand(client: unknown): client is {
 
 export const STATE_MACHINE_CACHE_MAX_SIZE = 500;
 export const STATE_MACHINE_CACHE_TTL_MS = 30 * 60 * 1000;
+export const BOOTSTRAP_PIN_TTL_MS = 5 * 60 * 1000;
 export const BOT_PLAYER_IDS_CACHE_MAX_SIZE = 500;
 export const BOT_PLAYER_IDS_CACHE_TTL_MS = 30 * 60 * 1000;
 const CACHE_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -190,7 +191,7 @@ export class MatchService implements OnModuleDestroy {
   private readonly logger = new Logger(MatchService.name);
   private readonly stateMachines = new Map<string, MatchStateMachine>();
   private readonly stateMachineLastAccess = new Map<string, number>();
-  private readonly bootstrapPinnedMatches = new Set<string>();
+  private readonly bootstrapPinnedMatches = new Map<string, number>();
   // Per-match state revision this node has applied (B2c fenced CAS), BOUND to
   // the ownership fence it was written under. A cached revision is only valid
   // for its own ownership epoch: after a takeover / handoff the fence advances
@@ -291,7 +292,7 @@ export class MatchService implements OnModuleDestroy {
     // Pin as bootstrap until Redis holds a copy so a full owned cache (500)
     // cannot immediately evict the newly created match before its first persist.
     const stateMachine = new MatchStateMachine(match.id, roomId, playerInfos);
-    this.bootstrapPinnedMatches.add(match.id);
+    this.bootstrapPinnedMatches.set(match.id, Date.now());
     this.setCachedStateMachine(match.id, stateMachine);
 
     try {
@@ -332,7 +333,7 @@ export class MatchService implements OnModuleDestroy {
   // so a hot match avoids a DB round-trip. Falls back to Redis cache,
   // then Prisma on cache miss (e.g. recovery from Redis before this entry exists).
   async getRoomIdByMatchId(matchId: string): Promise<string | undefined> {
-    const cached = this.stateMachines.get(matchId);
+    const cached = this.getCachedStateMachine(matchId);
     if (cached) return cached.getState().roomId;
 
     const cacheKey = matchRoomCacheKey(matchId);
@@ -402,10 +403,15 @@ export class MatchService implements OnModuleDestroy {
     return this.matchOwnership.getOwnershipSnapshot(matchId) !== undefined;
   }
 
-  private isStateMachinePinned(matchId: string): boolean {
-    return (
-      this.isOwnedMatch(matchId) || this.bootstrapPinnedMatches.has(matchId)
-    );
+  private isStateMachinePinned(matchId: string, now = Date.now()): boolean {
+    if (this.isOwnedMatch(matchId)) return true;
+    const pinnedAt = this.bootstrapPinnedMatches.get(matchId);
+    if (pinnedAt === undefined) return false;
+    if (now - pinnedAt > BOOTSTRAP_PIN_TTL_MS) {
+      this.bootstrapPinnedMatches.delete(matchId);
+      return false;
+    }
+    return true;
   }
 
   private ensureCacheSweepTimer(): void {
@@ -478,7 +484,7 @@ export class MatchService implements OnModuleDestroy {
       this.stateMachineLastAccess,
       STATE_MACHINE_CACHE_MAX_SIZE,
       STATE_MACHINE_CACHE_TTL_MS,
-      (id) => this.isStateMachinePinned(id),
+      (id) => this.isStateMachinePinned(id, now),
       now,
     );
     this.pruneMapCache(

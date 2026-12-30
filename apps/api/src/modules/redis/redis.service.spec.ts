@@ -1149,11 +1149,70 @@ describe("RedisService", () => {
       expect(subscriber.xreadgroup).not.toHaveBeenCalled();
     });
 
-    it("xreadgroup returns [] on a null reply (no new entries)", async () => {
+    it("xreadgroup returns [] on a null reply (no new entries) without calling onAmbiguous", async () => {
+      const onAmbiguous = vi.fn();
       subscriber.xreadgroup.mockResolvedValueOnce(null);
       await expect(
-        service.xreadgroup("owners", "node-a", "match:cmd:m1", 16, 1000),
+        service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous },
+        ),
       ).resolves.toEqual([]);
+      expect(onAmbiguous).not.toHaveBeenCalled();
+    });
+
+    it("xreadgroup invokes onAmbiguous on malformed non-array reply or error", async () => {
+      const onAmbiguousMalformed = vi.fn();
+      subscriber.xreadgroup.mockResolvedValueOnce("unexpected" as any);
+      await expect(
+        service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous: onAmbiguousMalformed },
+        ),
+      ).resolves.toEqual([]);
+      expect(onAmbiguousMalformed).toHaveBeenCalledTimes(1);
+
+      const onAmbiguousErr = vi.fn();
+      subscriber.xreadgroup.mockRejectedValueOnce(new Error("socket reset"));
+      await expect(
+        service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous: onAmbiguousErr },
+        ),
+      ).resolves.toEqual([]);
+      expect(onAmbiguousErr).toHaveBeenCalledTimes(1);
+
+      const onAmbiguousNoGroup = vi.fn();
+      subscriber.xreadgroup.mockRejectedValueOnce(
+        new Error("NOGROUP No such key 'match:cmd:m1' or consumer group"),
+      );
+      await expect(
+        service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous: onAmbiguousNoGroup },
+        ),
+      ).resolves.toEqual([]);
+      expect(onAmbiguousNoGroup).not.toHaveBeenCalled();
     });
 
     it("xreadgroup discards the reader when the BLOCK read does not settle within blockMs + 1000ms", async () => {

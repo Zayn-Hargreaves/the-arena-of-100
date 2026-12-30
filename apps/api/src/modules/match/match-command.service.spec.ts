@@ -1149,6 +1149,214 @@ describe("MatchCommandService (B4a)", () => {
       expect(redis.xack).not.toHaveBeenCalled();
       service.deregisterMatch("m-handoff");
     });
+
+    it("drains PEL with minIdleMs=0 before reading `>` again after an ambiguous xreadgroup read", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: Date.now(),
+        needsPelDrain: false,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-ambig", reg);
+
+      // Simulate an ambiguous xreadgroup outcome (e.g. grace timeout / lost reply).
+      redis.xreadgroup.mockImplementationOnce(
+        async (
+          _g: string,
+          _c: string,
+          _s: string,
+          _n: number,
+          _b: number,
+          _sig?: AbortSignal,
+          opts?: { onAmbiguous?: () => void },
+        ) => {
+          opts?.onAmbiguous?.();
+          return [];
+        },
+      );
+
+      await expect(service.pollOnce("m-ambig", server)).resolves.toBe(0);
+      expect(reg.needsPelDrain).toBe(true);
+
+      // Next poll drains with minIdleMs=0. Simulate a RETRY entry in the PEL
+      // so drain is NOT yet complete — xreadgroup must NOT be called yet.
+      const strandedEntry = {
+        id: "2-0",
+        data: JSON.stringify({
+          eventId: "evt-stranded",
+          schemaVersion: 1,
+          matchId: "m-ambig",
+          emittedByNodeId: "node-a",
+          emittedAt: 1000,
+          body: { type: "player_reconnect", userId: "p1" },
+        }),
+      };
+      service.setDispatcher(
+        vi.fn().mockResolvedValueOnce("RETRY").mockResolvedValueOnce("APPLIED"),
+      );
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [strandedEntry],
+      });
+      await expect(service.pollOnce("m-ambig", server)).resolves.toBe(0);
+      expect(redis.xautoclaim).toHaveBeenCalledWith(
+        "match:cmd:m-ambig",
+        OWNER_GROUP,
+        "node-a",
+        0,
+        "0-0",
+        expect.any(Number),
+      );
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(1);
+      expect(reg.needsPelDrain).toBe(true);
+
+      // Next poll retries the stranded entry (now APPLIED), completes the
+      // minIdleMs=0 drain, clears needsPelDrain, and resumes reading `>`.
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      redis.xreadgroup.mockResolvedValueOnce([]);
+      await expect(service.pollOnce("m-ambig", server)).resolves.toBe(1);
+      expect(reg.needsPelDrain).toBe(false);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m-ambig");
+    });
+
+    it("marks needsPelDrain when xreadgroup rejects so the next poll drains with minIdleMs=0", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: Date.now(),
+        needsPelDrain: false,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-ambig-throw", reg);
+      redis.xreadgroup.mockRejectedValueOnce(new Error("read lost"));
+
+      await expect(service.pollOnce("m-ambig-throw", server)).resolves.toBe(0);
+      expect(reg.needsPelDrain).toBe(true);
+
+      // When drain itself fails, needsPelDrain stays true and xreadgroup stays paused.
+      redis.xautoclaim.mockRejectedValueOnce(new Error("claim still down"));
+      await expect(service.pollOnce("m-ambig-throw", server)).resolves.toBe(0);
+      expect(reg.needsPelDrain).toBe(true);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(1);
+
+      // Once drain succeeds completely with minIdleMs=0, needsPelDrain clears and `>` resumes.
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      redis.xreadgroup.mockResolvedValueOnce([]);
+      await expect(service.pollOnce("m-ambig-throw", server)).resolves.toBe(0);
+      expect(redis.xautoclaim).toHaveBeenCalledWith(
+        "match:cmd:m-ambig-throw",
+        OWNER_GROUP,
+        "node-a",
+        0,
+        "0-0",
+        expect.any(Number),
+      );
+      expect(reg.needsPelDrain).toBe(false);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m-ambig-throw");
+    });
+
+    it("does not overwrite a replacement registration's retryQueue when a stale claimIdlePage hits RETRY", async () => {
+      const oldReg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        needsPelDrain: false,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-aba", oldReg);
+
+      const staleEntry = {
+        id: "1-0",
+        data: JSON.stringify({
+          eventId: "evt-old",
+          schemaVersion: 1,
+          matchId: "m-aba",
+          emittedByNodeId: "node-a",
+          emittedAt: 1000,
+          body: { type: "player_reconnect", userId: "p1" },
+        }),
+      };
+      const newEntry = {
+        id: "2-0",
+        data: JSON.stringify({
+          eventId: "evt-new",
+          schemaVersion: 1,
+          matchId: "m-aba",
+          emittedByNodeId: "node-a",
+          emittedAt: 2000,
+          body: { type: "player_reconnect", userId: "p2" },
+        }),
+      };
+
+      let resolveApply!: (outcome: "RETRY") => void;
+      service.setDispatcher(
+        () =>
+          new Promise((resolve) => {
+            resolveApply = resolve;
+          }),
+      );
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [staleEntry],
+      });
+
+      const pollTask = service.pollOnce("m-aba", server, oldReg.abort.signal);
+      await vi.waitFor(() => expect(resolveApply).toBeDefined());
+
+      // Replace the registration directly without aborting oldReg.abort.signal
+      // so neither !signal?.aborted nor !newReg.abort.signal.aborted masks
+      // the reg === expectedReg identity guard.
+      const newReg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        needsPelDrain: false,
+        retryQueue: [newEntry],
+      };
+      (service as any).registered.set("m-aba", newReg);
+
+      resolveApply("RETRY");
+      await pollTask;
+
+      expect(oldReg.abort.signal.aborted).toBe(false);
+      expect(newReg.abort.signal.aborted).toBe(false);
+      expect(newReg.retryQueue).toEqual([newEntry]);
+      service.deregisterMatch("m-aba");
+    });
+
+    it("does not poll initializing registrations or restart pollTimer if deregistered during xgroupCreate", async () => {
+      let resolveGroup!: () => void;
+      redis.xgroupCreate.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveGroup = resolve;
+          }),
+      );
+
+      const regTask = service.registerMatch("m-init", server);
+      await vi.waitFor(() => expect(resolveGroup).toBeDefined());
+
+      // dispatchPolls must skip the match while xgroupCreate is still in flight.
+      (service as any).dispatchPolls();
+      expect(redis.xautoclaim).not.toHaveBeenCalled();
+      expect(redis.xreadgroup).not.toHaveBeenCalled();
+
+      // Deregister before xgroupCreate resolves; ensurePolling must not restart.
+      service.deregisterMatch("m-init");
+      resolveGroup();
+      await regTask;
+
+      expect((service as any).pollTimer).toBeNull();
+    });
   });
 
   describe("dispatchBuiltin + applySubmitAnswer paths", () => {

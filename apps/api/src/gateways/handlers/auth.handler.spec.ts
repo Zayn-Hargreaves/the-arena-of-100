@@ -775,6 +775,14 @@ describe("AuthHandler", () => {
       );
       expect(matchCommand.forward).not.toHaveBeenCalled();
       expect(matchCommand.waitForApplied).not.toHaveBeenCalled();
+      expect(client.emit).toHaveBeenCalledWith(
+        ServerEvent.ROOM_JOINED,
+        expect.objectContaining({
+          roomId: "r1",
+          code: "ABC",
+          currentMatchId: "m-finished",
+        }),
+      );
     });
 
     it("handles reconnection errors gracefully", async () => {

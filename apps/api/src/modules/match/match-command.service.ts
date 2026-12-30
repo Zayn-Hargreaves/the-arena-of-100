@@ -171,6 +171,10 @@ interface Registration {
   abort: AbortController;
   /** Epoch ms of the last XAUTOCLAIM sweep; 0 = never swept. */
   lastClaimAt: number;
+  /** True while initial xgroupCreate is still in flight so dispatchPolls skips premature reads. */
+  initializing?: boolean;
+  /** Set after an ambiguous/failed xreadgroup so the PEL is drained with minIdleMs=0 before reading `>` again. */
+  needsPelDrain: boolean;
   /**
    * Unfinished entries from a batch that hit RETRY, kept in stream order so
    * subsequent polls retry them BEFORE reading newer `>` entries (preserving
@@ -284,6 +288,8 @@ export class MatchCommandService implements OnModuleDestroy {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
+      initializing: true,
+      needsPelDrain: false,
       retryQueue: [],
     };
     this.registered.set(matchId, reg);
@@ -306,6 +312,10 @@ export class MatchCommandService implements OnModuleDestroy {
         `registerMatch: consumer group already exists for ${matchId}`,
       );
     }
+    if (this.registered.get(matchId) !== reg || reg.abort.signal.aborted) {
+      return;
+    }
+    reg.initializing = false;
     this.ensurePolling();
   }
 
@@ -337,6 +347,7 @@ export class MatchCommandService implements OnModuleDestroy {
 
   private dispatchPolls(): void {
     for (const [matchId, reg] of this.registered) {
+      if (reg.initializing) continue;
       this.schedulePoll(matchId, reg);
     }
   }
@@ -355,6 +366,7 @@ export class MatchCommandService implements OnModuleDestroy {
    */
   private schedulePoll(matchId: string, reg: Registration): void {
     if (this.inFlight.has(matchId)) return;
+    if (reg.initializing) return;
     if (reg.abort.signal.aborted) return;
     if (this.registered.get(matchId) !== reg) return;
 
@@ -390,8 +402,10 @@ export class MatchCommandService implements OnModuleDestroy {
   ): Promise<number> {
     const stream = this.streamKey(matchId);
     const counter = { processed: 0 };
+    const reg = this.registered.get(matchId);
+    let xreadgroupStarted = false;
+    let readAmbiguous = false;
     try {
-      const reg = this.registered.get(matchId);
       if (reg && reg.retryQueue.length > 0) {
         const pending = reg.retryQueue;
         const { processed, retryRemaining } = await this.processEntryBatch(
@@ -417,11 +431,14 @@ export class MatchCommandService implements OnModuleDestroy {
       if (
         reg &&
         this.registered.get(matchId) === reg &&
-        (reg.retryQueue.length > 0 || reg.lastClaimAt === 0)
+        (reg.retryQueue.length > 0 ||
+          reg.lastClaimAt === 0 ||
+          reg.needsPelDrain)
       ) {
         return reg.retryQueue.length > 0 ? 0 : counter.processed;
       }
 
+      xreadgroupStarted = true;
       const entries = await this.redis.xreadgroup(
         OWNER_GROUP,
         this.consumer,
@@ -429,7 +446,23 @@ export class MatchCommandService implements OnModuleDestroy {
         BATCH,
         BLOCK_MS,
         signal,
+        {
+          onAmbiguous: () => {
+            readAmbiguous = true;
+          },
+        },
       );
+      if (readAmbiguous) {
+        if (
+          reg &&
+          this.registered.get(matchId) === reg &&
+          !signal?.aborted &&
+          !reg.abort.signal.aborted
+        ) {
+          reg.needsPelDrain = true;
+        }
+        return 0;
+      }
       const { retryRemaining } = await this.processEntryBatch(
         matchId,
         entries,
@@ -446,6 +479,15 @@ export class MatchCommandService implements OnModuleDestroy {
         return 0;
       }
     } catch (err) {
+      if (
+        xreadgroupStarted &&
+        reg &&
+        this.registered.get(matchId) === reg &&
+        !signal?.aborted &&
+        !reg.abort.signal.aborted
+      ) {
+        reg.needsPelDrain = true;
+      }
       this.logger.warn(
         `pollOnce failed for ${matchId}: ${
           err instanceof Error ? err.message : String(err)
@@ -463,14 +505,20 @@ export class MatchCommandService implements OnModuleDestroy {
     counter?: { processed: number },
   ): Promise<number> {
     const reg = this.registered.get(matchId);
-    if (!reg || Date.now() - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
+    if (
+      !reg ||
+      (!reg.needsPelDrain &&
+        reg.lastClaimAt !== 0 &&
+        Date.now() - reg.lastClaimAt < CLAIM_INTERVAL_MS)
+    ) {
       return 0;
     }
-    // On initial registration / takeover (lastClaimAt === 0), claim with
-    // minIdleMs=0 so young pending entries left by a previous owner (e.g. a
-    // `player_reconnect` that returned RETRY moments before handoff) are
-    // recovered and retried BEFORE reading newer `>` entries.
-    const minIdleMs = reg.lastClaimAt === 0 ? 0 : CLAIM_MIN_IDLE_MS;
+    // On initial registration / takeover (lastClaimAt === 0) or after an
+    // ambiguous/failed xreadgroup (needsPelDrain), claim with minIdleMs=0 so
+    // young pending entries are recovered and retried BEFORE reading newer `>`
+    // entries. eventId dedup guarantees safe redelivery.
+    const minIdleMs =
+      reg.lastClaimAt === 0 || reg.needsPelDrain ? 0 : CLAIM_MIN_IDLE_MS;
     const { processed, drained } = await this.claimIdlePage(
       matchId,
       stream,
@@ -480,9 +528,11 @@ export class MatchCommandService implements OnModuleDestroy {
       signal,
       counter,
       minIdleMs,
+      reg,
     );
     if (drained && !reg.abort.signal.aborted && !signal?.aborted) {
       reg.lastClaimAt = Date.now();
+      reg.needsPelDrain = false;
     }
     return processed;
   }
@@ -496,6 +546,7 @@ export class MatchCommandService implements OnModuleDestroy {
     signal?: AbortSignal,
     counter?: { processed: number },
     minIdleMs = CLAIM_MIN_IDLE_MS,
+    expectedReg?: Registration,
   ): Promise<{ processed: number; drained: boolean }> {
     const remaining = MAX_SWEEP_ENTRIES - processed;
     if (signal?.aborted || remaining <= 0) {
@@ -521,7 +572,12 @@ export class MatchCommandService implements OnModuleDestroy {
       nextProcessed += batch.processed;
       if (batch.retryRemaining.length > 0) {
         const reg = this.registered.get(matchId);
-        if (reg) {
+        if (
+          reg &&
+          (!expectedReg || reg === expectedReg) &&
+          !signal?.aborted &&
+          !reg.abort.signal.aborted
+        ) {
           reg.retryQueue = batch.retryRemaining;
         }
         return { processed: nextProcessed, drained: false };
@@ -539,6 +595,7 @@ export class MatchCommandService implements OnModuleDestroy {
       signal,
       counter,
       minIdleMs,
+      expectedReg,
     );
   }
 

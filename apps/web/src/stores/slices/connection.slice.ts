@@ -634,6 +634,7 @@ export const createConnectionSlice: StateCreator<
               terminatedMatchQueueEpoch.clear();
               deferredSnapshotMatchByRoom.clear();
               hasCompletedExplicitRoomEntry = false;
+              clearPendingRestoreSnapshot();
               clearPendingJoinMatchmakingEpoch();
               clearJoinRoomTrackingState();
               clearCancelledQueueAttempts();
@@ -930,18 +931,27 @@ export const createConnectionSlice: StateCreator<
               const restoreRoomId = data.roomId;
               pendingRestoreSnapshotMatchId = restoreMatchId;
               pendingRestoreSnapshotTimer = setTimeout(() => {
+                if (pendingRestoreSnapshotMatchId === restoreMatchId) {
+                  pendingRestoreSnapshotTimer = null;
+                  pendingRestoreSnapshotMatchId = null;
+                } else {
+                  return;
+                }
+                const currentState = get();
+                const matchMismatch =
+                  (currentState.match?.id !== undefined &&
+                    currentState.match.id !== restoreMatchId) ||
+                  (currentState.room?.currentMatchId != null &&
+                    currentState.room.currentMatchId !== restoreMatchId);
                 if (
-                  get().socket !== newSocket ||
-                  pendingRestoreSnapshotMatchId !== restoreMatchId ||
+                  currentState.socket !== newSocket ||
                   isTerminatedMatch(restoreMatchId) ||
                   isTerminatedRoom(restoreRoomId) ||
-                  get().room?.id !== restoreRoomId
+                  currentState.room?.id !== restoreRoomId ||
+                  matchMismatch
                 ) {
                   return;
                 }
-                pendingRestoreSnapshotTimer = null;
-                pendingRestoreSnapshotMatchId = null;
-                const currentState = get();
                 const cursor =
                   currentState.match?.id === restoreMatchId
                     ? currentState.lastSeenSeqNo

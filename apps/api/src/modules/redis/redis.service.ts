@@ -436,6 +436,7 @@ export class RedisService implements OnModuleDestroy {
     count: number,
     blockMs: number,
     signal?: AbortSignal,
+    opts?: { onAmbiguous?: () => void },
   ): Promise<streams.StreamEntry[]> {
     return streams.xreadgroup(
       this,
@@ -445,6 +446,7 @@ export class RedisService implements OnModuleDestroy {
       count,
       blockMs,
       signal,
+      opts,
     );
   }
 

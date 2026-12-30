@@ -243,6 +243,7 @@ export async function xreadgroup(
   count: number,
   blockMs: number,
   signal?: AbortSignal,
+  opts?: { onAmbiguous?: () => void },
 ): Promise<StreamEntry[]> {
   const refs = redis.getBlockingReaderPoolRefs();
   if (signal?.aborted || refs.isShuttingDown()) return [];
@@ -287,17 +288,24 @@ export async function xreadgroup(
 
   try {
     const reply = await awaitedRead;
+    if (reply !== null && !Array.isArray(reply)) {
+      opts?.onAmbiguous?.();
+      return [];
+    }
     return parseStreamReply(reply, stream);
   } catch (err) {
     failed = true;
     discardBlockingReader(refs, reader);
+    const errMsg = err instanceof Error ? err.message : String(err);
     redis
       .getLogger()
-      .warn(
-        `xreadgroup failed (group=${group}, stream=${stream}): ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
+      .warn(`xreadgroup failed (group=${group}, stream=${stream}): ${errMsg}`);
+    // NOGROUP means Redis rejected the command before delivering any entry —
+    // not an ambiguous delivery. Avoid pinning callers into an immediate
+    // xautoclaim loop that would also fail with NOGROUP.
+    if (!errMsg.includes("NOGROUP")) {
+      opts?.onAmbiguous?.();
+    }
     return [];
   } finally {
     if (timeoutId !== undefined) clearTimeout(timeoutId);

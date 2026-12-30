@@ -888,30 +888,43 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       // Return null: the in-flight natural finish already broadcast its
       // own MATCH_FINISHED, so the caller MUST NOT re-emit.
       const ownerBeforeWait = this.matchOwnership.getOwnershipSnapshot(matchId);
-      const canCleanupAfterAwait = (): boolean => {
+      const resolvePostAwaitCleanup = ():
+        | "FULL"
+        | "DEREGISTER_ONLY"
+        | "NONE" => {
         const current = this.matchOwnership.getOwnershipSnapshot(matchId);
-        if (ownerBeforeWait === undefined) {
-          return current === undefined;
+        if (current === undefined) {
+          // Lease is already gone (natural finish or relinquish dropped it).
+          // Never release or dispose the stream, but remove the local consumer.
+          return "DEREGISTER_ONLY";
         }
-        return (
-          current !== undefined &&
+        if (
+          ownerBeforeWait !== undefined &&
           current.fence === ownerBeforeWait.fence &&
           current.leaseValue === ownerBeforeWait.leaseValue
-        );
+        ) {
+          return "FULL";
+        }
+        // A different lease (re-acquired or newly acquired) is active now.
+        return "NONE";
       };
       try {
         await this.roundRunner.awaitFinish(matchId);
       } catch (err) {
-        if (canCleanupAfterAwait()) {
+        const action = resolvePostAwaitCleanup();
+        if (action === "FULL") {
           // Clean up in-memory runtime bookkeeping (question IDs, expected
           // answers, runtime generation) after natural finish fails. Keep
           // disposeStream out of the error path so the stream stays available
           // for recovery.
           this.roundRunner.cancelMatchLoop(matchId);
-          // Release the lease and stop the consumer so another node can take
-          // over if natural finish failed during DB persistence (preserve the
-          // stream for recovery).
-          await this.matchOwnership.release(matchId);
+          // Stop the local consumer and hand off ownership WITHOUT removing
+          // match:active so another node can adopt and recover if natural
+          // finish failed during DB persistence (preserve the stream too).
+          this.matchCommand.deregisterMatch(matchId);
+          await this.matchOwnership.handoffForRecovery(matchId);
+        } else if (action === "DEREGISTER_ONLY") {
+          this.roundRunner.cancelMatchLoop(matchId);
           this.matchCommand.deregisterMatch(matchId);
         } else {
           this.logger.warn(
@@ -925,11 +938,16 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       );
       // Defence-in-depth: natural finish should have cleaned the lease and
       // stream; if it aborted early (lease lost) release/drop residuals here.
-      // Only run if we still hold the exact same lease captured before waiting.
-      if (ownerBeforeWait !== undefined && canCleanupAfterAwait()) {
+      // If lease is already gone, only deregister the local consumer; if a new
+      // lease is held, skip cleanup completely.
+      const action = resolvePostAwaitCleanup();
+      if (action === "FULL") {
+        this.roundRunner.cancelMatchLoop(matchId);
         await this.matchOwnership.release(matchId);
         this.matchCommand.deregisterMatch(matchId);
         await this.matchCommand.disposeStream(matchId);
+      } else if (action === "DEREGISTER_ONLY") {
+        this.matchCommand.deregisterMatch(matchId);
       }
       return null;
     }
