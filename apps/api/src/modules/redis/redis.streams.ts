@@ -255,39 +255,70 @@ export async function xreadgroup(
   );
   if (!reader) return [];
   let failed = false;
+  let interrupted = false;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const readPromise = reader.xreadgroup(
-    "GROUP",
-    group,
-    consumer,
-    "COUNT",
-    count,
-    "BLOCK",
-    blockMs,
-    "STREAMS",
-    stream,
-    ">",
-  ) as Promise<[string, [string, string[]][]][] | null>;
-
-  // Only finite positive `blockMs` gets a grace ceiling (enough headroom over
-  // `blockMs` for Redis to flush a legitimate slow reply while bounding how
-  // long a hung socket can pin a pooled reader). `blockMs <= 0` (`BLOCK 0`)
-  // waits indefinitely by contract, so we must not discard a healthy reader
-  // after an arbitrary 1s silence.
-  const awaitedRead =
-    blockMs > 0
-      ? Promise.race([
-          readPromise,
-          new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => {
-              reject(new Error("xreadgroup grace timeout"));
-            }, blockMs + 1000);
-          }),
-        ])
-      : readPromise;
+  const onInterrupt = () => {
+    interrupted = true;
+  };
+  const detachInterruptListeners = () => {
+    if (typeof reader.removeListener !== "function") return;
+    reader.removeListener("close", onInterrupt);
+    reader.removeListener("reconnecting", onInterrupt);
+    reader.removeListener("end", onInterrupt);
+  };
 
   try {
+    // Blocking readers enable `autoResendUnfulfilledCommands: true`, so ioredis
+    // can silently reconnect after a lost reply and resolve the original
+    // promise with a later resent `XREADGROUP >` reply. Track mid-read socket
+    // interruptions and defer to a PEL drain so stranded older entries (e.g.
+    // `player_reconnect`) are recovered before newer resent entries run.
+    if (typeof reader.on === "function") {
+      reader.on("close", onInterrupt);
+      reader.on("reconnecting", onInterrupt);
+      reader.on("end", onInterrupt);
+    }
+
+    const readPromise = reader.xreadgroup(
+      "GROUP",
+      group,
+      consumer,
+      "COUNT",
+      count,
+      "BLOCK",
+      blockMs,
+      "STREAMS",
+      stream,
+      ">",
+    ) as Promise<[string, [string, string[]][]][] | null>;
+
+    // Only finite positive `blockMs` gets a grace ceiling (enough headroom over
+    // `blockMs` for Redis to flush a legitimate slow reply while bounding how
+    // long a hung socket can pin a pooled reader). `blockMs <= 0` (`BLOCK 0`)
+    // waits indefinitely by contract, so we must not discard a healthy reader
+    // after an arbitrary 1s silence.
+    const awaitedRead =
+      blockMs > 0
+        ? Promise.race([
+            readPromise,
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => {
+                reject(new Error("xreadgroup grace timeout"));
+              }, blockMs + 1000);
+            }),
+          ])
+        : readPromise;
+
     const reply = await awaitedRead;
+    if (interrupted) {
+      redis
+        .getLogger()
+        .warn(
+          `xreadgroup connection interrupted mid-read (group=${group}, stream=${stream}); deferring to PEL drain`,
+        );
+      opts?.onAmbiguous?.();
+      return [];
+    }
     if (reply !== null && !Array.isArray(reply)) {
       opts?.onAmbiguous?.();
       return [];
@@ -300,14 +331,15 @@ export async function xreadgroup(
     redis
       .getLogger()
       .warn(`xreadgroup failed (group=${group}, stream=${stream}): ${errMsg}`);
-    // NOGROUP means Redis rejected the command before delivering any entry —
-    // not an ambiguous delivery. Avoid pinning callers into an immediate
-    // xautoclaim loop that would also fail with NOGROUP.
-    if (!errMsg.includes("NOGROUP")) {
+    // NOGROUP without a connection interruption means Redis rejected the
+    // command before delivering any entry — avoid pinning callers into an
+    // immediate xautoclaim loop that would also fail with NOGROUP.
+    if (interrupted || !errMsg.includes("NOGROUP")) {
       opts?.onAmbiguous?.();
     }
     return [];
   } finally {
+    detachInterruptListeners();
     if (timeoutId !== undefined) clearTimeout(timeoutId);
     if (!failed) releaseBlockingReader(refs, reader);
   }

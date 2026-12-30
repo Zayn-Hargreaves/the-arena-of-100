@@ -1215,6 +1215,144 @@ describe("RedisService", () => {
       expect(onAmbiguousNoGroup).not.toHaveBeenCalled();
     });
 
+    it.each(["close", "reconnecting", "end"] as const)(
+      "xreadgroup invokes onAmbiguous and drops resent entries after a mid-read %s event",
+      async (event) => {
+        const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+        let resolveRead: ((value: unknown) => void) | undefined;
+        const reader = {
+          on: vi.fn((name: string, fn: (...args: unknown[]) => void) => {
+            let set = listeners.get(name);
+            if (!set) {
+              set = new Set();
+              listeners.set(name, set);
+            }
+            set.add(fn);
+            return reader;
+          }),
+          removeListener: vi.fn(
+            (name: string, fn: (...args: unknown[]) => void) => {
+              listeners.get(name)?.delete(fn);
+              return reader;
+            },
+          ),
+          xreadgroup: vi.fn().mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                resolveRead = resolve;
+              }),
+          ),
+          quit: vi.fn().mockResolvedValue("OK"),
+          disconnect: vi.fn(),
+        };
+        client.duplicate.mockReturnValueOnce(reader as unknown as Redis);
+
+        const onAmbiguous = vi.fn();
+        const readPromise = service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous },
+        );
+
+        // Wait a microtask so acquireBlockingReader settles and listeners attach.
+        await Promise.resolve();
+        for (const fn of listeners.get(event) ?? []) {
+          fn();
+        }
+        // Simulate ioredis resending XREADGROUP > after reconnect and returning
+        // a valid newer entry array (e.g. submit_answer) before grace timeout.
+        resolveRead?.([
+          ["match:cmd:m1", [["2-0", ["data", '{"eventId":"e2"}']]]],
+        ]);
+
+        await expect(readPromise).resolves.toEqual([]);
+        expect(onAmbiguous).toHaveBeenCalledTimes(1);
+        expect(listeners.get("close")?.size ?? 0).toBe(0);
+        expect(listeners.get("reconnecting")?.size ?? 0).toBe(0);
+        expect(listeners.get("end")?.size ?? 0).toBe(0);
+      },
+    );
+
+    it("xreadgroup also invokes onAmbiguous when a mid-read interruption settles with null or NOGROUP", async () => {
+      const makeInterruptingReader = (
+        settle: (
+          resolve: (v: unknown) => void,
+          reject: (e: Error) => void,
+        ) => void,
+      ) => {
+        const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+        const reader = {
+          on: vi.fn((name: string, fn: (...args: unknown[]) => void) => {
+            let set = listeners.get(name);
+            if (!set) {
+              set = new Set();
+              listeners.set(name, set);
+            }
+            set.add(fn);
+            return reader;
+          }),
+          removeListener: vi.fn(
+            (name: string, fn: (...args: unknown[]) => void) => {
+              listeners.get(name)?.delete(fn);
+              return reader;
+            },
+          ),
+          xreadgroup: vi.fn().mockImplementationOnce(
+            () =>
+              new Promise((resolve, reject) => {
+                queueMicrotask(() => {
+                  for (const fn of listeners.get("reconnecting") ?? []) fn();
+                  settle(resolve, reject);
+                });
+              }),
+          ),
+          quit: vi.fn().mockResolvedValue("OK"),
+          disconnect: vi.fn(),
+        };
+        return reader;
+      };
+
+      const onAmbiguousNull = vi.fn();
+      client.duplicate.mockReturnValueOnce(
+        makeInterruptingReader((resolve) => resolve(null)) as unknown as Redis,
+      );
+      await expect(
+        service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous: onAmbiguousNull },
+        ),
+      ).resolves.toEqual([]);
+      expect(onAmbiguousNull).toHaveBeenCalledTimes(1);
+
+      const onAmbiguousNoGroup = vi.fn();
+      client.duplicate.mockReturnValueOnce(
+        makeInterruptingReader((_, reject) =>
+          reject(new Error("NOGROUP No such key")),
+        ) as unknown as Redis,
+      );
+      await expect(
+        service.xreadgroup(
+          "owners",
+          "node-a",
+          "match:cmd:m1",
+          16,
+          1000,
+          undefined,
+          { onAmbiguous: onAmbiguousNoGroup },
+        ),
+      ).resolves.toEqual([]);
+      expect(onAmbiguousNoGroup).toHaveBeenCalledTimes(1);
+    });
+
     it("xreadgroup discards the reader when the BLOCK read does not settle within blockMs + 1000ms", async () => {
       // The grace ceiling (blockMs + 1000) bounds how long a hung socket
       // can pin a pooled reader. We simulate a never-resolving BLOCK by
