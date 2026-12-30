@@ -123,7 +123,7 @@ export class RoomHandler extends BaseHandler {
           joinedAs: "PLAYER",
         } satisfies RoomCreatedPayload);
 
-        this.logger.log(`Room created via socket: ${room.code}`);
+        this.logger.debug(`Room created via socket: ${room.code}`);
       },
       (error) => {
         const code = this.getErrorCode(error);
@@ -285,7 +285,7 @@ export class RoomHandler extends BaseHandler {
       );
     }
 
-    this.logger.log(
+    this.logger.debug(
       `${isSpectator ? "Spectator" : "Player"} ${userId} joined room ${room.code} via socket (mode=${room.joinedAs})`,
     );
   }
@@ -416,50 +416,49 @@ export class RoomHandler extends BaseHandler {
     room: Awaited<ReturnType<RoomService["joinRoom"]>>,
     joiningUserId: string,
   ): Promise<RoomJoinedPayload["players"]> {
-    return Promise.all(
-      room.players.map(async (player) => {
-        // RoomService.getRoom() always joins the user relation, so
-        // `player.user` is guaranteed to be present. If it ever isn't, that
-        // is a state-corruption bug — fail fast so the caller gets a
-        // descriptive error and tests surface the regression immediately,
-        // rather than silently emitting an empty playerName that clients
-        // would render as a blank tile in the lobby.
-        if (!player.user) {
-          const message = `RoomPlayer ${player.userId} in room ${room.id} is missing its user relation; cannot resolve username`;
-          this.logger.error(message);
-          throw new Error(message);
-        }
-        const isJoiningUser = player.userId === joiningUserId;
-        return {
-          playerId: player.userId,
-          playerName: player.user.username,
-          // Resolve the authoritative online status from the presence
-          // service. The joining user is online by definition (we just
-          // accepted their socket) so we short-circuit that case. For
-          // other players, a presence lookup failure (e.g. Redis
-          // timeout) must not reject the whole ROOM_JOINED payload —
-          // we degrade to isOnline=false for that one player and log a
-          // warning so the operator can investigate.
-          isOnline: isJoiningUser
-            ? true
-            : await this.lookupPlayerOnline(room.id, player.userId),
-        };
-      }),
-    );
-  }
+    // RoomService.getRoom() always joins the user relation, so
+    // `player.user` is guaranteed to be present. If it ever isn't, that
+    // is a state-corruption bug — fail fast so the caller gets a
+    // descriptive error and tests surface the regression immediately,
+    // rather than silently emitting an empty playerName that clients
+    // would render as a blank tile in the lobby.
+    for (const player of room.players) {
+      if (!player.user) {
+        const message = `RoomPlayer ${player.userId} in room ${room.id} is missing its user relation; cannot resolve username`;
+        this.logger.error(message);
+        throw new Error(message);
+      }
+    }
 
-  private async lookupPlayerOnline(
-    roomId: string,
-    userId: string,
-  ): Promise<boolean> {
-    return this.presenceService.isPresent(roomId, userId).catch((error) => {
-      this.logger.warn(
-        `Presence lookup failed for player ${userId} in room ${roomId}; defaulting isOnline=false: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return false;
-    });
+    // Batch-resolve authoritative online status for all non-joining players
+    // in a single Redis MGET. The joining user is online by definition.
+    // A presence lookup failure degrades to isOnline=false without failing
+    // the whole ROOM_JOINED payload.
+    const otherPlayerIds = room.players
+      .filter((player) => player.userId !== joiningUserId)
+      .map((player) => player.userId);
+    let presenceMap = new Map<string, boolean>();
+    if (otherPlayerIds.length > 0) {
+      presenceMap = await this.presenceService
+        .arePresent(room.id, otherPlayerIds)
+        .catch((error) => {
+          this.logger.warn(
+            `Presence batch lookup failed for room ${room.id}; defaulting isOnline=false: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+          return new Map<string, boolean>();
+        });
+    }
+
+    return room.players.map((player) => ({
+      playerId: player.userId,
+      playerName: player.user.username,
+      isOnline:
+        player.userId === joiningUserId
+          ? true
+          : (presenceMap.get(player.userId) ?? false),
+    }));
   }
 
   private handleRoomError(
@@ -507,7 +506,7 @@ export class RoomHandler extends BaseHandler {
         );
         const roomChannel = getRoomChannel(payload.roomId);
         this.deleteOwnedRoomChannel(client, roomChannel);
-        void client.leave(roomChannel);
+        await client.leave(roomChannel);
 
         // Two diverging paths:
         //
@@ -575,7 +574,9 @@ export class RoomHandler extends BaseHandler {
       removedRooms.map(
         async ({ roomId: prevRoomId, newHostId, membershipId }) => {
           try {
-            const prevRoom = await this.roomService.getRoom(prevRoomId);
+            const prevRoom = await this.roomService.getRoom(prevRoomId, {
+              skipCache: true,
+            });
             // Skip if auto-leave in RoomService failed and the user is still a member.
             if (prevRoom.players.some((p) => p.userId === userId)) {
               return;

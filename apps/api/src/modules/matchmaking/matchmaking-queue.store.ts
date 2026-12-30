@@ -25,6 +25,7 @@ export const MATCHMAKING_RESET_LOCK_KEY = "matchmaking:reset:in-progress";
 export const MATCHMAKING_RESET_LOCK_TTL_SEC = 60;
 export const MATCHMAKING_WORKER_BATCHES_ZSET = "matchmaking:worker:batches";
 export const MATCHMAKING_WORKER_BATCH_TTL_MS = 60_000;
+export const MATCHMAKING_QUEUE_PAGE_SIZE = 200;
 export const MATCHMAKING_RESET_PAUSED_MESSAGE =
   "System reset in progress; matchmaking is temporarily paused";
 
@@ -46,6 +47,103 @@ const TRY_ENTER_WORKER_BATCH_COMMAND = "mmTryEnterWorkerBatch";
 const RENEW_WORKER_BATCH_COMMAND = "mmRenewWorkerBatch";
 const HAS_ACTIVE_WORKER_BATCHES_COMMAND = "mmHasActiveWorkerBatches";
 const ADD_TICKET_COMMAND = "mmAddTicket";
+const REMOVE_TICKET_IF_SOCKET_COMMAND = "mmRemoveTicketIfSocket";
+const ATOMIC_POP_TICKETS_COMMAND = "mmAtomicPopTickets";
+const PRUNE_STALE_TICKET_COMMAND = "mmPruneStaleTicket";
+
+const PRUNE_STALE_TICKET_LUA = `
+  local current = redis.call('GET', KEYS[2])
+  if ARGV[2] == 'missing' then
+    if not current then
+      return redis.call('ZREM', KEYS[1], ARGV[1])
+    end
+    return 0
+  end
+  if current == ARGV[3] then
+    return redis.call('ZREM', KEYS[1], ARGV[1])
+  end
+  return 0
+`;
+
+const REMOVE_TICKET_IF_SOCKET_LUA = `
+  local raw = redis.call('GET', KEYS[1])
+  if not raw then
+    return 0
+  end
+  local ticket = cjson.decode(raw)
+  if ticket.socketId ~= ARGV[2] then
+    return 0
+  end
+  redis.call('DEL', KEYS[1])
+  return redis.call('ZREM', KEYS[2], ARGV[1])
+`;
+
+const ATOMIC_POP_TICKETS_LUA = `
+  local zsetKey = KEYS[1]
+  local n = #KEYS - 1
+  local hasExpected = (#ARGV == n * 2)
+  local popped = {}
+  local allValid = true
+  local missingIndices = {}
+
+  local function normOpt(v)
+    if v == nil or v == cjson.null then
+      return nil
+    end
+    return v
+  end
+
+  local function ticketsMatch(actualRaw, expectedRaw)
+    local okA, actual = pcall(cjson.decode, actualRaw)
+    local okE, expected = pcall(cjson.decode, expectedRaw)
+    if not okA or not okE or type(actual) ~= 'table' or type(expected) ~= 'table' then
+      return false
+    end
+    if normOpt(actual.ticketId) ~= normOpt(expected.ticketId) then
+      return false
+    end
+    if normOpt(actual.joinSeq) ~= normOpt(expected.joinSeq) then
+      return false
+    end
+    if actual.userId ~= expected.userId
+      or actual.elo ~= expected.elo
+      or actual.socketId ~= expected.socketId
+      or actual.joinedAt ~= expected.joinedAt
+      or normOpt(actual.category) ~= normOpt(expected.category) then
+      return false
+    end
+    return true
+  end
+
+  for i = 1, n do
+    local ticketKey = KEYS[i + 1]
+    local val = redis.call('GET', ticketKey)
+    if not val then
+      allValid = false
+      table.insert(missingIndices, i)
+    elseif hasExpected and not ticketsMatch(val, ARGV[n + i]) then
+      allValid = false
+    else
+      table.insert(popped, val)
+    end
+  end
+
+  if not allValid then
+    for _, idx in ipairs(missingIndices) do
+      redis.call('ZREM', zsetKey, ARGV[idx])
+    end
+    return {}
+  end
+
+  -- Remove from zset and delete keys
+  for i = 1, n do
+    local ticketKey = KEYS[i + 1]
+    redis.call('ZREM', zsetKey, ARGV[i])
+    redis.call('DEL', ticketKey)
+  end
+
+  return popped
+`;
 
 const TRY_ENTER_WORKER_BATCH_SCRIPT = `
   if redis.call('EXISTS', KEYS[1]) == 1 then
@@ -146,9 +244,11 @@ const ADD_TICKET_IF_LATEST_SCRIPT = `
 type DefineCommandClient = {
   defineCommand?: (
     name: string,
-    def: { lua: string; numberOfKeys: number },
+    def: { lua: string; numberOfKeys?: number },
   ) => void;
 };
+
+type LuaCapableClient = Record<string, unknown> & DefineCommandClient;
 
 const registeredNextJoinSeqClients = new WeakSet<object>();
 const registeredAddTicketIfLatestClients = new WeakSet<object>();
@@ -156,6 +256,9 @@ const registeredTryEnterWorkerBatchClients = new WeakSet<object>();
 const registeredRenewWorkerBatchClients = new WeakSet<object>();
 const registeredHasActiveWorkerBatchesClients = new WeakSet<object>();
 const registeredAddTicketClients = new WeakSet<object>();
+const registeredRemoveClients = new WeakSet<object>();
+const registeredPopClients = new WeakSet<object>();
+const registeredPruneClients = new WeakSet<object>();
 
 function assertBinaryLuaReply(operation: string, result: unknown): boolean {
   if (result !== 0 && result !== 1) {
@@ -169,15 +272,40 @@ function ensureCommandRegistered(
   registry: WeakSet<object>,
   name: string,
   lua: string,
-  numberOfKeys: number,
+  numberOfKeys?: number,
 ): boolean {
-  if (registry.has(client as object)) return true;
+  const dynamicClient = client as LuaCapableClient;
+  if (registry.has(client as object)) {
+    return typeof dynamicClient[name] === "function";
+  }
   if (typeof client.defineCommand !== "function") {
     return false;
   }
-  client.defineCommand(name, { lua, numberOfKeys });
+  client.defineCommand(
+    name,
+    numberOfKeys === undefined ? { lua } : { lua, numberOfKeys },
+  );
+  if (typeof dynamicClient[name] !== "function") {
+    return false;
+  }
   registry.add(client as object);
   return true;
+}
+
+function ensureLuaCommand(
+  client: object,
+  registry: WeakSet<object>,
+  name: string,
+  lua: string,
+  numberOfKeys?: number,
+): boolean {
+  return ensureCommandRegistered(
+    client as DefineCommandClient,
+    registry,
+    name,
+    lua,
+    numberOfKeys,
+  );
 }
 
 @Injectable()
@@ -467,27 +595,27 @@ export class MatchmakingQueueStore {
     const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${userId}`;
 
     if (socketId) {
-      const luaScript = `
-        local raw = redis.call('GET', KEYS[1])
-        if not raw then
-          return 0
-        end
-        local ticket = cjson.decode(raw)
-        if ticket.socketId ~= ARGV[2] then
-          return 0
-        end
-        redis.call('DEL', KEYS[1])
-        return redis.call('ZREM', KEYS[2], ARGV[1])
-      `;
       try {
-        const result = (await client.eval(
-          luaScript,
+        const result = ensureLuaCommand(
+          client as object,
+          registeredRemoveClients,
+          REMOVE_TICKET_IF_SOCKET_COMMAND,
+          REMOVE_TICKET_IF_SOCKET_LUA,
           2,
-          ticketKey,
-          MATCHMAKING_QUEUE_ZSET,
-          userId,
-          socketId,
-        )) as number;
+        )
+          ? await (
+              (client as unknown as LuaCapableClient)[
+                REMOVE_TICKET_IF_SOCKET_COMMAND
+              ] as (...args: string[]) => Promise<unknown>
+            )(ticketKey, MATCHMAKING_QUEUE_ZSET, userId, socketId)
+          : await client.eval(
+              REMOVE_TICKET_IF_SOCKET_LUA,
+              2,
+              ticketKey,
+              MATCHMAKING_QUEUE_ZSET,
+              userId,
+              socketId,
+            );
         return Number(result) > 0;
       } catch (err) {
         this.logger.error("Failed to execute removeTicket Lua script", err);
@@ -523,43 +651,112 @@ export class MatchmakingQueueStore {
 
   /**
    * Get all active tickets in the queue sorted by ELO.
-   * Auto-prunes stale entries whose ticket JSON expired.
+   * Captures the sorted-set ID list once so concurrent joins/leaves cannot
+   * shift offsets mid-traversal, deduplicates userIds, batches MGET calls,
+   * and prunes expired/corrupt entries after traversal.
    */
-  async getAllTickets(): Promise<MatchmakingTicket[]> {
+  async getAllTickets(
+    pageSize = MATCHMAKING_QUEUE_PAGE_SIZE,
+  ): Promise<MatchmakingTicket[]> {
     const client = this.redis.getClient();
-    const userIds = await client.zrange(MATCHMAKING_QUEUE_ZSET, 0, -1);
-    if (!userIds || userIds.length === 0) {
+    const effectivePageSize = Math.max(1, Math.floor(pageSize));
+    const rawUserIds = await client.zrange(MATCHMAKING_QUEUE_ZSET, 0, -1);
+    if (!rawUserIds || rawUserIds.length === 0) {
       return [];
     }
 
-    const ticketKeys = userIds.map((id) => `${MATCHMAKING_TICKET_PREFIX}${id}`);
-    const payloads = await client.mget(...ticketKeys);
-
+    const userIds = Array.from(new Set(rawUserIds));
     const activeTickets: MatchmakingTicket[] = [];
-    const staleUserIds: string[] = [];
+    const staleEntries: Array<
+      | { userId: string; kind: "missing" }
+      | { userId: string; kind: "raw"; raw: string }
+    > = [];
 
-    for (let i = 0; i < userIds.length; i++) {
-      const raw = payloads[i];
-      const userId = userIds[i];
-      if (!raw) {
-        staleUserIds.push(userId);
-      } else {
-        try {
-          activeTickets.push(JSON.parse(raw) as MatchmakingTicket);
-        } catch {
-          staleUserIds.push(userId);
+    for (let offset = 0; offset < userIds.length; offset += effectivePageSize) {
+      const pageIds = userIds.slice(offset, offset + effectivePageSize);
+      const ticketKeys = pageIds.map(
+        (id) => `${MATCHMAKING_TICKET_PREFIX}${id}`,
+      );
+      const payloads = await client.mget(...ticketKeys);
+
+      for (let i = 0; i < pageIds.length; i++) {
+        const raw = payloads[i];
+        const userId = pageIds[i];
+        if (raw === null || raw === undefined) {
+          staleEntries.push({ userId, kind: "missing" });
+        } else {
+          try {
+            activeTickets.push(JSON.parse(raw) as MatchmakingTicket);
+          } catch {
+            staleEntries.push({ userId, kind: "raw", raw });
+          }
         }
       }
     }
 
-    if (staleUserIds.length > 0) {
-      await client.zrem(MATCHMAKING_QUEUE_ZSET, ...staleUserIds);
+    if (staleEntries.length > 0) {
+      const prunedCount = await this.pruneStaleTickets(
+        client,
+        staleEntries,
+        effectivePageSize,
+      );
       this.logger.debug(
-        `Pruned ${staleUserIds.length} stale tickets from matchmaking queue`,
+        `Pruned ${prunedCount}/${staleEntries.length} stale tickets from matchmaking queue`,
       );
     }
 
     return activeTickets;
+  }
+
+  private async pruneStaleTickets(
+    client: ReturnType<RedisService["getClient"]>,
+    staleEntries: Array<
+      | { userId: string; kind: "missing" }
+      | { userId: string; kind: "raw"; raw: string }
+    >,
+    batchSize: number,
+    offset = 0,
+    prunedTotal = 0,
+  ): Promise<number> {
+    if (offset >= staleEntries.length) return prunedTotal;
+    const batch = staleEntries.slice(offset, offset + batchSize);
+    const hasLua = ensureLuaCommand(
+      client as object,
+      registeredPruneClients,
+      PRUNE_STALE_TICKET_COMMAND,
+      PRUNE_STALE_TICKET_LUA,
+    );
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${entry.userId}`;
+        const keys = [MATCHMAKING_QUEUE_ZSET, ticketKey];
+        const args =
+          entry.kind === "missing"
+            ? [entry.userId, "missing", ""]
+            : [entry.userId, "raw", entry.raw];
+        const reply = hasLua
+          ? await (
+              (client as unknown as LuaCapableClient)[
+                PRUNE_STALE_TICKET_COMMAND
+              ] as (...params: Array<string | number>) => Promise<unknown>
+            )(keys.length, ...keys, ...args)
+          : await client.eval(
+              PRUNE_STALE_TICKET_LUA,
+              keys.length,
+              ...keys,
+              ...args,
+            );
+        return assertBinaryLuaReply(PRUNE_STALE_TICKET_COMMAND, reply) ? 1 : 0;
+      }),
+    );
+    const batchPruned = results.reduce<number>((sum, n) => sum + n, 0);
+    return this.pruneStaleTickets(
+      client,
+      staleEntries,
+      batchSize,
+      offset + batch.length,
+      prunedTotal + batchPruned,
+    );
   }
 
   /**
@@ -583,82 +780,26 @@ export class MatchmakingQueueStore {
       ? [...userIds, ...expectedTickets.map((t) => JSON.stringify(t))]
       : userIds;
 
-    // Lua script: Checks existence (and snapshot/ticketId match when expectedTickets
-    // are provided) of all tickets, fetches them, and atomically deletes them.
-    const luaScript = `
-      local zsetKey = KEYS[1]
-      local n = #KEYS - 1
-      local hasExpected = (#ARGV == n * 2)
-      local popped = {}
-      local allValid = true
-      local missingIndices = {}
-
-      local function normOpt(v)
-        if v == nil or v == cjson.null then
-          return nil
-        end
-        return v
-      end
-
-      local function ticketsMatch(actualRaw, expectedRaw)
-        local okA, actual = pcall(cjson.decode, actualRaw)
-        local okE, expected = pcall(cjson.decode, expectedRaw)
-        if not okA or not okE or type(actual) ~= 'table' or type(expected) ~= 'table' then
-          return false
-        end
-        if normOpt(actual.ticketId) ~= normOpt(expected.ticketId) then
-          return false
-        end
-        if normOpt(actual.joinSeq) ~= normOpt(expected.joinSeq) then
-          return false
-        end
-        if actual.userId ~= expected.userId
-          or actual.elo ~= expected.elo
-          or actual.socketId ~= expected.socketId
-          or actual.joinedAt ~= expected.joinedAt
-          or normOpt(actual.category) ~= normOpt(expected.category) then
-          return false
-        end
-        return true
-      end
-
-      for i = 1, n do
-        local ticketKey = KEYS[i + 1]
-        local val = redis.call('GET', ticketKey)
-        if not val then
-          allValid = false
-          table.insert(missingIndices, i)
-        elseif hasExpected and not ticketsMatch(val, ARGV[n + i]) then
-          allValid = false
-        else
-          table.insert(popped, val)
-        end
-      end
-      
-      if not allValid then
-        for _, idx in ipairs(missingIndices) do
-          redis.call('ZREM', zsetKey, ARGV[idx])
-        end
-        return {}
-      end
-      
-      -- Remove from zset and delete keys
-      for i = 1, n do
-        local ticketKey = KEYS[i + 1]
-        redis.call('ZREM', zsetKey, ARGV[i])
-        redis.call('DEL', ticketKey)
-      end
-      
-      return popped
-    `;
-
     try {
-      const results = (await client.eval(
-        luaScript,
-        keys.length,
-        ...keys,
-        ...args,
-      )) as string[];
+      const results = (
+        ensureLuaCommand(
+          client as object,
+          registeredPopClients,
+          ATOMIC_POP_TICKETS_COMMAND,
+          ATOMIC_POP_TICKETS_LUA,
+        )
+          ? await (
+              (client as unknown as LuaCapableClient)[
+                ATOMIC_POP_TICKETS_COMMAND
+              ] as (...args: Array<string | number>) => Promise<unknown>
+            )(keys.length, ...keys, ...args)
+          : await client.eval(
+              ATOMIC_POP_TICKETS_LUA,
+              keys.length,
+              ...keys,
+              ...args,
+            )
+      ) as string[];
 
       if (!results || !Array.isArray(results)) {
         return [];

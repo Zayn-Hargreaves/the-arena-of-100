@@ -68,10 +68,9 @@ describe("MatchmakingWorkerService", () => {
       | "srem"
       | "smembers"
       | "eval"
-      | "acquireLease"
+      | "acquireLeaseWithFence"
       | "renewLease"
       | "releaseLease"
-      | "incr"
     >
   >;
   let mockClusterService: Pick<ClusterService, "nodeId">;
@@ -137,10 +136,11 @@ describe("MatchmakingWorkerService", () => {
       srem: vi.fn().mockResolvedValue(1),
       smembers: vi.fn().mockResolvedValue([]),
       eval: vi.fn().mockResolvedValue(0),
-      acquireLease: vi.fn().mockResolvedValue(true),
+      acquireLeaseWithFence: vi
+        .fn()
+        .mockResolvedValue({ fence: 1, leaseValue: "node-1:1" }),
       renewLease: vi.fn().mockResolvedValue(true),
       releaseLease: vi.fn().mockResolvedValue(true),
-      incr: vi.fn().mockResolvedValue(1),
     };
 
     mockClusterService = {
@@ -212,7 +212,7 @@ describe("MatchmakingWorkerService", () => {
   });
 
   it("skips tick if leadership lease cannot be acquired", async () => {
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     mockRedis.renewLease.mockResolvedValueOnce(false);
 
     await worker.tick();
@@ -660,10 +660,13 @@ describe("MatchmakingWorkerService", () => {
 
     mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
     // First call (initial tick acquire): succeeds
-    mockRedis.acquireLease.mockResolvedValueOnce(true);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce({
+      fence: 1,
+      leaseValue: "node-1:1",
+    });
     // Second call (inside processQueue before match formation): fails to renew and fails to acquire
     mockRedis.renewLease.mockResolvedValueOnce(false);
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
 
     await worker.tick();
 
@@ -1134,7 +1137,7 @@ describe("MatchmakingWorkerService", () => {
       worker.onModuleInit();
 
       await vi.advanceTimersByTimeAsync(MATCHMAKING_CONFIG.TICK_INTERVAL_MS);
-      expect(mockRedis.acquireLease).toHaveBeenCalled();
+      expect(mockRedis.acquireLeaseWithFence).toHaveBeenCalled();
 
       // Lease release error is swallowed best-effort
       mockRedis.releaseLease.mockRejectedValueOnce(new Error("release failed"));
@@ -1285,9 +1288,9 @@ describe("MatchmakingWorkerService", () => {
       mockClusterService as unknown as ClusterService,
     );
     await bareWorker.tick();
-    expect(mockRedis.acquireLease).not.toHaveBeenCalled();
+    expect(mockRedis.acquireLeaseWithFence).not.toHaveBeenCalled();
 
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     await worker.tick();
     expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
   });
@@ -1344,7 +1347,16 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(releaseSpy).toHaveBeenCalledWith("room_throw");
+    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
+      "room_throw",
+      RoomStatus.FINISHED,
+    );
+    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "u1" }),
+    );
+    expect(releaseSpy).toHaveBeenCalledWith("room_throw", {
+      roomClosed: true,
+    });
   });
 
   it("returns KEEP_RESERVATION when bot roomPlayer.create fails with unique violation", async () => {
@@ -2022,7 +2034,7 @@ describe("MatchmakingWorkerService", () => {
     });
 
     // Without leadership while reset is in progress -> defer retry.
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     mockRedis.renewLease.mockResolvedValueOnce(false);
     mockQueueStore.isResetInProgress.mockResolvedValueOnce(true);
 
@@ -2032,7 +2044,7 @@ describe("MatchmakingWorkerService", () => {
     expect((worker as any).pendingMatchReconciliations.size).toBe(1);
 
     // Without leadership once reset ends -> still reconciles and notifies player channel for reconnected sockets.
-    mockRedis.acquireLease.mockResolvedValueOnce(false);
+    mockRedis.acquireLeaseWithFence.mockResolvedValueOnce(null);
     mockRedis.renewLease.mockResolvedValueOnce(false);
     mockQueueStore.isResetInProgress.mockResolvedValueOnce(false);
     mockPrisma.match.findUnique.mockResolvedValueOnce(null);
@@ -2134,5 +2146,267 @@ describe("MatchmakingWorkerService", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renews leadership lease periodically while launchMatchedGame is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveLaunch!: (value: { id: string }) => void;
+      let renewCallsBeforeWait = 0;
+      mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(() => {
+        renewCallsBeforeWait = mockRedis.renewLease.mock.calls.length;
+        return new Promise<{ id: string }>((resolve) => {
+          resolveLaunch = resolve;
+        });
+      });
+      mockQueueStore.getAllTickets.mockResolvedValueOnce([
+        {
+          userId: "u1",
+          username: "Alice",
+          elo: 1200,
+          socketId: "s1",
+          joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+        },
+      ]);
+
+      const tickPromise = worker.tick();
+      await vi.advanceTimersByTimeAsync(3000);
+      const timerCalls =
+        mockRedis.renewLease.mock.calls.slice(renewCallsBeforeWait);
+      expect(timerCalls.length).toBeGreaterThanOrEqual(1);
+      expect(timerCalls).toContainEqual(["matchmaking:leader", "node-1:1", 5]);
+
+      resolveLaunch({ id: "match_slow" });
+      await tickPromise;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes orphan room and re-queues players when post-creation launch throws unexpectedly", async () => {
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+    mockQueueStore.getAllTickets.mockResolvedValueOnce(tickets);
+    // Simulate unexpected throw inside addRemainingHumanPlayers
+    vi.spyOn(worker as any, "addRemainingHumanPlayers").mockRejectedValueOnce(
+      new Error("Unexpected launch crash"),
+    );
+
+    await worker.tick();
+
+    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
+      "room_123",
+      RoomStatus.FINISHED,
+    );
+    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "u1" }),
+    );
+  });
+
+  it("releases a lease acquired after onModuleDestroy and never starts renewal timer", async () => {
+    let resolveAcquire!: (v: { leaseValue: string; fence: number }) => void;
+    mockRedis.acquireLeaseWithFence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAcquire = resolve;
+        }),
+    );
+
+    const tickPromise = worker.tick();
+    await worker.onModuleDestroy();
+    resolveAcquire({ leaseValue: "node-1:99", fence: 99 });
+    await tickPromise;
+
+    expect(mockRedis.releaseLease).toHaveBeenCalledWith(
+      "matchmaking:leader",
+      "node-1:99",
+    );
+    expect((worker as any).leaderToken).toBeUndefined();
+    expect((worker as any).launchLeaseRenewTimer).toBeNull();
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
+  });
+
+  it("releases renewed lease if destroyed during renewLease and returns no-op renewer when destroyed", async () => {
+    (worker as any).leaderToken = "node-1:42";
+    let resolveRenew!: (v: boolean) => void;
+    mockRedis.renewLease.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveRenew = resolve;
+        }),
+    );
+
+    const tickPromise = worker.tick();
+    await worker.onModuleDestroy();
+    resolveRenew(true);
+    await tickPromise;
+
+    expect(mockRedis.releaseLease).toHaveBeenCalledWith(
+      "matchmaking:leader",
+      "node-1:42",
+    );
+    expect((worker as any).leaderToken).toBeUndefined();
+
+    // startLaunchLeaseRenewal returns no-op when destroyed
+    const stop = (worker as any).startLaunchLeaseRenewal();
+    expect(() => stop()).not.toThrow();
+    expect((worker as any).activeLaunches).toBe(0);
+    expect((worker as any).launchLeaseRenewTimer).toBeNull();
+  });
+
+  it("stops launch renewal timer on lost lease and survives renewLease rejection", async () => {
+    vi.useFakeTimers();
+    try {
+      (worker as any).leaderToken = "node-1:7";
+      mockRedis.renewLease
+        .mockRejectedValueOnce(new Error("transient renew err"))
+        .mockResolvedValueOnce(false);
+
+      const stop = (worker as any).startLaunchLeaseRenewal();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect((worker as any).launchLeaseRenewInFlight).toBe(false);
+      expect((worker as any).leaderToken).toBe("node-1:7");
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect((worker as any).leaderToken).toBeUndefined();
+      expect((worker as any).launchLeaseRenewTimer).toBeNull();
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("compensates lost-lease room when unexpected launch error happens after lease loss", async () => {
+    const compensateSpy = vi
+      .spyOn(worker as any, "compensateLostLeaseRoom")
+      .mockResolvedValueOnce(undefined);
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+    vi.spyOn(worker as any, "addRemainingHumanPlayers").mockRejectedValueOnce(
+      new Error("post-lease crash"),
+    );
+
+    await (worker as any).launchMatchedGame(tickets, () => false);
+    // createRoomOrRequeue short-circuits when lease is already lost; test mid-flight flip
+    let calls = 0;
+    const flipLease = () => {
+      calls += 1;
+      return calls <= 1;
+    };
+    vi.spyOn(worker as any, "addRemainingHumanPlayers").mockRejectedValueOnce(
+      new Error("mid-flight crash"),
+    );
+    await (worker as any).launchMatchedGame(tickets, flipLease);
+    expect(compensateSpy).toHaveBeenCalledWith(
+      "room_123",
+      tickets,
+      "after unexpected launch error",
+    );
+  });
+
+  it("handles destroyed acquireOrRenewLeadership, in-flight renewal guard, and mid-launch lease-loss branches", async () => {
+    // acquireOrRenewLeadership early return when destroyed
+    (worker as any).isDestroyed = true;
+    await expect(
+      (worker as any).acquireOrRenewLeadership(),
+    ).resolves.toBeNull();
+    (worker as any).isDestroyed = false;
+
+    // startLaunchLeaseRenewal interval skips when launchLeaseRenewInFlight is true
+    vi.useFakeTimers();
+    try {
+      (worker as any).leaderToken = "node-1:8";
+      (worker as any).launchLeaseRenewInFlight = true;
+      mockRedis.renewLease.mockClear();
+      const stop = (worker as any).startLaunchLeaseRenewal();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockRedis.renewLease).not.toHaveBeenCalled();
+      (worker as any).launchLeaseRenewInFlight = false;
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const tickets: MatchmakingTicket[] = [
+      {
+        userId: "u1",
+        username: "Alice",
+        elo: 1200,
+        socketId: "s1",
+        joinedAt: Date.now() - (MATCHMAKING_CONFIG.MAX_WAIT_TIME_MS + 5000),
+      },
+    ];
+    const compensateSpy = vi
+      .spyOn(worker as any, "compensateLostLeaseRoom")
+      .mockResolvedValue(undefined);
+    vi.spyOn(worker as any, "createRoomOrRequeue").mockResolvedValue({
+      room: { id: "room_ll", code: "LL1" },
+      hostMembershipId: "hm1",
+    });
+    vi.spyOn(worker as any, "addRemainingHumanPlayers").mockResolvedValue({
+      successfulPlayers: tickets,
+      membershipIdsByUserId: new Map(),
+    });
+
+    // 1. Lease lost right after autoFillBotsForRoom
+    let c1 = 0;
+    vi.spyOn(worker as any, "autoFillBotsForRoom").mockResolvedValueOnce(
+      undefined,
+    );
+    await (worker as any).launchMatchedGame(tickets, () => {
+      c1 += 1;
+      return c1 <= 1;
+    });
+    expect(compensateSpy).toHaveBeenLastCalledWith(
+      "room_ll",
+      tickets,
+      "after auto-filling bots",
+    );
+
+    // 2. joinPlayerSocketsToRoom returns LEASE_LOST
+    vi.spyOn(worker as any, "autoFillBotsForRoom").mockResolvedValueOnce(
+      undefined,
+    );
+    vi.spyOn(worker as any, "joinPlayerSocketsToRoom").mockResolvedValueOnce(
+      "LEASE_LOST",
+    );
+    await (worker as any).launchMatchedGame(tickets, () => true);
+    expect(compensateSpy).toHaveBeenLastCalledWith(
+      "room_ll",
+      tickets,
+      "during socket join",
+    );
+
+    // 3. Lease lost right before startRoomMatchOrRollback
+    let c3 = 0;
+    vi.spyOn(worker as any, "autoFillBotsForRoom").mockResolvedValueOnce(
+      undefined,
+    );
+    vi.spyOn(worker as any, "joinPlayerSocketsToRoom").mockResolvedValueOnce(
+      "JOINED",
+    );
+    await (worker as any).launchMatchedGame(tickets, () => {
+      c3 += 1;
+      return c3 <= 2;
+    });
+    expect(compensateSpy).toHaveBeenLastCalledWith(
+      "room_ll",
+      tickets,
+      "before starting matched room",
+    );
   });
 });

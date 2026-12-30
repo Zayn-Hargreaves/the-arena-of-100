@@ -156,11 +156,20 @@ describe("MatchmakingQueueStore", () => {
       JSON.stringify({ userId: "u1", username: "Alice", elo: 1200 }),
       null, // stale ticket
     ]);
+    mockClient.eval.mockResolvedValueOnce(1);
 
     const tickets = await store.getAllTickets();
     expect(tickets).toHaveLength(1);
     expect(tickets[0].userId).toBe("u1");
-    expect(mockClient.zrem).toHaveBeenCalledWith(MATCHMAKING_QUEUE_ZSET, "u2");
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREM"),
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u2`,
+      "u2",
+      "missing",
+      "",
+    );
   });
 
   it("atomically pops tickets via Lua script", async () => {
@@ -652,5 +661,196 @@ describe("MatchmakingQueueStore", () => {
       isMatchmakingResetError(new Error(MATCHMAKING_RESET_PAUSED_MESSAGE)),
     ).toBe(false);
     expect(isMatchmakingResetError(null)).toBe(false);
+  });
+
+  it("snapshots queue IDs once, deduplicates userIds, batches MGET, and prunes stale entries", async () => {
+    const ticket = (id: string, elo: number) =>
+      JSON.stringify({
+        userId: id,
+        username: id,
+        elo,
+        socketId: `s-${id}`,
+        joinedAt: 1000,
+      });
+
+    mockClient.zrange.mockResolvedValueOnce([
+      "u1",
+      "u2",
+      "u3",
+      "u3",
+      "u4",
+      "u5",
+    ]);
+    mockClient.mget
+      .mockResolvedValueOnce([ticket("u1", 1000), null])
+      .mockResolvedValueOnce([ticket("u3", 1100), "bad-json"])
+      .mockResolvedValueOnce([ticket("u5", 1200)]);
+    mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+
+    const tickets = await store.getAllTickets(2);
+
+    expect(tickets.map((t) => t.userId)).toEqual(["u1", "u3", "u5"]);
+    expect(mockClient.zrange).toHaveBeenCalledTimes(1);
+    expect(mockClient.zrange).toHaveBeenCalledWith(
+      MATCHMAKING_QUEUE_ZSET,
+      0,
+      -1,
+    );
+    expect(mockClient.mget).toHaveBeenNthCalledWith(
+      1,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      `${MATCHMAKING_TICKET_PREFIX}u2`,
+    );
+    expect(mockClient.mget).toHaveBeenNthCalledWith(
+      2,
+      `${MATCHMAKING_TICKET_PREFIX}u3`,
+      `${MATCHMAKING_TICKET_PREFIX}u4`,
+    );
+    expect(mockClient.mget).toHaveBeenNthCalledWith(
+      3,
+      `${MATCHMAKING_TICKET_PREFIX}u5`,
+    );
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREM"),
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u2`,
+      "u2",
+      "missing",
+      "",
+    );
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREM"),
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u4`,
+      "u4",
+      "raw",
+      "bad-json",
+    );
+  });
+
+  it("registers and invokes defineCommand EVALSHA scripts when supported by client", async () => {
+    const definedCommands: Record<string, ReturnType<typeof vi.fn>> = {};
+    const evalShaClient: any = {
+      defineCommand: vi.fn((name: string) => {
+        definedCommands[name] = vi.fn().mockImplementation(async () => {
+          if (name === "mmRemoveTicketIfSocket") return 1;
+          return [
+            JSON.stringify({
+              userId: "u1",
+              username: "Alice",
+              elo: 1200,
+              socketId: "s1",
+              joinedAt: 1000,
+            }),
+          ];
+        });
+        evalShaClient[name] = definedCommands[name];
+      }),
+      eval: vi.fn(),
+    };
+    mockRedis.getClient.mockReturnValue(evalShaClient);
+
+    const removed = await store.removeTicket("u1", "s1");
+    expect(removed).toBe(true);
+    expect(evalShaClient.defineCommand).toHaveBeenCalledWith(
+      "mmRemoveTicketIfSocket",
+      expect.objectContaining({ numberOfKeys: 2 }),
+    );
+    expect(definedCommands.mmRemoveTicketIfSocket).toHaveBeenCalledWith(
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      MATCHMAKING_QUEUE_ZSET,
+      "u1",
+      "s1",
+    );
+
+    const popped = await store.atomicPopTickets(["u1"]);
+    expect(popped).toHaveLength(1);
+    expect(evalShaClient.defineCommand).toHaveBeenCalledWith(
+      "mmAtomicPopTickets",
+      expect.objectContaining({ lua: expect.any(String) }),
+    );
+    expect(definedCommands.mmAtomicPopTickets).toHaveBeenCalledWith(
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      "u1",
+    );
+    expect(evalShaClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("falls back to client.eval when defineCommand does not attach the method", async () => {
+    const brokenClient: any = {
+      defineCommand: vi.fn(),
+      eval: vi.fn().mockResolvedValueOnce(1),
+    };
+    mockRedis.getClient.mockReturnValue(brokenClient);
+
+    const removed = await store.removeTicket("u1", "s1");
+    expect(removed).toBe(true);
+    expect(brokenClient.defineCommand).toHaveBeenCalledTimes(1);
+    expect(brokenClient.eval).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns false when removeTicket Lua script throws", async () => {
+    mockClient.eval.mockRejectedValueOnce(new Error("lua boom"));
+    await expect(store.removeTicket("u1", "s1")).resolves.toBe(false);
+  });
+
+  it("returns empty array when getAllTickets finds an empty queue", async () => {
+    mockClient.zrange.mockResolvedValueOnce([]);
+    await expect(store.getAllTickets()).resolves.toEqual([]);
+    expect(mockClient.mget).not.toHaveBeenCalled();
+  });
+
+  it("uses defineCommand for pruneStaleTickets when available", async () => {
+    const definedCommands: Record<string, ReturnType<typeof vi.fn>> = {};
+    const evalShaClient: any = {
+      zrange: vi.fn().mockResolvedValueOnce(["u-stale"]),
+      mget: vi.fn().mockResolvedValueOnce([null]),
+      defineCommand: vi.fn((name: string) => {
+        definedCommands[name] = vi.fn().mockResolvedValueOnce(1);
+        evalShaClient[name] = definedCommands[name];
+      }),
+      eval: vi.fn(),
+    };
+    mockRedis.getClient.mockReturnValue(evalShaClient);
+
+    const tickets = await store.getAllTickets();
+    expect(tickets).toEqual([]);
+    expect(evalShaClient.defineCommand).toHaveBeenCalledWith(
+      "mmPruneStaleTicket",
+      expect.objectContaining({ lua: expect.any(String) }),
+    );
+    expect(definedCommands.mmPruneStaleTicket).toHaveBeenCalledWith(
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u-stale`,
+      "u-stale",
+      "missing",
+      "",
+    );
+    expect(evalShaClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("handles non-array, malformed JSON, and thrown errors in atomicPopTickets", async () => {
+    mockClient.eval.mockResolvedValueOnce(null);
+    await expect(store.atomicPopTickets(["u1"])).resolves.toEqual([]);
+
+    const valid = JSON.stringify({
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: 1000,
+    });
+    mockClient.eval.mockResolvedValueOnce(["not-json", valid]);
+    await expect(store.atomicPopTickets(["u1", "u2"])).resolves.toEqual([
+      JSON.parse(valid),
+    ]);
+
+    mockClient.eval.mockRejectedValueOnce(new Error("pop boom"));
+    await expect(store.atomicPopTickets(["u1"])).resolves.toEqual([]);
   });
 });

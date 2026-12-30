@@ -503,13 +503,14 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
         .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
       redisClient.del
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1);
+        .mockResolvedValueOnce(2) // room:*
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1) // match:*
+        .mockResolvedValueOnce(2) // bot:*
+        .mockResolvedValueOnce(1) // cache:match:*
+        .mockResolvedValueOnce(1) // matchmaking:queue:*
+        .mockResolvedValueOnce(1) // matchmaking:ticket:*
+        .mockResolvedValueOnce(1); // health:active-room-count
 
       const result = await service.resetSystem("u-admin");
 
@@ -556,6 +557,7 @@ describe("AdminService", () => {
         1000,
       );
       expect(redisClient.del).toHaveBeenCalledWith("room:abc", "room:def");
+      expect(redisClient.del).toHaveBeenCalledWith("rooms:public:list");
       expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
       expect(redisClient.del).toHaveBeenCalledWith("bot:res:1", "bot:res:2");
       expect(redisClient.del).toHaveBeenCalledWith("cache:match:v2:m1");
@@ -667,7 +669,10 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", ["room:abc"]])
         .mockResolvedValueOnce(["0", ["match:xyz"]])
         .mockRejectedValueOnce(new Error("Redis SCAN bot failed"));
-      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+      redisClient.del
+        .mockResolvedValueOnce(1) // room:*
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1); // match:*
 
       await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
         "resetSystem failed",
@@ -701,7 +706,9 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", []]) // bot:*
         .mockResolvedValueOnce(["7", ["cache:match:v2:m1"]]) // cache:match:* page 1
         .mockRejectedValueOnce(new Error("Redis SCAN cache page 2 failed")); // page 2 fails
-      redisClient.del.mockResolvedValueOnce(1);
+      redisClient.del
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1); // cache:match:* page 1
 
       await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
         "resetSystem failed",
@@ -737,7 +744,10 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]]) // queue:*
         .mockResolvedValueOnce(["9", ["matchmaking:ticket:u1"]]) // ticket:* page 1
         .mockRejectedValueOnce(new Error("Redis SCAN ticket page 2 failed")); // page 2 fails
-      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+      redisClient.del
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1) // matchmaking:queue:*
+        .mockResolvedValueOnce(1); // matchmaking:ticket:* page 1
 
       await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
         "resetSystem failed",
@@ -1031,8 +1041,9 @@ describe("AdminService", () => {
 
       const result = await service.resetSystem("u-admin");
 
+      expect(redisClient.del).toHaveBeenCalledWith("rooms:public:list");
       expect(redisClient.del).toHaveBeenCalledWith("health:active-room-count");
-      expect(redisClient.del).toHaveBeenCalledTimes(1);
+      expect(redisClient.del).toHaveBeenCalledTimes(2);
       expect(result.success).toBe(true);
       expect(result.message).toContain("System reset complete");
     });
@@ -2505,6 +2516,160 @@ describe("AdminService", () => {
         },
       });
       expect(result.total).toBe(5);
+    });
+  });
+
+  describe("system-reset.ops lease-guarded delete & room cache gen bumps", () => {
+    function makeResetDeps(client: Record<string, unknown>, coordinator?: any) {
+      return {
+        prisma: prisma as any,
+        redis: {
+          getClient: () => client,
+        } as any,
+        logger: {
+          warn: vi.fn(),
+          error: vi.fn(),
+          log: vi.fn(),
+        } as any,
+        matchmakingCoordinator: coordinator,
+      };
+    }
+
+    it("uses defineCommand for lease-guarded delete and bumps room:details/room:code gen keys", async () => {
+      let luaCallCount = 0;
+      const definedCmd = vi.fn(async () => {
+        luaCallCount += 1;
+        return luaCallCount === 1 ? 2 : 0;
+      });
+      const client: any = {
+        options: { keyPrefix: "pref:" },
+        scan: vi
+          .fn()
+          .mockResolvedValueOnce([
+            "0",
+            [
+              "pref:room:details:r1",
+              "pref:room:code:ABC123",
+              "pref:room:details:gen:r2",
+            ],
+          ])
+          .mockResolvedValueOnce(["0", []]) // match:*
+          .mockResolvedValueOnce(["0", []]) // bot:*
+          .mockResolvedValueOnce(["0", []]) // cache:match:*
+          .mockResolvedValueOnce(["0", []]) // matchmaking:queue:*
+          .mockResolvedValueOnce(["0", []]), // matchmaking:ticket:*
+        incr: vi.fn().mockResolvedValue(2),
+        del: vi.fn().mockResolvedValue(0),
+        defineCommand: vi.fn((name: string) => {
+          client[name] = definedCmd;
+        }),
+      };
+      const coordinator = {
+        beginSystemReset: vi.fn().mockResolvedValue(true),
+        endSystemReset: vi.fn().mockResolvedValue(true),
+        renewSystemReset: vi.fn().mockResolvedValue(true),
+        hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
+      };
+
+      const result = await resetSystem(
+        makeResetDeps(client, coordinator),
+        "u-admin",
+      );
+
+      expect(result.success).toBe(true);
+      expect(client.defineCommand).toHaveBeenCalledTimes(1);
+      expect(definedCmd).toHaveBeenCalled();
+      expect(client.incr).toHaveBeenCalledWith("room:details:gen:r1");
+      expect(client.incr).toHaveBeenCalledWith("room:code:gen:ABC123");
+      expect(client.incr).toHaveBeenCalledWith("room:details:gen:r2");
+      expect(coordinator.endSystemReset).toHaveBeenCalledTimes(1);
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            payload: expect.objectContaining({
+              redisKeysDeleted: expect.objectContaining({ room: 2 }),
+            }),
+          }),
+        }),
+      );
+    });
+
+    it("throws when lease-guarded Lua delete returns -1 (lock lost)", async () => {
+      const client: any = {
+        scan: vi.fn().mockResolvedValueOnce(["0", ["room:abc"]]),
+        incr: vi.fn().mockResolvedValue(2),
+        eval: vi.fn().mockResolvedValueOnce(-1),
+      };
+      const coordinator = {
+        beginSystemReset: vi.fn().mockResolvedValue(true),
+        endSystemReset: vi.fn().mockResolvedValue(true),
+        hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
+      };
+
+      await expect(
+        resetSystem(makeResetDeps(client, coordinator), "u-admin"),
+      ).rejects.toThrow("resetSystem failed");
+    });
+
+    it("throws when lease-guarded Lua delete returns an unexpected reply", async () => {
+      const client: any = {
+        scan: vi.fn().mockResolvedValueOnce(["0", ["room:abc"]]),
+        incr: vi.fn().mockResolvedValue(2),
+        eval: vi.fn().mockResolvedValueOnce("not-a-number"),
+      };
+      const coordinator = {
+        beginSystemReset: vi.fn().mockResolvedValue(true),
+        endSystemReset: vi.fn().mockResolvedValue(true),
+        hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
+      };
+
+      await expect(
+        resetSystem(makeResetDeps(client, coordinator), "u-admin"),
+      ).rejects.toThrow("resetSystem failed");
+    });
+
+    it("throws when Redis client supports neither defineCommand nor eval during lease-guarded delete", async () => {
+      const client: any = {
+        scan: vi.fn().mockResolvedValueOnce(["0", ["room:abc"]]),
+        incr: vi.fn().mockResolvedValue(2),
+      };
+      const coordinator = {
+        beginSystemReset: vi.fn().mockResolvedValue(true),
+        endSystemReset: vi.fn().mockResolvedValue(true),
+        hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
+      };
+
+      await expect(
+        resetSystem(makeResetDeps(client, coordinator), "u-admin"),
+      ).rejects.toThrow("resetSystem failed");
+    });
+
+    it("throws when remaining reset lease TTL is too small for the DB transaction", async () => {
+      const nowSpy = vi.spyOn(Date, "now");
+      const baseTime = 1_700_000_000_000;
+      let calls = 0;
+      // First calls return baseTime; once inside the lease budget check, jump near TTL expiry.
+      nowSpy.mockImplementation(() => {
+        calls += 1;
+        return calls <= 2 ? baseTime : baseTime + 59_500;
+      });
+      const client: any = {
+        scan: vi.fn().mockResolvedValue(["0", []]),
+        del: vi.fn().mockResolvedValue(0),
+      };
+      const coordinator = {
+        beginSystemReset: vi.fn().mockResolvedValue(true),
+        endSystemReset: vi.fn().mockResolvedValue(true),
+        hasActiveWorkerBatches: vi.fn().mockResolvedValue(false),
+      };
+
+      try {
+        await expect(
+          resetSystem(makeResetDeps(client, coordinator), "u-admin"),
+        ).rejects.toThrow("resetSystem failed");
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   });
 });

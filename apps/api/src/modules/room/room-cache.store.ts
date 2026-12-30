@@ -28,6 +28,116 @@ export function roomPlayersKey(roomId: string): string {
 
 const DISBANDED_SNAPSHOT_FENCE = "disbanded";
 
+export function roomDetailsKey(roomId: string): string {
+  return `room:details:${roomId}`;
+}
+
+export function roomDetailsGenKey(roomId: string): string {
+  return `room:details:gen:${roomId}`;
+}
+
+export function roomCodeIndexKey(code: string): string {
+  return `room:code:${code}`;
+}
+
+export function roomCodeIndexGenKey(code: string): string {
+  return `room:code:gen:${code}`;
+}
+
+export const PUBLIC_ROOMS_CACHE_KEY = "rooms:public:list";
+export const PUBLIC_ROOMS_CACHE_GEN_KEY = "rooms:public:gen";
+
+export type CacheReadResult<T> =
+  | { status: "ok"; value: T; generation: string }
+  | { status: "missing"; generation: string }
+  | { status: "error"; error: unknown };
+
+interface CacheEnvelope<T> {
+  gen: string;
+  data: T;
+}
+
+const ROOM_LUA_COMMANDS = {
+  DECR_PLAYER_COUNT: "roomCacheDecrPlayerCount",
+  INCR_PLAYER_COUNT: "roomCacheIncrPlayerCount",
+  SYNC_ROOM_STATE: "roomCacheSyncRoomState",
+  RECONCILE_PLAYER_COUNT: "roomCacheReconcilePlayerCount",
+  REBUILD_MISSING_SNAPSHOT: "roomCacheRebuildMissingSnapshot",
+  SET_IF_GEN_MATCHES: "roomCacheSetIfGenMatches",
+  INCR_GEN_AND_DEL: "roomCacheIncrGenAndDel",
+} as const;
+
+const SET_IF_GEN_MATCHES_SCRIPT = `
+local curGen = redis.call('GET', KEYS[2]) or '0'
+if curGen ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+return 1
+`;
+
+const INCR_GEN_AND_DEL_SCRIPT = `
+local nextGen = redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]))
+redis.call('DEL', KEYS[1])
+return nextGen
+`;
+
+const DATE_FIELDS = new Set(["createdAt", "updatedAt", "joinedAt"]);
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+function parseCachedJson<T>(raw: string): T {
+  return JSON.parse(raw, (key, value: unknown) => {
+    if (
+      DATE_FIELDS.has(key) &&
+      typeof value === "string" &&
+      ISO_DATE_PATTERN.test(value)
+    ) {
+      return new Date(value);
+    }
+    return value;
+  }) as T;
+}
+
+const registeredRoomLuaCommands = new WeakMap<object, Set<string>>();
+
+type CommandCapableClient = {
+  defineCommand?: (
+    name: string,
+    def: { lua: string; numberOfKeys: number },
+  ) => void;
+  [command: string]: unknown;
+};
+
+function ensureRoomLuaCommand(
+  client: unknown,
+  commandName: string,
+  lua: string,
+  numberOfKeys: number,
+): client is Record<string, (...params: string[]) => Promise<unknown>> {
+  if (!client || typeof client !== "object") {
+    return false;
+  }
+  const candidate = client as CommandCapableClient;
+  let registered = registeredRoomLuaCommands.get(candidate);
+  if (registered?.has(commandName)) {
+    return typeof candidate[commandName] === "function";
+  }
+  if (typeof candidate.defineCommand !== "function") {
+    return false;
+  }
+  candidate.defineCommand(commandName, { lua, numberOfKeys });
+  if (typeof candidate[commandName] !== "function") {
+    return false;
+  }
+  if (!registered) {
+    registered = new Set<string>();
+    registeredRoomLuaCommands.set(candidate, registered);
+  }
+  registered.add(commandName);
+  return true;
+}
+
 const DROP_NON_HASH_LEGACY_KEY = `
 local keyType = redis.call('type', KEYS[1]).ok
 if keyType ~= 'none' and keyType ~= 'hash' then
@@ -376,11 +486,233 @@ function toRoomHashFields(room: RoomSnapshotInput): Record<string, string> {
 // Also used as the INCR/DECR scripts' fallback EXPIRE when the Hash key
 // had already expired or had no TTL.
 export const ROOM_CACHE_TTL_SECONDS = 3600;
+export const ROOM_DETAILS_CACHE_TTL_SECONDS = 30;
+export const ROOM_CODE_CACHE_TTL_SECONDS = 60;
+export const PUBLIC_ROOMS_CACHE_TTL_SECONDS = 5;
+export const ROOM_CACHE_GEN_TTL_SECONDS = 86_400;
 
 export class RoomCacheStore {
   private readonly logger = new Logger(RoomCacheStore.name);
 
   constructor(private readonly redis: RedisService) {}
+
+  private async evalScript(
+    commandName: string,
+    script: string,
+    keys: string[],
+    args: string[],
+  ): Promise<unknown> {
+    const client =
+      typeof this.redis.getClient === "function"
+        ? this.redis.getClient()
+        : undefined;
+    if (ensureRoomLuaCommand(client, commandName, script, keys.length)) {
+      return client[commandName](...keys, ...args);
+    }
+    return this.redis.eval(script, keys, args);
+  }
+
+  private async readGuardedCache<T>(
+    valueKey: string,
+    genKey: string,
+    label: string,
+  ): Promise<CacheReadResult<T>> {
+    try {
+      const [raw, rawGen] = await this.redis.mget(valueKey, genKey);
+      const generation = rawGen ?? "0";
+      if (!raw) {
+        return { status: "missing", generation };
+      }
+      const parsed = parseCachedJson<CacheEnvelope<T>>(raw);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        typeof parsed.gen !== "string" ||
+        !("data" in parsed)
+      ) {
+        return {
+          status: "error",
+          error: new Error(`Invalid cache envelope for ${label}`),
+        };
+      }
+      if (parsed.gen !== generation) {
+        return { status: "missing", generation };
+      }
+      return { status: "ok", value: parsed.data, generation };
+    } catch (error) {
+      this.logger.warn(
+        `Failed to read ${label}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return { status: "error", error };
+    }
+  }
+
+  private async writeGuardedCache<T>(
+    valueKey: string,
+    genKey: string,
+    data: T,
+    expectedGeneration: string,
+    ttlSeconds: number,
+    label: string,
+  ): Promise<boolean> {
+    try {
+      const envelope: CacheEnvelope<T> = { gen: expectedGeneration, data };
+      const result = await this.evalScript(
+        ROOM_LUA_COMMANDS.SET_IF_GEN_MATCHES,
+        SET_IF_GEN_MATCHES_SCRIPT,
+        [valueKey, genKey],
+        [expectedGeneration, JSON.stringify(envelope), String(ttlSeconds)],
+      );
+      if (result !== 0 && result !== 1 && result !== "0" && result !== "1") {
+        throw new Error(
+          `Unexpected ${ROOM_LUA_COMMANDS.SET_IF_GEN_MATCHES} Lua reply for ${label}: ${String(result)}`,
+        );
+      }
+      return Number(result) === 1;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to write ${label}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  private async invalidateGuardedCache(
+    valueKey: string,
+    genKey: string,
+    label: string,
+  ): Promise<boolean> {
+    try {
+      const result = await this.evalScript(
+        ROOM_LUA_COMMANDS.INCR_GEN_AND_DEL,
+        INCR_GEN_AND_DEL_SCRIPT,
+        [valueKey, genKey],
+        [String(ROOM_CACHE_GEN_TTL_SECONDS)],
+      );
+      const numeric =
+        typeof result === "number"
+          ? result
+          : typeof result === "string" && /^\d+$/.test(result)
+            ? Number(result)
+            : Number.NaN;
+      if (!Number.isSafeInteger(numeric) || numeric < 1) {
+        throw new Error(
+          `Unexpected ${ROOM_LUA_COMMANDS.INCR_GEN_AND_DEL} Lua reply for ${label}: ${String(result)}`,
+        );
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to invalidate ${label}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  async getRoomDetails<T>(roomId: string): Promise<CacheReadResult<T>> {
+    return this.readGuardedCache<T>(
+      roomDetailsKey(roomId),
+      roomDetailsGenKey(roomId),
+      `room details cache for ${roomId}`,
+    );
+  }
+
+  async setRoomDetails(
+    roomId: string,
+    room: unknown,
+    expectedGeneration = "0",
+  ): Promise<boolean> {
+    return this.writeGuardedCache(
+      roomDetailsKey(roomId),
+      roomDetailsGenKey(roomId),
+      room,
+      expectedGeneration,
+      ROOM_DETAILS_CACHE_TTL_SECONDS,
+      `room details cache for ${roomId}`,
+    );
+  }
+
+  async getRoomIdByCode(code: string): Promise<CacheReadResult<string>> {
+    return this.readGuardedCache<string>(
+      roomCodeIndexKey(code),
+      roomCodeIndexGenKey(code),
+      `room code index cache for ${code}`,
+    );
+  }
+
+  async setRoomCodeIndex(
+    code: string,
+    roomId: string,
+    expectedGeneration = "0",
+  ): Promise<boolean> {
+    return this.writeGuardedCache(
+      roomCodeIndexKey(code),
+      roomCodeIndexGenKey(code),
+      roomId,
+      expectedGeneration,
+      ROOM_CODE_CACHE_TTL_SECONDS,
+      `room code index cache for ${code}`,
+    );
+  }
+
+  async invalidateRoomDetails(roomId: string, code?: string): Promise<boolean> {
+    const deletes: Promise<boolean>[] = [
+      this.invalidateGuardedCache(
+        roomDetailsKey(roomId),
+        roomDetailsGenKey(roomId),
+        `room details cache for ${roomId}`,
+      ),
+    ];
+    if (code) {
+      deletes.push(this.invalidateRoomCodeIndex(code));
+    }
+    const results = await Promise.all(deletes);
+    return results.every(Boolean);
+  }
+
+  async invalidateRoomCodeIndex(code: string): Promise<boolean> {
+    return this.invalidateGuardedCache(
+      roomCodeIndexKey(code),
+      roomCodeIndexGenKey(code),
+      `room code index cache for ${code}`,
+    );
+  }
+
+  async getPublicRooms<T>(): Promise<CacheReadResult<T>> {
+    return this.readGuardedCache<T>(
+      PUBLIC_ROOMS_CACHE_KEY,
+      PUBLIC_ROOMS_CACHE_GEN_KEY,
+      "public rooms cache",
+    );
+  }
+
+  async setPublicRooms(
+    rooms: unknown[],
+    expectedGeneration = "0",
+  ): Promise<boolean> {
+    return this.writeGuardedCache(
+      PUBLIC_ROOMS_CACHE_KEY,
+      PUBLIC_ROOMS_CACHE_GEN_KEY,
+      rooms,
+      expectedGeneration,
+      PUBLIC_ROOMS_CACHE_TTL_SECONDS,
+      "public rooms cache",
+    );
+  }
+
+  async invalidatePublicRooms(): Promise<boolean> {
+    return this.invalidateGuardedCache(
+      PUBLIC_ROOMS_CACHE_KEY,
+      PUBLIC_ROOMS_CACHE_GEN_KEY,
+      "public rooms cache",
+    );
+  }
 
   async setSnapshot(room: RoomSnapshotInput, playerCount: number) {
     const key = roomSnapshotKey(room.id);
@@ -468,7 +800,8 @@ export class RoomCacheStore {
     if (room.hostVersion !== undefined) {
       args.push(String(room.hostVersion));
     }
-    await this.redis.eval(
+    await this.evalScript(
+      ROOM_LUA_COMMANDS.SYNC_ROOM_STATE,
       SYNC_ROOM_STATE_SCRIPT,
       [roomSnapshotKey(room.id)],
       args,
@@ -504,7 +837,8 @@ export class RoomCacheStore {
           : "",
         randomUUID(),
       ];
-      const result = await this.redis.eval(
+      const result = await this.evalScript(
+        ROOM_LUA_COMMANDS.DECR_PLAYER_COUNT,
         DECR_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
         args,
@@ -687,7 +1021,8 @@ export class RoomCacheStore {
     if (room.hostVersion !== undefined) {
       args.push(String(room.hostVersion));
     }
-    const result = await this.redis.eval(
+    const result = await this.evalScript(
+      ROOM_LUA_COMMANDS.REBUILD_MISSING_SNAPSHOT,
       REBUILD_MISSING_SNAPSHOT_SCRIPT,
       [roomSnapshotKey(room.id), roomSnapshotFenceKey(room.id)],
       args,
@@ -716,7 +1051,8 @@ export class RoomCacheStore {
     | { status: "error" }
   > {
     try {
-      const result = await this.redis.eval(
+      const result = await this.evalScript(
+        ROOM_LUA_COMMANDS.RECONCILE_PLAYER_COUNT,
         RECONCILE_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
         [
@@ -774,7 +1110,8 @@ export class RoomCacheStore {
           ? String(options.expectedBaseline.clampGen)
           : "",
       ];
-      const result = await this.redis.eval(
+      const result = await this.evalScript(
+        ROOM_LUA_COMMANDS.INCR_PLAYER_COUNT,
         INCR_PLAYER_COUNT_SCRIPT,
         [roomSnapshotKey(roomId)],
         args,

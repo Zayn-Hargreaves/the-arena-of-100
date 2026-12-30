@@ -5,9 +5,19 @@ import {
   RoomCacheStore,
   ROOM_CACHE_TTL_SECONDS,
   isDisbandedSnapshotBaseline,
+  ROOM_DETAILS_CACHE_TTL_SECONDS,
+  ROOM_CODE_CACHE_TTL_SECONDS,
+  PUBLIC_ROOMS_CACHE_TTL_SECONDS,
   roomSnapshotKey,
   roomSnapshotFenceKey,
   roomPlayersKey,
+  roomDetailsKey,
+  roomDetailsGenKey,
+  roomCodeIndexKey,
+  roomCodeIndexGenKey,
+  PUBLIC_ROOMS_CACHE_KEY,
+  PUBLIC_ROOMS_CACHE_GEN_KEY,
+  ROOM_CACHE_GEN_TTL_SECONDS,
 } from "./room-cache.store";
 
 // ---------------------------------------------------------------------------
@@ -25,6 +35,7 @@ function makeRedis(): RedisService {
     setJSON: vi.fn(),
     getJSON: vi.fn(),
     get: vi.fn().mockResolvedValue(null),
+    mget: vi.fn().mockResolvedValue([null, null]),
     set: vi.fn(),
     setIfAbsent: vi.fn().mockResolvedValue(true),
     del: vi.fn().mockResolvedValue(1),
@@ -884,6 +895,382 @@ describe("RoomCacheStore", () => {
         ),
       );
       errorSpy.mockRestore();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // defineCommand / EVALSHA registration + fallback
+  // -------------------------------------------------------------------------
+
+  describe("defineCommand / EVALSHA", () => {
+    it("registers Lua commands once per client via defineCommand and invokes them directly", async () => {
+      const cmdFn = vi.fn().mockResolvedValue(7);
+      const mockClient: Record<string, unknown> = {
+        defineCommand: vi.fn((name: string) => {
+          mockClient[name] = cmdFn;
+        }),
+      };
+      vi.mocked(redis.getClient).mockReturnValue(mockClient as any);
+
+      const first = await store.incrementPlayerCount("r1");
+      const second = await store.incrementPlayerCount("r2");
+
+      expect(first).toBe(7);
+      expect(second).toBe(7);
+      expect(mockClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(mockClient.defineCommand).toHaveBeenCalledWith(
+        "roomCacheIncrPlayerCount",
+        expect.objectContaining({
+          numberOfKeys: 1,
+          lua: expect.stringContaining("hincrby"),
+        }),
+      );
+      expect(cmdFn).toHaveBeenCalledTimes(2);
+      expect(redis.eval).not.toHaveBeenCalled();
+    });
+
+    it("falls back to redis.eval when defineCommand does not attach the command method", async () => {
+      const mockClient = {
+        defineCommand: vi.fn(),
+      };
+      vi.mocked(redis.getClient).mockReturnValue(mockClient as any);
+      vi.mocked(redis.eval).mockResolvedValueOnce(3);
+
+      const result = await store.incrementPlayerCount("r1");
+
+      expect(result).toBe(3);
+      expect(mockClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(redis.eval).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Read-through room details / code index / public rooms cache
+  // -------------------------------------------------------------------------
+
+  describe("room details & public rooms cache", () => {
+    it("serializes and revives Date fields for guarded getRoomDetails/setRoomDetails", async () => {
+      const createdAt = new Date("2026-12-25T10:00:00.000Z");
+      const joinedAt = new Date("2026-12-25T10:01:00.000Z");
+      const room = {
+        ...baseRoom,
+        createdAt,
+        players: [{ userId: "u1", joinedAt }],
+      };
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      await expect(store.setRoomDetails("r1", room, "3")).resolves.toBe(true);
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("curGen ~= ARGV[1]"),
+        [roomDetailsKey("r1"), roomDetailsGenKey("r1")],
+        [
+          "3",
+          JSON.stringify({ gen: "3", data: room }),
+          String(ROOM_DETAILS_CACHE_TTL_SECONDS),
+        ],
+      );
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      await expect(store.setRoomCodeIndex("ABC123", "r1", "2")).resolves.toBe(
+        true,
+      );
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("curGen ~= ARGV[1]"),
+        [roomCodeIndexKey("ABC123"), roomCodeIndexGenKey("ABC123")],
+        [
+          "2",
+          JSON.stringify({ gen: "2", data: "r1" }),
+          String(ROOM_CODE_CACHE_TTL_SECONDS),
+        ],
+      );
+
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ gen: "3", data: room }),
+        "3",
+      ]);
+      const parsed = await store.getRoomDetails<typeof room>("r1");
+      expect(parsed.status).toBe("ok");
+      if (parsed.status === "ok") {
+        expect(parsed.generation).toBe("3");
+        expect(parsed.value.createdAt).toBeInstanceOf(Date);
+        expect(parsed.value.createdAt.toISOString()).toBe(
+          createdAt.toISOString(),
+        );
+        expect(parsed.value.players[0].joinedAt).toBeInstanceOf(Date);
+        expect(parsed.value.players[0].joinedAt.toISOString()).toBe(
+          joinedAt.toISOString(),
+        );
+      }
+    });
+
+    it("treats mismatched generation as cache miss on read", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ gen: "1", data: baseRoom }),
+        "2",
+      ]);
+      await expect(store.getRoomDetails("r1")).resolves.toEqual({
+        status: "missing",
+        generation: "2",
+      });
+    });
+
+    it("returns discriminated ERROR on corrupt JSON, invalid envelope, or Redis error in getRoomDetails", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce(["{not-json", "1"]);
+      await expect(store.getRoomDetails("r1")).resolves.toMatchObject({
+        status: "error",
+      });
+
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ wrong: true }),
+        "1",
+      ]);
+      await expect(store.getRoomDetails("r1")).resolves.toMatchObject({
+        status: "error",
+      });
+
+      vi.mocked(redis.mget).mockRejectedValueOnce(new Error("Redis down"));
+      await expect(store.getRoomDetails("r1")).resolves.toMatchObject({
+        status: "error",
+      });
+    });
+
+    it("returns false and warns when writeGuardedCache fails on Redis error or getClient is absent", async () => {
+      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("write boom"));
+      await expect(store.setRoomDetails("r1", baseRoom, "1")).resolves.toBe(
+        false,
+      );
+
+      const noGetClientRedis = {
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      const fallbackStore = new RoomCacheStore(noGetClientRedis);
+      await expect(
+        fallbackStore.setRoomDetails("r1", baseRoom, "1"),
+      ).resolves.toBe(true);
+      expect(noGetClientRedis.eval).toHaveBeenCalledTimes(1);
+    });
+
+    it("invalidates room details and optional code index by incrementing generation and deleting key", async () => {
+      vi.mocked(redis.eval).mockResolvedValue(2);
+      await store.invalidateRoomDetails("r1", "ABC123");
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("INCR"),
+        [roomDetailsKey("r1"), roomDetailsGenKey("r1")],
+        [String(ROOM_CACHE_GEN_TTL_SECONDS)],
+      );
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("INCR"),
+        [roomCodeIndexKey("ABC123"), roomCodeIndexGenKey("ABC123")],
+        [String(ROOM_CACHE_GEN_TTL_SECONDS)],
+      );
+    });
+
+    it("caches, revives dates, and invalidates public rooms list with generation guard", async () => {
+      const createdAt = new Date("2026-12-25T12:00:00.000Z");
+      const list = [{ id: "r1", createdAt }];
+
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      await expect(store.setPublicRooms(list, "5")).resolves.toBe(true);
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("curGen ~= ARGV[1]"),
+        [PUBLIC_ROOMS_CACHE_KEY, PUBLIC_ROOMS_CACHE_GEN_KEY],
+        [
+          "5",
+          JSON.stringify({ gen: "5", data: list }),
+          String(PUBLIC_ROOMS_CACHE_TTL_SECONDS),
+        ],
+      );
+
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ gen: "5", data: list }),
+        "5",
+      ]);
+      const cached = await store.getPublicRooms<typeof list>();
+      expect(cached.status).toBe("ok");
+      if (cached.status === "ok") {
+        expect(cached.value[0].createdAt).toBeInstanceOf(Date);
+      }
+
+      await store.invalidatePublicRooms();
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("INCR"),
+        [PUBLIC_ROOMS_CACHE_KEY, PUBLIC_ROOMS_CACHE_GEN_KEY],
+        [String(ROOM_CACHE_GEN_TTL_SECONDS)],
+      );
+    });
+
+    it("handles defineCommand that does not attach a function by falling back to eval", async () => {
+      const brokenClient: any = {
+        defineCommand: vi.fn(),
+      };
+      const localRedis = {
+        getClient: () => brokenClient,
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      const localStore = new RoomCacheStore(localRedis);
+
+      await expect(
+        localStore.setRoomDetails("r1", baseRoom, "0"),
+      ).resolves.toBe(true);
+      expect(brokenClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(localRedis.eval).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["missing gen", { data: baseRoom }],
+      ["missing data", { gen: "0" }],
+      ["non-string gen", { gen: 123, data: baseRoom }],
+    ])(
+      "returns error for malformed guarded cache envelope (%s)",
+      async (_label, envelope) => {
+        vi.mocked(redis.mget).mockResolvedValueOnce([
+          JSON.stringify(envelope),
+          "0",
+        ]);
+        const result = await store.getRoomDetails("r1");
+        expect(result.status).toBe("error");
+      },
+    );
+
+    it("returns false when writeGuardedCache gets an unexpected Lua reply", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(42);
+      await expect(store.setRoomDetails("r1", baseRoom, "0")).resolves.toBe(
+        false,
+      );
+    });
+
+    it("returns false when invalidateGuardedCache gets an unexpected reply or throws", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(0);
+      await expect(store.invalidateRoomDetails("r1")).resolves.toBe(false);
+
+      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("redis down"));
+      await expect(store.invalidateRoomDetails("r1")).resolves.toBe(false);
+    });
+
+    it("forwards hostVersion in syncRoomState and clampGen in incrementPlayerCount", async () => {
+      vi.mocked(redis.eval).mockResolvedValue(1);
+      await store.syncRoomState(
+        { ...baseRoom, hostVersion: 7, players: [] } as any,
+        0,
+      );
+      expect(redis.eval).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        [roomSnapshotKey(baseRoom.id)],
+        [
+          baseRoom.id,
+          baseRoom.code,
+          baseRoom.status,
+          baseRoom.hostId,
+          baseRoom.currentMatchId ?? "",
+          String(baseRoom.timeLimit),
+          baseRoom.category,
+          "0",
+          String(ROOM_CACHE_TTL_SECONDS),
+          "0",
+          expect.any(String),
+          "7",
+        ],
+      );
+
+      await store.incrementPlayerCount(baseRoom.id, {
+        expectedBaseline: {
+          exists: true,
+          snapshotGen: "g1",
+          reconcileGen: 2,
+          clampGen: 3,
+        },
+      });
+      expect(redis.eval).toHaveBeenNthCalledWith(
+        2,
+        expect.any(String),
+        [roomSnapshotKey(baseRoom.id)],
+        [
+          String(ROOM_CACHE_TTL_SECONDS),
+          expect.any(String),
+          "1",
+          "g1",
+          "2",
+          "3",
+        ],
+      );
+    });
+
+    it("returns conflict when rebuildMissingSnapshot receives null reply", async () => {
+      vi.mocked(redis.eval).mockResolvedValueOnce(null);
+      await expect(
+        store.rebuildMissingSnapshot(baseRoom, 2, {
+          exists: false,
+          uninitGen: "",
+          countVer: 0,
+          pendingDelta: 0,
+          fence: "0",
+        }),
+      ).resolves.toEqual({ status: "conflict" });
+    });
+
+    it("covers missing guarded cache, string numeric invalidate reply, no-defineCommand client, and hostVersion/exists=false paths", async () => {
+      // ensureRoomLuaCommand: client without defineCommand falls back to eval
+      const noDefineClient = {};
+      const noDefineRedis = {
+        getClient: () => noDefineClient,
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      const noDefineStore = new RoomCacheStore(noDefineRedis);
+      await expect(
+        noDefineStore.setRoomDetails("r1", baseRoom, "0"),
+      ).resolves.toBe(true);
+
+      // toRoomHashFields with hostVersion defined
+      await store.setSnapshot({ ...baseRoom, hostVersion: 3 }, 1);
+      expect(redis.hset).toHaveBeenCalledWith(
+        roomSnapshotKey(baseRoom.id),
+        expect.objectContaining({ hostVersion: "3" }),
+        expect.any(Number),
+      );
+
+      // readGuardedCache missing raw value returns missing status
+      vi.mocked(redis.mget).mockResolvedValueOnce([null, "2"]);
+      await expect(store.getRoomIdByCode("ABC123")).resolves.toEqual({
+        status: "missing",
+        generation: "2",
+      });
+
+      // setRoomCodeIndex + invalidateGuardedCache string numeric reply ("3")
+      vi.mocked(redis.eval).mockResolvedValueOnce(1).mockResolvedValueOnce("3");
+      await expect(store.setRoomCodeIndex("ABC123", "r1", "2")).resolves.toBe(
+        true,
+      );
+      await expect(store.invalidateRoomDetails("r1")).resolves.toBe(true);
+
+      // decrementPlayerCountClamped & incrementPlayerCount with expectedBaseline.exists = false
+      vi.mocked(redis.eval).mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+      await store.decrementPlayerCountClamped("r1", 1, {
+        expectedBaseline: {
+          exists: false,
+          snapshotGen: "",
+          reconcileGen: 0,
+        },
+      });
+      await store.incrementPlayerCount("r1", {
+        expectedBaseline: {
+          exists: false,
+          snapshotGen: "",
+          reconcileGen: 0,
+        },
+      });
+
+      // rebuildMissingSnapshot with hostVersion defined
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
+      await expect(
+        store.rebuildMissingSnapshot({ ...baseRoom, hostVersion: 5 }, 2, {
+          exists: false,
+          uninitGen: "",
+          countVer: 0,
+          pendingDelta: 0,
+          fence: "0",
+        }),
+      ).resolves.toEqual({ status: "rebuilt", count: 1 });
     });
   });
 });
