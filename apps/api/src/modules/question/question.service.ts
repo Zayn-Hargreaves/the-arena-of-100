@@ -308,43 +308,63 @@ export class QuestionService {
     category?: string,
     allowedCategories?: string[],
   ): Promise<Question> {
-    const where: Prisma.QuestionWhereInput = {
-      active: true,
-    };
+    const conditions: Prisma.Sql[] = [Prisma.sql`"active" = true`];
 
     if (difficulty) {
-      where.difficulty = difficulty;
+      conditions.push(Prisma.sql`"difficulty" = ${difficulty}::"Difficulty"`);
     }
 
     const categoryFilter = this.resolveCategoryFilter(
       category,
       allowedCategories,
     );
-    if (categoryFilter !== undefined) {
-      where.category = categoryFilter;
-    }
-
-    if (excludeIds?.length) {
-      where.id = {
-        notIn: excludeIds,
-      };
-    }
-
-    const count = await this.prisma.question.count({ where });
-
-    if (count === 0) {
-      throw new NotFoundException(
-        "No active questions available matching the criteria",
+    if (typeof categoryFilter === "string") {
+      conditions.push(
+        Prisma.sql`"category" = ${categoryFilter}::"QuestionCategory"`,
+      );
+    } else if (
+      categoryFilter &&
+      "in" in categoryFilter &&
+      Array.isArray(categoryFilter.in)
+    ) {
+      conditions.push(
+        Prisma.sql`"category" IN (${Prisma.join(
+          categoryFilter.in.map((c) => Prisma.sql`${c}::"QuestionCategory"`),
+        )})`,
       );
     }
 
-    const randomOffset = Math.floor(Math.random() * count);
+    if (excludeIds?.length) {
+      conditions.push(Prisma.sql`"id" NOT IN (${Prisma.join(excludeIds)})`);
+    }
 
-    const question = await this.prisma.question.findFirst({
-      where,
-      skip: randomOffset,
-    });
+    const whereSql = Prisma.join(conditions, " AND ");
 
+    // Single round-trip without COUNT + OFFSET row-skipping race.
+    // The CTE selects only "id" for random ordering and joins once to fetch the full row.
+    const rows = await this.prisma.$queryRaw<PrismaQuestion[]>`
+      WITH picked AS (
+        SELECT "id"
+        FROM "questions"
+        WHERE ${whereSql}
+        ORDER BY RANDOM()
+        LIMIT 1
+      )
+      SELECT q."id",
+             q."content",
+             q."options",
+             q."correctAnswer",
+             q."difficulty",
+             q."category",
+             q."explanation",
+             q."active",
+             q."createdAt",
+             q."updatedAt"
+      FROM "questions" q
+      JOIN picked p ON p."id" = q."id"
+    `;
+
+    const question = rows[0];
     if (!question) {
       throw new NotFoundException(
         "No active questions available matching the criteria",
@@ -363,20 +383,34 @@ export class QuestionService {
       throw new NotFoundException(`Question with ID ${id} not found`);
     }
 
-    const answers = await this.prisma.answer.findMany({
+    const groups = await this.prisma.answer.groupBy({
+      by: ["isCorrect"],
       where: {
         round: {
           questionId: id,
         },
       },
-      select: {
-        isCorrect: true,
+      _count: {
+        _all: true,
+      },
+      _sum: {
         responseTimeMs: true,
       },
     });
 
-    const totalAppearances = answers.length;
-    const correctAnswers = answers.filter((a) => a.isCorrect).length;
+    let totalAppearances = 0;
+    let correctAnswers = 0;
+    let totalResponseTimeMs = 0;
+
+    for (const group of groups) {
+      const count = group._count._all;
+      totalAppearances += count;
+      if (group.isCorrect) {
+        correctAnswers += count;
+      }
+      totalResponseTimeMs += group._sum.responseTimeMs ?? 0;
+    }
+
     const incorrectAnswers = totalAppearances - correctAnswers;
     const actualDifficultyScore =
       totalAppearances > 0
@@ -384,10 +418,7 @@ export class QuestionService {
         : 0;
     const averageResponseTimeMs =
       totalAppearances > 0
-        ? Math.round(
-            answers.reduce((acc, curr) => acc + curr.responseTimeMs, 0) /
-              totalAppearances,
-          )
+        ? Math.round(totalResponseTimeMs / totalAppearances)
         : 0;
 
     return {

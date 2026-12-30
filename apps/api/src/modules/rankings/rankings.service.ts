@@ -37,6 +37,7 @@ interface RawLeaderboardRow {
 @Injectable()
 export class RankingsService {
   private readonly logger = new Logger(RankingsService.name);
+  private readonly inFlight = new Map<string, Promise<LeaderboardItem[]>>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -107,7 +108,26 @@ export class RankingsService {
   // Two branches: weekly (endedAt >= NOW() - 7 days) and all (no time filter).
   // The branches are kept as separate $queryRaw calls so the SQL is explicit
   // and trivially inspectable in tests.
-  private async computeLeaderboard(
+  private computeLeaderboard(
+    period: LeaderboardQuery["period"],
+    limit: number,
+  ): Promise<LeaderboardItem[]> {
+    const inflightKey = `${period}:${limit}`;
+    const existing = this.inFlight.get(inflightKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.queryLeaderboard(period, limit).finally(() => {
+      if (this.inFlight.get(inflightKey) === promise) {
+        this.inFlight.delete(inflightKey);
+      }
+    });
+    this.inFlight.set(inflightKey, promise);
+    return promise;
+  }
+
+  private async queryLeaderboard(
     period: LeaderboardQuery["period"],
     limit: number,
   ): Promise<LeaderboardItem[]> {

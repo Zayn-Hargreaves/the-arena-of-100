@@ -304,6 +304,11 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
           await tx.$queryRaw`
             SELECT set_config('lock_timeout', ${`${txTimeoutMs}ms`}, true)
           `;
+          // Pool defaults to a 5s statement_timeout (which also bounds lock waits);
+          // align it locally with txTimeoutMs so reset waits/deletes follow the tx budget.
+          await tx.$queryRaw`
+            SELECT set_config('statement_timeout', ${`${txTimeoutMs}ms`}, true)
+          `;
           await tx.$queryRaw`
             SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${SYSTEM_RESET_DB_LOCK_NAME}, 0))
           `;

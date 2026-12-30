@@ -6,7 +6,9 @@ import { RedisService } from "./redis.service";
 import {
   DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
   parseRedisConnectionOptions,
+  setIfGenMatches,
 } from "./redis.core";
+import { renewLease } from "./redis.lease";
 
 vi.mock("ioredis", () => ({
   default: vi.fn(),
@@ -46,6 +48,7 @@ type RedisClientMock = {
   eval: ReturnType<typeof vi.fn>;
   defineCommand: ReturnType<typeof vi.fn>;
   fencedStateSet: ReturnType<typeof vi.fn>;
+  setIfGenMatches: ReturnType<typeof vi.fn>;
   time: ReturnType<typeof vi.fn>;
   duplicate: ReturnType<typeof vi.fn>;
   xadd: ReturnType<typeof vi.fn>;
@@ -128,6 +131,7 @@ describe("RedisService", () => {
       eval: vi.fn(),
       defineCommand: vi.fn(),
       fencedStateSet: vi.fn(),
+      setIfGenMatches: vi.fn(),
       time: vi.fn().mockResolvedValue(["1000", "500000"]),
       duplicate: vi.fn(() => subscriber as unknown as Redis),
       xadd: vi.fn().mockResolvedValue("1-0"),
@@ -769,7 +773,11 @@ describe("RedisService", () => {
       // of those CAS operations (e.g. removes the fence check, skips
       // the revision monotonicity guard, or omits the state SET) will
       // fail one of these substring assertions.
-      const [, defineArgs] = client.defineCommand.mock.calls[0] as unknown[];
+      const fencedCall = client.defineCommand.mock.calls.find(
+        ([name]) => name === "fencedStateSet",
+      );
+      expect(fencedCall).toBeDefined();
+      const [, defineArgs] = fencedCall as unknown[];
       const lua = (defineArgs as { lua: string }).lua;
       expect(client.defineCommand).toHaveBeenCalledWith(
         "fencedStateSet",
@@ -1477,6 +1485,7 @@ describe("RedisService", () => {
       ).resolves.toBe("FINALIZED");
 
       const [script] = client.eval.mock.calls[0] as unknown[];
+      expect(script).toContain("EXPIRE");
       expect(script).toContain("SADD");
       expect(script).toContain("dead-letter");
 
@@ -1519,8 +1528,223 @@ describe("RedisService", () => {
       }
       // force=true → ARGV[1] === "1"
       const lastCall = client.eval.mock.calls.at(-1) as unknown[];
+      expect(lastCall[0]).toContain("redis.call('PERSIST', KEYS[4])");
       expect(lastCall.at(-2)).toBe("1"); // ARGV[1] force
       expect(lastCall.at(-1)).toBe("m1"); // ARGV[2] member
+    });
+
+    it("setIfGenMatches registers via defineCommand at startup and invokes the generated command", async () => {
+      client.setIfGenMatches.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+      expect(client.defineCommand).toHaveBeenCalledWith(
+        "setIfGenMatches",
+        expect.objectContaining({ numberOfKeys: 2 }),
+      );
+      await expect(
+        service.setIfGenMatches("gen:1", "cache:1", "3", '{"ok":true}', 60),
+      ).resolves.toBe(true);
+      await expect(
+        service.setIfGenMatches("gen:1", "cache:1", "3", '{"ok":true}', 60),
+      ).resolves.toBe(false);
+
+      expect(client.setIfGenMatches).toHaveBeenNthCalledWith(
+        1,
+        "gen:1",
+        "cache:1",
+        "3",
+        '{"ok":true}',
+        "60",
+      );
+      expect(client.eval).not.toHaveBeenCalled();
+    });
+
+    it("setIfGenMatches falls back to client.eval when defineCommand is missing or does not attach the command", async () => {
+      const noDefineClient = {
+        eval: vi.fn().mockResolvedValueOnce(1),
+      };
+      await expect(
+        setIfGenMatches(
+          noDefineClient as unknown as Redis,
+          "gen:1",
+          "cache:1",
+          "3",
+          '{"ok":true}',
+          60,
+        ),
+      ).resolves.toBe(true);
+      expect(noDefineClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("currentGen"),
+        2,
+        "gen:1",
+        "cache:1",
+        "3",
+        '{"ok":true}',
+        "60",
+      );
+
+      const noopDefineClient = {
+        defineCommand: vi.fn(),
+        eval: vi.fn().mockResolvedValueOnce(0),
+      };
+      await expect(
+        setIfGenMatches(
+          noopDefineClient as unknown as Redis,
+          "gen:2",
+          "cache:2",
+          "4",
+          '{"ok":false}',
+          30,
+        ),
+      ).resolves.toBe(false);
+      expect(noopDefineClient.defineCommand).toHaveBeenCalledWith(
+        "setIfGenMatches",
+        expect.objectContaining({ numberOfKeys: 2 }),
+      );
+      expect(noopDefineClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("currentGen"),
+        2,
+        "gen:2",
+        "cache:2",
+        "4",
+        '{"ok":false}',
+        "30",
+      );
+    });
+
+    it("evalLeaseCommand falls back to redis.eval when getClient is unavailable or defineCommand does not attach the command", async () => {
+      const redisWithoutGetClient = {
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+
+      await expect(
+        renewLease(redisWithoutGetClient, "k", "v", 10),
+      ).resolves.toBe(true);
+      expect(redisWithoutGetClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("PEXPIRE"),
+        ["k"],
+        ["v", "10000"],
+      );
+
+      const noopClient = { defineCommand: vi.fn() };
+      const redisWithNoopDefine = {
+        getClient: vi.fn(() => noopClient),
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+
+      await expect(
+        renewLease(redisWithNoopDefine, "k2", "v2", 10),
+      ).resolves.toBe(true);
+      expect(noopClient.defineCommand).toHaveBeenCalledWith(
+        "renewLease",
+        expect.objectContaining({ numberOfKeys: 1 }),
+      );
+      expect(redisWithNoopDefine.eval).toHaveBeenCalledWith(
+        expect.stringContaining("PEXPIRE"),
+        ["k2"],
+        ["v2", "10000"],
+      );
+    });
+
+    it("registers lease Lua scripts via defineCommand and invokes generated commands (EVALSHA)", async () => {
+      const generated: Record<string, ReturnType<typeof vi.fn>> = {};
+      const luaClient: Record<string, unknown> = {
+        defineCommand: vi.fn((name: string) => {
+          generated[name] = vi.fn();
+          luaClient[name] = generated[name];
+        }),
+      };
+      vi.spyOn(service, "getClient").mockReturnValue(
+        luaClient as unknown as ReturnType<RedisService["getClient"]>,
+      );
+
+      generated.renewLease = undefined as unknown as ReturnType<typeof vi.fn>;
+      await service.renewLease("k", "v", 10);
+      expect(luaClient.defineCommand).toHaveBeenCalledWith(
+        "renewLease",
+        expect.objectContaining({ numberOfKeys: 1 }),
+      );
+      expect(generated.renewLease).toHaveBeenCalledWith("k", "v", "10000");
+
+      vi.mocked(
+        luaClient.defineCommand as ReturnType<typeof vi.fn>,
+      ).mockClear();
+      generated.finalizeMatchTombstone = undefined as unknown as ReturnType<
+        typeof vi.fn
+      >;
+      // Invoke finalizeMatchTombstone twice to verify defineCommand runs once
+      const setupFinalize = luaClient.defineCommand as ReturnType<typeof vi.fn>;
+      setupFinalize.mockImplementationOnce((name: string) => {
+        generated[name] = vi.fn().mockResolvedValue("FINALIZED");
+        luaClient[name] = generated[name];
+      });
+      await expect(
+        service.finalizeMatchTombstone(
+          "owner",
+          "fence",
+          "tomb",
+          "active",
+          "dlq",
+          "m1",
+          {
+            leaseValue: "n:1",
+            expectedFence: 1,
+            reason: "dead-letter",
+            ttlSec: 3600,
+          },
+        ),
+      ).resolves.toBe("FINALIZED");
+      await expect(
+        service.finalizeMatchTombstone(
+          "owner",
+          "fence",
+          "tomb",
+          "active",
+          "dlq",
+          "m2",
+          {
+            leaseValue: "n:2",
+            expectedFence: 2,
+            reason: "dead-letter",
+            ttlSec: 3600,
+          },
+        ),
+      ).resolves.toBe("FINALIZED");
+      expect(setupFinalize).toHaveBeenCalledTimes(1);
+      expect(generated.finalizeMatchTombstone).toHaveBeenCalledTimes(2);
+      const finalizeDef = setupFinalize.mock.calls[0]?.[1] as {
+        lua: string;
+        numberOfKeys: number;
+      };
+      expect(finalizeDef.numberOfKeys).toBe(5);
+      expect(finalizeDef.lua).toContain(
+        "redis.call('EXPIRE', KEYS[2], ARGV[4])",
+      );
+
+      setupFinalize.mockImplementationOnce((name: string) => {
+        generated[name] = vi.fn().mockResolvedValue("REQUEUED");
+        luaClient[name] = generated[name];
+      });
+      await expect(
+        service.requeueDeadLetter(
+          {
+            tombstoneKey: "tomb",
+            stateKey: "state",
+            ownerKey: "owner",
+            fenceKey: "fence",
+            indexKey: "active",
+            deadLetterSet: "dlq",
+          },
+          "m1",
+          { force: false },
+        ),
+      ).resolves.toBe("REQUEUED");
+      const requeueDef = setupFinalize.mock.calls[1]?.[1] as {
+        lua: string;
+        numberOfKeys: number;
+      };
+      expect(requeueDef.numberOfKeys).toBe(6);
+      expect(requeueDef.lua).toContain("redis.call('PERSIST', KEYS[4])");
+      expect(client.eval).not.toHaveBeenCalled();
     });
 
     it("requeueDeadLetter throws on an unexpected Lua reply", async () => {

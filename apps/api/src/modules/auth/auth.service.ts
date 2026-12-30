@@ -119,6 +119,17 @@ return 1
 // ARGV[5] = refreshTtlSeconds
 // ARGV[6] = <oldRefreshToken>
 // ARGV[7] = fallback refresh key prefix ("refresh:")
+const ROTATE_REFRESH_TOKEN_COMMAND = "rotateRefreshToken";
+const registeredRotateRefreshClients = new WeakSet<object>();
+
+interface RotateRefreshCommandClient {
+  defineCommand?: (
+    name: string,
+    def: { lua: string; numberOfKeys: number },
+  ) => void;
+  [commandName: string]: unknown;
+}
+
 const ROTATE_REFRESH_TOKEN_SCRIPT = `
 local oldToken = ARGV[6]
 local tokenLen = #oldToken
@@ -334,7 +345,7 @@ export class AuthService {
           role: Role.GUEST, // Always create new users as GUEST
         },
       });
-      this.logger.log(
+      this.logger.debug(
         `New guest user created: ${safeUsername} with role ${user.role}`,
       );
       return { user, isNewUser: true };
@@ -802,8 +813,7 @@ export class AuthService {
 
     let rotated: unknown;
     try {
-      rotated = await this.redis.eval(
-        ROTATE_REFRESH_TOKEN_SCRIPT,
+      rotated = await this.executeRotateRefreshToken(
         [
           this.refreshTokenKey(refreshToken),
           this.refreshGraceKey(refreshToken),
@@ -887,6 +897,45 @@ export class AuthService {
     }
 
     return this.ensureFreshAccessToken(result);
+  }
+
+  private async executeRotateRefreshToken(
+    keys: [string, string, string, string, string],
+    args: [string, string, string, string, string, string, string],
+  ): Promise<unknown> {
+    const client =
+      typeof this.redis.getClient === "function"
+        ? (this.redis.getClient() as unknown as
+            | RotateRefreshCommandClient
+            | undefined)
+        : undefined;
+
+    if (client && typeof client === "object") {
+      if (
+        !registeredRotateRefreshClients.has(client) &&
+        typeof client.defineCommand === "function"
+      ) {
+        client.defineCommand(ROTATE_REFRESH_TOKEN_COMMAND, {
+          lua: ROTATE_REFRESH_TOKEN_SCRIPT,
+          numberOfKeys: 5,
+        });
+        if (typeof client[ROTATE_REFRESH_TOKEN_COMMAND] === "function") {
+          registeredRotateRefreshClients.add(client);
+        }
+      }
+      if (
+        registeredRotateRefreshClients.has(client) &&
+        typeof client[ROTATE_REFRESH_TOKEN_COMMAND] === "function"
+      ) {
+        return (
+          client[ROTATE_REFRESH_TOKEN_COMMAND] as (
+            ...params: string[]
+          ) => Promise<unknown>
+        )(...keys, ...args);
+      }
+    }
+
+    return this.redis.eval(ROTATE_REFRESH_TOKEN_SCRIPT, keys, args);
   }
 
   // Logout

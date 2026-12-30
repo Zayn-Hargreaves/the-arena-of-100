@@ -206,6 +206,9 @@ describe("AuthService.guestLogin", () => {
 
     const result = await service.guestLogin("guest_player");
 
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({
+      where: { username: "guest_player" },
+    });
     expect(prisma.user.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         username: "guest_player",
@@ -263,6 +266,7 @@ describe("AuthService.guestLogin", () => {
 
     const result = await service.guestLogin("regular_user", "gid-123456");
 
+    expect(prisma.user.create).toHaveBeenCalledTimes(1);
     expect(prisma.user.findUnique).toHaveBeenCalledTimes(2);
     expect(redis.eval).toHaveBeenCalledTimes(1);
     expect(result.user.role).toBe(Role.GUEST);
@@ -281,6 +285,7 @@ describe("AuthService.guestLogin", () => {
     const result = await service.guestLogin("regular_user", "gid-123456");
 
     expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
     expect(redis.eval).toHaveBeenCalledTimes(1);
     expect(result.user.role).toBe(Role.GUEST);
     expect(result.guestSecret).toBe("gid-123456");
@@ -333,6 +338,7 @@ describe("AuthService.guestLogin", () => {
       service.guestLogin("legacy_user", "any-secret-12345"),
     ).rejects.toThrow(UnauthorizedException);
 
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(prisma.user.update).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
@@ -438,6 +444,7 @@ describe("AuthService.guestLogin", () => {
     vi.mocked(prisma.user.create).mockRejectedValueOnce(error as never);
 
     await expect(service.guestLogin("regular_user")).rejects.toThrow(error);
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
     expect(redis.set).not.toHaveBeenCalled();
   });
 
@@ -486,6 +493,7 @@ describe("AuthService.guestLogin", () => {
     await expect(
       service.guestLogin("Bot_Pro_99", "bot_secret_123"),
     ).rejects.toThrow(UnauthorizedException);
+    expect(prisma.user.create).not.toHaveBeenCalled();
     expect(prisma.user.update).not.toHaveBeenCalled();
   });
 
@@ -780,6 +788,76 @@ describe("AuthService.refreshAccessToken", () => {
     expect(result.accessToken).toBeTruthy();
     expect(result.refreshToken).toBeTruthy();
     expect(result.guestSecret).toBe("gid");
+  });
+
+  it("registers ROTATE_REFRESH_TOKEN_SCRIPT via defineCommand and calls the generated command", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    const rotateCmd = vi.fn().mockResolvedValueOnce(1);
+    const client: Record<string, unknown> = {
+      defineCommand: vi.fn((name: string) => {
+        client[name] = rotateCmd;
+      }),
+    };
+    (redis as unknown as { getClient: ReturnType<typeof vi.fn> }).getClient = vi
+      .fn()
+      .mockReturnValue(client);
+    vi.mocked(redis.get).mockResolvedValueOnce("u-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(client.defineCommand).toHaveBeenCalledWith(
+      "rotateRefreshToken",
+      expect.objectContaining({ numberOfKeys: 5 }),
+    );
+    expect(rotateCmd).toHaveBeenCalledWith(
+      "refresh:old-refresh",
+      "refresh:grace:old-refresh",
+      `refresh:${result.refreshToken}`,
+      "refresh:family:old-refresh",
+      `refresh:family:${result.refreshToken}`,
+      "u-1",
+      expect.any(String),
+      "30",
+      expect.any(String),
+      "604800",
+      "old-refresh",
+      "refresh:",
+    );
+    // Only CREATE_REFRESH_TOKEN_SCRIPT uses redis.eval; rotation goes through defineCommand.
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to redis.eval when defineCommand does not attach rotateRefreshToken", async () => {
+    const { service, prisma, redis } = buildServiceForRefresh();
+    const noopClient: Record<string, unknown> = {
+      defineCommand: vi.fn(),
+    };
+    (redis as unknown as { getClient: ReturnType<typeof vi.fn> }).getClient = vi
+      .fn()
+      .mockReturnValue(noopClient);
+    vi.mocked(redis.get).mockResolvedValueOnce("u-1");
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      id: "u-1",
+      username: "p1",
+      guestId: "gid",
+      role: Role.GUEST,
+    } as never);
+
+    const result = await service.refreshAccessToken("old-refresh");
+
+    expect(noopClient.defineCommand).toHaveBeenCalledWith(
+      "rotateRefreshToken",
+      expect.objectContaining({ numberOfKeys: 5 }),
+    );
+    // Both rotation and CREATE_REFRESH_TOKEN_SCRIPT fall back to redis.eval.
+    expect(redis.eval).toHaveBeenCalledTimes(2);
+    expect(result.refreshToken).toBeTruthy();
   });
 
   it("omits guestSecret on refresh for non-GUEST users", async () => {

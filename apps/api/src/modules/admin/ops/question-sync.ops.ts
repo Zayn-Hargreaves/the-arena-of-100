@@ -239,6 +239,14 @@ export async function syncQuestions(
     // of leaving the question bank empty.
     const result = await prisma.$transaction(
       async (tx) => {
+        if (typeof tx.$queryRaw === "function") {
+          // Pool defaults to a 5s statement_timeout; align it locally with the
+          // question-sync transaction budget (60s) so clear/lock waits do not
+          // abort prematurely with 57014.
+          await tx.$queryRaw`
+            SELECT set_config('statement_timeout', ${`${QUESTION_SYNC_TRANSACTION_TIMEOUT_MS}ms`}, true)
+          `;
+        }
         if (clearExisting) {
           await clearQuestionBank(tx, logger);
         }

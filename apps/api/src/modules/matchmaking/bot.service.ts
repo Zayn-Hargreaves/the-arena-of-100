@@ -198,9 +198,9 @@ export class BotService implements OnModuleInit {
   ): Promise<BotUserRecord[]> {
     return this.prisma.user.findMany({
       where: {
-        // Include legacy guestId-prefixed rows so bots created with isBot=false
-        // by draining older pods during a rolling deploy remain reusable.
-        OR: [{ isBot: true }, { guestId: { startsWith: BOT_GUEST_ID_PREFIX } }],
+        // Filter solely on indexed `isBot` (users_is_bot_idx) so Postgres avoids
+        // full-table scans caused by `guestId LIKE 'bot_%'` OR branches.
+        isBot: true,
         roomPlayers: {
           none: {
             room: { status: { not: RoomStatus.FINISHED } },
@@ -246,44 +246,7 @@ export class BotService implements OnModuleInit {
     }
 
     const busySet = new Set(busyBotIds);
-    const eligibleIds = new Set(reservedIds.filter((id) => !busySet.has(id)));
-    const legacyBotIds = batch
-      .filter((bot) => eligibleIds.has(bot.id) && !bot.isBot)
-      .map((bot) => bot.id);
-    if (legacyBotIds.length > 0) {
-      const reconciled = await this.reconcileLegacyBotFlags(legacyBotIds);
-      if (!reconciled) {
-        await releaseBotReservationsBestEffort(
-          this.redis,
-          legacyBotIds,
-          ownerId,
-          this.logger,
-        );
-        for (const id of legacyBotIds) {
-          eligibleIds.delete(id);
-        }
-      }
-    }
-    return eligibleIds;
-  }
-
-  private async reconcileLegacyBotFlags(botIds: string[]): Promise<boolean> {
-    try {
-      await this.prisma.user.updateMany({
-        where: {
-          id: { in: botIds },
-          isBot: false,
-        },
-        data: { isBot: true },
-      });
-      return true;
-    } catch (err) {
-      this.logger.warn(
-        `Best-effort isBot reconciliation failed for ${botIds.length} legacy bot user(s)`,
-        err,
-      );
-      return false;
-    }
+    return new Set(reservedIds.filter((id) => !busySet.has(id)));
   }
 
   private async findActiveRoomPlayersOrRelease(

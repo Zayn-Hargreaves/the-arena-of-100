@@ -304,4 +304,75 @@ describe("RankingsService", () => {
       expect(LEADERBOARD_CACHE_TTL_SEC).toBe(60);
     });
   });
+
+  describe("singleflight coalescing", () => {
+    it("coalesces concurrent cache-miss queries for the same period and limit", async () => {
+      vi.mocked(redis.getJSON).mockResolvedValue(null);
+      let resolveRows!: (rows: unknown[]) => void;
+      let markStarted!: () => void;
+      const queryStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      vi.mocked(prisma.$queryRaw).mockImplementationOnce(() => {
+        markStarted();
+        return new Promise((resolve) => {
+          resolveRows = resolve;
+        });
+      });
+
+      const p1 = service.getLeaderboard({ period: "weekly", limit: 50 });
+      const p2 = service.getLeaderboard({ period: "weekly", limit: 50 });
+
+      await queryStarted;
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+
+      resolveRows([
+        {
+          user_id: "u1",
+          username: "Alice",
+          avatar: "jellyfrog",
+          wins: 5,
+          matches_played: 10,
+          total_score: 1000,
+          avg_response_ms: "500.00",
+          accuracy: "0.8000",
+        },
+      ]);
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.items).toEqual(r2.items);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears in-flight entry after rejection so a subsequent request retries", async () => {
+      vi.mocked(redis.getJSON).mockResolvedValue(null);
+      vi.mocked(prisma.$queryRaw)
+        .mockRejectedValueOnce(new Error("DB timeout"))
+        .mockResolvedValueOnce([]);
+
+      await expect(
+        service.getLeaderboard({ period: "weekly", limit: 50 }),
+      ).rejects.toThrow("DB timeout");
+
+      const retry = await service.getLeaderboard({
+        period: "weekly",
+        limit: 50,
+      });
+      expect(retry.items).toEqual([]);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not coalesce requests with different period or limit", async () => {
+      vi.mocked(redis.getJSON).mockResolvedValue(null);
+      vi.mocked(prisma.$queryRaw).mockResolvedValue([]);
+
+      await Promise.all([
+        service.getLeaderboard({ period: "weekly", limit: 50 }),
+        service.getLeaderboard({ period: "all", limit: 50 }),
+        service.getLeaderboard({ period: "weekly", limit: 25 }),
+      ]);
+
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(3);
+    });
+  });
 });
