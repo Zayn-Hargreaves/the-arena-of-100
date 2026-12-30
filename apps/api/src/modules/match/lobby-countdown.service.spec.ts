@@ -80,6 +80,7 @@ describe("LobbyCountdownService", () => {
     redisOverrides: { smembers?: unknown; get?: unknown } = {},
   ) {
     const redis = createMockRedisService() as any;
+    redis.releaseLease = vi.fn().mockResolvedValue(true);
     redis.getClient().set.mockResolvedValue("OK");
     const multiSpy = vi.fn(() => ({
       set: () => ({ sadd: () => ({ exec: () => Promise.resolve([]) }) }),
@@ -1622,6 +1623,70 @@ describe("LobbyCountdownService", () => {
         await service.clearCountdown("room-remote");
 
         expect(clearSpy).toHaveBeenCalledWith("room-remote");
+      });
+
+      it("schedules recovery retry and clears timer entry when acquiring launch lock fails with a Redis error", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc, redis } = buildLobbyCountdown();
+          redis
+            .getClient()
+            .set.mockRejectedValueOnce(new Error("Redis timeout"));
+          const retrySpy = vi.spyOn(svc as any, "scheduleRecoveryRetry");
+          const launchSpy = vi.fn().mockResolvedValue({ id: "m1" });
+          svc.setLauncher(launchSpy);
+
+          (svc as any).armLobbyCountdownTimer(
+            "room-lock-err",
+            Date.now() + 1000,
+            mockServer,
+          );
+          await vi.advanceTimersByTimeAsync(1000);
+
+          expect(launchSpy).not.toHaveBeenCalled();
+          expect((svc as any).lobbyCountdowns.has("room-lock-err")).toBe(false);
+          expect(retrySpy).toHaveBeenCalledWith(
+            expect.objectContaining({ roomId: "room-lock-err", expired: true }),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("skips launch and releases lock when countdown is cleared while awaiting acquireLaunchLock", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc, redis } = buildLobbyCountdown();
+          let resolveSet!: (v: string) => void;
+          redis.getClient().set.mockImplementationOnce(
+            () =>
+              new Promise<string>((resolve) => {
+                resolveSet = resolve;
+              }),
+          );
+          const launchSpy = vi.fn().mockResolvedValue({ id: "m1" });
+          svc.setLauncher(launchSpy);
+
+          (svc as any).armLobbyCountdownTimer(
+            "room-cancel-race",
+            Date.now() + 1000,
+            mockServer,
+          );
+          await vi.advanceTimersByTimeAsync(1000);
+
+          // Countdown canceled while Redis SET NX is still in flight
+          await svc.clearCountdown("room-cancel-race");
+          resolveSet("OK");
+          await vi.runAllTimersAsync();
+
+          expect(launchSpy).not.toHaveBeenCalled();
+          expect(redis.releaseLease).toHaveBeenCalledWith(
+            "room:countdown:launch-lock:room-cancel-race",
+            expect.any(String),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
       });
     });
   });

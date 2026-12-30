@@ -1524,7 +1524,7 @@ describe("PresenceService", () => {
       });
     });
 
-    it("uses checkPresenceBatch once per room instead of N+1 checkPresence calls", async () => {
+    it("uses checkPresenceBatch (and re-checks stale IDs right before mutating) instead of N+1 checkPresence calls", async () => {
       service.setServer(mockServer as unknown as Server);
       vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
         makeActiveRoom({
@@ -1532,26 +1532,64 @@ describe("PresenceService", () => {
           players: [{ userId: "host1" }, { userId: "p2" }, { userId: "p3" }],
         }),
       ]);
-      vi.mocked(roomService.checkPresenceBatch).mockResolvedValueOnce(
-        new Map([
-          ["host1", true],
-          ["p2", false],
-          ["p3", true],
-        ]),
-      );
+      vi.mocked(roomService.checkPresenceBatch)
+        .mockResolvedValueOnce(
+          new Map([
+            ["host1", true],
+            ["p2", false],
+            ["p3", true],
+          ]),
+        )
+        .mockResolvedValueOnce(new Map([["p2", false]]));
 
       await (service as any).sweep("node-a:5");
 
-      expect(roomService.checkPresenceBatch).toHaveBeenCalledTimes(1);
-      expect(roomService.checkPresenceBatch).toHaveBeenCalledWith("rBatch", [
-        "host1",
-        "p2",
-        "p3",
-      ]);
+      expect(roomService.checkPresenceBatch).toHaveBeenCalledTimes(2);
+      expect(roomService.checkPresenceBatch).toHaveBeenNthCalledWith(
+        1,
+        "rBatch",
+        ["host1", "p2", "p3"],
+      );
+      expect(roomService.checkPresenceBatch).toHaveBeenNthCalledWith(
+        2,
+        "rBatch",
+        ["p2"],
+      );
       expect(roomService.checkPresence).not.toHaveBeenCalled();
       expect(roomService.removePlayerBatch).toHaveBeenCalledWith("rBatch", [
         "p2",
       ]);
+    });
+
+    it("skips disbanding a private room when the host reconnects before the mutation phase runs", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rPriv", {
+        hostId: "host1",
+        strikes: 1,
+      });
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPriv",
+          type: "PRIVATE",
+          hostId: "host1",
+          players: [{ userId: "host1" }, { userId: "p2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresenceBatch)
+        // Initial bounded read sees host absent
+        .mockResolvedValueOnce(
+          new Map([
+            ["host1", false],
+            ["p2", true],
+          ]),
+        )
+        // Re-check immediately before mutation sees host reconnected
+        .mockResolvedValueOnce(new Map([["host1", true]]));
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.disbandRoom).not.toHaveBeenCalled();
+      expect((service as any).hostStaleStrikes.has("rPriv")).toBe(false);
     });
 
     it("does not clear obsolete host strikes when the sweep aborts mid-way due to leadership loss", async () => {

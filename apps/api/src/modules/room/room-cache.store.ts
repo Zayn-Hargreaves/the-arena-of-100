@@ -32,11 +32,30 @@ export function roomDetailsKey(roomId: string): string {
   return `room:details:${roomId}`;
 }
 
+export function roomDetailsGenKey(roomId: string): string {
+  return `room:details:gen:${roomId}`;
+}
+
 export function roomCodeIndexKey(code: string): string {
   return `room:code:${code}`;
 }
 
+export function roomCodeIndexGenKey(code: string): string {
+  return `room:code:gen:${code}`;
+}
+
 export const PUBLIC_ROOMS_CACHE_KEY = "rooms:public:list";
+export const PUBLIC_ROOMS_CACHE_GEN_KEY = "rooms:public:gen";
+
+export type CacheReadResult<T> =
+  | { status: "ok"; value: T; generation: string }
+  | { status: "missing"; generation: string }
+  | { status: "error"; error: unknown };
+
+interface CacheEnvelope<T> {
+  gen: string;
+  data: T;
+}
 
 const ROOM_LUA_COMMANDS = {
   DECR_PLAYER_COUNT: "roomCacheDecrPlayerCount",
@@ -44,7 +63,25 @@ const ROOM_LUA_COMMANDS = {
   SYNC_ROOM_STATE: "roomCacheSyncRoomState",
   RECONCILE_PLAYER_COUNT: "roomCacheReconcilePlayerCount",
   REBUILD_MISSING_SNAPSHOT: "roomCacheRebuildMissingSnapshot",
+  SET_IF_GEN_MATCHES: "roomCacheSetIfGenMatches",
+  INCR_GEN_AND_DEL: "roomCacheIncrGenAndDel",
 } as const;
+
+const SET_IF_GEN_MATCHES_SCRIPT = `
+local curGen = redis.call('GET', KEYS[2]) or '0'
+if curGen ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+return 1
+`;
+
+const INCR_GEN_AND_DEL_SCRIPT = `
+local nextGen = redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]))
+redis.call('DEL', KEYS[1])
+return nextGen
+`;
 
 const DATE_FIELDS = new Set(["createdAt", "updatedAt", "joinedAt"]);
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
@@ -452,6 +489,7 @@ export const ROOM_CACHE_TTL_SECONDS = 3600;
 export const ROOM_DETAILS_CACHE_TTL_SECONDS = 30;
 export const ROOM_CODE_CACHE_TTL_SECONDS = 60;
 export const PUBLIC_ROOMS_CACHE_TTL_SECONDS = 5;
+export const ROOM_CACHE_GEN_TTL_SECONDS = 86_400;
 
 export class RoomCacheStore {
   private readonly logger = new Logger(RoomCacheStore.name);
@@ -474,141 +512,187 @@ export class RoomCacheStore {
     return this.redis.eval(script, keys, args);
   }
 
-  async getRoomDetails<T>(roomId: string): Promise<T | null> {
+  private async readGuardedCache<T>(
+    valueKey: string,
+    genKey: string,
+    label: string,
+  ): Promise<CacheReadResult<T>> {
     try {
-      const raw = await this.redis.get(roomDetailsKey(roomId));
+      const [raw, rawGen] = await this.redis.mget(valueKey, genKey);
+      const generation = rawGen ?? "0";
       if (!raw) {
-        return null;
+        return { status: "missing", generation };
       }
-      return parseCachedJson<T>(raw);
+      const parsed = parseCachedJson<CacheEnvelope<T>>(raw);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        typeof parsed.gen !== "string" ||
+        !("data" in parsed)
+      ) {
+        return {
+          status: "error",
+          error: new Error(`Invalid cache envelope for ${label}`),
+        };
+      }
+      if (parsed.gen !== generation) {
+        return { status: "missing", generation };
+      }
+      return { status: "ok", value: parsed.data, generation };
     } catch (error) {
       this.logger.warn(
-        `Failed to read room details cache for ${roomId}: ${
+        `Failed to read ${label}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
-      return null;
+      return { status: "error", error };
     }
+  }
+
+  private async writeGuardedCache<T>(
+    valueKey: string,
+    genKey: string,
+    data: T,
+    expectedGeneration: string,
+    ttlSeconds: number,
+    label: string,
+  ): Promise<boolean> {
+    try {
+      const envelope: CacheEnvelope<T> = { gen: expectedGeneration, data };
+      const result = await this.evalScript(
+        ROOM_LUA_COMMANDS.SET_IF_GEN_MATCHES,
+        SET_IF_GEN_MATCHES_SCRIPT,
+        [valueKey, genKey],
+        [expectedGeneration, JSON.stringify(envelope), String(ttlSeconds)],
+      );
+      return Number(result) === 1;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to write ${label}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  private async invalidateGuardedCache(
+    valueKey: string,
+    genKey: string,
+    label: string,
+  ): Promise<void> {
+    try {
+      await this.evalScript(
+        ROOM_LUA_COMMANDS.INCR_GEN_AND_DEL,
+        INCR_GEN_AND_DEL_SCRIPT,
+        [valueKey, genKey],
+        [String(ROOM_CACHE_GEN_TTL_SECONDS)],
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Failed to invalidate ${label}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  async getRoomDetails<T>(roomId: string): Promise<CacheReadResult<T>> {
+    return this.readGuardedCache<T>(
+      roomDetailsKey(roomId),
+      roomDetailsGenKey(roomId),
+      `room details cache for ${roomId}`,
+    );
   }
 
   async setRoomDetails(
     roomId: string,
     room: unknown,
-    code?: string,
-  ): Promise<void> {
-    try {
-      const writes: Promise<unknown>[] = [
-        this.redis.set(
-          roomDetailsKey(roomId),
-          JSON.stringify(room),
-          ROOM_DETAILS_CACHE_TTL_SECONDS,
-        ),
-      ];
-      if (code) {
-        writes.push(
-          this.redis.set(
-            roomCodeIndexKey(code),
-            roomId,
-            ROOM_CODE_CACHE_TTL_SECONDS,
-          ),
-        );
-      }
-      await Promise.all(writes);
-    } catch (error) {
-      this.logger.warn(
-        `Failed to write room details cache for ${roomId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
+    expectedGeneration = "0",
+  ): Promise<boolean> {
+    return this.writeGuardedCache(
+      roomDetailsKey(roomId),
+      roomDetailsGenKey(roomId),
+      room,
+      expectedGeneration,
+      ROOM_DETAILS_CACHE_TTL_SECONDS,
+      `room details cache for ${roomId}`,
+    );
   }
 
-  async getRoomIdByCode(code: string): Promise<string | null> {
-    try {
-      return (await this.redis.get(roomCodeIndexKey(code))) ?? null;
-    } catch (error) {
-      this.logger.warn(
-        `Failed to read room code index cache for ${code}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return null;
-    }
+  async getRoomIdByCode(code: string): Promise<CacheReadResult<string>> {
+    return this.readGuardedCache<string>(
+      roomCodeIndexKey(code),
+      roomCodeIndexGenKey(code),
+      `room code index cache for ${code}`,
+    );
+  }
+
+  async setRoomCodeIndex(
+    code: string,
+    roomId: string,
+    expectedGeneration = "0",
+  ): Promise<boolean> {
+    return this.writeGuardedCache(
+      roomCodeIndexKey(code),
+      roomCodeIndexGenKey(code),
+      roomId,
+      expectedGeneration,
+      ROOM_CODE_CACHE_TTL_SECONDS,
+      `room code index cache for ${code}`,
+    );
   }
 
   async invalidateRoomDetails(roomId: string, code?: string): Promise<void> {
-    try {
-      const deletes: Promise<unknown>[] = [
-        this.redis.del(roomDetailsKey(roomId)),
-      ];
-      if (code) {
-        deletes.push(this.redis.del(roomCodeIndexKey(code)));
-      }
-      await Promise.all(deletes);
-    } catch (error) {
-      this.logger.warn(
-        `Failed to invalidate room details cache for ${roomId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+    const deletes: Promise<unknown>[] = [
+      this.invalidateGuardedCache(
+        roomDetailsKey(roomId),
+        roomDetailsGenKey(roomId),
+        `room details cache for ${roomId}`,
+      ),
+    ];
+    if (code) {
+      deletes.push(this.invalidateRoomCodeIndex(code));
     }
+    await Promise.all(deletes);
   }
 
   async invalidateRoomCodeIndex(code: string): Promise<void> {
-    try {
-      await this.redis.del(roomCodeIndexKey(code));
-    } catch (error) {
-      this.logger.warn(
-        `Failed to invalidate room code index cache for ${code}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
+    await this.invalidateGuardedCache(
+      roomCodeIndexKey(code),
+      roomCodeIndexGenKey(code),
+      `room code index cache for ${code}`,
+    );
   }
 
-  async getPublicRooms<T>(): Promise<T | null> {
-    try {
-      const raw = await this.redis.get(PUBLIC_ROOMS_CACHE_KEY);
-      if (!raw) {
-        return null;
-      }
-      return parseCachedJson<T>(raw);
-    } catch (error) {
-      this.logger.warn(
-        `Failed to read public rooms cache: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return null;
-    }
+  async getPublicRooms<T>(): Promise<CacheReadResult<T>> {
+    return this.readGuardedCache<T>(
+      PUBLIC_ROOMS_CACHE_KEY,
+      PUBLIC_ROOMS_CACHE_GEN_KEY,
+      "public rooms cache",
+    );
   }
 
-  async setPublicRooms(rooms: unknown[]): Promise<void> {
-    try {
-      await this.redis.set(
-        PUBLIC_ROOMS_CACHE_KEY,
-        JSON.stringify(rooms),
-        PUBLIC_ROOMS_CACHE_TTL_SECONDS,
-      );
-    } catch (error) {
-      this.logger.warn(
-        `Failed to write public rooms cache: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
+  async setPublicRooms(
+    rooms: unknown[],
+    expectedGeneration = "0",
+  ): Promise<boolean> {
+    return this.writeGuardedCache(
+      PUBLIC_ROOMS_CACHE_KEY,
+      PUBLIC_ROOMS_CACHE_GEN_KEY,
+      rooms,
+      expectedGeneration,
+      PUBLIC_ROOMS_CACHE_TTL_SECONDS,
+      "public rooms cache",
+    );
   }
 
   async invalidatePublicRooms(): Promise<void> {
-    try {
-      await this.redis.del(PUBLIC_ROOMS_CACHE_KEY);
-    } catch (error) {
-      this.logger.warn(
-        `Failed to invalidate public rooms cache: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
+    await this.invalidateGuardedCache(
+      PUBLIC_ROOMS_CACHE_KEY,
+      PUBLIC_ROOMS_CACHE_GEN_KEY,
+      "public rooms cache",
+    );
   }
 
   async setSnapshot(room: RoomSnapshotInput, playerCount: number) {

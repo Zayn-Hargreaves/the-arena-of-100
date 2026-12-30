@@ -64,6 +64,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MatchmakingWorkerService.name);
   private timer: NodeJS.Timeout | null = null;
   private isProcessing = false;
+  private isDestroyed = false;
   private server?: Server;
   private leaderToken?: string;
   private activeLaunches = 0;
@@ -169,12 +170,14 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit() {
+    this.isDestroyed = false;
     this.timer = setInterval(() => {
       void this.tick();
     }, MATCHMAKING_CONFIG.TICK_INTERVAL_MS);
   }
 
   async onModuleDestroy() {
+    this.isDestroyed = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -197,13 +200,26 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
    * fence counter when another node holds the lease.
    */
   private async acquireOrRenewLeadership(): Promise<string | null> {
+    if (this.isDestroyed) {
+      return null;
+    }
     if (this.leaderToken) {
+      const currentToken = this.leaderToken;
       const renewed = await this.redis.renewLease(
         MATCHMAKING_LEADER_KEY,
-        this.leaderToken,
+        currentToken,
         MATCHMAKING_LEADER_TTL_SEC,
       );
-      if (renewed) return this.leaderToken;
+      if (this.isDestroyed) {
+        if (renewed) {
+          await this.redis
+            .releaseLease(MATCHMAKING_LEADER_KEY, currentToken)
+            .catch(() => undefined);
+        }
+        this.leaderToken = undefined;
+        return null;
+      }
+      if (renewed) return currentToken;
       this.leaderToken = undefined;
     }
     const acquired = await this.redis.acquireLeaseWithFence(
@@ -212,11 +228,23 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       this.clusterService.nodeId,
       MATCHMAKING_LEADER_TTL_SEC,
     );
+    if (this.isDestroyed) {
+      if (acquired) {
+        await this.redis
+          .releaseLease(MATCHMAKING_LEADER_KEY, acquired.leaseValue)
+          .catch(() => undefined);
+      }
+      this.leaderToken = undefined;
+      return null;
+    }
     this.leaderToken = acquired ? acquired.leaseValue : undefined;
     return acquired ? acquired.leaseValue : null;
   }
 
   private startLaunchLeaseRenewal(): () => void {
+    if (this.isDestroyed) {
+      return () => undefined;
+    }
     this.activeLaunches += 1;
     if (!this.launchLeaseRenewTimer && this.leaderToken) {
       const intervalMs = Math.max(
@@ -275,20 +303,24 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
    * Periodic matchmaker tick.
    */
   async tick(): Promise<void> {
-    if (!this.server || this.isProcessing) {
+    if (!this.server || this.isProcessing || this.isDestroyed) {
       return;
     }
 
     this.isProcessing = true;
     try {
       const token = await this.acquireOrRenewLeadership();
+      if (this.isDestroyed) {
+        return;
+      }
       if (!token) {
         // Pending reconciliations live in this node's local T0 map and are
         // read-only DB lookups + socket emits, so keep draining them even if
         // another node took leadership.
         if (
           this.pendingMatchReconciliations.size > 0 &&
-          !(await this.queueStore.isResetInProgress())
+          !(await this.queueStore.isResetInProgress()) &&
+          !this.isDestroyed
         ) {
           await this.retryPendingMatchReconciliations();
         }
@@ -296,9 +328,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
       }
 
       if (await this.queueStore.isResetInProgress()) return;
+      if (this.isDestroyed) return;
 
       await this.retryPendingBotCleanups();
+      if (this.isDestroyed) return;
       await this.retryPendingMatchReconciliations();
+      if (this.isDestroyed) return;
       if (
         this.pendingMatchReconciliations.size >=
         MAX_PENDING_MATCH_RECONCILIATIONS

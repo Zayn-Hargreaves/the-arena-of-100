@@ -423,7 +423,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       assertCanLaunch?: () => void;
     },
   ) {
-    const room = await this.roomService.getRoom(roomId);
+    const room = await this.roomService.getRoom(roomId, { skipCache: true });
     if (
       options.expectedHostId !== undefined &&
       room.hostId !== options.expectedHostId

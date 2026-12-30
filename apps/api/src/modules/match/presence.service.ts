@@ -667,7 +667,34 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
           return false;
         }
 
-        await this.applyStaleRoomResult(room, staleResult);
+        // Re-check presence right before mutating so players/hosts who
+        // reconnected while earlier rooms were being processed are not
+        // falsely treated as stale (e.g. disbanding a private room).
+        const idsToRecheck =
+          room.type === "PRIVATE" && staleResult.isHostStale
+            ? Array.from(new Set([...staleResult.stalePlayerIds, room.hostId]))
+            : staleResult.stalePlayerIds;
+        const freshPresence = await this.roomService.checkPresenceBatch(
+          room.id,
+          idsToRecheck,
+        );
+        const freshStalePlayerIds = staleResult.stalePlayerIds.filter(
+          (id) => freshPresence.get(id) !== true,
+        );
+        const freshIsHostStale =
+          room.type === "PRIVATE" &&
+          staleResult.isHostStale &&
+          freshPresence.get(room.hostId) !== true;
+
+        if (freshStalePlayerIds.length === 0) {
+          this.hostStaleStrikes.delete(room.id);
+          return true;
+        }
+
+        await this.applyStaleRoomResult(room, {
+          stalePlayerIds: freshStalePlayerIds,
+          isHostStale: freshIsHostStale,
+        });
         return true;
       },
       Promise.resolve(true),

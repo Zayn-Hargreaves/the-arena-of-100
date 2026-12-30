@@ -654,7 +654,7 @@ describe("MatchmakingQueueStore", () => {
     expect(isMatchmakingResetError(null)).toBe(false);
   });
 
-  it("paginates getAllTickets across bounded pages and prunes stale entries after traversal", async () => {
+  it("snapshots queue IDs once, deduplicates userIds, batches MGET, and prunes stale entries", async () => {
     const ticket = (id: string, elo: number) =>
       JSON.stringify({
         userId: id,
@@ -664,10 +664,14 @@ describe("MatchmakingQueueStore", () => {
         joinedAt: 1000,
       });
 
-    mockClient.zrange
-      .mockResolvedValueOnce(["u1", "u2"])
-      .mockResolvedValueOnce(["u3", "u4"])
-      .mockResolvedValueOnce(["u5"]);
+    mockClient.zrange.mockResolvedValueOnce([
+      "u1",
+      "u2",
+      "u3",
+      "u3",
+      "u4",
+      "u5",
+    ]);
     mockClient.mget
       .mockResolvedValueOnce([ticket("u1", 1000), null])
       .mockResolvedValueOnce([ticket("u3", 1100), "bad-json"])
@@ -676,23 +680,25 @@ describe("MatchmakingQueueStore", () => {
     const tickets = await store.getAllTickets(2);
 
     expect(tickets.map((t) => t.userId)).toEqual(["u1", "u3", "u5"]);
-    expect(mockClient.zrange).toHaveBeenNthCalledWith(
-      1,
+    expect(mockClient.zrange).toHaveBeenCalledTimes(1);
+    expect(mockClient.zrange).toHaveBeenCalledWith(
       MATCHMAKING_QUEUE_ZSET,
       0,
+      -1,
+    );
+    expect(mockClient.mget).toHaveBeenNthCalledWith(
       1,
+      `${MATCHMAKING_TICKET_PREFIX}u1`,
+      `${MATCHMAKING_TICKET_PREFIX}u2`,
     );
-    expect(mockClient.zrange).toHaveBeenNthCalledWith(
+    expect(mockClient.mget).toHaveBeenNthCalledWith(
       2,
-      MATCHMAKING_QUEUE_ZSET,
-      2,
-      3,
+      `${MATCHMAKING_TICKET_PREFIX}u3`,
+      `${MATCHMAKING_TICKET_PREFIX}u4`,
     );
-    expect(mockClient.zrange).toHaveBeenNthCalledWith(
+    expect(mockClient.mget).toHaveBeenNthCalledWith(
       3,
-      MATCHMAKING_QUEUE_ZSET,
-      4,
-      5,
+      `${MATCHMAKING_TICKET_PREFIX}u5`,
     );
     expect(mockClient.zrem).toHaveBeenCalledWith(
       MATCHMAKING_QUEUE_ZSET,

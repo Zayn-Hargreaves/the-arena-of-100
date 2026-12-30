@@ -1608,8 +1608,12 @@ describe("RoomService", () => {
         .mockImplementation(() => {});
 
       await service.leaveRoomWithResult("r1", "u1");
+      const snapshotEvalCallsAfterFirst = () =>
+        vi
+          .mocked(redis.eval)
+          .mock.calls.filter(([, keys]) => keys[0] === "room:r1");
       expect(redis.srem).toHaveBeenCalledTimes(1);
-      expect(redis.eval).toHaveBeenCalledTimes(1);
+      expect(snapshotEvalCallsAfterFirst()).toHaveLength(1);
       expect((service as any).pendingJoinReconciles.has("r1")).toBe(true);
       expect((service as any).pendingLeaveTransfers.get("r1:u1")).toEqual([
         expect.objectContaining({
@@ -1620,7 +1624,7 @@ describe("RoomService", () => {
 
       await service.leaveRoomWithResult("r1", "u1");
       // Must NOT replay the decrement script; must reconcile from DB instead.
-      expect(redis.eval).toHaveBeenCalledTimes(1);
+      expect(snapshotEvalCallsAfterFirst()).toHaveLength(1);
       expect(readVersionSpy).toHaveBeenCalledWith("r1");
       expect(reconcileSpy).toHaveBeenCalledWith("r1", 1, {
         version: 2,
@@ -2381,13 +2385,15 @@ describe("RoomService", () => {
         ]),
       );
 
-      expect(redis.eval).toHaveBeenCalledTimes(2);
-      expect(redis.eval).toHaveBeenNthCalledWith(
-        2,
+      const snapshotEvalCalls = vi
+        .mocked(redis.eval)
+        .mock.calls.filter(([, keys]) => keys[0] === "room:r-prior");
+      expect(snapshotEvalCalls).toHaveLength(2);
+      expect(snapshotEvalCalls[1]).toEqual([
         expect.stringContaining("incr"),
         ["room:r-prior", "room:r-prior:snapshot-fence"],
         ["3600"],
-      );
+      ]);
       warnSpy.mockRestore();
       errorSpy.mockRestore();
     });
@@ -2456,28 +2462,45 @@ describe("RoomService", () => {
   });
 
   describe("getRoom", () => {
-    it("returns room when found and caches it in Redis", async () => {
+    it("returns room when found and caches it in Redis with generation guard", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce([null, "2"]);
       vi.mocked(prisma.room.findUnique).mockResolvedValue({
         id: "r1",
         code: "ABC",
       } as any);
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
       const result = await service.getRoom("r1");
       expect(result).toEqual({ id: "r1", code: "ABC" });
-      expect(redis.set).toHaveBeenCalledWith(
-        "room:details:r1",
-        JSON.stringify({ id: "r1", code: "ABC" }),
-        30,
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("curGen ~= ARGV[1]"),
+        ["room:details:r1", "room:details:gen:r1"],
+        [
+          "2",
+          JSON.stringify({ gen: "2", data: { id: "r1", code: "ABC" } }),
+          "30",
+        ],
       );
-      expect(redis.set).toHaveBeenCalledWith("room:code:ABC", "r1", 60);
     });
 
     it("returns cached room without querying Prisma on cache hit", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce(
-        JSON.stringify({ id: "r1", code: "ABC" }),
-      );
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ gen: "1", data: { id: "r1", code: "ABC" } }),
+        "1",
+      ]);
       const result = await service.getRoom("r1");
       expect(result).toEqual({ id: "r1", code: "ABC" });
       expect(prisma.room.findUnique).not.toHaveBeenCalled();
+    });
+
+    it("bypasses cache when skipCache is true", async () => {
+      vi.mocked(prisma.room.findUnique).mockResolvedValueOnce({
+        id: "r1",
+        code: "ABC",
+      } as any);
+      const result = await service.getRoom("r1", { skipCache: true });
+      expect(result).toEqual({ id: "r1", code: "ABC" });
+      expect(redis.mget).not.toHaveBeenCalled();
+      expect(redis.eval).not.toHaveBeenCalled();
     });
 
     it("throws ROOM_NOT_FOUND when not found", async () => {
@@ -2489,20 +2512,29 @@ describe("RoomService", () => {
   });
 
   describe("getRoomByCode", () => {
-    it("returns room when found and caches code index", async () => {
+    it("returns room when found and caches code index with generation guard", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce([null, "4"]);
       vi.mocked(prisma.room.findUnique).mockResolvedValue({
         id: "r1",
         code: "ABC",
       } as any);
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
       const result = await service.getRoomByCode("ABC");
       expect(result).toEqual({ id: "r1", code: "ABC" });
-      expect(redis.set).toHaveBeenCalledWith("room:code:ABC", "r1", 60);
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("curGen ~= ARGV[1]"),
+        ["room:code:ABC", "room:code:gen:ABC"],
+        ["4", JSON.stringify({ gen: "4", data: "r1" }), "60"],
+      );
     });
 
     it("serves room from code index + details cache without querying Prisma", async () => {
-      vi.mocked(redis.get)
-        .mockResolvedValueOnce("r1")
-        .mockResolvedValueOnce(JSON.stringify({ id: "r1", code: "ABC" }));
+      vi.mocked(redis.mget)
+        .mockResolvedValueOnce([JSON.stringify({ gen: "1", data: "r1" }), "1"])
+        .mockResolvedValueOnce([
+          JSON.stringify({ gen: "2", data: { id: "r1", code: "ABC" } }),
+          "2",
+        ]);
       const result = await service.getRoomByCode("ABC");
       expect(result).toEqual({ id: "r1", code: "ABC" });
       expect(prisma.room.findUnique).not.toHaveBeenCalled();
@@ -2567,17 +2599,24 @@ describe("RoomService", () => {
   });
 
   describe("listPublicRooms", () => {
-    it("returns public waiting rooms and caches the result", async () => {
+    it("returns public waiting rooms and caches the result with generation guard", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce([null, "7"]);
       vi.mocked(prisma.room.findMany).mockResolvedValue([]);
+      vi.mocked(redis.eval).mockResolvedValueOnce(1);
       const result = await service.listPublicRooms();
       expect(result).toEqual([]);
-      expect(redis.set).toHaveBeenCalledWith("rooms:public:list", "[]", 5);
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("curGen ~= ARGV[1]"),
+        ["rooms:public:list", "rooms:public:gen"],
+        ["7", JSON.stringify({ gen: "7", data: [] }), "5"],
+      );
     });
 
     it("returns cached public rooms without querying Prisma on cache hit", async () => {
-      vi.mocked(redis.get).mockResolvedValueOnce(
-        JSON.stringify([{ id: "r1", type: "PUBLIC" }]),
-      );
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ gen: "3", data: [{ id: "r1", type: "PUBLIC" }] }),
+        "3",
+      ]);
       const result = await service.listPublicRooms();
       expect(result).toEqual([{ id: "r1", type: "PUBLIC" }]);
       expect(prisma.room.findMany).not.toHaveBeenCalled();
@@ -3607,7 +3646,11 @@ describe("RoomService", () => {
 
       await service.leaveRoomWithResult("r-priv", "u1");
       // Must NOT replay decrement; must rebuild missing snapshot from DB under lock.
-      expect(redis.eval).toHaveBeenCalledTimes(2);
+      expect(
+        vi
+          .mocked(redis.eval)
+          .mock.calls.filter(([, keys]) => keys[0] === "room:r-priv"),
+      ).toHaveLength(2);
       expect(reconcileSpy).not.toHaveBeenCalled();
       expect(rebuildSpy).toHaveBeenCalledWith(
         rebuiltRoomRow,
@@ -3689,7 +3732,11 @@ describe("RoomService", () => {
         1,
         0,
       );
-      expect(redis.eval).toHaveBeenCalledTimes(2);
+      expect(
+        vi
+          .mocked(redis.eval)
+          .mock.calls.filter(([, keys]) => keys[0] === "room:r-auto-priv"),
+      ).toHaveLength(2);
       expect(rebuildSpy).toHaveBeenCalledWith(
         rebuiltRoomRow,
         2,

@@ -231,10 +231,9 @@ type DefineCommandClient = {
     name: string,
     def: { lua: string; numberOfKeys?: number },
   ) => void;
-  [key: string]: unknown;
 };
 
-type LuaCapableClient = DefineCommandClient;
+type LuaCapableClient = Record<string, unknown> & DefineCommandClient;
 
 const registeredNextJoinSeqClients = new WeakSet<object>();
 const registeredAddTicketIfLatestClients = new WeakSet<object>();
@@ -259,8 +258,9 @@ function ensureCommandRegistered(
   lua: string,
   numberOfKeys?: number,
 ): boolean {
+  const dynamicClient = client as LuaCapableClient;
   if (registry.has(client as object)) {
-    return typeof client[name] === "function";
+    return typeof dynamicClient[name] === "function";
   }
   if (typeof client.defineCommand !== "function") {
     return false;
@@ -269,7 +269,7 @@ function ensureCommandRegistered(
     name,
     numberOfKeys === undefined ? { lua } : { lua, numberOfKeys },
   );
-  if (typeof client[name] !== "function") {
+  if (typeof dynamicClient[name] !== "function") {
     return false;
   }
   registry.add(client as object);
@@ -634,25 +634,46 @@ export class MatchmakingQueueStore {
   }
 
   /**
-   * Get all active tickets in the queue sorted by ELO using bounded pages.
-   * Auto-prunes stale entries whose ticket JSON expired after scanning all
-   * pages so offsets never shift mid-traversal.
+   * Get all active tickets in the queue sorted by ELO.
+   * Captures the sorted-set ID list once so concurrent joins/leaves cannot
+   * shift offsets mid-traversal, deduplicates userIds, batches MGET calls,
+   * and prunes expired/corrupt entries after traversal.
    */
   async getAllTickets(
     pageSize = MATCHMAKING_QUEUE_PAGE_SIZE,
   ): Promise<MatchmakingTicket[]> {
     const client = this.redis.getClient();
     const effectivePageSize = Math.max(1, Math.floor(pageSize));
+    const rawUserIds = await client.zrange(MATCHMAKING_QUEUE_ZSET, 0, -1);
+    if (!rawUserIds || rawUserIds.length === 0) {
+      return [];
+    }
+
+    const userIds = Array.from(new Set(rawUserIds));
     const activeTickets: MatchmakingTicket[] = [];
     const staleUserIds: string[] = [];
 
-    await this.readTicketPage(
-      client,
-      0,
-      effectivePageSize,
-      activeTickets,
-      staleUserIds,
-    );
+    for (let offset = 0; offset < userIds.length; offset += effectivePageSize) {
+      const pageIds = userIds.slice(offset, offset + effectivePageSize);
+      const ticketKeys = pageIds.map(
+        (id) => `${MATCHMAKING_TICKET_PREFIX}${id}`,
+      );
+      const payloads = await client.mget(...ticketKeys);
+
+      for (let i = 0; i < pageIds.length; i++) {
+        const raw = payloads[i];
+        const userId = pageIds[i];
+        if (!raw) {
+          staleUserIds.push(userId);
+        } else {
+          try {
+            activeTickets.push(JSON.parse(raw) as MatchmakingTicket);
+          } catch {
+            staleUserIds.push(userId);
+          }
+        }
+      }
+    }
 
     if (staleUserIds.length > 0) {
       await this.pruneStaleTickets(client, staleUserIds, effectivePageSize);
@@ -662,52 +683,6 @@ export class MatchmakingQueueStore {
     }
 
     return activeTickets;
-  }
-
-  private async readTicketPage(
-    client: ReturnType<RedisService["getClient"]>,
-    offset: number,
-    pageSize: number,
-    activeTickets: MatchmakingTicket[],
-    staleUserIds: string[],
-  ): Promise<void> {
-    const userIds = await client.zrange(
-      MATCHMAKING_QUEUE_ZSET,
-      offset,
-      offset + pageSize - 1,
-    );
-    if (!userIds || userIds.length === 0) {
-      return;
-    }
-
-    const ticketKeys = userIds.map((id) => `${MATCHMAKING_TICKET_PREFIX}${id}`);
-    const payloads = await client.mget(...ticketKeys);
-
-    for (let i = 0; i < userIds.length; i++) {
-      const raw = payloads[i];
-      const userId = userIds[i];
-      if (!raw) {
-        staleUserIds.push(userId);
-      } else {
-        try {
-          activeTickets.push(JSON.parse(raw) as MatchmakingTicket);
-        } catch {
-          staleUserIds.push(userId);
-        }
-      }
-    }
-
-    if (userIds.length < pageSize) {
-      return;
-    }
-
-    await this.readTicketPage(
-      client,
-      offset + userIds.length,
-      pageSize,
-      activeTickets,
-      staleUserIds,
-    );
   }
 
   private async pruneStaleTickets(

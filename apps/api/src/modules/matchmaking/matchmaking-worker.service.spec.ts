@@ -2152,12 +2152,13 @@ describe("MatchmakingWorkerService", () => {
     vi.useFakeTimers();
     try {
       let resolveLaunch!: (value: { id: string }) => void;
-      mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(
-        () =>
-          new Promise<{ id: string }>((resolve) => {
-            resolveLaunch = resolve;
-          }),
-      );
+      let renewCallsBeforeWait = 0;
+      mockGameLoopService.forceStartRoomMatch.mockImplementationOnce(() => {
+        renewCallsBeforeWait = mockRedis.renewLease.mock.calls.length;
+        return new Promise<{ id: string }>((resolve) => {
+          resolveLaunch = resolve;
+        });
+      });
       mockQueueStore.getAllTickets.mockResolvedValueOnce([
         {
           userId: "u1",
@@ -2170,11 +2171,10 @@ describe("MatchmakingWorkerService", () => {
 
       const tickPromise = worker.tick();
       await vi.advanceTimersByTimeAsync(3000);
-      expect(mockRedis.renewLease).toHaveBeenCalledWith(
-        "matchmaking:leader",
-        "node-1:1",
-        5,
-      );
+      const timerCalls =
+        mockRedis.renewLease.mock.calls.slice(renewCallsBeforeWait);
+      expect(timerCalls.length).toBeGreaterThanOrEqual(1);
+      expect(timerCalls).toContainEqual(["matchmaking:leader", "node-1:1", 5]);
 
       resolveLaunch({ id: "match_slow" });
       await tickPromise;
@@ -2208,5 +2208,28 @@ describe("MatchmakingWorkerService", () => {
     expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
       expect.objectContaining({ userId: "u1" }),
     );
+  });
+
+  it("releases a lease acquired after onModuleDestroy and never starts renewal timer", async () => {
+    let resolveAcquire!: (v: { leaseValue: string; fence: number }) => void;
+    mockRedis.acquireLeaseWithFence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAcquire = resolve;
+        }),
+    );
+
+    const tickPromise = worker.tick();
+    await worker.onModuleDestroy();
+    resolveAcquire({ leaseValue: "node-1:99", fence: 99 });
+    await tickPromise;
+
+    expect(mockRedis.releaseLease).toHaveBeenCalledWith(
+      "matchmaking:leader",
+      "node-1:99",
+    );
+    expect((worker as any).leaderToken).toBeUndefined();
+    expect((worker as any).launchLeaseRenewTimer).toBeNull();
+    expect(mockQueueStore.getAllTickets).not.toHaveBeenCalled();
   });
 });

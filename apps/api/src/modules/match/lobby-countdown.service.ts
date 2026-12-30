@@ -56,19 +56,21 @@ export type LobbyLauncher = (
   server: Server,
 ) => Promise<unknown>;
 
-const COUNTDOWN_LAUNCH_LOCK_PREFIX = "room:countdown:launch-lock:";
 const COUNTDOWN_LAUNCH_LOCK_TTL_SEC = 30;
-const RELEASE_LOCK_LUA = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-else
-  return 0
-end
-`;
+
+export function countdownLaunchLockKey(roomId: string): string {
+  return `room:countdown:launch-lock:${roomId}`;
+}
+
+type AcquireLaunchLockResult =
+  | { status: "acquired"; token: string }
+  | { status: "busy" }
+  | { status: "error" };
 
 @Injectable()
 export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LobbyCountdownService.name);
+  private isDestroyed = false;
   private readonly lobbyCountdowns = new Map<string, LobbyCountdownEntry>();
   private server?: Server;
   private recoveryInFlight = false;
@@ -124,6 +126,9 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       if (entry.expired) {
         void this.clearPersistedCountdown(entry.roomId)
           .then((cleared) => {
+            if (this.isDestroyed) {
+              return;
+            }
             if (!cleared) {
               this.logger.warn(
                 `Recovery clear failed for room ${entry.roomId}: persisted countdown was not cleared; re-queueing with retry`,
@@ -131,7 +136,9 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
               this.scheduleRecoveryRetry(entry);
               return;
             }
-            return this.launchWithLock(entry.roomId, this.server!);
+            return this.launchWithLock(entry.roomId, this.server!, {
+              retryEntry: entry,
+            });
           })
           .catch((error) => {
             this.logger.error(
@@ -156,6 +163,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
    * have already expired, immediately launch the match (best-effort).
    */
   async onModuleInit() {
+    this.isDestroyed = false;
     if (process.env.NODE_ENV !== "test") {
       void this.sweepDeadLetterRooms();
     }
@@ -216,22 +224,30 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       // silently clear the persisted entry — buffer the recovery;
       // setServer() will drain the buffer once the server exists.
       if (this.server) {
+        const retryEntry = makePendingRecoveryEntry(
+          roomId,
+          countdownEndsAt,
+          true,
+        );
         const cleared = await this.clearPersistedCountdown(roomId);
+        if (this.isDestroyed) {
+          return;
+        }
         if (!cleared) {
           this.logger.warn(
             `Recovery clear failed for room ${roomId}: persisted countdown was not cleared; re-queueing with retry`,
           );
-          this.scheduleRecoveryRetry(
-            makePendingRecoveryEntry(roomId, countdownEndsAt, true),
-          );
+          this.scheduleRecoveryRetry(retryEntry);
           return;
         }
-        void this.launchWithLock(roomId, this.server).catch((error) => {
-          this.logger.error(
-            `Recovery launch failed for room ${roomId}:`,
-            error,
-          );
-        });
+        void this.launchWithLock(roomId, this.server, { retryEntry }).catch(
+          (error) => {
+            this.logger.error(
+              `Recovery launch failed for room ${roomId}:`,
+              error,
+            );
+          },
+        );
       } else {
         this.logger.warn(
           `Cannot launch recovered match for room ${roomId} yet: server not ready; deferring`,
@@ -373,44 +389,49 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     }
 
     const remaining = Math.max(countdownEndsAt - Date.now(), 0);
+    const entry = makeLobbyCountdownEntry(countdownEndsAt);
     const timer = setTimeout(() => {
       const current = this.lobbyCountdowns.get(roomId);
       if (current?.timer === timer) {
         current.timer = undefined;
       }
-      void this.launchWithLock(roomId, targetServer).catch((error) => {
+      void this.launchWithLock(roomId, targetServer, {
+        expectedEntry: entry,
+      }).catch((error) => {
         this.logger.error(
           `Failed to auto-start lobby countdown for room ${roomId}`,
           error,
         );
       });
     }, remaining);
+    entry.timer = timer;
 
-    this.lobbyCountdowns.set(
-      roomId,
-      makeLobbyCountdownEntry(countdownEndsAt, timer),
-    );
+    this.lobbyCountdowns.set(roomId, entry);
   }
 
-  private async acquireLaunchLock(roomId: string): Promise<string | null> {
+  private async acquireLaunchLock(
+    roomId: string,
+  ): Promise<AcquireLaunchLockResult> {
     const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
     try {
       const client = this.redis.getClient();
       const acquired = await client.set(
-        `${COUNTDOWN_LAUNCH_LOCK_PREFIX}${roomId}`,
+        countdownLaunchLockKey(roomId),
         token,
         "EX",
         COUNTDOWN_LAUNCH_LOCK_TTL_SEC,
         "NX",
       );
-      return acquired === "OK" ? token : null;
+      return acquired === "OK"
+        ? { status: "acquired", token }
+        : { status: "busy" };
     } catch (error) {
       this.logger.warn(
         `Failed to acquire countdown launch lock for room ${roomId}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
-      return null;
+      return { status: "error" };
     }
   }
 
@@ -418,16 +439,9 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     roomId: string,
     token: string,
   ): Promise<void> {
-    const lockKey = `${COUNTDOWN_LAUNCH_LOCK_PREFIX}${roomId}`;
+    const lockKey = countdownLaunchLockKey(roomId);
     try {
-      if (typeof this.redis.releaseLease === "function") {
-        await this.redis.releaseLease(lockKey, token);
-        return;
-      }
-      const client = this.redis.getClient();
-      if (typeof client.eval === "function") {
-        await client.eval(RELEASE_LOCK_LUA, 1, lockKey, token);
-      }
+      await this.redis.releaseLease(lockKey, token);
     } catch (error) {
       this.logger.warn(
         `Failed to release countdown launch lock for room ${roomId}: ${
@@ -437,18 +451,52 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async launchWithLock(roomId: string, server: Server): Promise<void> {
-    const lockToken = await this.acquireLaunchLock(roomId);
-    if (!lockToken) {
+  private async launchWithLock(
+    roomId: string,
+    server: Server,
+    options?: {
+      expectedEntry?: LobbyCountdownEntry;
+      retryEntry?: PendingRecoveryEntry;
+    },
+  ): Promise<void> {
+    if (this.isDestroyed) {
+      return;
+    }
+    const lock = await this.acquireLaunchLock(roomId);
+    if (lock.status === "busy") {
       this.logger.log(
         `Skipping countdown launch for room ${roomId}: launch lock not acquired`,
       );
       return;
     }
+    if (lock.status === "error") {
+      if (this.isDestroyed) {
+        return;
+      }
+      if (
+        options?.expectedEntry &&
+        this.lobbyCountdowns.get(roomId) === options.expectedEntry
+      ) {
+        this.lobbyCountdowns.delete(roomId);
+      }
+      this.scheduleRecoveryRetry(
+        options?.retryEntry ??
+          makePendingRecoveryEntry(roomId, Date.now(), true),
+      );
+      return;
+    }
+    if (
+      this.isDestroyed ||
+      (options?.expectedEntry &&
+        this.lobbyCountdowns.get(roomId) !== options.expectedEntry)
+    ) {
+      await this.releaseLaunchLock(roomId, lock.token);
+      return;
+    }
     try {
       await this.launch(roomId, server);
     } finally {
-      await this.releaseLaunchLock(roomId, lockToken);
+      await this.releaseLaunchLock(roomId, lock.token);
     }
   }
 
@@ -602,6 +650,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.isDestroyed = true;
     for (const entry of this.lobbyCountdowns.values()) {
       if (entry.timer) {
         clearTimeout(entry.timer);

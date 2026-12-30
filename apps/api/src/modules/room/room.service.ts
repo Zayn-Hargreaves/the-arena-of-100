@@ -81,6 +81,10 @@ const JOIN_CACHE_INCREMENT_TIMEOUT_MS = 500;
 export const DEFAULT_ACTIVE_ROOMS_LIMIT = 200;
 export const MAX_ACTIVE_ROOMS_LIMIT = 500;
 
+export function roomPresenceKey(roomId: string, userId: string): string {
+  return `room:presence:${roomId}:${userId}`;
+}
+
 @Injectable()
 export class RoomService {
   private readonly logger = new Logger(RoomService.name);
@@ -229,6 +233,12 @@ export class RoomService {
         };
       });
 
+    // Invalidate derived public rooms cache immediately after DB commit so
+    // any subsequent Redis error cannot leave stale list data behind.
+    if (roomType === "PUBLIC") {
+      await this.cache.invalidatePublicRooms();
+    }
+
     // Clean up Redis/presence for auto-left rooms only after DB commit.
     await this.cleanupAutoLeftRooms(
       removedRooms,
@@ -242,9 +252,6 @@ export class RoomService {
 
     // Add to player set
     await this.redis.sadd(roomPlayersKey(room.id), hostId);
-    if (roomType === "PUBLIC") {
-      await this.cache.invalidatePublicRooms();
-    }
 
     this.logger.log(`Room created: ${code} by host ${hostId}`);
     return { room, hostMembershipId };
@@ -500,6 +507,13 @@ export class RoomService {
     // deliberately skip sadd/hincrby to keep cached playerCount
     // consistent with the authoritative DB.
     if (didCreate) {
+      // Invalidate derived caches immediately after DB commit so subsequent
+      // Redis errors (snapshot increment / auto-left cleanup / sadd) cannot
+      // leave stale room details or public room list entries behind.
+      await Promise.all([
+        this.cache.invalidateRoomDetails(room.id),
+        this.cache.invalidatePublicRooms(),
+      ]);
       if (!joinSnapshotBaseline) {
         // readSnapshotBaselineWithTimeout failed or timed out because Redis
         // is slow/unresponsive. Keep the pending marker and defer reconcile so
@@ -547,10 +561,6 @@ export class RoomService {
       );
 
       await this.redis.sadd(roomPlayersKey(room.id), userId);
-      await Promise.all([
-        this.cache.invalidateRoomDetails(room.id),
-        this.cache.invalidatePublicRooms(),
-      ]);
 
       this.logger.log(`Player ${userId} joined room ${room.code}`);
     } else if (joinMode === "SPECTATOR") {
@@ -1562,14 +1572,20 @@ export class RoomService {
     );
   }
 
-  // Get room details (read-through cached in Redis)
-  async getRoom(roomId: string) {
-    const cached =
-      await this.cache.getRoomDetails<
-        Awaited<ReturnType<RoomService["fetchRoomById"]>>
-      >(roomId);
-    if (cached) {
-      return cached;
+  // Get room details (read-through cached in Redis with generation guard)
+  async getRoom(roomId: string, options?: { skipCache?: boolean }) {
+    let expectedGeneration: string | undefined;
+    if (!options?.skipCache) {
+      const cached =
+        await this.cache.getRoomDetails<
+          Awaited<ReturnType<RoomService["fetchRoomById"]>>
+        >(roomId);
+      if (cached.status === "ok") {
+        return cached.value;
+      }
+      if (cached.status === "missing") {
+        expectedGeneration = cached.generation;
+      }
     }
 
     const room = await this.fetchRoomById(roomId);
@@ -1577,7 +1593,9 @@ export class RoomService {
       throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
     }
 
-    await this.cache.setRoomDetails(room.id, room, room.code);
+    if (expectedGeneration !== undefined) {
+      await this.cache.setRoomDetails(room.id, room, expectedGeneration);
+    }
     return room;
   }
 
@@ -1594,10 +1612,11 @@ export class RoomService {
 
   // Get room by code (code -> roomId index + room details cache)
   async getRoomByCode(code: string) {
-    const cachedRoomId = await this.cache.getRoomIdByCode(code);
-    if (cachedRoomId) {
+    const cachedIndex = await this.cache.getRoomIdByCode(code);
+    let expectedCodeGeneration: string | undefined;
+    if (cachedIndex.status === "ok") {
       try {
-        const cachedRoom = await this.getRoom(cachedRoomId);
+        const cachedRoom = await this.getRoom(cachedIndex.value);
         if (cachedRoom.code === code) {
           return cachedRoom;
         }
@@ -1610,6 +1629,8 @@ export class RoomService {
         }
       }
       await this.cache.invalidateRoomCodeIndex(code);
+    } else if (cachedIndex.status === "missing") {
+      expectedCodeGeneration = cachedIndex.generation;
     }
 
     const room = await this.prisma.room.findUnique({
@@ -1625,22 +1646,28 @@ export class RoomService {
       throw new RoomError(ErrorCode.ROOM_NOT_FOUND);
     }
 
-    await this.cache.setRoomDetails(room.id, room, room.code);
+    if (expectedCodeGeneration !== undefined) {
+      await this.cache.setRoomCodeIndex(code, room.id, expectedCodeGeneration);
+    }
     return room;
   }
 
-  // List public rooms (short-TTL read-through cache in Redis)
+  // List public rooms (short-TTL read-through cache in Redis with generation guard)
   async listPublicRooms() {
     const cached =
       await this.cache.getPublicRooms<
         Awaited<ReturnType<RoomService["fetchPublicRooms"]>>
       >();
-    if (cached) {
-      return cached;
+    if (cached.status === "ok") {
+      return cached.value;
     }
+    const expectedGeneration =
+      cached.status === "missing" ? cached.generation : undefined;
 
     const rooms = await this.fetchPublicRooms();
-    await this.cache.setPublicRooms(rooms);
+    if (expectedGeneration !== undefined) {
+      await this.cache.setPublicRooms(rooms, expectedGeneration);
+    }
     return rooms;
   }
 
@@ -1700,11 +1727,11 @@ export class RoomService {
       });
 
       if (!room) return null;
-      await this.cache.syncRoomState(room, consumedDelta);
       await Promise.all([
         this.cache.invalidateRoomDetails(roomId, room.code),
         this.cache.invalidatePublicRooms(),
       ]);
+      await this.cache.syncRoomState(room, consumedDelta);
       this.bumpSnapshotBaselineVersion(roomId);
       if (status === RoomStatus.FINISHED) {
         this.cleanupSnapshotBaselineVersionIfIdle(roomId);
@@ -1721,11 +1748,11 @@ export class RoomService {
       include: { players: true },
     });
 
-    await this.cache.syncRoomState(room, consumedDelta);
     await Promise.all([
       this.cache.invalidateRoomDetails(roomId, room.code),
       this.cache.invalidatePublicRooms(),
     ]);
+    await this.cache.syncRoomState(room, consumedDelta);
     this.bumpSnapshotBaselineVersion(roomId);
     if (status === RoomStatus.FINISHED) {
       this.cleanupSnapshotBaselineVersionIfIdle(roomId);
@@ -1803,15 +1830,15 @@ export class RoomService {
     // ~20s to ~40s — acceptable for a quiz game, and the 2-consecutive-tick
     // grace in `PresenceService` (`HOST_STALE_CONSECUTIVE_SWEEPS = 2`,
     // sweep every 5s) still fires within TTL.
-    await this.redis.set(`room:presence:${roomId}:${userId}`, "1", 40);
+    await this.redis.set(roomPresenceKey(roomId, userId), "1", 40);
   }
 
   async clearPresence(roomId: string, userId: string) {
-    await this.redis.del(`room:presence:${roomId}:${userId}`);
+    await this.redis.del(roomPresenceKey(roomId, userId));
   }
 
   async checkPresence(roomId: string, userId: string): Promise<boolean> {
-    return this.redis.exists(`room:presence:${roomId}:${userId}`);
+    return this.redis.exists(roomPresenceKey(roomId, userId));
   }
 
   async checkPresenceBatch(
@@ -1823,7 +1850,7 @@ export class RoomService {
       return result;
     }
     const uniqueIds = Array.from(new Set(userIds));
-    const keys = uniqueIds.map((userId) => `room:presence:${roomId}:${userId}`);
+    const keys = uniqueIds.map((userId) => roomPresenceKey(roomId, userId));
     const values = await this.redis.mget(...keys);
     uniqueIds.forEach((userId, index) => {
       result.set(userId, values[index] !== null);
@@ -2021,16 +2048,18 @@ export class RoomService {
     const result = await this.prisma.roomPlayer.deleteMany({
       where: { roomId, userId },
     });
+    // Invalidate derived caches immediately after DB commit (even when
+    // result.count === 0 on retry after a prior Redis cleanup failure).
+    await Promise.all([
+      this.cache.invalidateRoomDetails(roomId),
+      this.cache.invalidatePublicRooms(),
+    ]);
     await this.redis.srem(roomPlayersKey(roomId), userId);
     await this.clearPresence(roomId, userId);
 
     // Atomically decrement or reconcile the room Hash's `playerCount` field so
     // a concurrent reconcile cannot cause this post-commit delta to double-apply.
     if (result.count > 0) {
-      await Promise.all([
-        this.cache.invalidateRoomDetails(roomId),
-        this.cache.invalidatePublicRooms(),
-      ]);
       await this.applyMembershipRemovalCacheDelta(
         roomId,
         result.count,
@@ -2051,9 +2080,15 @@ export class RoomService {
         userId: { in: userIds },
       },
     });
+    // Invalidate derived caches immediately after DB commit (even when
+    // result.count === 0 on retry after a prior Redis cleanup failure).
+    await Promise.all([
+      this.cache.invalidateRoomDetails(roomId),
+      this.cache.invalidatePublicRooms(),
+    ]);
 
-    const presenceKeys = userIds.map(
-      (userId) => `room:presence:${roomId}:${userId}`,
+    const presenceKeys = userIds.map((userId) =>
+      roomPresenceKey(roomId, userId),
     );
     await Promise.all([
       this.redis.srem(roomPlayersKey(roomId), ...userIds),
@@ -2062,10 +2097,6 @@ export class RoomService {
 
     // Atomic clamped decrement or reconcile for the batch. See removePlayer above.
     if (result.count > 0) {
-      await Promise.all([
-        this.cache.invalidateRoomDetails(roomId),
-        this.cache.invalidatePublicRooms(),
-      ]);
       await this.applyMembershipRemovalCacheDelta(
         roomId,
         result.count,
