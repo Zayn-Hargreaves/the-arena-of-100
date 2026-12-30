@@ -1485,8 +1485,10 @@ describe("PresenceService", () => {
       ]);
       // Every player is stale so both rooms WOULD be mutated if leadership held.
       vi.mocked(roomService.checkPresence).mockResolvedValue(false);
-      // Leadership CAS: renewed during read phase, still leader for room 1, lost before room 2.
+      // Leadership CAS: renewed during read phase, before room 1 mutation,
+      // after room 1 presence re-check, then lost before room 2 mutation.
       redis.renewLease
+        .mockResolvedValueOnce(true)
         .mockResolvedValueOnce(true)
         .mockResolvedValueOnce(true)
         .mockResolvedValueOnce(false);

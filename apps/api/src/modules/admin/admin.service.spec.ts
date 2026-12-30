@@ -503,13 +503,14 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]])
         .mockResolvedValueOnce(["0", ["matchmaking:ticket:u1"]]);
       redisClient.del
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(1);
+        .mockResolvedValueOnce(2) // room:*
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1) // match:*
+        .mockResolvedValueOnce(2) // bot:*
+        .mockResolvedValueOnce(1) // cache:match:*
+        .mockResolvedValueOnce(1) // matchmaking:queue:*
+        .mockResolvedValueOnce(1) // matchmaking:ticket:*
+        .mockResolvedValueOnce(1); // health:active-room-count
 
       const result = await service.resetSystem("u-admin");
 
@@ -556,6 +557,7 @@ describe("AdminService", () => {
         1000,
       );
       expect(redisClient.del).toHaveBeenCalledWith("room:abc", "room:def");
+      expect(redisClient.del).toHaveBeenCalledWith("rooms:public:list");
       expect(redisClient.del).toHaveBeenCalledWith("match:xyz");
       expect(redisClient.del).toHaveBeenCalledWith("bot:res:1", "bot:res:2");
       expect(redisClient.del).toHaveBeenCalledWith("cache:match:v2:m1");
@@ -667,7 +669,10 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", ["room:abc"]])
         .mockResolvedValueOnce(["0", ["match:xyz"]])
         .mockRejectedValueOnce(new Error("Redis SCAN bot failed"));
-      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+      redisClient.del
+        .mockResolvedValueOnce(1) // room:*
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1); // match:*
 
       await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
         "resetSystem failed",
@@ -701,7 +706,9 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", []]) // bot:*
         .mockResolvedValueOnce(["7", ["cache:match:v2:m1"]]) // cache:match:* page 1
         .mockRejectedValueOnce(new Error("Redis SCAN cache page 2 failed")); // page 2 fails
-      redisClient.del.mockResolvedValueOnce(1);
+      redisClient.del
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1); // cache:match:* page 1
 
       await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
         "resetSystem failed",
@@ -737,7 +744,10 @@ describe("AdminService", () => {
         .mockResolvedValueOnce(["0", ["matchmaking:queue:zset"]]) // queue:*
         .mockResolvedValueOnce(["9", ["matchmaking:ticket:u1"]]) // ticket:* page 1
         .mockRejectedValueOnce(new Error("Redis SCAN ticket page 2 failed")); // page 2 fails
-      redisClient.del.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+      redisClient.del
+        .mockResolvedValueOnce(0) // rooms:public:list
+        .mockResolvedValueOnce(1) // matchmaking:queue:*
+        .mockResolvedValueOnce(1); // matchmaking:ticket:* page 1
 
       await expect(service.resetSystem("u-fail-admin")).rejects.toThrow(
         "resetSystem failed",
@@ -1031,8 +1041,9 @@ describe("AdminService", () => {
 
       const result = await service.resetSystem("u-admin");
 
+      expect(redisClient.del).toHaveBeenCalledWith("rooms:public:list");
       expect(redisClient.del).toHaveBeenCalledWith("health:active-room-count");
-      expect(redisClient.del).toHaveBeenCalledTimes(1);
+      expect(redisClient.del).toHaveBeenCalledTimes(2);
       expect(result.success).toBe(true);
       expect(result.message).toContain("System reset complete");
     });

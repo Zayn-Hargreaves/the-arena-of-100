@@ -682,7 +682,7 @@ export class MatchmakingQueueStore {
       for (let i = 0; i < pageIds.length; i++) {
         const raw = payloads[i];
         const userId = pageIds[i];
-        if (!raw) {
+        if (raw === null || raw === undefined) {
           staleEntries.push({ userId, kind: "missing" });
         } else {
           try {
@@ -746,10 +746,10 @@ export class MatchmakingQueueStore {
               ...keys,
               ...args,
             );
-        return Number(reply) > 0 ? 1 : 0;
+        return assertBinaryLuaReply(PRUNE_STALE_TICKET_COMMAND, reply) ? 1 : 0;
       }),
     );
-    const batchPruned = results.reduce((sum, n) => sum + n, 0);
+    const batchPruned = results.reduce<number>((sum, n) => sum + n, 0);
     return this.pruneStaleTickets(
       client,
       staleEntries,

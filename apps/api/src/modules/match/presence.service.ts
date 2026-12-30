@@ -705,6 +705,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
           return true;
         }
 
+        if (!(await this.stillLeader(token))) {
+          this.logger.warn(
+            `presence sweep: leadership lost after presence re-check (token ${token}); aborting before mutating room ${room.code}`,
+          );
+          return false;
+        }
+
         await this.applyStaleRoomResult(room, {
           stalePlayerIds: freshStalePlayerIds,
           isHostStale: freshIsHostStale,

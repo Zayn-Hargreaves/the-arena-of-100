@@ -156,6 +156,7 @@ describe("MatchmakingQueueStore", () => {
       JSON.stringify({ userId: "u1", username: "Alice", elo: 1200 }),
       null, // stale ticket
     ]);
+    mockClient.eval.mockResolvedValueOnce(1);
 
     const tickets = await store.getAllTickets();
     expect(tickets).toHaveLength(1);
@@ -684,6 +685,7 @@ describe("MatchmakingQueueStore", () => {
       .mockResolvedValueOnce([ticket("u1", 1000), null])
       .mockResolvedValueOnce([ticket("u3", 1100), "bad-json"])
       .mockResolvedValueOnce([ticket("u5", 1200)]);
+    mockClient.eval.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
 
     const tickets = await store.getAllTickets(2);
 

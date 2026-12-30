@@ -78,7 +78,6 @@ return 1
 
 const INCR_GEN_AND_DEL_SCRIPT = `
 local nextGen = redis.call('INCR', KEYS[2])
-redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]))
 redis.call('DEL', KEYS[1])
 return nextGen
 `;
@@ -565,6 +564,11 @@ export class RoomCacheStore {
         [valueKey, genKey],
         [expectedGeneration, JSON.stringify(envelope), String(ttlSeconds)],
       );
+      if (result !== 0 && result !== 1 && result !== "0" && result !== "1") {
+        throw new Error(
+          `Unexpected ${ROOM_LUA_COMMANDS.SET_IF_GEN_MATCHES} Lua reply for ${label}: ${String(result)}`,
+        );
+      }
       return Number(result) === 1;
     } catch (error) {
       this.logger.warn(
@@ -582,12 +586,23 @@ export class RoomCacheStore {
     label: string,
   ): Promise<boolean> {
     try {
-      await this.evalScript(
+      const result = await this.evalScript(
         ROOM_LUA_COMMANDS.INCR_GEN_AND_DEL,
         INCR_GEN_AND_DEL_SCRIPT,
         [valueKey, genKey],
         [String(ROOM_CACHE_GEN_TTL_SECONDS)],
       );
+      const numeric =
+        typeof result === "number"
+          ? result
+          : typeof result === "string" && /^\d+$/.test(result)
+            ? Number(result)
+            : Number.NaN;
+      if (!Number.isSafeInteger(numeric) || numeric < 1) {
+        throw new Error(
+          `Unexpected ${ROOM_LUA_COMMANDS.INCR_GEN_AND_DEL} Lua reply for ${label}: ${String(result)}`,
+        );
+      }
       return true;
     } catch (error) {
       this.logger.warn(

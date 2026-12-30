@@ -83,6 +83,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
   private readonly activeRecoveryRetries = new Set<string>();
   private readonly recoveryRetryTimers = new Map<string, NodeJS.Timeout>();
   private readonly inFlightRecoveries = new Set<Promise<unknown>>();
+  private readonly cancelGenerations = new Map<string, number>();
   private launch: LobbyLauncher = async () => undefined;
 
   constructor(
@@ -137,7 +138,12 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private getCancelGeneration(roomId: string): number {
+    return this.cancelGenerations.get(roomId) ?? 0;
+  }
+
   private clearRecoveryRetryState(roomId: string): void {
+    this.cancelGenerations.set(roomId, this.getCancelGeneration(roomId) + 1);
     const retryTimer = this.recoveryRetryTimers.get(roomId);
     if (retryTimer) {
       clearTimeout(retryTimer);
@@ -225,8 +231,11 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
 
       await Promise.all(
         roomIds.map(async (roomId) => {
+          if (this.isDestroyed) return;
           try {
-            await this.recoverRoomCountdown(client, roomId, now);
+            await this.trackRecovery(
+              this.recoverRoomCountdown(client, roomId, now),
+            );
           } catch (error) {
             this.logger.error(
               `Failed to recover countdown for room ${roomId}:`,
@@ -520,6 +529,9 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     const MAX_RETRIES = 5;
     const currentRetry = entry.retryCount || 0;
     if (currentRetry >= MAX_RETRIES) {
+      if (expectedEntry && this.lobbyCountdowns.get(roomId) === expectedEntry) {
+        this.lobbyCountdowns.delete(roomId);
+      }
       // Delegate max-retry dead-letter + safe WAITING rollback to scheduleRecoveryRetry.
       this.scheduleRecoveryRetry({ ...entry, retryCount: MAX_RETRIES });
       return;
@@ -529,6 +541,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       ...entry,
       retryCount: currentRetry + 1,
     };
+    const cancelGen = this.getCancelGeneration(roomId);
     const delayMs = (COUNTDOWN_LAUNCH_LOCK_TTL_SEC + 1) * 1000;
     this.logger.log(
       `Launch lock busy for room ${roomId}; scheduling retry ${nextEntry.retryCount}/${MAX_RETRIES} in ${delayMs}ms`,
@@ -546,6 +559,9 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       if (this.isDestroyed) {
         return;
       }
+      if (this.getCancelGeneration(roomId) !== cancelGen) {
+        return;
+      }
       if (expectedEntry && this.lobbyCountdowns.get(roomId) !== expectedEntry) {
         return;
       }
@@ -557,6 +573,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
             });
             if (
               this.isDestroyed ||
+              this.getCancelGeneration(roomId) !== cancelGen ||
               (expectedEntry &&
                 this.lobbyCountdowns.get(roomId) !== expectedEntry)
             ) {
@@ -574,12 +591,26 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
             await this.launchWithLock(roomId, server, {
               expectedEntry,
               retryEntry: nextEntry,
+              cancelGeneration: cancelGen,
             });
           } catch (error) {
             this.logger.error(
               `Busy-lock retry failed for room ${roomId}:`,
               error,
             );
+            if (
+              !this.isDestroyed &&
+              this.getCancelGeneration(roomId) === cancelGen &&
+              (!expectedEntry ||
+                this.lobbyCountdowns.get(roomId) === expectedEntry)
+            ) {
+              this.scheduleBusyLockRetry(
+                roomId,
+                server,
+                nextEntry,
+                expectedEntry,
+              );
+            }
           }
         })(),
       );
@@ -594,9 +625,21 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     options?: {
       expectedEntry?: LobbyCountdownEntry;
       retryEntry?: PendingRecoveryEntry;
+      cancelGeneration?: number;
     },
   ): Promise<void> {
     if (this.isDestroyed) {
+      if (options?.retryEntry) {
+        await this.restorePersistedCountdownAfterDestroy(
+          roomId,
+          options.retryEntry.countdownEndsAt,
+        );
+      }
+      return;
+    }
+    const expectedCancelGen =
+      options?.cancelGeneration ?? this.getCancelGeneration(roomId);
+    if (this.getCancelGeneration(roomId) !== expectedCancelGen) {
       return;
     }
     if (
@@ -606,16 +649,29 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     const lock = await this.acquireLaunchLock(roomId);
+    if (this.isDestroyed) {
+      if (lock.status === "acquired") {
+        await this.releaseLaunchLock(roomId, lock.token);
+      }
+      if (options?.retryEntry) {
+        await this.restorePersistedCountdownAfterDestroy(
+          roomId,
+          options.retryEntry.countdownEndsAt,
+        );
+      }
+      return;
+    }
+    if (
+      this.getCancelGeneration(roomId) !== expectedCancelGen ||
+      (options?.expectedEntry &&
+        this.lobbyCountdowns.get(roomId) !== options.expectedEntry)
+    ) {
+      if (lock.status === "acquired") {
+        await this.releaseLaunchLock(roomId, lock.token);
+      }
+      return;
+    }
     if (lock.status === "busy") {
-      if (this.isDestroyed) {
-        return;
-      }
-      if (
-        options?.expectedEntry &&
-        this.lobbyCountdowns.get(roomId) !== options.expectedEntry
-      ) {
-        return;
-      }
       this.scheduleBusyLockRetry(
         roomId,
         server,
@@ -626,27 +682,13 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (lock.status === "error") {
-      if (this.isDestroyed) {
-        return;
-      }
       if (options?.expectedEntry) {
-        if (this.lobbyCountdowns.get(roomId) !== options.expectedEntry) {
-          return;
-        }
         this.lobbyCountdowns.delete(roomId);
       }
       this.scheduleRecoveryRetry(
         options?.retryEntry ??
           makePendingRecoveryEntry(roomId, Date.now(), true),
       );
-      return;
-    }
-    if (
-      this.isDestroyed ||
-      (options?.expectedEntry &&
-        this.lobbyCountdowns.get(roomId) !== options.expectedEntry)
-    ) {
-      await this.releaseLaunchLock(roomId, lock.token);
       return;
     }
     try {

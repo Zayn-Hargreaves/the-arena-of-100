@@ -1703,17 +1703,27 @@ describe("LobbyCountdownService", () => {
         svc.setLauncher(launchSpy);
         svc.setServer(mockServer);
 
+        const originalEndsAt = Date.now() - 1000;
+        const persistSpy = vi
+          .spyOn(svc as any, "persistLobbyCountdown")
+          .mockResolvedValue(undefined);
         (svc as any).pendingRecovery.push({
           roomId: "room-destroy",
-          countdownEndsAt: Date.now() - 1000,
+          countdownEndsAt: originalEndsAt,
           expired: true,
           retryCount: 0,
         });
         (svc as any).drainPendingRecovery();
 
-        svc.onModuleDestroy();
-        resolveClear(true);
+        let destroySettled = false;
+        const destroyPromise = svc.onModuleDestroy().then(() => {
+          destroySettled = true;
+        });
         await Promise.resolve();
+        expect(destroySettled).toBe(false);
+        resolveClear(true);
+        await destroyPromise;
+        expect(persistSpy).toHaveBeenCalledWith("room-destroy", originalEndsAt);
 
         // Direct launchWithLock while destroyed returns early without acquiring lock.
         await (svc as any).launchWithLock("room-destroy", mockServer);
@@ -1723,11 +1733,55 @@ describe("LobbyCountdownService", () => {
         // Destroyed while acquireLaunchLock rejects -> skips retry scheduling.
         (svc as any).isDestroyed = false;
         redis.getClient().set.mockImplementationOnce(async () => {
-          svc.onModuleDestroy();
+          void svc.onModuleDestroy();
           throw new Error("redis down on destroy");
         });
         await (svc as any).launchWithLock("room-destroy-err", mockServer);
         expect(retrySpy).not.toHaveBeenCalled();
+
+        // Destroyed while SET NX is pending after clear succeeded -> restores persisted countdown.
+        const { svc: svcLock, redis: redisLock } = buildLobbyCountdown();
+        const lockEndsAt = Date.now() - 500;
+        const lockPersistSpy = vi
+          .spyOn(svcLock as any, "persistLobbyCountdown")
+          .mockResolvedValue(undefined);
+        vi.spyOn(
+          svcLock as any,
+          "clearPersistedCountdown",
+        ).mockResolvedValueOnce(true);
+        let resolveSet!: (v: string) => void;
+        redisLock.getClient().set.mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              resolveSet = resolve;
+            }),
+        );
+        const lockLaunchSpy = vi.fn().mockResolvedValue({ id: "m-lock" });
+        svcLock.setLauncher(lockLaunchSpy);
+        svcLock.setServer(mockServer);
+        (svcLock as any).pendingRecovery.push({
+          roomId: "room-destroy-lock",
+          countdownEndsAt: lockEndsAt,
+          expired: true,
+          retryCount: 0,
+        });
+        (svcLock as any).drainPendingRecovery();
+        await vi.waitFor(() => {
+          expect(resolveSet).toBeTypeOf("function");
+        });
+        let lockDestroySettled = false;
+        const lockDestroyPromise = svcLock.onModuleDestroy().then(() => {
+          lockDestroySettled = true;
+        });
+        await Promise.resolve();
+        expect(lockDestroySettled).toBe(false);
+        resolveSet("OK");
+        await lockDestroyPromise;
+        expect(lockLaunchSpy).not.toHaveBeenCalled();
+        expect(lockPersistSpy).toHaveBeenCalledWith(
+          "room-destroy-lock",
+          lockEndsAt,
+        );
 
         // scheduleRecoveryRetry clears any stale handle left in recoveryRetryTimers
         const staleTimer = setTimeout(() => {}, 10_000);
@@ -1745,22 +1799,41 @@ describe("LobbyCountdownService", () => {
         svc.onModuleDestroy();
 
         // onModuleInit recovery aborts when destroyed while awaiting clearPersistedCountdown
-        const { svc: svc2, redis: redis2 } = buildLobbyCountdown({
+        const initEndsAt = Date.now() - 1000;
+        const { svc: svc2 } = buildLobbyCountdown({
           smembers: ["room-init-destroy"],
-          get: String(Date.now() - 1000),
+          get: String(initEndsAt),
         });
-        void redis2;
         const launchSpy2 = vi.fn().mockResolvedValue({ id: "m2" });
+        const persistSpy2 = vi
+          .spyOn(svc2 as any, "persistLobbyCountdown")
+          .mockResolvedValue(undefined);
         svc2.setLauncher(launchSpy2);
         svc2.setServer(mockServer);
+        let resolveInitClear!: (v: boolean) => void;
         vi.spyOn(svc2 as any, "clearPersistedCountdown").mockImplementationOnce(
-          async () => {
-            svc2.onModuleDestroy();
-            return true;
-          },
+          () =>
+            new Promise<boolean>((resolve) => {
+              resolveInitClear = resolve;
+            }),
         );
-        await svc2.onModuleInit();
+        const initPromise = svc2.onModuleInit();
+        await vi.waitFor(() => {
+          expect(resolveInitClear).toBeTypeOf("function");
+        });
+        let initDestroySettled = false;
+        const initDestroyPromise = svc2.onModuleDestroy().then(() => {
+          initDestroySettled = true;
+        });
+        await Promise.resolve();
+        expect(initDestroySettled).toBe(false);
+        resolveInitClear(true);
+        await Promise.all([initPromise, initDestroyPromise]);
         expect(launchSpy2).not.toHaveBeenCalled();
+        expect(persistSpy2).toHaveBeenCalledWith(
+          "room-init-destroy",
+          initEndsAt,
+        );
       });
     });
   });

@@ -11,7 +11,8 @@ import { SYSTEM_RESET_DB_LOCK_NAME } from "../../room/room.service";
 import {
   PUBLIC_ROOMS_CACHE_GEN_KEY,
   PUBLIC_ROOMS_CACHE_KEY,
-  ROOM_CACHE_GEN_TTL_SECONDS,
+  roomCodeIndexGenKey,
+  roomDetailsGenKey,
 } from "../../room/room-cache.store";
 import { MATCHMAKING_RESET_LOCK_KEY } from "../../matchmaking/matchmaking-queue.store";
 import { appendAudit } from "./admin-audit.ops";
@@ -477,20 +478,87 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     // queue/ticket, and active-room-count cache keys.
     // Intentionally preserves `refresh:*` (sessions), `daily:*`, `throttle:*`,
     // `leaderboard:*` (derived from User rows), and cluster leader leases.
-    const roomDeleted = await scanAndDelete("room:*", "room");
+    const isRoomGenKey = (key: string): boolean =>
+      key.startsWith("room:details:gen:") || key.startsWith("room:code:gen:");
+
+    const bumpRoomCacheGenerations = async (
+      normalizedKeys: string[],
+    ): Promise<void> => {
+      if (typeof client.incr !== "function") return;
+      const genKeysToBump = new Set<string>();
+      for (const key of normalizedKeys) {
+        if (isRoomGenKey(key)) {
+          genKeysToBump.add(key);
+        } else if (key.startsWith("room:details:")) {
+          genKeysToBump.add(
+            roomDetailsGenKey(key.slice("room:details:".length)),
+          );
+        } else if (key.startsWith("room:code:")) {
+          genKeysToBump.add(
+            roomCodeIndexGenKey(key.slice("room:code:".length)),
+          );
+        }
+      }
+      if (genKeysToBump.size > 0) {
+        await Promise.all(
+          Array.from(genKeysToBump, (genKey) => client.incr(genKey)),
+        );
+      }
+    };
+
+    const scanAndDeleteRoomKeys = async (
+      cursor = "0",
+      deletedCount = 0,
+    ): Promise<number> => {
+      assertResetLeaseHeld();
+      const fullPattern = `${keyPrefix}room:*`;
+      const [nextCursor, keys] = await client.scan(
+        cursor,
+        "MATCH",
+        fullPattern,
+        "COUNT",
+        1000,
+      );
+
+      let nextDeletedCount = deletedCount;
+      if (keys.length > 0) {
+        const normalizedKeys = keyPrefix
+          ? keys.map((key) =>
+              key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key,
+            )
+          : keys;
+        // Bump generation keys BEFORE deleting value keys, and preserve the
+        // bumped gen keys (never delete them) so in-flight getRoom/getRoomByCode
+        // reads started before reset fail the write generation guard.
+        await bumpRoomCacheGenerations(normalizedKeys);
+        const keysToDelete = normalizedKeys.filter((key) => !isRoomGenKey(key));
+        if (keysToDelete.length > 0) {
+          assertResetLeaseHeld();
+          const deleted = await deleteKeysIfLeaseHeld(
+            client as unknown as ResetDeleteCommandClient,
+            keysToDelete,
+            resetToken,
+            resetLockAcquired && Boolean(deps.matchmakingCoordinator),
+          );
+          nextDeletedCount += deleted;
+          redisKeysDeleted.room += deleted;
+          redisKeysDeleted.total += deleted;
+        }
+      }
+
+      if (nextCursor !== "0") {
+        return scanAndDeleteRoomKeys(nextCursor, nextDeletedCount);
+      }
+      return nextDeletedCount;
+    };
+
+    const roomDeleted = await scanAndDeleteRoomKeys();
     // Public room list cache uses plural `rooms:public:*` keys, so bump the
-    // generation guard first (invalidating in-flight readers) and delete the
-    // cached list plus any other `rooms:public:*` entries (excluding the newly
-    // bumped gen key so it cannot reset back to "0").
+    // generation guard first (invalidating in-flight readers) without setting
+    // a TTL that could wrap back to "1", then delete the cached list.
     assertResetLeaseHeld();
     if (typeof client.incr === "function") {
       await client.incr(PUBLIC_ROOMS_CACHE_GEN_KEY);
-      if (typeof client.expire === "function") {
-        await client.expire(
-          PUBLIC_ROOMS_CACHE_GEN_KEY,
-          ROOM_CACHE_GEN_TTL_SECONDS,
-        );
-      }
     }
     const publicRoomsDeleted = await deleteKeysIfLeaseHeld(
       client as unknown as ResetDeleteCommandClient,
