@@ -6,7 +6,9 @@ import { RedisService } from "./redis.service";
 import {
   DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
   parseRedisConnectionOptions,
+  setIfGenMatches,
 } from "./redis.core";
+import { renewLease } from "./redis.lease";
 
 vi.mock("ioredis", () => ({
   default: vi.fn(),
@@ -1554,6 +1556,74 @@ describe("RedisService", () => {
         "60",
       );
       expect(client.eval).not.toHaveBeenCalled();
+    });
+
+    it("setIfGenMatches falls back to client.eval when defineCommand is missing or does not attach the command", async () => {
+      const noDefineClient = {
+        eval: vi.fn().mockResolvedValueOnce(1),
+      };
+      await expect(
+        setIfGenMatches(
+          noDefineClient as unknown as Redis,
+          "gen:1",
+          "cache:1",
+          "3",
+          '{"ok":true}',
+          60,
+        ),
+      ).resolves.toBe(true);
+      expect(noDefineClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("currentGen"),
+        2,
+        "gen:1",
+        "cache:1",
+        "3",
+        '{"ok":true}',
+        "60",
+      );
+
+      const noopDefineClient = {
+        defineCommand: vi.fn(),
+        eval: vi.fn().mockResolvedValueOnce(0),
+      };
+      await expect(
+        setIfGenMatches(
+          noopDefineClient as unknown as Redis,
+          "gen:2",
+          "cache:2",
+          "4",
+          '{"ok":false}',
+          30,
+        ),
+      ).resolves.toBe(false);
+      expect(noopDefineClient.defineCommand).toHaveBeenCalledWith(
+        "setIfGenMatches",
+        expect.objectContaining({ numberOfKeys: 2 }),
+      );
+      expect(noopDefineClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("currentGen"),
+        2,
+        "gen:2",
+        "cache:2",
+        "4",
+        '{"ok":false}',
+        "30",
+      );
+    });
+
+    it("evalLeaseCommand falls back to redis.eval when getClient is unavailable", async () => {
+      const redisWithoutGetClient = {
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+
+      await expect(
+        renewLease(redisWithoutGetClient, "k", "v", 10),
+      ).resolves.toBe(true);
+      expect(redisWithoutGetClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("PEXPIRE"),
+        ["k"],
+        ["v", "10000"],
+      );
     });
 
     it("registers lease Lua scripts via defineCommand and invokes generated commands (EVALSHA)", async () => {
