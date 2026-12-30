@@ -48,14 +48,20 @@ export function resolveTieBreak(
   // Seed a deterministic PRNG from the match id so the same match +
   // the same stats always produce the same winner, then assign each
   // player a uniformly-distributed offset used as tie-breaker #3.
+  // Sort ascending before consuming the PRNG so the assigned random
+  // offsets depend only on the set of tied players and `matchId`,
+  // never on the input array order.
+  const sortedIds = [...activePlayerIds].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
   const seed = hashStringToSeed(matchId);
   const offsets = new Map<string, number>();
   const rng = mulberry32(seed);
-  for (const id of activePlayerIds) {
+  for (const id of sortedIds) {
     offsets.set(id, rng());
   }
 
-  const sorted = [...activePlayerIds].sort((a, b) => {
+  sortedIds.sort((a, b) => {
     const playerA = players.get(a)!;
     const playerB = players.get(b)!;
 
@@ -78,5 +84,5 @@ export function resolveTieBreak(
     return a < b ? -1 : a > b ? 1 : 0;
   });
 
-  return sorted[0];
+  return sortedIds[0];
 }

@@ -333,6 +333,7 @@ export class MatchService implements OnModuleDestroy {
   evictStateMachine(matchId: string): void {
     this.stateMachines.delete(matchId);
     this.botPlayerIdsCache.delete(matchId);
+    this.revisions.delete(matchId);
   }
 
   // Get state machine for match (restores from Redis if not in memory)

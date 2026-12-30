@@ -19,7 +19,8 @@ import {
 } from "@/components/profile";
 
 export default function ProfilePage() {
-  const { username, accessToken } = useSocketStore();
+  const username = useSocketStore((state) => state.username);
+  const accessToken = useSocketStore((state) => state.accessToken);
   const locale = useLocale() as Locale;
   const t = useTranslations("profile");
   const statsQuery = useProfileStats();

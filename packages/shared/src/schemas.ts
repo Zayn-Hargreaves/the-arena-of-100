@@ -113,14 +113,20 @@ export const SubmitAnswerPayloadSchema = z.object({
     .number()
     .int()
     .nonnegative()
-    .refine(
-      (ts) => ts >= Date.now() - CLIENT_TIMESTAMP_MAX_OFFSET_MS,
-      "clientTimestamp too far in the past",
-    )
-    .refine(
-      (ts) => ts <= Date.now() + CLIENT_TIMESTAMP_MAX_OFFSET_MS,
-      "clientTimestamp too far in the future",
-    ),
+    .superRefine((ts, ctx) => {
+      const now = Date.now();
+      if (ts < now - CLIENT_TIMESTAMP_MAX_OFFSET_MS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "clientTimestamp too far in the past",
+        });
+      } else if (ts > now + CLIENT_TIMESTAMP_MAX_OFFSET_MS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "clientTimestamp too far in the future",
+        });
+      }
+    }),
 });
 export type SubmitAnswerPayload = z.infer<typeof SubmitAnswerPayloadSchema>;
 
@@ -316,6 +322,9 @@ export const ReplayEventSchema = z.discriminatedUnion("type", [
       survivingCount: z.number().int().nonnegative(),
       eliminatedCount: z.number().int().nonnegative(),
       eliminatedIds: z.array(z.string()),
+      eliminatedReasons: z
+        .record(z.string(), z.enum(["WRONG_ANSWER", "TIMEOUT", "AFK"]))
+        .optional(),
     }),
   }),
   z.object({

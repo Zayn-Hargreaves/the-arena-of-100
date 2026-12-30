@@ -82,6 +82,20 @@ vi.mock("@/components/game", () => ({
       data-time-delta={JSON.stringify(p.timeDelta ?? null)}
     />
   ),
+  LiveGameStateRibbon: (p: {
+    roundNo: number;
+    livePlayerCount: number;
+    maxPlayers: number;
+    timeDelta?: { deltaSeconds: number; key: number } | null;
+  }) => (
+    <div
+      data-testid="ribbon"
+      data-round={p.roundNo}
+      data-live={p.livePlayerCount}
+      data-max={p.maxPlayers}
+      data-time-delta={JSON.stringify(p.timeDelta ?? null)}
+    />
+  ),
   QuestionCard: (p: { hasCurrentQuestion: boolean }) => (
     <div data-testid="question-card" data-has={String(p.hasCurrentQuestion)} />
   ),

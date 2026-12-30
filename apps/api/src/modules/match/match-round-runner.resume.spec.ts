@@ -130,6 +130,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       "match-1",
       "room-1",
       mockServer,
+      expect.any(Number),
     );
   });
 
@@ -364,6 +365,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       "match-1",
       "room-1",
       mockServer,
+      expect.any(Number),
     );
   });
 

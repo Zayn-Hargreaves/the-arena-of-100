@@ -10,6 +10,7 @@ import {
   getCardDefinition,
   type CardId,
   type ClassId,
+  type EliminationReason,
 } from "@arena/shared";
 import { MatchService, type PersistOutcome } from "./match.service";
 import { MatchOwnershipService } from "./match-ownership.service";
@@ -20,7 +21,6 @@ import { emitMatchStarted, emitRoomStatusUpdated } from "./game-loop.helpers";
 import {
   emitAnswerResult,
   emitMatchFinished,
-  emitPlayerEliminated,
   emitRoundEnded,
   emitRoundStarted,
   emitTopicVotingStarted,
@@ -131,6 +131,7 @@ export class MatchRoundRunner {
     });
 
     // F2: Init question tracking
+    const runtimeGen = this.timers.beginRuntime(matchId);
     this.timers.initUsedQuestions(matchId);
 
     const room = await this.roomService.getRoom(roomId);
@@ -143,6 +144,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `startMatchLoop: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping TOPIC_VOTING broadcast`,
         );
+        await this.disposeIfNotOwner(matchId, runtimeGen);
         return;
       }
 
@@ -183,6 +185,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `startMatchLoop: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping MATCH_STARTED broadcast and countdown`,
       );
+      await this.disposeIfNotOwner(matchId, runtimeGen);
       return;
     }
 
@@ -238,8 +241,20 @@ export class MatchRoundRunner {
     remaining: number,
   ): void {
     const timerSet = this.timers.ensureMatch(matchId);
-    const timer = setTimeout(callback, remaining);
+    const timer = setTimeout(() => {
+      timerSet.delete(timer);
+      callback();
+    }, remaining);
     timerSet.add(timer);
+  }
+
+  private async disposeIfNotOwner(
+    matchId: string,
+    runtimeGen: number,
+  ): Promise<void> {
+    if (!(await this.ownership.assertOwnership(matchId))) {
+      this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
+    }
   }
 
   private armOfferTimer(
@@ -263,6 +278,7 @@ export class MatchRoundRunner {
     roomId: string,
     server: Server,
   ): () => Promise<void> {
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
     return async () => {
       try {
         if (!(await this.ownership.assertOwnership(matchId))) {
@@ -296,6 +312,7 @@ export class MatchRoundRunner {
           this.matchService.evictStateMachine(matchId);
           const canonical = MatchStateMachine.deserialize(serialized);
           Object.assign(sm, canonical);
+          await this.disposeIfNotOwner(matchId, runtimeGen);
           this.logger.warn(
             `topicVoting callback: persistStateMachine returned ${persistOutcome} for ${matchId}, returning without publishing state`,
           );
@@ -339,6 +356,7 @@ export class MatchRoundRunner {
     roomId: string,
     server: Server,
   ): () => Promise<void> {
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
     return async () => {
       try {
         const sm = await this.matchService.getStateMachine(matchId);
@@ -349,7 +367,7 @@ export class MatchRoundRunner {
           return;
         }
         this.logger.log(`Countdown ended for match ${matchId}`);
-        await this.executeRound(matchId, roomId, server);
+        await this.executeRound(matchId, roomId, server, runtimeGen);
       } catch (error) {
         this.logger.error(
           `Failed to execute round for match ${matchId}:`,
@@ -425,6 +443,7 @@ export class MatchRoundRunner {
     // F2: rebuild the used-question set from the event log — the one piece of
     // in-memory runtime not carried in state. Without it a resumed match could
     // re-serve a question it already used (breaks the F2 anti-repeat contract).
+    const runtimeGen = this.timers.beginRuntime(matchId);
     this.timers.initUsedQuestions(matchId);
     for (const entry of hydratedSm.getEventLog()) {
       if (entry.type !== "ROUND_STARTED") continue;
@@ -510,7 +529,7 @@ export class MatchRoundRunner {
         // renewing it and B3b recovery never re-adopts it from match:active.
         // Also drop match:cmd / match:applied so the consumer does not keep
         // polling a terminal match.
-        this.timers.disposeMatch(matchId);
+        this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
         await this.ownership.release(matchId);
         if (this.disposeCommandStream) {
           await this.disposeCommandStream(matchId);
@@ -523,7 +542,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `resumeMatchLoop: unexpected status ${state.status} for match ${matchId}, arming nothing`,
         );
-        this.timers.disposeMatch(matchId);
+        this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
         try {
           if (this.disposeCommandStream) {
             await this.disposeCommandStream(matchId);
@@ -659,7 +678,10 @@ export class MatchRoundRunner {
     matchId: string,
     roomId: string,
     server: Server,
+    expectedRuntimeGen?: number,
   ): Promise<void> {
+    const runtimeGen =
+      expectedRuntimeGen ?? this.timers.getRuntimeGeneration(matchId);
     // B2c fencing: validate ownership the moment this callback begins — BEFORE
     // any transition or persist. The countdown timer that scheduled us may have
     // fired on a node that has since lost the lease (expired / fence bumped by a
@@ -731,6 +753,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `executeRound: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping ROUND_STARTED broadcast and round timer`,
       );
+      await this.disposeIfNotOwner(matchId, runtimeGen);
       return;
     }
 
@@ -802,6 +825,7 @@ export class MatchRoundRunner {
     stateMachine: MatchStateMachine,
     roundNo: number,
   ): Promise<Map<string, number>> {
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
     const botOfferSeqNos = new Map<string, number>();
     if (!(await this.ownership.assertOwnership(matchId))) {
       return botOfferSeqNos;
@@ -863,16 +887,18 @@ export class MatchRoundRunner {
       this.matchService.evictStateMachine(matchId);
       const canonical = MatchStateMachine.deserialize(serialized);
       Object.assign(stateMachine, canonical);
+      if (!(await this.ownership.assertOwnership(matchId))) {
+        this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
+      }
       return new Map();
     }
 
     if (classAssignmentEvent) {
       emitClassAssigned(
         server,
-        roomId,
         matchId,
         classAssignmentEvent.assignments,
-        classAssignmentEvent.seedUsed,
+        botIds,
       );
     }
 
@@ -915,7 +941,10 @@ export class MatchRoundRunner {
     expectedRoundNo: number,
     attempt = 0,
     expectedTimerSet?: Set<NodeJS.Timeout>,
+    expectedRuntimeGen?: number,
   ): () => Promise<void> {
+    const runtimeGen =
+      expectedRuntimeGen ?? this.timers.getRuntimeGeneration(matchId);
     const scheduleRetry = async () => {
       if (
         expectedTimerSet !== undefined &&
@@ -927,7 +956,9 @@ export class MatchRoundRunner {
         this.logger.warn(
           `cardOfferExpiryCallback: exhausted ${MAX_OFFER_AUTO_PICK_RETRIES} retries for ${matchId} round ${expectedRoundNo}; releasing match lease for recovery`,
         );
-        this.timers.disposeMatch(matchId);
+        if (!this.timers.disposeMatchIfRuntime(matchId, runtimeGen)) {
+          return;
+        }
         this.matchService.evictStateMachine(matchId);
         try {
           this.deregisterCommandConsumer?.(matchId);
@@ -955,6 +986,7 @@ export class MatchRoundRunner {
           expectedRoundNo,
           attempt + 1,
           expectedTimerSet,
+          runtimeGen,
         ),
         OFFER_AUTO_PICK_RETRY_DELAY_MS,
       );
@@ -1015,6 +1047,8 @@ export class MatchRoundRunner {
           Object.assign(sm, canonical);
           if (await this.ownership.assertOwnership(matchId)) {
             await scheduleRetry();
+          } else {
+            this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
           }
           return;
         }
@@ -1371,15 +1405,16 @@ export class MatchRoundRunner {
     sm: MatchStateMachine,
     mutate: () => T,
   ): Promise<T | null> {
-    const serialized = sm.serialize();
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
+    const checkpoint = sm.captureCardMoveCheckpoint();
     const rollback = () => {
       this.matchService.evictStateMachine(matchId);
-      const canonical = MatchStateMachine.deserialize(serialized);
-      Object.assign(sm, canonical);
+      sm.restoreCardMoveCheckpoint(checkpoint);
     };
-    const result = mutate();
+    let result: T;
     let outcome: PersistOutcome;
     try {
+      result = mutate();
       outcome = await this.matchService.persistStateMachine(matchId);
     } catch (err) {
       rollback();
@@ -1390,6 +1425,9 @@ export class MatchRoundRunner {
         `${actionLabel}: persistStateMachine returned ${outcome} for match ${matchId} bot ${botId}`,
       );
       rollback();
+      if (!(await this.ownership.assertOwnership(matchId))) {
+        this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
+      }
       return null;
     }
     return result;
@@ -1404,6 +1442,7 @@ export class MatchRoundRunner {
     roomId: string,
     server: Server,
   ): Promise<void> {
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
     // B2c fencing: only the lease-holding owner may end a round. A resurrected
     // old owner (lease expired / fence bumped by a takeover) fails the renew
     // and aborts before claiming the H1 guard, mutating state, or broadcasting.
@@ -1446,6 +1485,7 @@ export class MatchRoundRunner {
         stateMachine,
         state,
         round,
+        runtimeGen,
       );
       if (!roundEndContext) {
         return;
@@ -1473,6 +1513,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `endRound: eval-phase persist ${evalOutcome} for ${matchId} — no confirmed canonical write, aborting before ROUND_RESULT transition/broadcast`,
         );
+        await this.disposeIfNotOwner(matchId, runtimeGen);
         return;
       }
 
@@ -1484,31 +1525,27 @@ export class MatchRoundRunner {
         this.logger.warn(
           `endRound: result-phase persist ${resultOutcome} for ${matchId} — no confirmed canonical write, skipping ROUND_ENDED broadcast`,
         );
+        await this.disposeIfNotOwner(matchId, runtimeGen);
         return;
       }
 
-      // 8. Broadcast ROUND_ENDED (KHÔNG gửi correctAnswer trong question object)
+      // 8. Broadcast trimmed ROUND_ENDED delta with batched eliminatedReasons
+      // (KHÔNG gửi correctAnswer trong question object)
+      const eliminatedReasons =
+        roundEndContext.eliminatedReasons ??
+        this.buildEliminatedReasons(stateMachine, state, eliminatedIds);
       emitRoundEnded({
         server,
         roomId,
         matchId,
         state,
         correctAnswer,
-        survivingIds,
+        survivingCount: survivingIds.length,
         eliminatedIds,
+        eliminatedReasons,
       });
 
-      // 10. Per-player eliminated notification
-      this.notifyEliminatedPlayers(
-        server,
-        roomId,
-        matchId,
-        stateMachine,
-        state,
-        eliminatedIds,
-      );
-
-      // 11. Set 3s timer → checkMatchEnd
+      // 9. Set 3s timer → checkMatchEnd
       this.scheduleMatchEndCheck(matchId, roomId, server);
     } finally {
       this.timers.endEndRound(matchId);
@@ -1522,6 +1559,7 @@ export class MatchRoundRunner {
     stateMachine: MatchStateMachine,
     state: ReturnType<MatchStateMachine["getState"]>,
     round: NonNullable<ReturnType<MatchStateMachine["getCurrentRound"]>>,
+    runtimeGen = this.timers.getRuntimeGeneration(matchId),
   ): Promise<RoundEndContext | null> {
     switch (state.status) {
       case MatchStatus.ROUND_ACTIVE:
@@ -1531,7 +1569,7 @@ export class MatchRoundRunner {
           );
           return null;
         }
-        return this.handleActiveRoundEnd(matchId, stateMachine);
+        return this.handleActiveRoundEnd(matchId, stateMachine, runtimeGen);
       case MatchStatus.ROUND_EVALUATING:
         if (round.status !== "COMPLETED") {
           this.logger.warn(
@@ -1595,34 +1633,31 @@ export class MatchRoundRunner {
     }
   }
 
-  private notifyEliminatedPlayers(
-    server: Server,
-    roomId: string,
-    matchId: string,
+  private buildEliminatedReasons(
     stateMachine: MatchStateMachine,
     state: ReturnType<MatchStateMachine["getState"]>,
     eliminatedIds: string[],
-  ): void {
+  ): Record<string, EliminationReason> {
     const currentRound = stateMachine.getCurrentRound();
+    const reasons: Record<string, EliminationReason> = {};
     for (const playerId of eliminatedIds) {
       const player = state.players.get(playerId);
       if (!player) continue;
-      emitPlayerEliminated({
-        server,
-        roomId,
-        matchId,
-        state,
-        playerId,
-        playerName: player.name,
-        answeredThisRound: currentRound?.answers.has(playerId) ?? false,
-        wasOnline: player.isOnline,
-      });
+      if (currentRound?.answers.has(playerId)) {
+        reasons[playerId] = "WRONG_ANSWER";
+      } else if (player.isOnline) {
+        reasons[playerId] = "AFK";
+      } else {
+        reasons[playerId] = "TIMEOUT";
+      }
     }
+    return reasons;
   }
 
   private async handleActiveRoundEnd(
     matchId: string,
     stateMachine: MatchStateMachine,
+    runtimeGen = this.timers.getRuntimeGeneration(matchId),
   ): Promise<RoundEndContext | null> {
     stateMachine.transition(MatchStatus.ROUND_EVALUATING);
 
@@ -1642,6 +1677,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `handleActiveRoundEnd: eval-snapshot persist ${outcome} for ${matchId} — no confirmed canonical write, aborting before DB write / ROUND_RESULT`,
       );
+      await this.disposeIfNotOwner(matchId, runtimeGen);
       return null;
     }
 
@@ -1777,6 +1813,7 @@ export class MatchRoundRunner {
     roomId: string,
     server: Server,
   ): Promise<void> {
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
     // B2c fencing: only the owner finalizes the match.
     if (!(await this.ownership.assertOwnership(matchId))) {
       this.logger.warn(
@@ -1812,6 +1849,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `finishMatchLoopInner: fenced persist ${outcome} for ${matchId} — no confirmed canonical write, deferring finish/broadcast to the owner`,
       );
+      await this.disposeIfNotOwner(matchId, runtimeGen);
       return;
     }
 
@@ -1822,7 +1860,7 @@ export class MatchRoundRunner {
     emitMatchFinished(server, roomId, matchId, state, winnerId);
 
     // 5. Cleanup
-    this.timers.disposeMatch(matchId);
+    this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
 
     // B2b/B2c: release the owner lease + match:active index + in-memory owned
     // entry on natural completion, consistent with the kill-switch, disband, and

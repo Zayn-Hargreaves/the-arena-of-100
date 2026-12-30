@@ -303,6 +303,14 @@
     "optionD": "D) Return to home to start a new match!",
     "timeRemaining": "TIME REMAINING:"
   },
+  "ErrorPage": {
+    "badge": "Unexpected Error",
+    "title": "Something went wrong",
+    "description": "We ran into an unexpected problem rendering this page. You can try again or return to the arena home page.",
+    "reference": "Ref: {digest}",
+    "tryAgain": "Try again",
+    "goHome": "Go home"
+  },
   "Game": {
     "professorSupervisorLabel": "Professor Supervisor Desk",
     "matchingTitle": "Live Match in Progress",

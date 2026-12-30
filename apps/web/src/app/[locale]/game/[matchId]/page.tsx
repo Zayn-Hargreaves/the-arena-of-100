@@ -6,7 +6,7 @@ import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import {
   EliminatedOverlay,
   SpectatorBanner,
-  GameStateRibbon,
+  LiveGameStateRibbon,
   QuestionCard,
   AnswerPanel,
   MatchFinishedOverlay,
@@ -527,6 +527,10 @@ function GameOverlays({
   );
 }
 
+const EMPTY_PLAYERS: NonNullable<
+  ReturnType<typeof useSocketStore.getState>["match"]
+>["players"] = [];
+
 interface GamePageProps {
   params: Promise<{ matchId: string; locale?: string }>;
 }
@@ -611,7 +615,6 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
   const {
     activeAnswerResult,
     activePendingAnswer,
-    clearCountdownTimer,
     getTileVariant,
     handleSelectAnswer,
     hasCurrentQuestion,
@@ -619,7 +622,6 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     questionText,
     roundCompleted,
     roundDuration,
-    timeLeft,
   } = useGameRoundState({
     matchId,
     match,
@@ -644,7 +646,6 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
           ? (match.roomId ?? null)
           : null,
     requestSnapshot,
-    clearCountdownTimer,
   });
 
   // F5 fix: when there is no current question yet (late hydration,
@@ -658,7 +659,7 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
   const maxPlayers = room?.maxPlayers ?? GAME_CONFIG.MAX_PLAYERS;
   const players = match?.players?.length
     ? match.players
-    : (room?.players ?? []);
+    : (room?.players ?? EMPTY_PLAYERS);
   const livePlayerCount =
     remainingCount ??
     match?.players?.filter((p) => p.status !== "ELIMINATED").length ??
@@ -685,7 +686,6 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
     roundEndTime: match?.roundEndTime,
   });
 
-  const displayTimeLeft = Math.max(0, timeLeft + timeOffsetSeconds);
   const hasAnswered =
     activePendingAnswer !== null || activeAnswerResult !== null;
   const isAnswerDisabled =
@@ -755,10 +755,15 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
       <div className="max-w-6xl mx-auto w-full space-y-6 pt-2 select-none animate-slide-up">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div className="flex-1 w-full">
-            <GameStateRibbon
+            <LiveGameStateRibbon
               roundNo={match?.currentRoundNo || 1}
-              timeLeft={displayTimeLeft}
+              roundEndTime={match?.roundEndTime}
               roundDuration={roundDuration}
+              matchStatus={match?.status}
+              roundCompleted={roundCompleted}
+              activeRoundNo={currentRoundNo}
+              timeOffsetSeconds={timeOffsetSeconds}
+              roomTerminated={roomTerminated}
               livePlayerCount={livePlayerCount}
               maxPlayers={maxPlayers}
               timeDelta={timeDelta}
@@ -829,7 +834,11 @@ export default function GamePage({ params }: Readonly<GamePageProps>) {
 
           {/* Sidebar Panel: Live Feed & Eliminators */}
           <GameSidebarPanel
-            timeLeft={displayTimeLeft}
+            roundEndTime={match?.roundEndTime}
+            roundDuration={roundDuration}
+            activeRoundNo={currentRoundNo}
+            timeOffsetSeconds={timeOffsetSeconds}
+            roomTerminated={roomTerminated}
             hasAnswered={hasAnswered}
             isCorrect={activeAnswerResult?.isCorrect ?? null}
             isEliminated={isEliminated}
