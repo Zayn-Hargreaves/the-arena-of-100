@@ -1252,6 +1252,24 @@ describe("MatchService", () => {
       expect(redis.set).not.toHaveBeenCalled();
     });
 
+    it("ignores stale shared room cache and returns undefined when DB match is FINISHED", async () => {
+      vi.mocked(redis.get).mockResolvedValue("r-stale");
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        roomId: "r-stale",
+        status: MatchStatus.FINISHED,
+      } as never);
+
+      const roomId = await service.getActiveRoomIdByMatchId("m-stale");
+
+      expect(roomId).toBeUndefined();
+      expect(prisma.match.findUnique).toHaveBeenCalledWith({
+        where: { id: "m-stale" },
+        select: { roomId: true, status: true },
+      });
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.set).not.toHaveBeenCalled();
+    });
+
     it("returns roomId and caches it when DB match is active", async () => {
       vi.mocked(redis.get).mockResolvedValue(null);
       vi.mocked(prisma.match.findUnique).mockResolvedValue({
@@ -2807,6 +2825,80 @@ describe("MatchService", () => {
           "m-inv-fail",
         ),
       ).toBe(false);
+    });
+
+    it("unpins bootstrap state machine and updates revisions when initial write takes the fenced APPLIED path", async () => {
+      matchOwnership.getOwnershipSnapshot.mockReturnValue({
+        fence: 3,
+        leaseValue: "node-a:3",
+      });
+      vi.mocked(redis.get).mockResolvedValue(null);
+      vi.mocked(redis.fencedStateSet).mockResolvedValueOnce("APPLIED");
+      vi.mocked(prisma.room.findUnique).mockResolvedValue({
+        id: "r-fenced",
+        players: [
+          { user: { id: "u1", username: "Alice" } },
+          { user: { id: "u2", username: "Bob" } },
+        ],
+      } as any);
+      vi.mocked(prisma.match.create).mockResolvedValue({
+        id: "m-fenced",
+        roomId: "r-fenced",
+      } as any);
+      vi.mocked(prisma.matchPlayer.createMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({
+        code: "FENC",
+      } as any);
+
+      await service.createMatch("r-fenced");
+
+      expect(redis.fencedStateSet).toHaveBeenCalledTimes(1);
+      expect(
+        ((service as any).bootstrapPinnedMatches as Set<string>).has(
+          "m-fenced",
+        ),
+      ).toBe(false);
+      expect((service as any).revisions.get("m-fenced")).toEqual({
+        fence: 3,
+        revision: 1,
+      });
+    });
+
+    it("keeps bootstrap pin when initial fenced write returns RETRY", async () => {
+      matchOwnership.getOwnershipSnapshot.mockReturnValue({
+        fence: 3,
+        leaseValue: "node-a:3",
+      });
+      vi.mocked(redis.get).mockResolvedValue(null);
+      vi.mocked(redis.fencedStateSet).mockResolvedValueOnce("RETRY");
+      vi.mocked(prisma.room.findUnique).mockResolvedValue({
+        id: "r-fenced-retry",
+        players: [
+          { user: { id: "u1", username: "Alice" } },
+          { user: { id: "u2", username: "Bob" } },
+        ],
+      } as any);
+      vi.mocked(prisma.match.create).mockResolvedValue({
+        id: "m-fenced-retry",
+        roomId: "r-fenced-retry",
+      } as any);
+      vi.mocked(prisma.matchPlayer.createMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({
+        code: "RTRY",
+      } as any);
+
+      await service.createMatch("r-fenced-retry");
+
+      expect(
+        ((service as any).bootstrapPinnedMatches as Set<string>).has(
+          "m-fenced-retry",
+        ),
+      ).toBe(true);
+      expect((service as any).revisions.has("m-fenced-retry")).toBe(false);
     });
   });
 

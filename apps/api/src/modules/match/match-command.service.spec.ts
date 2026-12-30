@@ -534,15 +534,23 @@ describe("MatchCommandService (B4a)", () => {
   });
 
   it("pollOnce does not stamp lastClaimAt if registration was deregistered mid-sweep", async () => {
-    const reg = { server, abort: new AbortController(), lastClaimAt: 0 };
+    const reg = {
+      server,
+      abort: new AbortController(),
+      lastClaimAt: 0,
+      retryQueue: [],
+    };
     (service as any).registered.set("m-dereg", reg);
+    let sweepRan = false;
 
     redis.xautoclaim.mockImplementationOnce(async () => {
+      sweepRan = true;
       service.deregisterMatch("m-dereg");
       return { nextCursor: "0-0", claimed: [] };
     });
 
     await service.pollOnce("m-dereg", server);
+    expect(sweepRan).toBe(true);
     expect(reg.lastClaimAt).toBe(0);
   });
 
@@ -571,16 +579,24 @@ describe("MatchCommandService (B4a)", () => {
   });
 
   it("pollOnce does not stamp lastClaimAt if the poll signal is independently aborted after the final empty XAUTOCLAIM page", async () => {
-    const reg = { server, abort: new AbortController(), lastClaimAt: 0 };
+    const reg = {
+      server,
+      abort: new AbortController(),
+      lastClaimAt: 0,
+      retryQueue: [],
+    };
     (service as any).registered.set("m-signal-abort", reg);
     const pollAc = new AbortController();
+    let sweepRan = false;
 
     redis.xautoclaim.mockImplementationOnce(async () => {
+      sweepRan = true;
       pollAc.abort();
       return { nextCursor: "0-0", claimed: [] };
     });
 
     await service.pollOnce("m-signal-abort", server, pollAc.signal);
+    expect(sweepRan).toBe(true);
     expect(reg.lastClaimAt).toBe(0);
     expect(reg.abort.signal.aborted).toBe(false);
   });
@@ -988,6 +1004,106 @@ describe("MatchCommandService (B4a)", () => {
       expect(processSpy).toHaveBeenNthCalledWith(4, "m1", answerEntry, server);
       expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
       service.deregisterMatch("m1");
+    });
+
+    it("queues the throwing entry and trailing entries for retry before reading newer entries", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m1", reg);
+      redis.xautoclaim.mockResolvedValue({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      const reconnectEntry = {
+        id: "1-0",
+        data: JSON.stringify({ type: "player_reconnect" }),
+      };
+      const answerEntry = {
+        id: "2-0",
+        data: JSON.stringify({ type: "submit_answer" }),
+      };
+      redis.xreadgroup.mockResolvedValueOnce([reconnectEntry, answerEntry]);
+      const processSpy = vi
+        .spyOn(service, "processEntry")
+        .mockRejectedValueOnce(new Error("transient-reconnect-error"))
+        .mockResolvedValueOnce("APPLIED")
+        .mockResolvedValueOnce("APPLIED");
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
+
+      // First poll: entry 1 throws -> queued with entry 2, xreadgroup won't run again yet.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(0);
+      expect(reg.retryQueue).toEqual([reconnectEntry, answerEntry]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("transient-reconnect-error"),
+      );
+
+      // Second poll: retries entry 1 then entry 2 before reading newer `>` entries.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(2);
+      expect(reg.retryQueue).toEqual([]);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        2,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+      expect(processSpy).toHaveBeenNthCalledWith(3, "m1", answerEntry, server);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m1");
+    });
+
+    it("takeover claims young pending entries (minIdleMs=0) and blocks xreadgroup while reconnect returns RETRY", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-handoff", reg);
+      const pendingReconnect = {
+        id: "1-0",
+        data: JSON.stringify({
+          eventId: "evt-rc",
+          schemaVersion: 1,
+          matchId: "m-handoff",
+          emittedByNodeId: "node-old",
+          emittedAt: 1000,
+          body: { type: "player_reconnect", userId: "p1" },
+        }),
+      };
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [pendingReconnect],
+      });
+      // Reconnect keeps returning RETRY across the handoff takeover.
+      service.setDispatcher(vi.fn().mockResolvedValue("RETRY"));
+
+      await expect(service.pollOnce("m-handoff", server)).resolves.toBe(0);
+
+      expect(redis.xautoclaim).toHaveBeenCalledWith(
+        "match:cmd:m-handoff",
+        OWNER_GROUP,
+        "node-a",
+        0,
+        "0-0",
+        expect.any(Number),
+      );
+      expect(reg.lastClaimAt).toBe(0);
+      expect(reg.retryQueue).toEqual([pendingReconnect]);
+      expect(redis.xreadgroup).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+
+      // Next poll retries the pending reconnect without reading newer `>` entries.
+      await expect(service.pollOnce("m-handoff", server)).resolves.toBe(0);
+      expect(redis.xreadgroup).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+      service.deregisterMatch("m-handoff");
     });
   });
 
@@ -1763,6 +1879,7 @@ describe("MatchCommandService (B4a)", () => {
         abort: new AbortController(),
         // lastClaimAt = "now" (the most recent possible value).
         lastClaimAt: Date.now(),
+        retryQueue: [],
       };
       (
         service as unknown as {
@@ -1772,11 +1889,16 @@ describe("MatchCommandService (B4a)", () => {
 
       const lastClaimAt = reg.lastClaimAt;
       const autoclaimBefore = vi.mocked(redis.xautoclaim).mock.calls.length;
+      const xreadgroupBefore = vi.mocked(redis.xreadgroup).mock.calls.length;
       await expect(service.pollOnce(matchId, server)).resolves.toBe(0);
       // xautoclaim was not called because the rate-limiter
       // short-circuited claimIdleEntries.
       expect(vi.mocked(redis.xautoclaim).mock.calls.length).toBe(
         autoclaimBefore,
+      );
+      // pollOnce proceeded past claimIdleEntries to xreadgroup.
+      expect(vi.mocked(redis.xreadgroup).mock.calls.length).toBe(
+        xreadgroupBefore + 1,
       );
       // lastClaimAt was NOT updated (the rate-limit
       // early-return did not run the post-sweep stamp).

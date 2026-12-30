@@ -414,8 +414,12 @@ export class MatchCommandService implements OnModuleDestroy {
 
       await this.claimIdleEntries(matchId, stream, server, signal, counter);
       if (signal?.aborted) return counter.processed;
-      if (reg && reg.retryQueue.length > 0) {
-        return 0;
+      if (
+        reg &&
+        this.registered.get(matchId) === reg &&
+        (reg.retryQueue.length > 0 || reg.lastClaimAt === 0)
+      ) {
+        return reg.retryQueue.length > 0 ? 0 : counter.processed;
       }
 
       const entries = await this.redis.xreadgroup(
@@ -462,6 +466,11 @@ export class MatchCommandService implements OnModuleDestroy {
     if (!reg || Date.now() - reg.lastClaimAt < CLAIM_INTERVAL_MS) {
       return 0;
     }
+    // On initial registration / takeover (lastClaimAt === 0), claim with
+    // minIdleMs=0 so young pending entries left by a previous owner (e.g. a
+    // `player_reconnect` that returned RETRY moments before handoff) are
+    // recovered and retried BEFORE reading newer `>` entries.
+    const minIdleMs = reg.lastClaimAt === 0 ? 0 : CLAIM_MIN_IDLE_MS;
     const { processed, drained } = await this.claimIdlePage(
       matchId,
       stream,
@@ -470,6 +479,7 @@ export class MatchCommandService implements OnModuleDestroy {
       0,
       signal,
       counter,
+      minIdleMs,
     );
     if (drained && !reg.abort.signal.aborted && !signal?.aborted) {
       reg.lastClaimAt = Date.now();
@@ -485,6 +495,7 @@ export class MatchCommandService implements OnModuleDestroy {
     processed: number,
     signal?: AbortSignal,
     counter?: { processed: number },
+    minIdleMs = CLAIM_MIN_IDLE_MS,
   ): Promise<{ processed: number; drained: boolean }> {
     const remaining = MAX_SWEEP_ENTRIES - processed;
     if (signal?.aborted || remaining <= 0) {
@@ -494,7 +505,7 @@ export class MatchCommandService implements OnModuleDestroy {
       stream,
       OWNER_GROUP,
       this.consumer,
-      CLAIM_MIN_IDLE_MS,
+      minIdleMs,
       cursor,
       Math.min(BATCH, remaining),
     );
@@ -527,6 +538,7 @@ export class MatchCommandService implements OnModuleDestroy {
       nextProcessed,
       signal,
       counter,
+      minIdleMs,
     );
   }
 
@@ -549,7 +561,19 @@ export class MatchCommandService implements OnModuleDestroy {
     await entries.reduce<Promise<void>>(async (chain, entry, index) => {
       await chain;
       if (halted || signal?.aborted) return;
-      const outcome = await this.processEntry(matchId, entry, server);
+      let outcome: CommandOutcome;
+      try {
+        outcome = await this.processEntry(matchId, entry, server);
+      } catch (err) {
+        this.logger.warn(
+          `processEntry failed for ${matchId}/${entry.id} (queued for retry): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        halted = true;
+        retryRemaining = entries.slice(index);
+        return;
+      }
       if (outcome === "RETRY") {
         halted = true;
         retryRemaining = entries.slice(index);

@@ -367,14 +367,6 @@ export class MatchService implements OnModuleDestroy {
       return state.status === MatchStatus.FINISHED ? undefined : state.roomId;
     }
 
-    const cacheKey = matchRoomCacheKey(matchId);
-    try {
-      const cachedRoomId = await this.redis.get(cacheKey);
-      if (cachedRoomId) return cachedRoomId;
-    } catch (err) {
-      this.logger.warn(`Failed to read match room cache for ${matchId}`, err);
-    }
-
     const match = await this.prisma.match.findUnique({
       where: { id: matchId },
       select: { roomId: true, status: true },
@@ -383,6 +375,10 @@ export class MatchService implements OnModuleDestroy {
       return undefined;
     }
 
+    // Warm the shared match→room cache for getRoomIdByMatchId; this method
+    // intentionally does not trust cachedRoomId alone because the shared key
+    // may hold a FINISHED match written by getRoomIdByMatchId or a failed del.
+    const cacheKey = matchRoomCacheKey(matchId);
     try {
       await this.redis.set(cacheKey, match.roomId, MATCH_CACHE_TTL_SEC);
     } catch (err) {
@@ -728,11 +724,13 @@ export class MatchService implements OnModuleDestroy {
         },
       );
       if (outcome === "APPLIED") {
-        // Bind the advanced revision to the fence it was written under.
+        // Bind the advanced revision to the fence it was written under and
+        // release any bootstrap pin now that Redis holds a canonical copy.
         this.revisions.set(matchId, {
           fence: snapshot.fence,
           revision: nextRevision,
         });
+        this.bootstrapPinnedMatches.delete(matchId);
       } else {
         this.logger.warn(
           `persistStateMachine: fenced CAS RETRY for ${matchId} (lost ownership / stale fence); state NOT written, broadcast must be skipped`,
