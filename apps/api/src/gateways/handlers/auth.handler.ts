@@ -667,6 +667,7 @@ export class AuthHandler extends BaseHandler {
         (a, b) => b.joinedAt.getTime() - a.joinedAt.getTime(),
       );
       const mostRecent = sortedByJoinedAt[0];
+      let mostRecentReconnectEventId: string | undefined;
 
       // Pass 1: join every channel, re-attach the player to every
       // live match's state machine, AND update the presence
@@ -753,16 +754,18 @@ export class AuthHandler extends BaseHandler {
             // B4b single-writer: forward `player_reconnect` to the owner's
             // durable command stream instead of mutating stateMachine and
             // blind-persisting from a potentially non-owner node.
-            await this.matchCommand.forward(
-              makeCommandEnvelope({
-                matchId: room.currentMatchId,
-                emittedByNodeId: this.cluster.nodeId,
-                body: {
-                  type: "player_reconnect",
-                  userId,
-                },
-              }),
-            );
+            const reconnectEnv = makeCommandEnvelope({
+              matchId: room.currentMatchId,
+              emittedByNodeId: this.cluster.nodeId,
+              body: {
+                type: "player_reconnect",
+                userId,
+              },
+            });
+            if (room.id === mostRecent.room.id) {
+              mostRecentReconnectEventId = reconnectEnv.eventId;
+            }
+            await this.matchCommand.forward(reconnectEnv);
             if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
               return;
             }
@@ -812,6 +815,20 @@ export class AuthHandler extends BaseHandler {
       // rehydrates question/player state. Other matches will be
       // snapshotable on demand via REQUEST_SNAPSHOT.
       if (mostRecentRoom.currentMatchId) {
+        if (mostRecentReconnectEventId) {
+          await this.matchCommand.waitForApplied(
+            mostRecentRoom.currentMatchId,
+            mostRecentReconnectEventId,
+          );
+          if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+            return;
+          }
+          // On non-owner nodes, drop any stale cached SM (30m TTL) so the
+          // snapshot reads the freshly persisted state from Redis.
+          if (!this.matchService.isOwnedMatch(mostRecentRoom.currentMatchId)) {
+            this.matchService.evictStateMachine(mostRecentRoom.currentMatchId);
+          }
+        }
         const stateMachine = await this.matchService.getStateMachine(
           mostRecentRoom.currentMatchId,
         );

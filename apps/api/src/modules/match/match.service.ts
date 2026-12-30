@@ -354,6 +354,44 @@ export class MatchService implements OnModuleDestroy {
     return match?.roomId;
   }
 
+  /**
+   * Lightweight active match → room lookup for command forwarding gates.
+   * Returns `undefined` when the match does not exist or is already FINISHED,
+   * so late commands on cold non-owner nodes do not XADD into and recreate a
+   * disposed command stream (no TTL). Never hydrates the full state machine.
+   */
+  async getActiveRoomIdByMatchId(matchId: string): Promise<string | undefined> {
+    const cached = this.getCachedStateMachine(matchId);
+    if (cached) {
+      const state = cached.getState();
+      return state.status === MatchStatus.FINISHED ? undefined : state.roomId;
+    }
+
+    const cacheKey = matchRoomCacheKey(matchId);
+    try {
+      const cachedRoomId = await this.redis.get(cacheKey);
+      if (cachedRoomId) return cachedRoomId;
+    } catch (err) {
+      this.logger.warn(`Failed to read match room cache for ${matchId}`, err);
+    }
+
+    const match = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      select: { roomId: true, status: true },
+    });
+    if (!match?.roomId || match.status === MatchStatus.FINISHED) {
+      return undefined;
+    }
+
+    try {
+      await this.redis.set(cacheKey, match.roomId, MATCH_CACHE_TTL_SEC);
+    } catch (err) {
+      this.logger.warn(`Failed to set match room cache for ${matchId}`, err);
+    }
+
+    return match.roomId;
+  }
+
   isOwnedMatch(matchId: string): boolean {
     return this.matchOwnership.getOwnershipSnapshot(matchId) !== undefined;
   }

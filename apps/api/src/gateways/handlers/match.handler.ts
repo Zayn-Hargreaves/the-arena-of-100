@@ -116,7 +116,7 @@ export class MatchHandler extends BaseHandler {
             throw new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER);
           }
         } else {
-          const roomId = await this.matchService.getRoomIdByMatchId(
+          const roomId = await this.matchService.getActiveRoomIdByMatchId(
             payload.matchId,
           );
           if (!roomId) throw new RoomError(ErrorCode.MATCH_NOT_FOUND);
@@ -430,9 +430,10 @@ export class MatchHandler extends BaseHandler {
     ) {
       throw new RoomError(ErrorCode.SPECTATOR_CANNOT_ANSWER);
     }
-    if (player.status === PlayerStatus.DISCONNECTED) {
-      throw new RoomError(ErrorCode.PLAYER_DISCONNECTED);
-    }
+    // Do NOT reject DISCONNECTED here — a non-owner node may hold a stale
+    // cached state machine (30m TTL) or a player_reconnect command may already
+    // be ahead in the stream. The owner's consumer checks DISCONNECTED
+    // authoritatively in stream order.
   }
 
   async handleVoteBanTopic(

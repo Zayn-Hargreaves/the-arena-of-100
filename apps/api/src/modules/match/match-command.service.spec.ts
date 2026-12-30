@@ -446,6 +446,7 @@ describe("MatchCommandService (B4a)", () => {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
+      retryQueue: [],
     });
 
     await service.pollOnce("m1", server);
@@ -502,6 +503,7 @@ describe("MatchCommandService (B4a)", () => {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
+      retryQueue: [],
     };
     (service as any).registered.set("m1", reg);
 
@@ -913,7 +915,7 @@ describe("MatchCommandService (B4a)", () => {
       ]);
       const processSpy = vi
         .spyOn(service, "processEntry")
-        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce("APPLIED")
         .mockRejectedValueOnce(new Error("boom-entry-2"));
       const warnSpy = vi.spyOn(
         (service as unknown as { logger: Logger }).logger,
@@ -925,6 +927,67 @@ describe("MatchCommandService (B4a)", () => {
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("boom-entry-2"),
       );
+    });
+
+    it("halts batch and preserves FIFO ordering across batches when an entry returns RETRY", async () => {
+      (service as any).registered.set("m1", {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        retryQueue: [],
+      });
+      redis.xautoclaim.mockResolvedValue({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      const reconnectEntry = {
+        id: "1-0",
+        data: JSON.stringify({ type: "player_reconnect" }),
+      };
+      const answerEntry = {
+        id: "2-0",
+        data: JSON.stringify({ type: "submit_answer" }),
+      };
+      redis.xreadgroup.mockResolvedValueOnce([reconnectEntry, answerEntry]);
+      const processSpy = vi
+        .spyOn(service, "processEntry")
+        .mockResolvedValueOnce("RETRY")
+        .mockResolvedValueOnce("RETRY")
+        .mockResolvedValueOnce("APPLIED")
+        .mockResolvedValueOnce("APPLIED");
+
+      // First poll: entry 1 returns RETRY -> entry 2 must NOT run yet.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(0);
+      expect(processSpy).toHaveBeenCalledTimes(1);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        1,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+
+      // Second poll: retryQueue still blocks xreadgroup while entry 1 retries.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(0);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(1);
+      expect(processSpy).toHaveBeenCalledTimes(2);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        2,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+
+      // Third poll: retryQueue drains entry 1 then entry 2 before reading new entries.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(2);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        3,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+      expect(processSpy).toHaveBeenNthCalledWith(4, "m1", answerEntry, server);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m1");
     });
   });
 

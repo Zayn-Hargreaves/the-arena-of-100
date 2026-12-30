@@ -49,6 +49,7 @@ describe("MatchHandler", () => {
       isOwnedMatch: vi.fn().mockReturnValue(true),
       persistStateMachine: vi.fn(),
       getRoomIdByMatchId: vi.fn().mockResolvedValue("r1"),
+      getActiveRoomIdByMatchId: vi.fn().mockResolvedValue("r1"),
     } as unknown as MatchService;
     gameLoopService = {
       checkEarlyTermination: vi.fn().mockResolvedValue(undefined),
@@ -258,7 +259,7 @@ describe("MatchHandler", () => {
       vi.mocked(matchService.getCachedStateMachine).mockReturnValue(
         activeMachine(),
       );
-      vi.mocked(matchService.getRoomIdByMatchId).mockResolvedValue("r1");
+      vi.mocked(matchService.getActiveRoomIdByMatchId).mockResolvedValue("r1");
 
       await handler.handleSubmitAnswer(client, {
         matchId: "m1",
@@ -270,7 +271,7 @@ describe("MatchHandler", () => {
 
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
       expect(matchService.getCachedStateMachine).not.toHaveBeenCalled();
-      expect(matchService.getRoomIdByMatchId).toHaveBeenCalledWith("m1");
+      expect(matchService.getActiveRoomIdByMatchId).toHaveBeenCalledWith("m1");
       expect(matchCommand.forward).toHaveBeenCalledTimes(1);
     });
 
@@ -349,9 +350,11 @@ describe("MatchHandler", () => {
       );
     });
 
-    it("throws MATCH_NOT_FOUND when the match is absent (no cached SM and no roomId)", async () => {
+    it("throws MATCH_NOT_FOUND when the match is absent or finished (no cached SM and no active roomId)", async () => {
       vi.mocked(matchService.getCachedStateMachine).mockReturnValue(undefined);
-      vi.mocked(matchService.getRoomIdByMatchId).mockResolvedValue(undefined);
+      vi.mocked(matchService.getActiveRoomIdByMatchId).mockResolvedValue(
+        undefined,
+      );
 
       await handler.handleSubmitAnswer(client, {
         matchId: "gone",
@@ -915,11 +918,6 @@ describe("MatchHandler", () => {
         status: PlayerStatus.WINNER,
         expectedCode: ErrorCode.SPECTATOR_CANNOT_ANSWER,
       },
-      {
-        label: "disconnected player",
-        status: PlayerStatus.DISCONNECTED,
-        expectedCode: ErrorCode.PLAYER_DISCONNECTED,
-      },
     ])(
       "rejects $label for pick with $expectedCode",
       async ({ status, expectedCode }) => {
@@ -950,6 +948,27 @@ describe("MatchHandler", () => {
         expect(matchCommand.forward).not.toHaveBeenCalled();
       },
     );
+
+    it("forwards pick for a DISCONNECTED player in cache so owner checks after queued reconnect", async () => {
+      const machine = {
+        getState: vi.fn().mockReturnValue({
+          players: new Map([
+            ["u1", { id: "u1", status: PlayerStatus.DISCONNECTED }],
+          ]),
+        }),
+      } as any;
+      vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(machine);
+      vi.mocked(client.emit).mockClear();
+      vi.mocked(matchCommand.forward).mockClear();
+
+      await handler.handleCardPick(client, server, pickPayload);
+
+      expect(client.emit).not.toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({ code: ErrorCode.PLAYER_DISCONNECTED }),
+      );
+      expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+    });
 
     it("rejects an invalid commandId before any state-machine work", async () => {
       await handler.handleCardPick(client, server, {

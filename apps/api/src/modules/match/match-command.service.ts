@@ -171,6 +171,13 @@ interface Registration {
   abort: AbortController;
   /** Epoch ms of the last XAUTOCLAIM sweep; 0 = never swept. */
   lastClaimAt: number;
+  /**
+   * Unfinished entries from a batch that hit RETRY, kept in stream order so
+   * subsequent polls retry them BEFORE reading newer `>` entries (preserving
+   * FIFO ordering across batches, e.g. `player_reconnect` before `submit_answer`).
+   * Cleared on deregisterMatch; unacked entries remain durably in Redis PEL.
+   */
+  retryQueue: StreamEntry[];
 }
 
 @Injectable()
@@ -226,6 +233,44 @@ export class MatchCommandService implements OnModuleDestroy {
   }
 
   /**
+   * Bounded poll waiting for the owner to record `eventId` in `appliedSetKey`.
+   * Used by reconnect sync so the emitted SNAPSHOT reflects the owner's
+   * persisted state rather than racing ahead of `player_reconnect`.
+   * Returns `true` if applied within `timeoutMs`, `false` otherwise.
+   */
+  async waitForApplied(
+    matchId: string,
+    eventId: string,
+    timeoutMs = 500,
+    pollIntervalMs = 25,
+  ): Promise<boolean> {
+    const applied = appliedSetKey(matchId);
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      try {
+        if (await this.redis.sismember(applied, eventId)) {
+          return true;
+        }
+      } catch (err) {
+        this.logger.warn(
+          `waitForApplied: dedup read failed for ${matchId}/${eventId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return false;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return false;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(pollIntervalMs, remaining));
+        timer.unref?.();
+      });
+    }
+  }
+
+  /**
    * Owner: register a match's stream with the shared poll set (creating the
    * consumer group if absent) when this node acquires the lease. Idempotent.
    */
@@ -239,6 +284,7 @@ export class MatchCommandService implements OnModuleDestroy {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
+      retryQueue: [],
     };
     this.registered.set(matchId, reg);
     try {
@@ -345,8 +391,32 @@ export class MatchCommandService implements OnModuleDestroy {
     const stream = this.streamKey(matchId);
     const counter = { processed: 0 };
     try {
+      const reg = this.registered.get(matchId);
+      if (reg && reg.retryQueue.length > 0) {
+        const pending = reg.retryQueue;
+        const { processed, retryRemaining } = await this.processEntryBatch(
+          matchId,
+          pending,
+          server,
+          signal,
+          counter,
+        );
+        if (this.registered.get(matchId) === reg) {
+          reg.retryQueue = retryRemaining;
+        }
+        // Still blocked on a RETRY entry — do not read newer `>` entries and
+        // return 0 so schedulePoll falls back to POLL_INTERVAL_MS backoff.
+        if (retryRemaining.length > 0) {
+          return 0;
+        }
+        if (signal?.aborted) return processed;
+      }
+
       await this.claimIdleEntries(matchId, stream, server, signal, counter);
       if (signal?.aborted) return counter.processed;
+      if (reg && reg.retryQueue.length > 0) {
+        return 0;
+      }
 
       const entries = await this.redis.xreadgroup(
         OWNER_GROUP,
@@ -356,7 +426,21 @@ export class MatchCommandService implements OnModuleDestroy {
         BLOCK_MS,
         signal,
       );
-      await this.processEntryBatch(matchId, entries, server, signal, counter);
+      const { retryRemaining } = await this.processEntryBatch(
+        matchId,
+        entries,
+        server,
+        signal,
+        counter,
+      );
+      if (
+        reg &&
+        this.registered.get(matchId) === reg &&
+        retryRemaining.length > 0
+      ) {
+        reg.retryQueue = retryRemaining;
+        return 0;
+      }
     } catch (err) {
       this.logger.warn(
         `pollOnce failed for ${matchId}: ${
@@ -416,13 +500,21 @@ export class MatchCommandService implements OnModuleDestroy {
     );
     let nextProcessed = processed;
     if (claimed.length > 0) {
-      nextProcessed += await this.processEntryBatch(
+      const batch = await this.processEntryBatch(
         matchId,
         claimed,
         server,
         signal,
         counter,
       );
+      nextProcessed += batch.processed;
+      if (batch.retryRemaining.length > 0) {
+        const reg = this.registered.get(matchId);
+        if (reg) {
+          reg.retryQueue = batch.retryRemaining;
+        }
+        return { processed: nextProcessed, drained: false };
+      }
     }
     if (nextCursor === "0-0" || nextProcessed >= MAX_SWEEP_ENTRIES) {
       return { processed: nextProcessed, drained: nextCursor === "0-0" };
@@ -440,7 +532,9 @@ export class MatchCommandService implements OnModuleDestroy {
 
   /**
    * Process a batch of stream entries sequentially to preserve per-match FIFO
-   * command ordering without awaiting inside a loop.
+   * command ordering without awaiting inside a loop. Stops at the first RETRY
+   * outcome and returns the un-acked entry plus all trailing entries so later
+   * commands (e.g. `submit_answer`) never leapfrog a pending `player_reconnect`.
    */
   private async processEntryBatch(
     matchId: string,
@@ -448,16 +542,23 @@ export class MatchCommandService implements OnModuleDestroy {
     server: Server,
     signal?: AbortSignal,
     counter?: { processed: number },
-  ): Promise<number> {
+  ): Promise<{ processed: number; retryRemaining: StreamEntry[] }> {
     let processed = 0;
-    await entries.reduce<Promise<void>>(async (chain, entry) => {
+    let retryRemaining: StreamEntry[] = [];
+    let halted = false;
+    await entries.reduce<Promise<void>>(async (chain, entry, index) => {
       await chain;
-      if (signal?.aborted) return;
-      await this.processEntry(matchId, entry, server);
+      if (halted || signal?.aborted) return;
+      const outcome = await this.processEntry(matchId, entry, server);
+      if (outcome === "RETRY") {
+        halted = true;
+        retryRemaining = entries.slice(index);
+        return;
+      }
       processed++;
       if (counter) counter.processed++;
     }, Promise.resolve());
-    return processed;
+    return { processed, retryRemaining };
   }
 
   /**
@@ -470,7 +571,7 @@ export class MatchCommandService implements OnModuleDestroy {
     matchId: string,
     entry: StreamEntry,
     server: Server,
-  ): Promise<void> {
+  ): Promise<CommandOutcome> {
     const stream = this.streamKey(matchId);
     const env = this.parseAndValidate(entry.data, matchId);
     if (!env) {
@@ -478,14 +579,16 @@ export class MatchCommandService implements OnModuleDestroy {
       if (persisted) {
         await this.redis.xack(stream, OWNER_GROUP, entry.id);
         await this.redis.xdel(stream, entry.id);
+        return "DUPLICATE_SUBMISSION";
       }
       // else: leave in the PEL for retry — never ack an unpersisted bad entry.
-      return;
+      return "RETRY";
     }
     const outcome = await this.apply(env, server);
     if (outcome !== "RETRY") {
       await this.redis.xack(stream, OWNER_GROUP, entry.id);
     }
+    return outcome;
   }
 
   /**

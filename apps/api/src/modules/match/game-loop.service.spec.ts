@@ -804,7 +804,7 @@ describe("GameLoopService", () => {
         expect(matchService.getStateMachine).not.toHaveBeenCalled();
       });
 
-      it("releases lease and deregisters match when awaitFinish rejects", async () => {
+      it("releases lease, cancels runtime bookkeeping, and deregisters match when awaitFinish rejects", async () => {
         const { svc } = buildService();
         let rejectFinish!: (err: Error) => void;
         const finishPromise = new Promise<void>((_, r) => {
@@ -813,11 +813,17 @@ describe("GameLoopService", () => {
         const runner = (svc as any).roundRunner;
         runner.timers.beginFinish("m-fail");
         runner.timers.registerFinishPromise("m-fail", finishPromise);
+        runner.timers.markQuestionUsed("m-fail", "q-1");
+        runner.timers.setExpectedAnswers("m-fail", 4);
+        runner.timers.beginRuntime("m-fail");
 
         const result = svc.forceFinishMatchForDisband("m-fail", "r-fail");
         rejectFinish(new Error("db write failed"));
 
         await expect(result).rejects.toThrow("db write failed");
+        expect(runner.timers.getUsedQuestions("m-fail")).toBeUndefined();
+        expect(runner.timers.getExpectedAnswers("m-fail")).toBe(0);
+        expect(runner.timers.getRuntimeGeneration("m-fail")).toBe(0);
         expect((svc as any).matchOwnership.release).toHaveBeenCalledWith(
           "m-fail",
         );

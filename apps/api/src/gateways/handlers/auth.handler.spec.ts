@@ -37,6 +37,8 @@ describe("AuthHandler", () => {
     matchService = {
       getStateMachine: vi.fn(),
       persistStateMachine: vi.fn(),
+      isOwnedMatch: vi.fn().mockReturnValue(false),
+      evictStateMachine: vi.fn(),
     } as unknown as MatchService;
     gameLoopService = {
       handlePlayerDisconnect: vi.fn(),
@@ -56,6 +58,7 @@ describe("AuthHandler", () => {
     } as unknown as PresenceService;
     matchCommand = {
       forward: vi.fn().mockResolvedValue(undefined),
+      waitForApplied: vi.fn().mockResolvedValue(true),
     } as unknown as MatchCommandService;
     cluster = { nodeId: "node-a" } as unknown as ClusterService;
     handler = new AuthHandler(
@@ -637,6 +640,12 @@ describe("AuthHandler", () => {
           body: { type: "player_reconnect", userId: "u1" },
         }),
       );
+      const forwardedEnv = vi.mocked(matchCommand.forward).mock.calls[0][0];
+      expect(matchCommand.waitForApplied).toHaveBeenCalledWith(
+        "m1",
+        forwardedEnv.eventId,
+      );
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("m1");
       expect(mockStateMachine.reconnectPlayer).not.toHaveBeenCalled();
       expect(matchService.persistStateMachine).not.toHaveBeenCalled();
       expect(mockStateMachine.getSnapshot).toHaveBeenCalledWith(17, "u1");

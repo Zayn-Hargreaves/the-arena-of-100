@@ -881,6 +881,11 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       try {
         await this.roundRunner.awaitFinish(matchId);
       } catch (err) {
+        // Clean up in-memory runtime bookkeeping (question IDs, expected
+        // answers, runtime generation) after natural finish fails. Keep
+        // disposeStream out of the error path so the stream stays available
+        // for recovery.
+        this.roundRunner.cancelMatchLoop(matchId);
         // Release the lease and stop the consumer so another node can take
         // over if natural finish failed during DB persistence (preserve the
         // stream for recovery).

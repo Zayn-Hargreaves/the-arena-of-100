@@ -1238,6 +1238,38 @@ describe("MatchService", () => {
     });
   });
 
+  describe("getActiveRoomIdByMatchId", () => {
+    it("returns undefined and does not cache when DB match is FINISHED", async () => {
+      vi.mocked(redis.get).mockResolvedValue(null);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        roomId: "r-done",
+        status: MatchStatus.FINISHED,
+      } as never);
+
+      const roomId = await service.getActiveRoomIdByMatchId("m-done");
+
+      expect(roomId).toBeUndefined();
+      expect(redis.set).not.toHaveBeenCalled();
+    });
+
+    it("returns roomId and caches it when DB match is active", async () => {
+      vi.mocked(redis.get).mockResolvedValue(null);
+      vi.mocked(prisma.match.findUnique).mockResolvedValue({
+        roomId: "r-live",
+        status: MatchStatus.ROUND_ACTIVE,
+      } as never);
+
+      const roomId = await service.getActiveRoomIdByMatchId("m-live");
+
+      expect(roomId).toBe("r-live");
+      expect(redis.set).toHaveBeenCalledWith(
+        "cache:match:room:m-live",
+        "r-live",
+        5,
+      );
+    });
+  });
+
   describe("getBotPlayerIds", () => {
     it("queries matchPlayer with user.isBot=true and caches the result by matchId", async () => {
       vi.mocked(prisma.matchPlayer.findMany).mockResolvedValueOnce([
@@ -2290,6 +2322,8 @@ describe("MatchService", () => {
       expect(rawCalls).toHaveLength(2);
       // match_players rows: (matchId, userId, score, cardsPlayed, classId, eloBefore, eloAfter, eloDelta)
       expect(rawCalls[0][0].sql).toContain('UPDATE "match_players"');
+      expect(rawCalls[0][0].sql).toContain('mp."matchId" = v."matchId"');
+      expect(rawCalls[0][0].sql).toContain('mp."userId" = v."userId"');
       expect(rawCalls[0][0].values).toEqual([
         "m1",
         "u1",
