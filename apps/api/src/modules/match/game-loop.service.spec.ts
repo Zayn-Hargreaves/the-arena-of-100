@@ -321,6 +321,7 @@ describe("GameLoopService", () => {
       expect(txUpdateSpy).toHaveBeenCalledWith({
         where: { id: "r1" },
         data: { status: RoomStatus.STARTING },
+        select: { code: true },
       });
       expect(emitSpy).toHaveBeenCalledWith(
         ServerEvent.MATCH_STARTING,

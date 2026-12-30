@@ -1485,8 +1485,11 @@ describe("PresenceService", () => {
       ]);
       // Every player is stale so both rooms WOULD be mutated if leadership held.
       vi.mocked(roomService.checkPresence).mockResolvedValue(false);
-      // Leadership CAS: still leader for room 1, lost before room 2.
-      redis.renewLease.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      // Leadership CAS: renewed during read phase, still leader for room 1, lost before room 2.
+      redis.renewLease
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false);
 
       await (service as any).sweep("node-a:5");
 
@@ -1612,6 +1615,24 @@ describe("PresenceService", () => {
       await (service as any).sweep("node-a:5");
 
       expect((service as any).hostStaleStrikes.has("rUntouched")).toBe(true);
+    });
+
+    it("skips checkPresenceBatch when a room contains only bots", async () => {
+      service.setServer(mockServer as unknown as Server);
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rBots",
+          players: [
+            { userId: "bot1", user: { isBot: true, guestId: null } },
+            { userId: "bot2", user: { isBot: false, guestId: "bot_2" } },
+          ],
+        }),
+      ]);
+
+      await (service as any).sweep("node-a:5");
+
+      expect(roomService.checkPresenceBatch).not.toHaveBeenCalled();
+      expect(roomService.removePlayerBatch).not.toHaveBeenCalled();
     });
   });
 });

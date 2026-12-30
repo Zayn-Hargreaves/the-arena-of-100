@@ -82,6 +82,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
   private pendingRecovery: PendingRecoveryEntry[] = [];
   private readonly activeRecoveryRetries = new Set<string>();
   private readonly recoveryRetryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly inFlightRecoveries = new Set<Promise<unknown>>();
   private launch: LobbyLauncher = async () => undefined;
 
   constructor(
@@ -115,6 +116,41 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
    * Idempotent: armLobbyCountdownTimer and launch are no-ops if a
    * countdown for the room is already in lobbyCountdowns.
    */
+  private trackRecovery<T>(promise: Promise<T>): Promise<T> {
+    this.inFlightRecoveries.add(promise);
+    return promise.finally(() => {
+      this.inFlightRecoveries.delete(promise);
+    });
+  }
+
+  private async restorePersistedCountdownAfterDestroy(
+    roomId: string,
+    countdownEndsAt: number,
+  ): Promise<void> {
+    try {
+      await this.persistLobbyCountdown(roomId, countdownEndsAt);
+    } catch (error) {
+      this.logger.error(
+        `Failed to restore persisted countdown for room ${roomId} during shutdown:`,
+        error,
+      );
+    }
+  }
+
+  private clearRecoveryRetryState(roomId: string): void {
+    const retryTimer = this.recoveryRetryTimers.get(roomId);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      this.recoveryRetryTimers.delete(roomId);
+    }
+    this.activeRecoveryRetries.delete(roomId);
+    if (this.pendingRecovery.length > 0) {
+      this.pendingRecovery = this.pendingRecovery.filter(
+        (entry) => entry.roomId !== roomId,
+      );
+    }
+  }
+
   private drainPendingRecovery() {
     if (this.pendingRecovery.length === 0) return;
     const buffered = this.pendingRecovery;
@@ -124,9 +160,15 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
         `Draining pending recovery for room ${entry.roomId} (expired=${entry.expired})`,
       );
       if (entry.expired) {
-        void this.clearPersistedCountdown(entry.roomId)
-          .then((cleared) => {
+        const recoveryPromise = this.clearPersistedCountdown(entry.roomId)
+          .then(async (cleared) => {
             if (this.isDestroyed) {
+              if (cleared) {
+                await this.restorePersistedCountdownAfterDestroy(
+                  entry.roomId,
+                  entry.countdownEndsAt,
+                );
+              }
               return;
             }
             if (!cleared) {
@@ -146,6 +188,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
               error,
             );
           });
+        void this.trackRecovery(recoveryPromise);
       } else {
         this.armLobbyCountdownTimer(
           entry.roomId,
@@ -231,6 +274,14 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
         );
         const cleared = await this.clearPersistedCountdown(roomId);
         if (this.isDestroyed) {
+          if (cleared) {
+            await this.trackRecovery(
+              this.restorePersistedCountdownAfterDestroy(
+                roomId,
+                countdownEndsAt,
+              ),
+            );
+          }
           return;
         }
         if (!cleared) {
@@ -240,13 +291,15 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
           this.scheduleRecoveryRetry(retryEntry);
           return;
         }
-        void this.launchWithLock(roomId, this.server, { retryEntry }).catch(
-          (error) => {
-            this.logger.error(
-              `Recovery launch failed for room ${roomId}:`,
-              error,
-            );
-          },
+        void this.trackRecovery(
+          this.launchWithLock(roomId, this.server, { retryEntry }).catch(
+            (error) => {
+              this.logger.error(
+                `Recovery launch failed for room ${roomId}:`,
+                error,
+              );
+            },
+          ),
         );
       } else {
         this.logger.warn(
@@ -451,6 +504,90 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private scheduleBusyLockRetry(
+    roomId: string,
+    server: Server,
+    entry: PendingRecoveryEntry,
+    expectedEntry?: LobbyCountdownEntry,
+  ): void {
+    if (this.activeRecoveryRetries.has(roomId)) {
+      this.logger.log(
+        `Room ${roomId} already has a pending retry; skipping busy-lock retry.`,
+      );
+      return;
+    }
+
+    const MAX_RETRIES = 5;
+    const currentRetry = entry.retryCount || 0;
+    if (currentRetry >= MAX_RETRIES) {
+      // Delegate max-retry dead-letter + safe WAITING rollback to scheduleRecoveryRetry.
+      this.scheduleRecoveryRetry({ ...entry, retryCount: MAX_RETRIES });
+      return;
+    }
+
+    const nextEntry: PendingRecoveryEntry = {
+      ...entry,
+      retryCount: currentRetry + 1,
+    };
+    const delayMs = (COUNTDOWN_LAUNCH_LOCK_TTL_SEC + 1) * 1000;
+    this.logger.log(
+      `Launch lock busy for room ${roomId}; scheduling retry ${nextEntry.retryCount}/${MAX_RETRIES} in ${delayMs}ms`,
+    );
+
+    this.activeRecoveryRetries.add(roomId);
+    const existingRetryTimer = this.recoveryRetryTimers.get(roomId);
+    if (existingRetryTimer) {
+      clearTimeout(existingRetryTimer);
+    }
+
+    const timer = setTimeout(() => {
+      this.recoveryRetryTimers.delete(roomId);
+      this.activeRecoveryRetries.delete(roomId);
+      if (this.isDestroyed) {
+        return;
+      }
+      if (expectedEntry && this.lobbyCountdowns.get(roomId) !== expectedEntry) {
+        return;
+      }
+      void this.trackRecovery(
+        (async () => {
+          try {
+            const room = await this.roomService.getRoom(roomId, {
+              skipCache: true,
+            });
+            if (
+              this.isDestroyed ||
+              (expectedEntry &&
+                this.lobbyCountdowns.get(roomId) !== expectedEntry)
+            ) {
+              return;
+            }
+            if (
+              room.status !== RoomStatus.COUNTDOWN ||
+              room.currentMatchId !== null
+            ) {
+              this.logger.log(
+                `Skipping busy-lock retry for room ${roomId}: status=${room.status}, currentMatchId=${room.currentMatchId ?? "null"}`,
+              );
+              return;
+            }
+            await this.launchWithLock(roomId, server, {
+              expectedEntry,
+              retryEntry: nextEntry,
+            });
+          } catch (error) {
+            this.logger.error(
+              `Busy-lock retry failed for room ${roomId}:`,
+              error,
+            );
+          }
+        })(),
+      );
+    }, delayMs);
+    timer.unref?.();
+    this.recoveryRetryTimers.set(roomId, timer);
+  }
+
   private async launchWithLock(
     roomId: string,
     server: Server,
@@ -462,10 +599,29 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     if (this.isDestroyed) {
       return;
     }
+    if (
+      options?.expectedEntry &&
+      this.lobbyCountdowns.get(roomId) !== options.expectedEntry
+    ) {
+      return;
+    }
     const lock = await this.acquireLaunchLock(roomId);
     if (lock.status === "busy") {
-      this.logger.log(
-        `Skipping countdown launch for room ${roomId}: launch lock not acquired`,
+      if (this.isDestroyed) {
+        return;
+      }
+      if (
+        options?.expectedEntry &&
+        this.lobbyCountdowns.get(roomId) !== options.expectedEntry
+      ) {
+        return;
+      }
+      this.scheduleBusyLockRetry(
+        roomId,
+        server,
+        options?.retryEntry ??
+          makePendingRecoveryEntry(roomId, Date.now(), true),
+        options?.expectedEntry,
       );
       return;
     }
@@ -473,10 +629,10 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       if (this.isDestroyed) {
         return;
       }
-      if (
-        options?.expectedEntry &&
-        this.lobbyCountdowns.get(roomId) === options.expectedEntry
-      ) {
+      if (options?.expectedEntry) {
+        if (this.lobbyCountdowns.get(roomId) !== options.expectedEntry) {
+          return;
+        }
         this.lobbyCountdowns.delete(roomId);
       }
       this.scheduleRecoveryRetry(
@@ -649,7 +805,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     this.recoveryRetryTimers.set(entry.roomId, timer);
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
     this.isDestroyed = true;
     for (const entry of this.lobbyCountdowns.values()) {
       if (entry.timer) {
@@ -664,6 +820,10 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     this.recoveryRetryTimers.clear();
     this.activeRecoveryRetries.clear();
     this.pendingRecovery = [];
+
+    if (this.inFlightRecoveries.size > 0) {
+      await Promise.allSettled([...this.inFlightRecoveries]);
+    }
   }
 
   private async clearLobbyCountdown(roomId: string, timer?: NodeJS.Timeout) {
@@ -671,6 +831,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(timer);
     }
 
+    this.clearRecoveryRetryState(roomId);
     this.lobbyCountdowns.delete(roomId);
     await this.clearPersistedCountdown(roomId);
   }
@@ -680,6 +841,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     if (entry?.timer) {
       clearTimeout(entry.timer);
     }
+    this.clearRecoveryRetryState(roomId);
     this.lobbyCountdowns.delete(roomId);
     void this.clearPersistedCountdown(roomId);
   }
@@ -725,7 +887,11 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
     leavingPlayerIds: string[] = [],
   ) {
     const countdown = this.lobbyCountdowns.get(roomId);
-    if (!countdown) return;
+    const hasPendingRecovery =
+      this.activeRecoveryRetries.has(roomId) ||
+      this.recoveryRetryTimers.has(roomId) ||
+      this.pendingRecovery.some((e) => e.roomId === roomId);
+    if (!countdown && !hasPendingRecovery) return;
 
     const room = await this.roomService.getRoom(roomId);
     const leavingPlayerIdsSet = new Set(leavingPlayerIds);
@@ -740,7 +906,7 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    await this.clearLobbyCountdown(roomId, countdown.timer);
+    await this.clearLobbyCountdown(roomId, countdown?.timer);
 
     await this.roomService.updateRoomStatus(roomId, RoomStatus.WAITING);
     emitWaitingRoomState(roomId, server, "PLAYER_LEFT", RoomStatus.WAITING);

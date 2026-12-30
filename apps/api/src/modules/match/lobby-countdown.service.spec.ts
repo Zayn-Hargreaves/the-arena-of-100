@@ -1688,6 +1688,80 @@ describe("LobbyCountdownService", () => {
           vi.useRealTimers();
         }
       });
+
+      it("stops pending recovery and launchWithLock when destroyed mid-flight", async () => {
+        const { svc, redis } = buildLobbyCountdown();
+        let resolveClear!: (v: boolean) => void;
+        vi.spyOn(svc as any, "clearPersistedCountdown").mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              resolveClear = resolve;
+            }),
+        );
+        const launchSpy = vi.fn().mockResolvedValue({ id: "m1" });
+        const retrySpy = vi.spyOn(svc as any, "scheduleRecoveryRetry");
+        svc.setLauncher(launchSpy);
+        svc.setServer(mockServer);
+
+        (svc as any).pendingRecovery.push({
+          roomId: "room-destroy",
+          countdownEndsAt: Date.now() - 1000,
+          expired: true,
+          retryCount: 0,
+        });
+        (svc as any).drainPendingRecovery();
+
+        svc.onModuleDestroy();
+        resolveClear(true);
+        await Promise.resolve();
+
+        // Direct launchWithLock while destroyed returns early without acquiring lock.
+        await (svc as any).launchWithLock("room-destroy", mockServer);
+        expect(launchSpy).not.toHaveBeenCalled();
+        expect(retrySpy).not.toHaveBeenCalled();
+
+        // Destroyed while acquireLaunchLock rejects -> skips retry scheduling.
+        (svc as any).isDestroyed = false;
+        redis.getClient().set.mockImplementationOnce(async () => {
+          svc.onModuleDestroy();
+          throw new Error("redis down on destroy");
+        });
+        await (svc as any).launchWithLock("room-destroy-err", mockServer);
+        expect(retrySpy).not.toHaveBeenCalled();
+
+        // scheduleRecoveryRetry clears any stale handle left in recoveryRetryTimers
+        const staleTimer = setTimeout(() => {}, 10_000);
+        const clearSpy = vi.spyOn(global, "clearTimeout");
+        (svc as any).recoveryRetryTimers.set("room-stale-timer", staleTimer);
+        (svc as any).activeRecoveryRetries.delete("room-stale-timer");
+        (svc as any).scheduleRecoveryRetry({
+          roomId: "room-stale-timer",
+          countdownEndsAt: Date.now() - 1000,
+          expired: true,
+          retryCount: 0,
+        });
+        expect(clearSpy).toHaveBeenCalledWith(staleTimer);
+        clearSpy.mockRestore();
+        svc.onModuleDestroy();
+
+        // onModuleInit recovery aborts when destroyed while awaiting clearPersistedCountdown
+        const { svc: svc2, redis: redis2 } = buildLobbyCountdown({
+          smembers: ["room-init-destroy"],
+          get: String(Date.now() - 1000),
+        });
+        void redis2;
+        const launchSpy2 = vi.fn().mockResolvedValue({ id: "m2" });
+        svc2.setLauncher(launchSpy2);
+        svc2.setServer(mockServer);
+        vi.spyOn(svc2 as any, "clearPersistedCountdown").mockImplementationOnce(
+          async () => {
+            svc2.onModuleDestroy();
+            return true;
+          },
+        );
+        await svc2.onModuleInit();
+        expect(launchSpy2).not.toHaveBeenCalled();
+      });
     });
   });
 });

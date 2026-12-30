@@ -157,5 +157,25 @@ describe("bot-reservation.store", () => {
       expect(client.defineCommand).toHaveBeenCalledTimes(2);
       expect(redis.eval).not.toHaveBeenCalled();
     });
+
+    it("falls back to redis.eval when getClient returns non-object or defineCommand does not attach method", async () => {
+      const redisNullClient = {
+        getClient: vi.fn(() => null),
+        eval: vi.fn().mockResolvedValueOnce(["b1"]),
+      } as unknown as RedisService;
+      expect(
+        await reserveAvailableBots(redisNullClient, ["b1"], "r1", 1),
+      ).toEqual(["b1"]);
+      expect(redisNullClient.eval).toHaveBeenCalledTimes(1);
+
+      const brokenClient = { defineCommand: vi.fn() };
+      const redisBroken = {
+        getClient: vi.fn(() => brokenClient),
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      expect(await releaseBotReservations(redisBroken, ["b1"], "r1")).toBe(1);
+      expect(brokenClient.defineCommand).toHaveBeenCalledTimes(1);
+      expect(redisBroken.eval).toHaveBeenCalledTimes(1);
+    });
   });
 });

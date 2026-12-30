@@ -11,6 +11,7 @@ import {
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
+import { RoomCacheStore } from "../room/room-cache.store";
 import { MatchOwnershipService } from "./match-ownership.service";
 import { ownerKey, fenceKey } from "./match-ownership.store";
 import { releaseRoomBotReservationsBestEffort } from "../matchmaking/bot-reservation.store";
@@ -176,11 +177,15 @@ export class MatchService implements OnModuleDestroy {
   private nextInvalidationEpoch = 0;
   private isDestroyed = false;
 
+  private readonly roomCache: RoomCacheStore;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
     private readonly matchOwnership: MatchOwnershipService,
-  ) {}
+  ) {
+    this.roomCache = new RoomCacheStore(redis);
+  }
 
   // Create match from room
   async createMatch(roomId: string) {
@@ -234,13 +239,18 @@ export class MatchService implements OnModuleDestroy {
     this.stateMachines.set(match.id, stateMachine);
 
     // Update room status
-    await this.prisma.room.update({
+    const updatedRoom = await this.prisma.room.update({
       where: { id: roomId },
       data: {
         status: RoomStatus.STARTING,
         currentMatchId: match.id,
       },
+      select: { code: true },
     });
+    await Promise.all([
+      this.roomCache.invalidateRoomDetails(roomId, updatedRoom?.code),
+      this.roomCache.invalidatePublicRooms(),
+    ]);
 
     // Persist state machine to Redis for crash recovery. This is the explicit
     // bootstrap write: it runs BEFORE ownership is acquired (no owner/fence/
@@ -1087,9 +1097,10 @@ export class MatchService implements OnModuleDestroy {
       }
 
       // 3. Update room status to FINISHED
-      await tx.room.update({
+      const updatedRoom = await tx.room.update({
         where: { id: roomId },
         data: { status: RoomStatus.FINISHED },
+        select: { code: true },
       });
 
       // 4. Fetch the canonical match row before committing
@@ -1097,10 +1108,10 @@ export class MatchService implements OnModuleDestroy {
         where: { id: matchId },
       });
 
-      return { match, claimed: true };
+      return { match, claimed: true, roomCode: updatedRoom?.code };
     });
 
-    const { match, claimed } = txResult;
+    const { match, claimed, roomCode } = txResult;
     if (!claimed) {
       return match;
     }
@@ -1121,6 +1132,29 @@ export class MatchService implements OnModuleDestroy {
     // is functionally clean for new requests.
     await this.cleanupMatchRedisState(matchId);
     await releaseRoomBotReservationsBestEffort(this.redis, roomId, this.logger);
+
+    // Invalidate room details + public rooms caches after commit (bounded so a
+    // hung Redis eval cannot stall finishMatch cleanup).
+    let roomCacheTimeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all([
+          this.roomCache.invalidateRoomDetails(roomId, roomCode),
+          this.roomCache.invalidatePublicRooms(),
+        ]),
+        new Promise<void>((resolve) => {
+          roomCacheTimeout = setTimeout(
+            resolve,
+            GENERATION_INVALIDATION_TIMEOUT_MS,
+          );
+          roomCacheTimeout.unref?.();
+        }),
+      ]);
+    } finally {
+      if (roomCacheTimeout) {
+        clearTimeout(roomCacheTimeout);
+      }
+    }
 
     // Only after Redis is clean do we drop the in-memory entry.
     this.stateMachines.delete(matchId);

@@ -49,6 +49,21 @@ const HAS_ACTIVE_WORKER_BATCHES_COMMAND = "mmHasActiveWorkerBatches";
 const ADD_TICKET_COMMAND = "mmAddTicket";
 const REMOVE_TICKET_IF_SOCKET_COMMAND = "mmRemoveTicketIfSocket";
 const ATOMIC_POP_TICKETS_COMMAND = "mmAtomicPopTickets";
+const PRUNE_STALE_TICKET_COMMAND = "mmPruneStaleTicket";
+
+const PRUNE_STALE_TICKET_LUA = `
+  local current = redis.call('GET', KEYS[2])
+  if ARGV[2] == 'missing' then
+    if not current then
+      return redis.call('ZREM', KEYS[1], ARGV[1])
+    end
+    return 0
+  end
+  if current == ARGV[3] then
+    return redis.call('ZREM', KEYS[1], ARGV[1])
+  end
+  return 0
+`;
 
 const REMOVE_TICKET_IF_SOCKET_LUA = `
   local raw = redis.call('GET', KEYS[1])
@@ -243,6 +258,7 @@ const registeredHasActiveWorkerBatchesClients = new WeakSet<object>();
 const registeredAddTicketClients = new WeakSet<object>();
 const registeredRemoveClients = new WeakSet<object>();
 const registeredPopClients = new WeakSet<object>();
+const registeredPruneClients = new WeakSet<object>();
 
 function assertBinaryLuaReply(operation: string, result: unknown): boolean {
   if (result !== 0 && result !== 1) {
@@ -651,7 +667,10 @@ export class MatchmakingQueueStore {
 
     const userIds = Array.from(new Set(rawUserIds));
     const activeTickets: MatchmakingTicket[] = [];
-    const staleUserIds: string[] = [];
+    const staleEntries: Array<
+      | { userId: string; kind: "missing" }
+      | { userId: string; kind: "raw"; raw: string }
+    > = [];
 
     for (let offset = 0; offset < userIds.length; offset += effectivePageSize) {
       const pageIds = userIds.slice(offset, offset + effectivePageSize);
@@ -664,21 +683,25 @@ export class MatchmakingQueueStore {
         const raw = payloads[i];
         const userId = pageIds[i];
         if (!raw) {
-          staleUserIds.push(userId);
+          staleEntries.push({ userId, kind: "missing" });
         } else {
           try {
             activeTickets.push(JSON.parse(raw) as MatchmakingTicket);
           } catch {
-            staleUserIds.push(userId);
+            staleEntries.push({ userId, kind: "raw", raw });
           }
         }
       }
     }
 
-    if (staleUserIds.length > 0) {
-      await this.pruneStaleTickets(client, staleUserIds, effectivePageSize);
+    if (staleEntries.length > 0) {
+      const prunedCount = await this.pruneStaleTickets(
+        client,
+        staleEntries,
+        effectivePageSize,
+      );
       this.logger.debug(
-        `Pruned ${staleUserIds.length} stale tickets from matchmaking queue`,
+        `Pruned ${prunedCount}/${staleEntries.length} stale tickets from matchmaking queue`,
       );
     }
 
@@ -687,18 +710,52 @@ export class MatchmakingQueueStore {
 
   private async pruneStaleTickets(
     client: ReturnType<RedisService["getClient"]>,
-    staleUserIds: string[],
+    staleEntries: Array<
+      | { userId: string; kind: "missing" }
+      | { userId: string; kind: "raw"; raw: string }
+    >,
     batchSize: number,
     offset = 0,
-  ): Promise<void> {
-    if (offset >= staleUserIds.length) return;
-    const batch = staleUserIds.slice(offset, offset + batchSize);
-    await client.zrem(MATCHMAKING_QUEUE_ZSET, ...batch);
-    await this.pruneStaleTickets(
+    prunedTotal = 0,
+  ): Promise<number> {
+    if (offset >= staleEntries.length) return prunedTotal;
+    const batch = staleEntries.slice(offset, offset + batchSize);
+    const hasLua = ensureLuaCommand(
+      client as object,
+      registeredPruneClients,
+      PRUNE_STALE_TICKET_COMMAND,
+      PRUNE_STALE_TICKET_LUA,
+    );
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        const ticketKey = `${MATCHMAKING_TICKET_PREFIX}${entry.userId}`;
+        const keys = [MATCHMAKING_QUEUE_ZSET, ticketKey];
+        const args =
+          entry.kind === "missing"
+            ? [entry.userId, "missing", ""]
+            : [entry.userId, "raw", entry.raw];
+        const reply = hasLua
+          ? await (
+              (client as unknown as LuaCapableClient)[
+                PRUNE_STALE_TICKET_COMMAND
+              ] as (...params: Array<string | number>) => Promise<unknown>
+            )(keys.length, ...keys, ...args)
+          : await client.eval(
+              PRUNE_STALE_TICKET_LUA,
+              keys.length,
+              ...keys,
+              ...args,
+            );
+        return Number(reply) > 0 ? 1 : 0;
+      }),
+    );
+    const batchPruned = results.reduce((sum, n) => sum + n, 0);
+    return this.pruneStaleTickets(
       client,
-      staleUserIds,
+      staleEntries,
       batchSize,
       offset + batch.length,
+      prunedTotal + batchPruned,
     );
   }
 

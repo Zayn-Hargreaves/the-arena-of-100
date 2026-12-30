@@ -17,6 +17,7 @@ import { QuestionService } from "../question/question.service";
 import { RoomService } from "../room/room.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
+import { RoomCacheStore } from "../room/room-cache.store";
 import { MatchRoundRunner } from "./match-round-runner";
 import { LobbyCountdownService } from "./lobby-countdown.service";
 import { MatchOwnershipService } from "./match-ownership.service";
@@ -74,6 +75,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private disposeSubscriberReadyListener: (() => void) | null = null;
   private readonly onRoomStopMessage = (raw: string): Promise<void> =>
     this.handleRoomStopMessage(raw);
+  private readonly roomCache: RoomCacheStore;
 
   constructor(
     private readonly matchService: MatchService,
@@ -97,6 +99,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     // Cross-node admin room-termination stop signal subscriber.
     private readonly redis: RedisService,
   ) {
+    this.roomCache = new RoomCacheStore(redis);
     this.roundRunner = new MatchRoundRunner(
       matchService,
       questionService,
@@ -584,7 +587,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     // the `match.id` yet — `createMatch` owns that field. Setting
     // `status = STARTING` is sufficient to make the race window
     // observable to concurrent callers.
-    await this.prisma.$transaction(async (tx) => {
+    const updatedRoom = await this.prisma.$transaction(async (tx) => {
       const lockedRoom = await tx.$queryRaw<
         Array<{
           id: string;
@@ -623,11 +626,16 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         throw new RoomError(ErrorCode.ROOM_ALREADY_STARTED);
       }
       assertCanLaunch?.();
-      await tx.room.update({
+      return tx.room.update({
         where: { id: roomId },
         data: { status: RoomStatus.STARTING },
+        select: { code: true },
       });
     });
+    await Promise.all([
+      this.roomCache.invalidateRoomDetails(roomId, updatedRoom?.code),
+      this.roomCache.invalidatePublicRooms(),
+    ]);
   }
 
   private isRaceLostError(error: unknown): boolean {

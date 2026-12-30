@@ -1014,8 +1014,16 @@ describe("RoomCacheStore", () => {
       });
     });
 
-    it("returns discriminated ERROR on corrupt JSON or Redis error in getRoomDetails", async () => {
+    it("returns discriminated ERROR on corrupt JSON, invalid envelope, or Redis error in getRoomDetails", async () => {
       vi.mocked(redis.mget).mockResolvedValueOnce(["{not-json", "1"]);
+      await expect(store.getRoomDetails("r1")).resolves.toMatchObject({
+        status: "error",
+      });
+
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ wrong: true }),
+        "1",
+      ]);
       await expect(store.getRoomDetails("r1")).resolves.toMatchObject({
         status: "error",
       });
@@ -1024,6 +1032,22 @@ describe("RoomCacheStore", () => {
       await expect(store.getRoomDetails("r1")).resolves.toMatchObject({
         status: "error",
       });
+    });
+
+    it("returns false and warns when writeGuardedCache fails on Redis error or getClient is absent", async () => {
+      vi.mocked(redis.eval).mockRejectedValueOnce(new Error("write boom"));
+      await expect(store.setRoomDetails("r1", baseRoom, "1")).resolves.toBe(
+        false,
+      );
+
+      const noGetClientRedis = {
+        eval: vi.fn().mockResolvedValueOnce(1),
+      } as unknown as RedisService;
+      const fallbackStore = new RoomCacheStore(noGetClientRedis);
+      await expect(
+        fallbackStore.setRoomDetails("r1", baseRoom, "1"),
+      ).resolves.toBe(true);
+      expect(noGetClientRedis.eval).toHaveBeenCalledTimes(1);
     });
 
     it("invalidates room details and optional code index by incrementing generation and deleting key", async () => {

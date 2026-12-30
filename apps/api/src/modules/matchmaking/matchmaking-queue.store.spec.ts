@@ -160,7 +160,15 @@ describe("MatchmakingQueueStore", () => {
     const tickets = await store.getAllTickets();
     expect(tickets).toHaveLength(1);
     expect(tickets[0].userId).toBe("u1");
-    expect(mockClient.zrem).toHaveBeenCalledWith(MATCHMAKING_QUEUE_ZSET, "u2");
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREM"),
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u2`,
+      "u2",
+      "missing",
+      "",
+    );
   });
 
   it("atomically pops tickets via Lua script", async () => {
@@ -700,10 +708,23 @@ describe("MatchmakingQueueStore", () => {
       3,
       `${MATCHMAKING_TICKET_PREFIX}u5`,
     );
-    expect(mockClient.zrem).toHaveBeenCalledWith(
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREM"),
+      2,
       MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u2`,
       "u2",
+      "missing",
+      "",
+    );
+    expect(mockClient.eval).toHaveBeenCalledWith(
+      expect.stringContaining("ZREM"),
+      2,
+      MATCHMAKING_QUEUE_ZSET,
+      `${MATCHMAKING_TICKET_PREFIX}u4`,
       "u4",
+      "raw",
+      "bad-json",
     );
   });
 
@@ -755,5 +776,18 @@ describe("MatchmakingQueueStore", () => {
       "u1",
     );
     expect(evalShaClient.eval).not.toHaveBeenCalled();
+  });
+
+  it("falls back to client.eval when defineCommand does not attach the method", async () => {
+    const brokenClient: any = {
+      defineCommand: vi.fn(),
+      eval: vi.fn().mockResolvedValueOnce(1),
+    };
+    mockRedis.getClient.mockReturnValue(brokenClient);
+
+    const removed = await store.removeTicket("u1", "s1");
+    expect(removed).toBe(true);
+    expect(brokenClient.defineCommand).toHaveBeenCalledTimes(1);
+    expect(brokenClient.eval).toHaveBeenCalledTimes(1);
   });
 });

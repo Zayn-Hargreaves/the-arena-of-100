@@ -2540,6 +2540,41 @@ describe("RoomService", () => {
       expect(prisma.room.findUnique).not.toHaveBeenCalled();
     });
 
+    it("invalidates stale code index and falls back to DB when cached roomId is not found", async () => {
+      vi.mocked(redis.mget)
+        .mockResolvedValueOnce([
+          JSON.stringify({ gen: "1", data: "r-stale" }),
+          "1",
+        ])
+        .mockResolvedValueOnce([null, "1"]);
+      vi.mocked(prisma.room.findUnique)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: "r-fresh", code: "ABC" } as any);
+      vi.mocked(redis.eval).mockResolvedValue(1);
+
+      const result = await service.getRoomByCode("ABC");
+      expect(result).toEqual({ id: "r-fresh", code: "ABC" });
+      expect(redis.eval).toHaveBeenCalledWith(
+        expect.stringContaining("INCR"),
+        ["room:code:ABC", "room:code:gen:ABC"],
+        [expect.any(String)],
+      );
+    });
+
+    it("rethrows non-ROOM_NOT_FOUND errors thrown while reading room from cached code index", async () => {
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify({ gen: "1", data: "r1" }),
+        "1",
+      ]);
+      vi.spyOn(service, "getRoom").mockRejectedValueOnce(
+        new Error("DB connection lost"),
+      );
+
+      await expect(service.getRoomByCode("ABC")).rejects.toThrow(
+        "DB connection lost",
+      );
+    });
+
     it("throws ROOM_NOT_FOUND when not found", async () => {
       vi.mocked(prisma.room.findUnique).mockResolvedValue(null);
       await expect(service.getRoomByCode("INVALID")).rejects.toMatchObject({
@@ -2854,10 +2889,9 @@ describe("RoomService", () => {
 
       expect(prisma.room.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
+          where: expect.objectContaining({ id: { gt: "r200" } }),
           orderBy: { id: "asc" },
           take: MAX_ACTIVE_ROOMS_LIMIT,
-          cursor: { id: "r200" },
-          skip: 1,
         }),
       );
     });

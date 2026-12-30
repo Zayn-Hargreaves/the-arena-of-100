@@ -116,6 +116,7 @@ describe("MatchService", () => {
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r1" },
         data: { currentMatchId: "m1", status: "STARTING" },
+        select: { code: true },
       });
       expect(redis.set).toHaveBeenCalled(); // persistStateMachine
     });
@@ -1350,6 +1351,7 @@ describe("MatchService", () => {
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r1" },
         data: { status: "FINISHED" },
+        select: { code: true },
       });
       // Redis state cleaned
       expect(redis.del).toHaveBeenCalledWith("match:state:m1");
@@ -1404,6 +1406,7 @@ describe("MatchService", () => {
       expect(prisma.room.update).toHaveBeenCalledWith({
         where: { id: "r1" },
         data: { status: "FINISHED" },
+        select: { code: true },
       });
       // Since it ended naturally, buildScoreUpdateOps runs and calls updateMany for players
       expect(prisma.matchPlayer.updateMany).toHaveBeenCalled();
@@ -1817,12 +1820,19 @@ describe("MatchService", () => {
         roomId: "r_backoff",
       } as any);
 
-      // Fail attempts 1, 2, 3
-      vi.mocked(redis.eval)
-        .mockRejectedValueOnce(new Error("Redis error 1"))
-        .mockRejectedValueOnce(new Error("Redis error 2"))
-        .mockRejectedValueOnce(new Error("Redis error 3"))
-        .mockResolvedValue(4 as any);
+      // Fail attempts 1, 2, 3 of INCR_MATCH_GENERATION_SCRIPT (room cache
+      // invalidation also invokes redis.eval during finishMatch).
+      let genAttempt = 0;
+      vi.mocked(redis.eval).mockImplementation(async (script) => {
+        if (script === INCR_MATCH_GENERATION_SCRIPT) {
+          genAttempt += 1;
+          if (genAttempt <= 3) {
+            throw new Error(`Redis error ${genAttempt}`);
+          }
+          return 4;
+        }
+        return 1;
+      });
 
       await service.finishMatch("m_backoff", "u1", "r_backoff");
       expect(service.hasPendingGenerationInvalidation("m_backoff")).toBe(true);
@@ -1884,7 +1894,12 @@ describe("MatchService", () => {
 
       // Advance time further to confirm no further retries occur
       await vi.advanceTimersByTimeAsync(2000);
-      expect(redis.eval).toHaveBeenCalledTimes(5);
+      const genCalls = vi
+        .mocked(redis.eval)
+        .mock.calls.filter(
+          ([script]) => script === INCR_MATCH_GENERATION_SCRIPT,
+        );
+      expect(genCalls).toHaveLength(5);
     });
 
     it("handles two overlapping invalidations on the same matchId without orphan timers or premature state clearing", async () => {
@@ -1942,8 +1957,13 @@ describe("MatchService", () => {
 
       // Advance timers — no further retry should run
       await vi.advanceTimersByTimeAsync(5000);
-      // Redis.eval only called once for the initial attempt
-      expect(redis.eval).toHaveBeenCalledTimes(1);
+      // INCR_MATCH_GENERATION_SCRIPT only called once for the initial attempt
+      const genCalls = vi
+        .mocked(redis.eval)
+        .mock.calls.filter(
+          ([script]) => script === INCR_MATCH_GENERATION_SCRIPT,
+        );
+      expect(genCalls).toHaveLength(1);
     });
 
     it("bounds a never-resolving redis.eval in finishMatch so cleanup still runs and retries recover", async () => {

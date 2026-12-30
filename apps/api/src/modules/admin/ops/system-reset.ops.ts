@@ -8,6 +8,11 @@ import { Logger } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { SYSTEM_RESET_DB_LOCK_NAME } from "../../room/room.service";
+import {
+  PUBLIC_ROOMS_CACHE_GEN_KEY,
+  PUBLIC_ROOMS_CACHE_KEY,
+  ROOM_CACHE_GEN_TTL_SECONDS,
+} from "../../room/room-cache.store";
 import { MATCHMAKING_RESET_LOCK_KEY } from "../../matchmaking/matchmaking-queue.store";
 import { appendAudit } from "./admin-audit.ops";
 
@@ -473,6 +478,28 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     // Intentionally preserves `refresh:*` (sessions), `daily:*`, `throttle:*`,
     // `leaderboard:*` (derived from User rows), and cluster leader leases.
     const roomDeleted = await scanAndDelete("room:*", "room");
+    // Public room list cache uses plural `rooms:public:*` keys, so bump the
+    // generation guard first (invalidating in-flight readers) and delete the
+    // cached list plus any other `rooms:public:*` entries (excluding the newly
+    // bumped gen key so it cannot reset back to "0").
+    assertResetLeaseHeld();
+    if (typeof client.incr === "function") {
+      await client.incr(PUBLIC_ROOMS_CACHE_GEN_KEY);
+      if (typeof client.expire === "function") {
+        await client.expire(
+          PUBLIC_ROOMS_CACHE_GEN_KEY,
+          ROOM_CACHE_GEN_TTL_SECONDS,
+        );
+      }
+    }
+    const publicRoomsDeleted = await deleteKeysIfLeaseHeld(
+      client as unknown as ResetDeleteCommandClient,
+      [PUBLIC_ROOMS_CACHE_KEY],
+      resetToken,
+      resetLockAcquired && Boolean(deps.matchmakingCoordinator),
+    );
+    redisKeysDeleted.room += publicRoomsDeleted;
+    redisKeysDeleted.total += publicRoomsDeleted;
     const matchDeleted = await scanAndDelete("match:*", "match");
     const botDeleted = await scanAndDelete("bot:*", "bot");
     const cacheMatchDeleted = await scanAndDelete(

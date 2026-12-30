@@ -506,14 +506,16 @@ export class RoomService {
     // a RoomPlayer row. The no-op rejoin and spectator fallback paths
     // deliberately skip sadd/hincrby to keep cached playerCount
     // consistent with the authoritative DB.
+    let shouldSkipRoomCache = false;
     if (didCreate) {
       // Invalidate derived caches immediately after DB commit so subsequent
       // Redis errors (snapshot increment / auto-left cleanup / sadd) cannot
       // leave stale room details or public room list entries behind.
-      await Promise.all([
+      const [detailsInvalidated] = await Promise.all([
         this.cache.invalidateRoomDetails(room.id),
         this.cache.invalidatePublicRooms(),
       ]);
+      shouldSkipRoomCache = !detailsInvalidated;
       if (!joinSnapshotBaseline) {
         // readSnapshotBaselineWithTimeout failed or timed out because Redis
         // is slow/unresponsive. Keep the pending marker and defer reconcile so
@@ -573,7 +575,10 @@ export class RoomService {
       );
     }
 
-    const updatedRoom = await this.getRoom(room.id);
+    const updatedRoom = await this.getRoom(
+      room.id,
+      shouldSkipRoomCache ? { skipCache: true } : undefined,
+    );
     return {
       ...updatedRoom,
       joined: didCreate,
@@ -1878,6 +1883,7 @@ export class RoomService {
             RoomStatus.IN_GAME,
           ],
         },
+        ...(options?.cursor ? { id: { gt: options.cursor } } : {}),
       },
       include: {
         players: {
@@ -1888,7 +1894,6 @@ export class RoomService {
       },
       orderBy: { id: "asc" },
       take,
-      ...(options?.cursor ? { cursor: { id: options.cursor }, skip: 1 } : {}),
     });
   }
 

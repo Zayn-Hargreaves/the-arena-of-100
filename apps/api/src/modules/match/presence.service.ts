@@ -549,12 +549,11 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
 
   private async checkEligibleRoomsBounded(
     eligibleRooms: Awaited<ReturnType<RoomService["getActiveRooms"]>>,
-  ): Promise<
-    Array<{
-      room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number];
-      staleResult: { stalePlayerIds: string[]; isHostStale: boolean };
-    }>
-  > {
+    token: string,
+  ): Promise<Array<{
+    room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number];
+    staleResult: { stalePlayerIds: string[]; isHostStale: boolean };
+  }> | null> {
     const results: Array<{
       room: Awaited<ReturnType<RoomService["getActiveRooms"]>>[number];
       staleResult: { stalePlayerIds: string[]; isHostStale: boolean };
@@ -564,8 +563,17 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     for (let i = 0; i < eligibleRooms.length; i += SWEEP_CHECK_CONCURRENCY) {
       chunks.push(eligibleRooms.slice(i, i + SWEEP_CHECK_CONCURRENCY));
     }
+    let aborted = false;
     await chunks.reduce<Promise<void>>(async (chain, chunk) => {
       await chain;
+      if (aborted) return;
+      if (!(await this.stillLeader(token))) {
+        this.logger.warn(
+          `presence sweep: leadership lost during read phase (token ${token}); aborting sweep`,
+        );
+        aborted = true;
+        return;
+      }
       const chunkResults = await Promise.all(
         chunk.map(async (room) => ({
           room,
@@ -574,7 +582,7 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
       );
       results.push(...chunkResults);
     }, Promise.resolve());
-    return results;
+    return aborted ? null : results;
   }
 
   private async sweep(token: string) {
@@ -641,7 +649,13 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Read-only phase: batch presence checks across rooms with bounded concurrency.
-    const checkedRooms = await this.checkEligibleRoomsBounded(eligibleRooms);
+    const checkedRooms = await this.checkEligibleRoomsBounded(
+      eligibleRooms,
+      token,
+    );
+    if (!checkedRooms) {
+      return false;
+    }
 
     // Mutation phase: re-assert leadership before mutating each room so a demoted
     // ex-leader aborts immediately before touching the next room.

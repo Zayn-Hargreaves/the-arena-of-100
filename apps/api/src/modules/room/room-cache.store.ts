@@ -580,7 +580,7 @@ export class RoomCacheStore {
     valueKey: string,
     genKey: string,
     label: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.evalScript(
         ROOM_LUA_COMMANDS.INCR_GEN_AND_DEL,
@@ -588,12 +588,14 @@ export class RoomCacheStore {
         [valueKey, genKey],
         [String(ROOM_CACHE_GEN_TTL_SECONDS)],
       );
+      return true;
     } catch (error) {
       this.logger.warn(
         `Failed to invalidate ${label}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      return false;
     }
   }
 
@@ -643,8 +645,8 @@ export class RoomCacheStore {
     );
   }
 
-  async invalidateRoomDetails(roomId: string, code?: string): Promise<void> {
-    const deletes: Promise<unknown>[] = [
+  async invalidateRoomDetails(roomId: string, code?: string): Promise<boolean> {
+    const deletes: Promise<boolean>[] = [
       this.invalidateGuardedCache(
         roomDetailsKey(roomId),
         roomDetailsGenKey(roomId),
@@ -654,11 +656,12 @@ export class RoomCacheStore {
     if (code) {
       deletes.push(this.invalidateRoomCodeIndex(code));
     }
-    await Promise.all(deletes);
+    const results = await Promise.all(deletes);
+    return results.every(Boolean);
   }
 
-  async invalidateRoomCodeIndex(code: string): Promise<void> {
-    await this.invalidateGuardedCache(
+  async invalidateRoomCodeIndex(code: string): Promise<boolean> {
+    return this.invalidateGuardedCache(
       roomCodeIndexKey(code),
       roomCodeIndexGenKey(code),
       `room code index cache for ${code}`,
@@ -687,8 +690,8 @@ export class RoomCacheStore {
     );
   }
 
-  async invalidatePublicRooms(): Promise<void> {
-    await this.invalidateGuardedCache(
+  async invalidatePublicRooms(): Promise<boolean> {
+    return this.invalidateGuardedCache(
       PUBLIC_ROOMS_CACHE_KEY,
       PUBLIC_ROOMS_CACHE_GEN_KEY,
       "public rooms cache",
