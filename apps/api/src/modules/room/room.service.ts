@@ -1578,9 +1578,9 @@ export class RoomService {
     if (!options?.skipCache) {
       const cached =
         await this.cache.getRoomDetails<
-          Awaited<ReturnType<RoomService["fetchRoomById"]>>
+          NonNullable<Awaited<ReturnType<RoomService["fetchRoomById"]>>>
         >(roomId);
-      if (cached.status === "ok") {
+      if (cached.status === "ok" && cached.value) {
         return cached.value;
       }
       if (cached.status === "missing") {
