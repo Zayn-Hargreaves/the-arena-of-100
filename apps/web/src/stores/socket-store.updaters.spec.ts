@@ -3353,6 +3353,64 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       }
     });
 
+    it("applyCardResolvedState normalizes DELAY_RENDER deadline on live duplicate-ID update", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_000);
+      try {
+        const delayEvent: CardEffectEvent = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-5",
+          offerSeqNo: 2,
+          playedByPlayerId: "p2",
+          targetPlayerIds: ["p1"],
+          effect: { kind: "DELAY_RENDER", delayMs: 3000, targetCount: 1 },
+          resolution: "MUTATION",
+          serverTimestamp: 8500, // expires at 11500 (1500ms left)
+          expiresAtServer: null,
+          remainingMs: null,
+        };
+        const baseState = makeState({
+          userId: "p1",
+          lastSeenSeqNo: 0,
+          match: {
+            id: "m1",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+          },
+          cardState: { ...INITIAL_CARD_STATE },
+        });
+
+        const afterReplay = applyCardResolvedState(baseState, delayEvent, {
+          isReplay: true,
+        });
+        const mergedState: SocketState = {
+          ...baseState,
+          cardState: {
+            ...baseState.cardState,
+            ...afterReplay.cardState,
+          },
+        };
+
+        const afterLive = applyCardResolvedState(mergedState, delayEvent);
+        expect(afterLive.cardState?.activeRoundEffects).toHaveLength(1);
+        expect(
+          afterLive.cardState?.activeRoundEffects?.[0]?.expiresAtServer,
+        ).toBe(11500);
+        expect(afterLive.cardState?.activeRoundEffects?.[0]?.remainingMs).toBe(
+          1500,
+        );
+        expect(afterLive.cardState?.lastResolvedEffect?.expiresAtServer).toBe(
+          11500,
+        );
+        expect(afterLive.cardState?.lastResolvedEffect?.remainingMs).toBe(1500);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("applyEventBatchState folds SECOND_CHANCE_CONSUMED after CARD_RESOLVED(SECOND_CHANCE)", () => {
       const secondChanceEvent: CardEffectEvent = {
         matchId: "m1",

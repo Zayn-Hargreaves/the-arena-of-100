@@ -680,22 +680,25 @@ export class MatchRoundRunner {
         // admin/disband termination semantics.
         if (!roomId) {
           this.logger.warn(
-            `resumeMatchLoop: match ${matchId} is FINISHED with empty roomId; handing off for recovery without releasing match:active or disposing stream`,
+            `resumeMatchLoop: match ${matchId} is FINISHED with empty roomId; throwing so recovery coordinator retries/dead-letters with lease held`,
           );
-          this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
-          this.matchService.evictStateMachine?.(matchId);
-          this.deregisterCommandConsumer?.(matchId);
-          await this.ownership.handoffForRecovery(matchId);
-          return;
+          throw new Error(
+            `Cannot finalize FINISHED match ${matchId}: roomId is empty`,
+          );
         }
         {
           const isAdminTermination = state.terminationReason === "ADMIN";
-          await this.matchService.finishMatch(
+          const winnerId = isAdminTermination ? null : (state.winnerId ?? null);
+          const finishedMatch = await this.matchService.finishMatch(
             matchId,
-            isAdminTermination ? null : (state.winnerId ?? null),
+            winnerId,
             roomId,
             isAdminTermination,
+            true,
           );
+          if (finishedMatch !== null) {
+            emitMatchFinished(server, roomId, matchId, state, winnerId);
+          }
         }
         this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
         await this.ownership.release(matchId);

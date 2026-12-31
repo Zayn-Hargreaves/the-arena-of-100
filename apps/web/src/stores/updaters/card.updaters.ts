@@ -283,9 +283,9 @@ export function applyCardResolvedState(
     };
   }
 
+  const now = options?.now ?? Date.now();
   let resolvedData = data;
   if (options?.isReplay) {
-    const now = options.now ?? Date.now();
     const isExpiredTemporary =
       data.resolution === "TEMPORARY" &&
       data.expiresAtServer != null &&
@@ -321,22 +321,23 @@ export function applyCardResolvedState(
         },
       };
     }
-    if (data.resolution === "TEMPORARY" && data.expiresAtServer != null) {
-      resolvedData = {
-        ...data,
-        remainingMs: data.expiresAtServer - now,
-      } as unknown as CardEffectEvent;
-    } else if (
-      data.effect.kind === "DELAY_RENDER" &&
-      data.expiresAtServer == null
-    ) {
-      const expiresAt = data.serverTimestamp + data.effect.delayMs;
-      resolvedData = {
-        ...data,
-        expiresAtServer: expiresAt,
-        remainingMs: expiresAt - now,
-      } as unknown as CardEffectEvent;
-    }
+  }
+
+  if (data.resolution === "TEMPORARY" && data.expiresAtServer != null) {
+    resolvedData = {
+      ...data,
+      remainingMs: data.expiresAtServer - now,
+    } as unknown as CardEffectEvent;
+  } else if (
+    data.effect.kind === "DELAY_RENDER" &&
+    data.expiresAtServer == null
+  ) {
+    const expiresAt = data.serverTimestamp + data.effect.delayMs;
+    resolvedData = {
+      ...data,
+      expiresAtServer: expiresAt,
+      remainingMs: expiresAt - now,
+    } as unknown as CardEffectEvent;
   }
 
   const effectId = getEffectId(resolvedData);

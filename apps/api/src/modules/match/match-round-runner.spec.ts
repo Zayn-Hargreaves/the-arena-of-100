@@ -5007,5 +5007,60 @@ describe("MatchRoundRunner", () => {
       expect(resWhenLost).toBeNull();
       expect(disposeSpy).toHaveBeenCalledWith("match-1");
     });
+
+    it("resumeMatchLoop FINISHED calls finishMatch with returnNullOnClaimMiss=true and emits MATCH_FINISHED only when claimed", async () => {
+      const emit = vi.fn();
+      const server = { to: vi.fn(() => ({ emit })) } as unknown as Server;
+
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+      stateMachine.transition(MatchStatus.ROUND_RESULT);
+      stateMachine.transition(MatchStatus.FINISHED);
+      stateMachine.finishMatch();
+      const canonicalFinished = stateMachine.serialize();
+      const finishedSmClaimed =
+        MatchStateMachine.deserialize(canonicalFinished);
+      const expectedWinnerId = finishedSmClaimed.getState().winnerId ?? null;
+
+      vi.mocked(matchService.finishMatch).mockResolvedValueOnce({
+        id: "match-1",
+        winnerId: expectedWinnerId,
+      } as never);
+
+      await runner.resumeMatchLoop(
+        "match-1",
+        finishedSmClaimed,
+        "room-1",
+        server,
+      );
+
+      expect(matchService.finishMatch).toHaveBeenCalledWith(
+        "match-1",
+        expectedWinnerId,
+        "room-1",
+        false,
+        true,
+      );
+      expect(emit).toHaveBeenCalledWith(
+        ServerEvent.MATCH_FINISHED,
+        expect.objectContaining({
+          matchId: "match-1",
+          winnerId: expectedWinnerId,
+        }),
+      );
+
+      // Claim miss: finishMatch returns null -> must NOT emit MATCH_FINISHED.
+      emit.mockClear();
+      vi.mocked(matchService.finishMatch).mockResolvedValueOnce(null as never);
+      const finishedSmMiss = MatchStateMachine.deserialize(canonicalFinished);
+
+      await runner.resumeMatchLoop("match-1", finishedSmMiss, "room-1", server);
+
+      expect(emit).not.toHaveBeenCalledWith(
+        ServerEvent.MATCH_FINISHED,
+        expect.anything(),
+      );
+    });
   });
 });

@@ -27,6 +27,7 @@ import {
 } from "../updaters/card.updaters";
 import {
   enqueuePendingTopicVoteCommand,
+  getSnapshotRequestCancelEpoch,
   recordPendingSecondChanceConsumption,
   recordRequestedSnapshotMatch,
 } from "../socket-store.state-maps";
@@ -165,6 +166,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
     const TIMEOUT_MS = 5000;
     const MAX_RATE_LIMIT_RETRIES = 3;
+    const startCancelEpoch = getSnapshotRequestCancelEpoch();
     let resolved = false;
     let retryAttempts = 0;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -264,9 +266,10 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
             const nextActiveMatchId =
               get().room?.currentMatchId ?? get().match?.id ?? null;
             if (
-              !options?.allowRoomMismatch &&
-              nextActiveMatchId !== null &&
-              nextActiveMatchId !== matchId
+              getSnapshotRequestCancelEpoch() !== startCancelEpoch ||
+              (!options?.allowRoomMismatch &&
+                nextActiveMatchId !== null &&
+                nextActiveMatchId !== matchId)
             ) {
               cleanup();
               return;

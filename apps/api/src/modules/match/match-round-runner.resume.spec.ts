@@ -232,6 +232,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       "p-win",
       "room-1",
       false,
+      true,
     );
     expect(callOrder).toEqual([
       "finishMatch",
@@ -278,24 +279,27 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       null,
       "room-1",
       true,
+      true,
     );
     expect(ownership.release).toHaveBeenCalledWith("match-1");
     expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
   });
 
-  it("FINISHED (empty roomId): hands off without releasing lease or disposing stream", async () => {
+  it("FINISHED (empty roomId): throws with lease held so recovery coordinator can retry/dead-letter", async () => {
     const sm = fakeStateMachine({
       status: MatchStatus.FINISHED,
       winnerId: "p-win",
       terminationReason: "ADMIN",
     });
 
-    await runner.resumeMatchLoop("match-1", sm, "", mockServer);
+    await expect(
+      runner.resumeMatchLoop("match-1", sm, "", mockServer),
+    ).rejects.toThrow(/roomId is empty/);
 
     expect(matchService.finishMatch).not.toHaveBeenCalled();
     expect(ownership.release).not.toHaveBeenCalled();
     expect(disposeCommandStream).not.toHaveBeenCalled();
-    expect(ownership.handoffForRecovery).toHaveBeenCalledWith("match-1");
+    expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
   });
 
   it("unexpected status (CREATED): disposes command stream without arming timers", async () => {
