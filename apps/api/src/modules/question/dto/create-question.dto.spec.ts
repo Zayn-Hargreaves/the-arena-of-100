@@ -181,6 +181,39 @@ describe("CreateQuestionDto", () => {
     }
   });
 
+  it("should not validate when content is shorter than 10 characters after trimming", () => {
+    const dto = {
+      content: "         Q",
+      options: ["Paris", "London", "Berlin", "Madrid"],
+      correctAnswer: "Paris",
+      difficulty: QuestionDifficulty.EASY,
+      category: QuestionCategory.GEOGRAPHY,
+    };
+
+    const result = createQuestionSchema.safeParse(dto);
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      const issue = result.error.issues[0];
+      expect(issue.path).toContain("content");
+    }
+  });
+
+  it("should accept valid content without extra whitespace", () => {
+    const dto = {
+      content: "Valid question?",
+      options: ["Paris", "London", "Berlin", "Madrid"],
+      correctAnswer: "Paris",
+      difficulty: QuestionDifficulty.EASY,
+      category: QuestionCategory.GEOGRAPHY,
+    };
+
+    const result = createQuestionSchema.safeParse(dto);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.content).toBe("Valid question?");
+    }
+  });
+
   it("should not validate when category is missing", () => {
     const dto = {
       content: "What is the capital of France?",

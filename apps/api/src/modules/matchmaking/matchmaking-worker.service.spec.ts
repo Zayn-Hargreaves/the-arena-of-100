@@ -39,6 +39,7 @@ describe("MatchmakingWorkerService", () => {
       | "getAllTickets"
       | "atomicPopTickets"
       | "addTicketIfLatest"
+      | "getTicket"
       | "getQueueCount"
       | "isResetInProgress"
       | "tryEnterWorkerBatch"
@@ -95,6 +96,7 @@ describe("MatchmakingWorkerService", () => {
         ),
       ),
       addTicketIfLatest: vi.fn().mockResolvedValue(true),
+      getTicket: vi.fn().mockResolvedValue(null),
       getQueueCount: vi.fn().mockResolvedValue(1),
       isResetInProgress: vi.fn().mockResolvedValue(false),
       tryEnterWorkerBatch: vi.fn().mockResolvedValue(true),
@@ -2394,6 +2396,73 @@ describe("MatchmakingWorkerService", () => {
       "room_ll",
       tickets,
       "before starting matched room",
+    );
+  });
+
+  it("skips notifyQueueCanceled when addTicketIfLatest throws ambiguously but current joinSeq ticket is queued", async () => {
+    const player: MatchmakingTicket = {
+      userId: "u1",
+      username: "Alice",
+      elo: 1200,
+      socketId: "s1",
+      joinedAt: Date.now() - 1000,
+      ticketId: "attempt-1",
+      joinSeq: 7,
+    };
+    const notifySpy = vi.spyOn(worker, "notifyQueueCanceled");
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
+      new Error("Redis timeout after write"),
+    );
+    mockQueueStore.getTicket.mockResolvedValueOnce(player);
+
+    await (worker as any).requeueTicketsBestEffort([player]);
+    expect(notifySpy).not.toHaveBeenCalled();
+
+    // Newer joinSeq ticket in Redis: cancel old attempt without overwriting newer ticket.
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
+      new Error("Redis timeout after write"),
+    );
+    mockQueueStore.getTicket.mockResolvedValueOnce({
+      ...player,
+      ticketId: "attempt-2",
+      joinSeq: 8,
+    });
+
+    await (worker as any).requeueTicketsBestEffort([player]);
+    expect(notifySpy).toHaveBeenCalledWith([
+      { socketId: "s1", queueAttemptId: "attempt-1", userId: "u1" },
+    ]);
+  });
+
+  it("keeps player queued without ERROR when failPlayerAndRequeue sees current joinSeq after ambiguous error", async () => {
+    const player: MatchmakingTicket = {
+      userId: "u2",
+      username: "Bob",
+      elo: 1250,
+      socketId: "s2",
+      joinedAt: Date.now() - 1000,
+      ticketId: "attempt-b1",
+      joinSeq: 12,
+    };
+    const notifySpy = vi.spyOn(worker, "notifyQueueCanceled");
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
+      new Error("Redis timeout after write"),
+    );
+    mockQueueStore.getTicket.mockResolvedValueOnce(player);
+
+    await (worker as any).failPlayerAndRequeue("room_123", player);
+
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(socketEmitters.get("s2")?.emit).not.toHaveBeenCalledWith(
+      ServerEvent.ERROR,
+      expect.anything(),
+    );
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
+      ServerEvent.MATCHMAKING_STATUS,
+      expect.objectContaining({
+        isQueued: true,
+        queueAttemptId: "attempt-b1",
+      }),
     );
   });
 });

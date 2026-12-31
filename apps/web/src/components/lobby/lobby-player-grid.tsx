@@ -76,9 +76,13 @@ const LobbyPlayerGridInner: FC<LobbyPlayerGridProps> = ({
     return map;
   }, [players, currentUserId, selfAvatar]);
 
-  // Calculate dynamic placeholder slots to fill the arena grid nicely (minimum 6 slots)
+  // Calculate dynamic placeholder slots to fill the arena grid nicely (minimum 6 slots, capped by room capacity)
   const minSlots = 6;
-  const placeholderCount = Math.max(0, Math.min(minSlots - players.length, 5));
+  const effectiveCapacity = capacity ?? GAME_CONFIG.MAX_PLAYERS;
+  const placeholderCount = Math.max(
+    0,
+    Math.min(minSlots - players.length, effectiveCapacity - players.length, 5),
+  );
 
   if (players.length === 0) {
     return (

@@ -217,7 +217,7 @@ export function applyCardResolvedState(
     const isActiveShieldForSelf = (e: CardEffectEvent) =>
       e.playedByPlayerId === userId &&
       e.effect.kind === "SHIELD" &&
-      e.effect.expiresAtRound >= data.roundNo;
+      e.effect.expiresAtRound === data.roundNo;
     const consumedShieldIds: string[] = [];
     const nextActive = currentActive.filter((e) => {
       if (isActiveShieldForSelf(e)) {

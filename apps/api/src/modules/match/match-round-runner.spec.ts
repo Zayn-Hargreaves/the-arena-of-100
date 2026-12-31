@@ -3151,7 +3151,7 @@ describe("MatchRoundRunner", () => {
       matchId: string,
       playerIds: string[],
       botId: string,
-      targetCardId: "CB-8" | "TN-2",
+      targetCardId: "CB-8" | "TN-2" | "CB-1",
     ) => {
       const players = playerIds.map((id) => ({
         id,
@@ -3292,6 +3292,54 @@ describe("MatchRoundRunner", () => {
           cardId: "TN-2",
           playedByPlayerId: "bot_1",
           targetPlayerIds: ["bot_1"],
+        }),
+      );
+    });
+
+    it("includes blockedTargetIds when a bot card is blocked by SHIELD", async () => {
+      vi.useFakeTimers();
+      const { server, playerEmit } = makeCardMockServer();
+      const { sm, offerSeqNo } = makeBotActiveMatch(
+        "match-bot-blocked",
+        ["bot_1", "p1"],
+        "bot_1",
+        "CB-1",
+      );
+      const currentRoundNo = sm.getCurrentRound()!.roundNo;
+      sm.playCard(
+        "p1",
+        "TN-4",
+        99,
+        { kind: "SHIELD", expiresAtRound: currentRoundNo },
+        ["p1"],
+        sm.getCurrentRound()!.startedAt + 10,
+      );
+      (matchService.getStateMachine as any).mockResolvedValue(sm);
+
+      (runner as any).scheduleBotCardPlays(
+        "match-bot-blocked",
+        "room-1",
+        server,
+        sm,
+        ["bot_1"],
+        {
+          id: "q1",
+          correctAnswer: "A",
+          options: ["A", "B", "C", "D"],
+          difficulty: "EASY",
+        },
+        new Map([["bot_1", offerSeqNo]]),
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(playerEmit).toHaveBeenCalledWith(
+        ServerEvent.CARD_RESOLVED,
+        expect.objectContaining({
+          cardId: "CB-1",
+          playedByPlayerId: "bot_1",
+          targetPlayerIds: ["p1"],
+          blockedTargetIds: ["p1"],
         }),
       );
     });

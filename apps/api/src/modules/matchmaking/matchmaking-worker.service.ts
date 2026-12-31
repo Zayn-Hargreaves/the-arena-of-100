@@ -744,6 +744,29 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async isTicketStillQueued(
+    player: MatchmakingTicket,
+  ): Promise<boolean> {
+    if (typeof this.queueStore.getTicket !== "function") {
+      return false;
+    }
+    try {
+      const current = await this.queueStore.getTicket(player.userId);
+      if (!current) return false;
+      return (
+        current.joinSeq === player.joinSeq &&
+        current.ticketId === player.ticketId &&
+        current.socketId === player.socketId
+      );
+    } catch (checkErr) {
+      this.logger.warn(
+        `Failed to verify queue ticket state for user ${player.userId} after requeue error`,
+        checkErr,
+      );
+      return false;
+    }
+  }
+
   private async requeueTicketsBestEffort(
     players: MatchmakingTicket[],
     isBatchLeaseHeld: () => boolean = () => true,
@@ -775,13 +798,18 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
             `Failed to re-enqueue ticket for user ${player.userId}`,
             reErr,
           );
-          this.notifyQueueCanceled([
-            {
-              socketId: player.socketId,
-              queueAttemptId: player.ticketId ?? null,
-              userId: player.userId,
-            },
-          ]);
+          const stillQueued =
+            !isMatchmakingResetError(reErr) &&
+            (await this.isTicketStillQueued(player));
+          if (!stillQueued) {
+            this.notifyQueueCanceled([
+              {
+                socketId: player.socketId,
+                queueAttemptId: player.ticketId ?? null,
+                userId: player.userId,
+              },
+            ]);
+          }
         }
       }),
     );
@@ -1506,13 +1534,20 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           `Failed to re-enqueue ticket for user ${player.userId}`,
           reErr,
         );
-        this.notifyQueueCanceled([
-          {
-            socketId: player.socketId,
-            queueAttemptId: player.ticketId ?? null,
-            userId: player.userId,
-          },
-        ]);
+        const stillQueued =
+          !isMatchmakingResetError(reErr) &&
+          (await this.isTicketStillQueued(player));
+        if (stillQueued) {
+          requeued = true;
+        } else {
+          this.notifyQueueCanceled([
+            {
+              socketId: player.socketId,
+              queueAttemptId: player.ticketId ?? null,
+              userId: player.userId,
+            },
+          ]);
+        }
         if (
           isMatchmakingResetError(reErr) ||
           (await this.isResetInProgressSafe())

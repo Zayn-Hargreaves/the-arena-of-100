@@ -1498,7 +1498,13 @@ export class MatchStateMachine {
     for (const playerId of this.state.survivingPlayerIds) {
       const delta = this.playerDeadlineDeltas.get(playerId) ?? 0;
       if (delta <= 0) continue;
-      if (this.currentRound.answers.has(playerId)) continue;
+      const existingAnswer = this.currentRound.answers.get(playerId);
+      if (
+        existingAnswer &&
+        (existingAnswer.isCorrect || !this.secondChancePlayers.has(playerId))
+      ) {
+        continue;
+      }
       const effectiveDeadline = this.currentRound.endsAt + delta;
       if (
         effectiveDeadline > now &&
@@ -1521,7 +1527,7 @@ export class MatchStateMachine {
       const shieldExpiresAtRound = this.playerShields.get(targetId);
       if (
         shieldExpiresAtRound !== undefined &&
-        shieldExpiresAtRound >= roundNo
+        shieldExpiresAtRound === roundNo
       ) {
         blocked.push(targetId);
       }
@@ -1624,6 +1630,7 @@ export class MatchStateMachine {
     playedByPlayerId: string;
     resolvedEffect: CardEffect;
     targetPlayerIds: readonly string[];
+    blockedTargetIds?: readonly string[];
     seqNo: number;
     expiresAtServer: number;
     isTemporary: boolean;
@@ -1633,20 +1640,26 @@ export class MatchStateMachine {
       playedByPlayerId,
       resolvedEffect,
       targetPlayerIds,
+      blockedTargetIds,
       seqNo,
       expiresAtServer,
       isTemporary,
       roundNo,
     } = params;
     const uniqueTargets = new Set(targetPlayerIds);
+    const recordedBlocked = blockedTargetIds ? new Set(blockedTargetIds) : null;
     const activeTargets: string[] = [];
 
     for (const targetId of uniqueTargets) {
       if (targetId !== playedByPlayerId) {
+        if (recordedBlocked?.has(targetId)) {
+          this.playerShields.delete(targetId);
+          continue;
+        }
         const shieldExpiresAtRound = this.playerShields.get(targetId);
         if (
           shieldExpiresAtRound !== undefined &&
-          shieldExpiresAtRound >= roundNo
+          shieldExpiresAtRound === roundNo
         ) {
           this.playerShields.delete(targetId);
           continue;
@@ -2070,6 +2083,11 @@ export class MatchStateMachine {
     played.add(cardId);
     this.playerPickedCards.get(playedBy)?.delete(cardId);
     const targets = (payload.targetPlayerIds ?? []) as string[];
+    const blockedTargetIds =
+      Array.isArray(payload.blockedTargetIds) &&
+      payload.blockedTargetIds.every((id) => typeof id === "string")
+        ? (payload.blockedTargetIds as string[])
+        : undefined;
     const effect = payload.effect as CardEffect | undefined;
     const roundNo = (payload.roundNo as number) ?? 0;
     if (effect) {
@@ -2077,6 +2095,7 @@ export class MatchStateMachine {
         playedByPlayerId: playedBy,
         resolvedEffect: effect,
         targetPlayerIds: targets,
+        ...(blockedTargetIds ? { blockedTargetIds } : {}),
         seqNo,
         expiresAtServer: payload.expiresAtServer as number,
         isTemporary: payload.resolution === "TEMPORARY",

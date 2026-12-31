@@ -1531,6 +1531,7 @@ export class MatchRoundRunner {
           offerSeqNo,
           playedByPlayerId: botId,
           targetPlayerIds,
+          blockedTargetIds: playResult.blockedTargetIds,
           serverTimestamp,
           expiresAtServer: playResult.expiresAtServer,
           remainingMs: playResult.remainingMs,

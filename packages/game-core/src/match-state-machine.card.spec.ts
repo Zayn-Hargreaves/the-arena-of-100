@@ -1516,4 +1516,225 @@ describe("MatchStateMachine — captureCardMoveCheckpoint / restoreCardMoveCheck
     m.submitAnswer("p1", "B", round.endsAt + 1000, "sub-ext");
     expect(m.getPendingExtendedDeadline(round.endsAt)).toBeNull();
   });
+
+  it("keeps SHIELD with expiresAtRound=6 unconsumed in round 5 and blocks in round 6", () => {
+    const m = makeMachine();
+    m.transition(MatchStatus.COUNTDOWN);
+    for (let roundNo = 1; roundNo <= 4; roundNo++) {
+      m.transition(MatchStatus.ROUND_ACTIVE);
+      const r = m.startRound({
+        id: `q${roundNo}`,
+        content: "Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "B",
+      });
+      m.submitAnswer("p1", "B", r.startedAt + 10, `s1-${roundNo}`);
+      m.submitAnswer("p2", "B", r.startedAt + 10, `s2-${roundNo}`);
+      m.submitAnswer("p3", "B", r.startedAt + 10, `s3-${roundNo}`);
+      m.transition(MatchStatus.ROUND_EVALUATING);
+      m.evaluateRound();
+      m.transition(MatchStatus.ROUND_RESULT);
+    }
+
+    // Round 5: apply SHIELD with expiresAtRound = 6
+    m.transition(MatchStatus.ROUND_ACTIVE);
+    const round5 = m.startRound({
+      id: "q5",
+      content: "Q?",
+      options: ["A", "B", "C", "D"],
+      correctAnswer: "B",
+    });
+    m.playCard(
+      "p1",
+      "TN-4",
+      1,
+      { kind: "SHIELD", expiresAtRound: 6 },
+      ["p1"],
+      round5.startedAt + 10,
+    );
+
+    // Attack in round 5 MUST hit and NOT consume the round-6 shield.
+    const round5Attack = m.playCard(
+      "p2",
+      "CB-1",
+      2,
+      { kind: "TIMER_MODIFY", deltaMs: -3000, targetCount: 1 },
+      ["p1"],
+      round5.startedAt + 20,
+    );
+    expect(round5Attack.blockedTargetIds).toEqual([]);
+
+    m.submitAnswer("p1", "B", round5.startedAt + 30, "s1-5");
+    m.submitAnswer("p2", "B", round5.startedAt + 30, "s2-5");
+    m.submitAnswer("p3", "B", round5.startedAt + 30, "s3-5");
+    m.transition(MatchStatus.ROUND_EVALUATING);
+    m.evaluateRound();
+    m.transition(MatchStatus.ROUND_RESULT);
+
+    // Round 6: shield activates, blocks the first attack, and is consumed.
+    m.transition(MatchStatus.ROUND_ACTIVE);
+    const round6 = m.startRound({
+      id: "q6",
+      content: "Q?",
+      options: ["A", "B", "C", "D"],
+      correctAnswer: "B",
+    });
+    const round6FirstAttack = m.playCard(
+      "p2",
+      "CB-1",
+      3,
+      { kind: "TIMER_MODIFY", deltaMs: -3000, targetCount: 1 },
+      ["p1"],
+      round6.startedAt + 10,
+    );
+    expect(round6FirstAttack.blockedTargetIds).toEqual(["p1"]);
+
+    const round6SecondAttack = m.playCard(
+      "p2",
+      "CB-1",
+      4,
+      { kind: "TIMER_MODIFY", deltaMs: -3000, targetCount: 1 },
+      ["p1"],
+      round6.startedAt + 20,
+    );
+    expect(round6SecondAttack.blockedTargetIds).toEqual([]);
+
+    // Rehydrate replay must agree: shield is consumed after round 6's first attack.
+    const replayed = MatchStateMachine.deserialize(m.serialize());
+    expect(
+      (
+        replayed as unknown as {
+          playerShields: Map<string, number>;
+        }
+      ).playerShields.has("p1"),
+    ).toBe(false);
+  });
+
+  it("getPendingExtendedDeadline keeps player with SECOND_CHANCE after wrong answer until retry", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    const round = m.getCurrentRound()!;
+
+    m.playCard(
+      "p1",
+      "TN-5",
+      1,
+      { kind: "QUESTION_REPLAY", extraMs: 5000 },
+      ["p1"],
+      round.startedAt + 10,
+    );
+    m.playCard(
+      "p1",
+      "TN-6",
+      2,
+      { kind: "SECOND_CHANCE" },
+      ["p1"],
+      round.startedAt + 20,
+    );
+
+    // Wrong answer with SECOND_CHANCE still active keeps extended deadline open.
+    m.submitAnswer("p1", "A", round.startedAt + 100, "sub-wrong");
+    expect(m.getPendingExtendedDeadline(round.endsAt)).toBe(
+      round.endsAt + 5000,
+    );
+
+    // Re-submitting consumes SECOND_CHANCE; extended deadline clears.
+    m.submitAnswer("p1", "B", round.endsAt + 500, "sub-retry");
+    expect(m.getPendingExtendedDeadline(round.endsAt)).toBeNull();
+  });
+
+  it("replays legacy blockedTargetIds from round 5 SHIELD(expiresAtRound=6) without shifting block to round 6", () => {
+    const m = makeMachine();
+    m.transition(MatchStatus.COUNTDOWN);
+    for (let roundNo = 1; roundNo <= 5; roundNo++) {
+      m.transition(MatchStatus.ROUND_ACTIVE);
+      const r = m.startRound({
+        id: `q${roundNo}`,
+        content: "Q?",
+        options: ["A", "B", "C", "D"],
+        correctAnswer: "B",
+      });
+      if (roundNo < 5) {
+        m.submitAnswer("p1", "B", r.startedAt + 10, `s1-${roundNo}`);
+        m.submitAnswer("p2", "B", r.startedAt + 10, `s2-${roundNo}`);
+        m.submitAnswer("p3", "B", r.startedAt + 10, `s3-${roundNo}`);
+        m.transition(MatchStatus.ROUND_EVALUATING);
+        m.evaluateRound();
+        m.transition(MatchStatus.ROUND_RESULT);
+      }
+    }
+
+    const logEvent = (
+      m as unknown as { logEvent: (t: string, p?: unknown) => number }
+    ).logEvent.bind(m);
+    const round5 = m.getCurrentRound()!;
+    // Legacy snapshot: shield for round 6 was consumed in round 5 (recorded in blockedTargetIds).
+    logEvent("CARD_RESOLVED", {
+      matchId: "m1",
+      roundNo: 5,
+      targetRoundNo: 6,
+      cardId: "TN-4",
+      offerSeqNo: 1,
+      playedByPlayerId: "p1",
+      targetPlayerIds: ["p1"],
+      effect: { kind: "SHIELD", expiresAtRound: 6 },
+      resolution: "MUTATION",
+      serverTimestamp: round5.startedAt + 10,
+      expiresAtServer: null,
+      remainingMs: null,
+    });
+    logEvent("CARD_RESOLVED", {
+      matchId: "m1",
+      roundNo: 5,
+      targetRoundNo: 5,
+      cardId: "CB-1",
+      offerSeqNo: 2,
+      playedByPlayerId: "p2",
+      targetPlayerIds: ["p1"],
+      blockedTargetIds: ["p1"],
+      effect: { kind: "TIMER_MODIFY", deltaMs: -3000, targetCount: 1 },
+      resolution: "MUTATION",
+      serverTimestamp: round5.startedAt + 20,
+      expiresAtServer: null,
+      remainingMs: null,
+    });
+
+    m.submitAnswer("p1", "B", round5.startedAt + 30, "s1-5");
+    m.submitAnswer("p2", "B", round5.startedAt + 30, "s2-5");
+    m.submitAnswer("p3", "B", round5.startedAt + 30, "s3-5");
+    m.transition(MatchStatus.ROUND_EVALUATING);
+    m.evaluateRound();
+    m.transition(MatchStatus.ROUND_RESULT);
+
+    m.transition(MatchStatus.ROUND_ACTIVE);
+    const round6 = m.startRound({
+      id: "q6",
+      content: "Q?",
+      options: ["A", "B", "C", "D"],
+      correctAnswer: "B",
+    });
+    // Round 6 attack landed because shield was already consumed in round 5.
+    logEvent("CARD_RESOLVED", {
+      matchId: "m1",
+      roundNo: 6,
+      targetRoundNo: 6,
+      cardId: "CB-1",
+      offerSeqNo: 3,
+      playedByPlayerId: "p2",
+      targetPlayerIds: ["p1"],
+      effect: { kind: "TIMER_MODIFY", deltaMs: -4000, targetCount: 1 },
+      resolution: "MUTATION",
+      serverTimestamp: round6.startedAt + 10,
+      expiresAtServer: null,
+      remainingMs: null,
+    });
+
+    const replayed = MatchStateMachine.deserialize(m.serialize());
+    const internals = replayed as unknown as {
+      playerShields: Map<string, number>;
+      playerDeadlineDeltas: Map<string, number>;
+    };
+    expect(internals.playerShields.has("p1")).toBe(false);
+    expect(internals.playerDeadlineDeltas.get("p1")).toBe(-4000);
+  });
 });
