@@ -878,6 +878,71 @@ describe("HealthController", () => {
         expect(res.headers["content-type"]).toBe(PROMETHEUS_CONTENT_TYPE);
         expect(res.body).toContain("arena_event_loop_lag_p99_ms 290");
       });
+
+      it("falls back to cluster local socket count and runtimeMetrics backpressure when lag snapshot is null", async () => {
+        const {
+          prisma,
+          redis,
+          cpuSampler,
+          eventLoopLag,
+          cluster,
+          matchOwnership,
+        } = createController();
+        const controller = new HealthController(
+          prisma,
+          redis,
+          cpuSampler,
+          eventLoopLag,
+          cluster,
+          matchOwnership,
+        );
+        vi.mocked(cluster.getLocalSocketCount).mockReturnValue(7);
+        vi.mocked(redis.get).mockResolvedValue("4");
+        (
+          eventLoopLag as unknown as { getCachedLagSnapshot?: () => unknown }
+        ).getCachedLagSnapshot = vi.fn().mockReturnValue(null);
+
+        const sent: { body?: string; status?: number; header?: string } = {};
+        const reply = {
+          header: vi.fn((_k: string, v: string) => {
+            sent.header = v;
+            return reply;
+          }),
+          code: vi.fn((code: number) => {
+            sent.status = code;
+            return reply;
+          }),
+          send: vi.fn((body: string) => {
+            sent.body = body;
+            return reply;
+          }),
+        };
+
+        await controller.metrics(reply as never);
+
+        expect(sent.status).toBe(200);
+        expect(sent.header).toBe(PROMETHEUS_CONTENT_TYPE);
+        expect(sent.body).toContain("arena_ws_connections_active 7");
+        expect(sent.body).toContain("arena_ws_backpressure_active 0");
+        expect(sent.body).toContain("arena_event_loop_lag_p99_ms 0");
+        expect(sent.body).toContain("arena_active_rooms 4");
+
+        // With runtimeMetrics present and lag === null, falls back to metricsSnapshot.backpressureActive
+        const runtimeMetrics = new RuntimeMetricsService();
+        runtimeMetrics.setBackpressureActive(true);
+        const controllerWithMetrics = new HealthController(
+          prisma,
+          redis,
+          cpuSampler,
+          eventLoopLag,
+          cluster,
+          matchOwnership,
+          runtimeMetrics,
+        );
+        vi.mocked(redis.get).mockResolvedValue("4");
+        await controllerWithMetrics.metrics(reply as never);
+        expect(sent.body).toContain("arena_ws_backpressure_active 1");
+      });
     });
   });
 });

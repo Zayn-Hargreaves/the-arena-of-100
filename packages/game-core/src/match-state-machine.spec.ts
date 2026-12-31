@@ -2380,4 +2380,224 @@ describe("MatchStateMachine phase deadlines (B1b)", () => {
       expect(evalResult.eliminatedIds).toEqual(["p2"]);
     });
   });
+
+  describe("StateCheckpoint, hasSecondChance, and applyRecoveredRoundAnswer", () => {
+    it("captures and restores full match state including topic voting fields and player classes", () => {
+      const machine = new MatchStateMachine(
+        "m-ckpt-1",
+        "r-ckpt-1",
+        makePlayers(),
+      );
+      const emptyCheckpoint = machine.captureStateCheckpoint();
+      expect(emptyCheckpoint.topicVotes).toBeUndefined();
+      expect(emptyCheckpoint.bannedTopics).toBeUndefined();
+      expect(emptyCheckpoint.activeTopics).toBeUndefined();
+
+      machine.initTopicVoting(["SCIENCE", "HISTORY", "ART"]);
+      machine.voteBanTopic("p1", "HISTORY");
+      machine.resolveTopicVoting();
+      const playerClasses = (
+        machine as unknown as { playerClasses: Map<string, string> }
+      ).playerClasses;
+      playerClasses.set("p1", "ATTACK");
+      machine.transition(MatchStatus.COUNTDOWN);
+
+      const votedCheckpoint = machine.captureStateCheckpoint();
+      expect(votedCheckpoint.topicVotes).toEqual({ p1: "HISTORY" });
+      expect(votedCheckpoint.bannedTopics).toBeDefined();
+      expect(votedCheckpoint.activeTopics).toBeDefined();
+
+      // Mutate state after checkpoint
+      playerClasses.set("p2", "DEFENSE");
+      machine.transition(MatchStatus.ROUND_ACTIVE);
+      machine.restoreStateCheckpoint(votedCheckpoint);
+
+      expect(machine.getState().status).toBe(MatchStatus.COUNTDOWN);
+      expect(playerClasses.get("p1")).toBe("ATTACK");
+      expect(playerClasses.get("p2")).toBeUndefined();
+      expect(machine.getState().topicVotes).toEqual({ p1: "HISTORY" });
+
+      // Restore back to checkpoint where topic fields were undefined
+      machine.restoreStateCheckpoint(emptyCheckpoint);
+      expect(machine.getState().status).toBe(MatchStatus.CREATED);
+      expect(machine.getState().topicVotes).toBeUndefined();
+      expect(machine.getState().bannedTopics).toBeUndefined();
+      expect(machine.getState().activeTopics).toBeUndefined();
+      expect(playerClasses.get("p1")).toBeUndefined();
+    });
+
+    it("tracks SECOND_CHANCE via hasSecondChance and merges recovered round answers across all branches", () => {
+      const machine = new MatchStateMachine(
+        "m-rec-1",
+        "r-rec-1",
+        makePlayers(),
+      );
+      // No active round yet
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "A",
+            isCorrect: true,
+            responseTimeMs: 100,
+            submittedAt: 1000,
+            submissionId: "sub-0",
+          },
+          false,
+        ),
+      ).toBe(false);
+
+      machine.transition(MatchStatus.COUNTDOWN);
+      machine.transition(MatchStatus.ROUND_ACTIVE);
+      machine.startRound({
+        id: "q1",
+        content: "1+1?",
+        options: ["1", "2", "3", "4"],
+        correctAnswer: "2",
+      });
+
+      // Mismatched roundNo returns false
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          99,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "2",
+            isCorrect: true,
+            responseTimeMs: 100,
+            submittedAt: 1000,
+            submissionId: "sub-wrong-round",
+          },
+          false,
+        ),
+      ).toBe(false);
+
+      // Seed SECOND_CHANCE on p1 and verify hasSecondChance
+      (
+        machine as unknown as { secondChancePlayers: Set<string> }
+      ).secondChancePlayers.add("p1");
+      expect(machine.hasSecondChance("p1")).toBe(true);
+      expect(machine.hasSecondChance("p2")).toBe(false);
+
+      // No existing answer -> inserts and returns true
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "1",
+            isCorrect: false,
+            responseTimeMs: 500,
+            submittedAt: 2000,
+            submissionId: "sub-1",
+          },
+          false,
+        ),
+      ).toBe(true);
+      expect(machine.hasSecondChance("p1")).toBe(true);
+
+      // Older answer without secondChanceConsumed -> rejected, returns false
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "2",
+            isCorrect: true,
+            responseTimeMs: 400,
+            submittedAt: 1500,
+            submissionId: "sub-old",
+          },
+          false,
+        ),
+      ).toBe(false);
+
+      // Older answer WITH secondChanceConsumed while existing is wrong -> replaces and consumes
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "2",
+            isCorrect: true,
+            responseTimeMs: 600,
+            submittedAt: 1900,
+            submissionId: "sub-sc-replace",
+          },
+          true,
+        ),
+      ).toBe(true);
+      expect(machine.hasSecondChance("p1")).toBe(false);
+      expect(machine.getCurrentRound()?.answers.get("p1")?.answer).toBe("2");
+
+      // Re-add SECOND_CHANCE; older answer WITH secondChanceConsumed while existing is correct
+      // does NOT replace, still deletes from secondChancePlayers, returns false
+      (
+        machine as unknown as { secondChancePlayers: Set<string> }
+      ).secondChancePlayers.add("p1");
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "3",
+            isCorrect: false,
+            responseTimeMs: 700,
+            submittedAt: 1800,
+            submissionId: "sub-sc-older",
+          },
+          true,
+        ),
+      ).toBe(false);
+      expect(machine.hasSecondChance("p1")).toBe(false);
+      expect(machine.getCurrentRound()?.answers.get("p1")?.answer).toBe("2");
+
+      // Equal submittedAt, different submissionId, secondChanceConsumed=true -> replaces
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "4",
+            isCorrect: false,
+            responseTimeMs: 600,
+            submittedAt: 1900,
+            submissionId: "sub-sc-tie",
+          },
+          true,
+        ),
+      ).toBe(true);
+      expect(machine.getCurrentRound()?.answers.get("p1")?.submissionId).toBe(
+        "sub-sc-tie",
+      );
+
+      // Newer submittedAt -> replaces
+      expect(
+        machine.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "2",
+            isCorrect: true,
+            responseTimeMs: 800,
+            submittedAt: 2500,
+            submissionId: "sub-newer",
+          },
+          false,
+        ),
+      ).toBe(true);
+      expect(machine.getCurrentRound()?.answers.get("p1")?.submissionId).toBe(
+        "sub-newer",
+      );
+    });
+  });
 });

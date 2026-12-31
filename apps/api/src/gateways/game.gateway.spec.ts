@@ -1514,6 +1514,39 @@ describe("GameGateway", () => {
       expect(runtimeMetrics.getSnapshot().wsEventsShed).toBe(0);
     });
 
+    it("allows non-critical events when event-loop lag is below threshold", () => {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = "250";
+      const lagService = {
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 80,
+          meanMs: 20,
+          p99Ms: 50,
+        }),
+      } as unknown as EventLoopLagService;
+      const runtimeMetrics = new RuntimeMetricsService();
+
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        lagService,
+        runtimeMetrics,
+      );
+
+      gw.handleCreateRoom(client, { roomType: "PUBLIC", maxPlayers: 10 });
+
+      expect(roomHandler.handleCreateRoom).toHaveBeenCalledTimes(1);
+      expect(lagService.getCachedLagSnapshot).toHaveBeenCalledTimes(1);
+      expect(runtimeMetrics.getSnapshot().backpressureActive).toBe(false);
+      expect(runtimeMetrics.getSnapshot().wsEventsShed).toBe(0);
+    });
+
     it("tracks connected sockets and per-socket rate-limited events in RuntimeMetricsService", async () => {
       const runtimeMetrics = new RuntimeMetricsService();
       const gw = new GameGateway(
@@ -1545,6 +1578,20 @@ describe("GameGateway", () => {
 
       expect(runtimeMetrics.getSnapshot().wsEventsHandled).toBe(10);
       expect(runtimeMetrics.getSnapshot().wsEventsRateLimited).toBe(1);
+
+      gw.handleJoinMatchmaking(client, { category: "ALL" });
+      gw.handleLeaveMatchmaking(client);
+      gw.handleJoinRoom(client, { roomCode: "ABC" });
+      gw.handleLeaveRoom(client, { roomId: "r1" });
+      gw.handleStartMatch(client, { roomId: "r1" });
+      gw.handleVoteBanTopic(client, {
+        matchId: "m1",
+        topic: "SCIENCE",
+        commandId: "cmd-v",
+      });
+      gw.handleRequestSnapshot(client, { matchId: "m1", lastSeenSeqNo: 0 });
+      gw.handlePing(client);
+      expect(runtimeMetrics.getSnapshot().wsEventsHandled).toBe(18);
 
       await gw.handleDisconnect(client);
       expect(runtimeMetrics.getSnapshot().connectedSockets).toBe(0);

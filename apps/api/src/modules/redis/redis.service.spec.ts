@@ -48,6 +48,9 @@ type RedisClientMock = {
   eval: ReturnType<typeof vi.fn>;
   defineCommand: ReturnType<typeof vi.fn>;
   fencedStateSet: ReturnType<typeof vi.fn>;
+  fencedStateSetWithAnswers: ReturnType<typeof vi.fn>;
+  fencedAnswerHset: ReturnType<typeof vi.fn>;
+  fencedStateDeleteWithAnswers: ReturnType<typeof vi.fn>;
   setIfGenMatches: ReturnType<typeof vi.fn>;
   time: ReturnType<typeof vi.fn>;
   duplicate: ReturnType<typeof vi.fn>;
@@ -131,6 +134,9 @@ describe("RedisService", () => {
       eval: vi.fn(),
       defineCommand: vi.fn(),
       fencedStateSet: vi.fn(),
+      fencedStateSetWithAnswers: vi.fn(),
+      fencedAnswerHset: vi.fn(),
+      fencedStateDeleteWithAnswers: vi.fn(),
       setIfGenMatches: vi.fn(),
       time: vi.fn().mockResolvedValue(["1000", "500000"]),
       duplicate: vi.fn(() => subscriber as unknown as Redis),
@@ -849,6 +855,118 @@ describe("RedisService", () => {
         service.fencedStateDelete("o", "f", "s", "r", {
           leaseValue: "n:3",
           expectedFence: 3,
+        }),
+      ).resolves.toBe(false);
+    });
+
+    it("fencedStateSet with answerHashKey uses fencedStateSetWithAnswers (5 keys)", async () => {
+      client.fencedStateSetWithAnswers.mockResolvedValueOnce("APPLIED");
+      await expect(
+        service.fencedStateSet(
+          "match:owner:m1",
+          "match:fence:m1",
+          "match:state:m1",
+          "match:state-revision:m1",
+          {
+            leaseValue: "node-a:3",
+            expectedFence: 3,
+            blob: "{}",
+            ttlSec: 86400,
+            expectedRevision: 0,
+            nextRevision: 1,
+            answerHashKey: "match:answers:m1",
+          },
+        ),
+      ).resolves.toBe("APPLIED");
+      expect(client.defineCommand).toHaveBeenCalledWith(
+        "fencedStateSetWithAnswers",
+        expect.objectContaining({ numberOfKeys: 5 }),
+      );
+      expect(client.fencedStateSetWithAnswers).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "match:fence:m1",
+        "match:state:m1",
+        "match:state-revision:m1",
+        "match:answers:m1",
+        "node-a:3",
+        "3",
+        "{}",
+        "86400",
+        "0",
+        "1",
+      );
+    });
+
+    it("fencedAnswerHset handles APPLIED, RETRY, and unexpected Lua replies", async () => {
+      client.fencedAnswerHset.mockResolvedValueOnce("APPLIED");
+      await expect(
+        service.fencedAnswerHset(
+          "match:owner:m1",
+          "match:fence:m1",
+          "match:answers:m1",
+          {
+            leaseValue: "node-a:2",
+            expectedFence: 2,
+            field: "1:u1",
+            value: '{"answer":{}}',
+            ttlSec: 3600,
+          },
+        ),
+      ).resolves.toBe("APPLIED");
+
+      client.fencedAnswerHset.mockResolvedValueOnce("RETRY");
+      await expect(
+        service.fencedAnswerHset(
+          "match:owner:m1",
+          "match:fence:m1",
+          "match:answers:m1",
+          {
+            leaseValue: "node-a:2",
+            expectedFence: 2,
+            field: "1:u1",
+            value: '{"answer":{}}',
+            ttlSec: 3600,
+          },
+        ),
+      ).resolves.toBe("RETRY");
+
+      client.fencedAnswerHset.mockResolvedValueOnce("BAD");
+      await expect(
+        service.fencedAnswerHset(
+          "match:owner:m1",
+          "match:fence:m1",
+          "match:answers:m1",
+          {
+            leaseValue: "node-a:2",
+            expectedFence: 2,
+            field: "1:u1",
+            value: '{"answer":{}}',
+            ttlSec: 3600,
+          },
+        ),
+      ).rejects.toThrow("fencedAnswerHset: unexpected Lua reply");
+    });
+
+    it("fencedStateDelete with answerHashKey uses fencedStateDeleteWithAnswers (5 keys)", async () => {
+      client.fencedStateDeleteWithAnswers.mockResolvedValueOnce(1);
+      await expect(
+        service.fencedStateDelete("o", "f", "s", "r", {
+          leaseValue: "n:3",
+          expectedFence: 3,
+          answerHashKey: "match:answers:m1",
+        }),
+      ).resolves.toBe(true);
+      expect(client.defineCommand).toHaveBeenCalledWith(
+        "fencedStateDeleteWithAnswers",
+        expect.objectContaining({ numberOfKeys: 5 }),
+      );
+
+      client.fencedStateDeleteWithAnswers.mockResolvedValueOnce(0);
+      await expect(
+        service.fencedStateDelete("o", "f", "s", "r", {
+          leaseValue: "n:3",
+          expectedFence: 3,
+          answerHashKey: "match:answers:m1",
         }),
       ).resolves.toBe(false);
     });
