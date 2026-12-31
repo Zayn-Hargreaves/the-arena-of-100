@@ -131,7 +131,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     }
     set((state) => ({
       ...(hasExistingSubmission
-        ? applyConsumeSecondChance(state, currentUserId ?? undefined)
+        ? applyConsumeSecondChance(state, currentUserId ?? undefined, roundNo)
         : {}),
       pendingAnswer: { matchId, roundNo, answer, submissionId },
     }));
@@ -177,6 +177,18 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
       socket.off(ServerEvent.SNAPSHOT, handleMatchEvent);
       socket.off(ServerEvent.ERROR, handleError);
       socket.off("disconnect", handleDisconnect);
+    };
+
+    const armTimeout = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        if (!resolved) {
+          debugLog(
+            `⏱️ Delta request for match ${matchId} timed out after ${TIMEOUT_MS}ms.`,
+          );
+          applyFallback();
+        }
+      }, TIMEOUT_MS);
     };
 
     const applyFallback = () => {
@@ -227,6 +239,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
             baseDelayMs * (0.75 + Math.random() * 0.5),
           );
           if (retryTimerId) clearTimeout(retryTimerId);
+          armTimeout();
           retryTimerId = setTimeout(() => {
             retryTimerId = null;
             if (resolved || get().socket !== socket || !socket.connected) {
@@ -237,6 +250,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
               matchId,
               lastSeenSeqNo: get().lastSeenSeqNo,
             });
+            armTimeout();
           }, delayMs);
           return;
         }
@@ -257,15 +271,6 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     socket.on(ServerEvent.ERROR, handleError);
     socket.on("disconnect", handleDisconnect);
 
-    if (fallbackSnapshot) {
-      timeoutId = setTimeout(() => {
-        if (!resolved) {
-          debugLog(
-            `⏱️ Delta request for match ${matchId} timed out after ${TIMEOUT_MS}ms.`,
-          );
-          applyFallback();
-        }
-      }, TIMEOUT_MS);
-    }
+    armTimeout();
   },
 });

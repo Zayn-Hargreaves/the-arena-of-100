@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { Logger } from "@nestjs/common";
+import { ConflictException, Logger, NotFoundException } from "@nestjs/common";
 import { AdminService } from "./admin.service";
 import { resetSystem } from "./ops/system-reset.ops";
 import {
@@ -15,7 +15,7 @@ import { GameLoopService } from "../match/game-loop.service";
 import { MatchmakingService } from "../matchmaking/matchmaking.service";
 import { MatchmakingWorkerService } from "../matchmaking/matchmaking-worker.service";
 import { ErrorCode, RoomError } from "@arena/shared";
-import { Role } from "@prisma/client";
+import { Role, RoomStatus } from "@prisma/client";
 import type { Question } from "../../prisma-seeds/questions";
 
 vi.mock("../../prisma-seeds/questions", async () => {
@@ -76,11 +76,17 @@ describe("AdminService", () => {
       count: ReturnType<typeof vi.fn>;
     };
     answer: { deleteMany: ReturnType<typeof vi.fn> };
-    matchRound: { deleteMany: ReturnType<typeof vi.fn> };
+    matchRound: {
+      deleteMany: ReturnType<typeof vi.fn>;
+      count: ReturnType<typeof vi.fn>;
+    };
     matchPlayer: { deleteMany: ReturnType<typeof vi.fn> };
     match: { deleteMany: ReturnType<typeof vi.fn> };
     roomPlayer: { deleteMany: ReturnType<typeof vi.fn> };
-    room: { deleteMany: ReturnType<typeof vi.fn> };
+    room: {
+      deleteMany: ReturnType<typeof vi.fn>;
+      findMany: ReturnType<typeof vi.fn>;
+    };
     $transaction: ReturnType<typeof vi.fn>;
   };
   let redis: {
@@ -160,11 +166,17 @@ describe("AdminService", () => {
         count: vi.fn().mockResolvedValue(0),
       },
       answer: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-      matchRound: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+      matchRound: {
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+        count: vi.fn().mockResolvedValue(0),
+      },
       matchPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
       match: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
       roomPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-      room: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+      room: {
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
       // $transaction supports two forms:
       //   1. Array form (legacy) — used by resetSystem; resolves every
       //      op and returns the resolved values in order, mirroring
@@ -240,7 +252,7 @@ describe("AdminService", () => {
   });
 
   describe("syncQuestions", () => {
-    it("clears existing questions/tags when clearExisting=true (default)", async () => {
+    it("clears existing questions/tags when clearExisting=true and no match rounds exist", async () => {
       prisma.tag.findMany.mockResolvedValueOnce([
         { id: "t1", name: "tag one" },
         { id: "t2", name: "tag two" },
@@ -248,11 +260,35 @@ describe("AdminService", () => {
 
       const result = await service.syncQuestions(true, "u-admin");
 
+      expect(prisma.matchRound.count).toHaveBeenCalledTimes(1);
       expect(prisma.questionTag.deleteMany).toHaveBeenCalledTimes(1);
       expect(prisma.question.deleteMany).toHaveBeenCalledTimes(1);
       expect(prisma.tag.deleteMany).toHaveBeenCalledTimes(1);
       expect(result.success).toBe(true);
       expect(result.questionsCount).toBe(2);
+    });
+
+    it("throws ConflictException when clearExisting=true and match rounds reference questions", async () => {
+      prisma.matchRound.count.mockResolvedValueOnce(3);
+
+      await expect(service.syncQuestions(true, "u-admin")).rejects.toThrow(
+        ConflictException,
+      );
+
+      expect(prisma.questionTag.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.question.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.tag.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.eventLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            eventType: "ADMIN_SYNC_QUESTIONS",
+            payload: expect.objectContaining({
+              success: false,
+              clearExisting: true,
+            }),
+          }),
+        }),
+      );
     });
 
     it("does NOT clear when clearExisting=false", async () => {
@@ -397,6 +433,31 @@ describe("AdminService", () => {
 
       expect(prisma.questionTag.createMany).not.toHaveBeenCalled();
       expect(result.relationshipsCount).toBe(0);
+    });
+
+    it("removes stale questionTag links when tags are dropped from a seed question", async () => {
+      prisma.tag.findMany.mockResolvedValueOnce([
+        { id: "t1", name: "tag one" },
+        { id: "t2", name: "tag two" },
+      ]);
+      prisma.question.findMany.mockResolvedValueOnce([
+        { id: "q-existing-1", content: "Mocked question 1" },
+        { id: "q-existing-2", content: "Mocked question 2 (no tags)" },
+      ]);
+      prisma.questionTag.findMany.mockResolvedValueOnce([
+        { questionId: "q-existing-1", tagId: "t1" },
+        { questionId: "q-existing-1", tagId: "t-stale" },
+        { questionId: "q-existing-2", tagId: "t-dropped" },
+      ]);
+
+      await service.syncQuestions(false, "u-admin");
+
+      expect(prisma.questionTag.deleteMany).toHaveBeenCalledWith({
+        where: { questionId: "q-existing-1", tagId: { in: ["t-stale"] } },
+      });
+      expect(prisma.questionTag.deleteMany).toHaveBeenCalledWith({
+        where: { questionId: "q-existing-2", tagId: { in: ["t-dropped"] } },
+      });
     });
 
     it("does NOT upsert or elevate the admin user during question sync", async () => {
@@ -973,6 +1034,7 @@ describe("AdminService", () => {
           match: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
           roomPlayer: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
           room: {
+            findMany: vi.fn().mockResolvedValue([]),
             deleteMany: vi.fn(
               () =>
                 new Promise<{ count: number }>((resolve) => {
@@ -1393,6 +1455,41 @@ describe("AdminService", () => {
       );
       expect(redisClient.del).not.toHaveBeenCalled();
     });
+
+    it("stops active room runtimes, publishes stop channel, and emits ROOM_TERMINATED after DB delete commits", async () => {
+      prisma.room.findMany.mockResolvedValueOnce([
+        { id: "r1", currentMatchId: "m1" },
+        { id: "r2", currentMatchId: null },
+      ]);
+
+      await service.resetSystem("u-admin");
+
+      expect(prisma.room.findMany).toHaveBeenCalledWith({
+        where: { status: { not: RoomStatus.FINISHED } },
+        select: { id: true, currentMatchId: true },
+      });
+      expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith("r1", "m1");
+      expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith("r2", null);
+      expect(redis.publish).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.stringContaining('"roomId":"r1"'),
+      );
+      expect(redis.publish).toHaveBeenCalledWith(
+        ROOM_STOP_RUNTIME_CHANNEL,
+        expect.stringContaining('"roomId":"r2"'),
+      );
+      expect(gameLoopService.emitRoomTerminated).toHaveBeenCalledWith("r1", {
+        matchId: "m1",
+        message: "System reset by admin",
+      });
+      expect(gameLoopService.emitRoomTerminated).toHaveBeenCalledWith("r2", {
+        matchId: null,
+        message: "System reset by admin",
+      });
+      expect(prisma.room.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(
+        gameLoopService.stopRoomRuntime.mock.invocationCallOrder[0],
+      );
+    });
   });
 
   describe("terminateRoom", () => {
@@ -1408,16 +1505,14 @@ describe("AdminService", () => {
       ).rejects.toThrow("adminUserId is required");
     });
 
-    it("throws ROOM_NOT_FOUND when room does not exist", async () => {
+    it("throws NotFoundException when room does not exist", async () => {
       roomService.getRoom.mockRejectedValueOnce(
         new RoomError(ErrorCode.ROOM_NOT_FOUND),
       );
 
       await expect(
         service.terminateRoom("r-missing", "u-admin", undefined),
-      ).rejects.toMatchObject({
-        code: ErrorCode.ROOM_NOT_FOUND,
-      });
+      ).rejects.toThrow(NotFoundException);
 
       // No cleanup should have run on a missing room
       expect(matchService.finishMatch).not.toHaveBeenCalled();

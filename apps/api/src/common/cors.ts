@@ -24,6 +24,7 @@ export function resolveCorsOrigins(
   }
 
   if (
+    process.env.NODE_ENV !== "production" &&
     configuredOrigins.length === 1 &&
     configuredOrigins[0] === "http://localhost:3000"
   ) {

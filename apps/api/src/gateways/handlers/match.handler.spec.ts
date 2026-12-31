@@ -859,6 +859,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.MATCH_NOT_FOUND,
         message: ERROR_MESSAGES[ErrorCode.MATCH_NOT_FOUND],
         failedEvent: ClientEvent.CARD_PICK,
+        matchId: pickPayload.matchId,
         commandId: pickPayload.commandId,
       });
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
@@ -1007,6 +1008,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
         failedEvent: ClientEvent.CARD_PICK,
+        matchId: pickPayload.matchId,
         commandId: pickPayload.commandId,
       });
     });
@@ -1213,6 +1215,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.MATCH_NOT_FOUND,
         message: ERROR_MESSAGES[ErrorCode.MATCH_NOT_FOUND],
         failedEvent: ClientEvent.CARD_PLAY,
+        matchId: playPayload.matchId,
         commandId: playPayload.commandId,
       });
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
@@ -1284,6 +1287,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
         failedEvent: ClientEvent.CARD_PLAY,
+        matchId: playPayload.matchId,
         commandId: playPayload.commandId,
       });
     });

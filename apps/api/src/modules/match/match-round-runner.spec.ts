@@ -267,6 +267,7 @@ describe("MatchRoundRunner", () => {
 
   it("should execute countdown and call executeRound after 5 seconds", async () => {
     vi.useFakeTimers();
+    stateMachine.transition(MatchStatus.COUNTDOWN);
 
     // Mock executeRound to avoid side effects
     const executeRoundSpy = vi
@@ -537,6 +538,8 @@ describe("MatchRoundRunner", () => {
     stateMachine.submitAnswer("p1", "A", Date.now()); // p1 is correct
     stateMachine.submitAnswer("p2", "A", Date.now()); // p2 is also correct
     stateMachine.evaluateRound(); // Both survive
+    stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+    stateMachine.transition(MatchStatus.ROUND_RESULT);
 
     // Call checkMatchEnd directly
     await (runner as any).checkMatchEnd("match-1", "room-1", mockServer);
@@ -572,6 +575,8 @@ describe("MatchRoundRunner", () => {
     stateMachine.submitAnswer("p1", "A", Date.now()); // p1 is correct
     stateMachine.submitAnswer("p2", "B", Date.now()); // p2 is wrong
     stateMachine.evaluateRound(); // Only p1 survives
+    stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+    stateMachine.transition(MatchStatus.ROUND_RESULT);
 
     // Call checkMatchEnd directly
     await (runner as any).checkMatchEnd("match-1", "room-1", mockServer);
@@ -1144,6 +1149,7 @@ describe("MatchRoundRunner", () => {
 
     it("should catch and log error if executeRound throws in executeCountdown timer callback", async () => {
       vi.useFakeTimers();
+      stateMachine.transition(MatchStatus.COUNTDOWN);
 
       const loggerErrorSpy = vi.spyOn((runner as any).logger, "error");
 
@@ -3522,17 +3528,22 @@ describe("MatchRoundRunner", () => {
       expect(
         sm.getPickedCards("p2").has(p2OfferPayload.offeredCardIds[0]!),
       ).toBe(true);
-      const roomPicked = (channelEmits.get("room:room-1") ?? []).filter(
+      const playerPicked = (channelEmits.get("player:p2") ?? []).filter(
         ([ev]) => ev === ServerEvent.CARD_PICKED,
       );
-      expect(roomPicked).toHaveLength(1);
-      expect(roomPicked[0]?.[1]).toEqual({
+      expect(playerPicked).toHaveLength(1);
+      expect(playerPicked[0]?.[1]).toEqual({
         matchId: "match-offer-expiry",
         roundNo: 5,
         playerId: "p2",
         selectedCardId: p2OfferPayload.offeredCardIds[0],
         offerSeqNo: p2OfferPayload.offerSeqNo,
       });
+      expect(
+        (channelEmits.get("room:room-1") ?? []).filter(
+          ([ev]) => ev === ServerEvent.CARD_PICKED,
+        ),
+      ).toHaveLength(0);
 
       vi.useRealTimers();
     });
@@ -3664,9 +3675,14 @@ describe("MatchRoundRunner", () => {
         await vi.advanceTimersByTimeAsync(1000);
 
         const roomPickedAfterRetry = (
-          channelEmits.get("room:room-1") ?? []
+          channelEmits.get("player:p1") ?? []
         ).filter(([ev]) => ev === ServerEvent.CARD_PICKED);
         expect(roomPickedAfterRetry).toHaveLength(1);
+        expect(
+          (channelEmits.get("room:room-1") ?? []).filter(
+            ([ev]) => ev === ServerEvent.CARD_PICKED,
+          ),
+        ).toHaveLength(0);
       } finally {
         vi.useRealTimers();
       }
@@ -4669,6 +4685,7 @@ describe("MatchRoundRunner", () => {
         vi.mocked(matchService.persistStateMachine).mockResolvedValueOnce(
           "RETRY",
         );
+        await vi.advanceTimersByTimeAsync(5_000);
         await exhaustedCb();
 
         expect(disposeSpy).not.toHaveBeenCalled();

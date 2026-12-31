@@ -319,6 +319,28 @@ describe("QuestionService", () => {
       expect(result.category).toBe(QuestionCategory.SCIENCE);
     });
 
+    it("should map the explanation field when present on prismaQuestion", async () => {
+      const id = "q-1";
+      const question = {
+        id,
+        content: "Question",
+        options: ["A", "B"],
+        correctAnswer: "A",
+        explanation: "Because A is correct",
+        difficulty: QuestionDifficulty.EASY,
+        category: QuestionCategory.SCIENCE,
+        active: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      mockPrismaService.question.findUnique.mockResolvedValueOnce(question);
+
+      const result = await service.findOne(id);
+
+      expect(result.explanation).toBe("Because A is correct");
+    });
+
     it("should throw NotFoundException when not found", async () => {
       const id = "q-404";
       mockPrismaService.question.findUnique.mockResolvedValueOnce(null);
@@ -603,10 +625,19 @@ describe("QuestionService", () => {
     };
 
     it("should import questions in bulk and return count summary", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([]);
       mockPrismaService.question.createMany.mockResolvedValueOnce({ count: 2 });
 
       const result = await service.bulkImport(bulkImportDto);
 
+      expect(mockPrismaService.question.findMany).toHaveBeenCalledWith({
+        where: {
+          content: {
+            in: ["What is 2 + 2?", "What is the capital of Spain?"],
+          },
+        },
+        select: { content: true },
+      });
       expect(mockPrismaService.question.createMany).toHaveBeenCalledWith({
         data: [
           {
@@ -626,7 +657,6 @@ describe("QuestionService", () => {
             active: true,
           },
         ],
-        skipDuplicates: true,
       });
       expect(result).toEqual({
         count: 2,
@@ -634,7 +664,57 @@ describe("QuestionService", () => {
       });
     });
 
+    it("should deduplicate intra-batch and already-existing questions by content", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([
+        { content: "What is 2 + 2?" },
+      ]);
+      mockPrismaService.question.createMany.mockResolvedValueOnce({ count: 1 });
+
+      const result = await service.bulkImport({
+        questions: [
+          ...bulkImportDto.questions,
+          {
+            ...bulkImportDto.questions[1],
+            content: "  What is the capital of Spain?  ",
+          },
+        ],
+      });
+
+      expect(mockPrismaService.question.createMany).toHaveBeenCalledWith({
+        data: [
+          {
+            content: "What is the capital of Spain?",
+            options: ["Madrid", "Barcelona", "Seville", "Valencia"],
+            correctAnswer: "Madrid",
+            difficulty: QuestionDifficulty.MEDIUM,
+            category: QuestionCategory.GENERAL,
+            active: true,
+          },
+        ],
+      });
+      expect(result).toEqual({
+        count: 1,
+        message: "Successfully imported 1 questions",
+      });
+    });
+
+    it("should skip createMany and return count 0 when all questions already exist", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([
+        { content: "What is 2 + 2?" },
+        { content: "What is the capital of Spain?" },
+      ]);
+
+      const result = await service.bulkImport(bulkImportDto);
+
+      expect(mockPrismaService.question.createMany).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        count: 0,
+        message: "Successfully imported 0 questions",
+      });
+    });
+
     it("should throw when dependency fails", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([]);
       const dbError = new Error("Bulk insert failed");
       mockPrismaService.question.createMany.mockRejectedValueOnce(dbError);
 
@@ -644,6 +724,7 @@ describe("QuestionService", () => {
     });
 
     it("should handle Prisma unique constraint errors", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([]);
       const prismaError = Object.assign(
         Object.create(Prisma.PrismaClientKnownRequestError.prototype),
         { code: "P2002" },
@@ -658,6 +739,7 @@ describe("QuestionService", () => {
     });
 
     it("should re-throw generic non-Prisma errors", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([]);
       const genericError = new Error("Database offline");
       mockPrismaService.question.createMany.mockRejectedValueOnce(genericError);
 
@@ -667,6 +749,7 @@ describe("QuestionService", () => {
     });
 
     it("should handle and throw BadRequestException for other Prisma errors (not P2002)", async () => {
+      mockPrismaService.question.findMany.mockResolvedValueOnce([]);
       const prismaError = Object.assign(
         Object.create(Prisma.PrismaClientKnownRequestError.prototype),
         { code: "P2003", message: "Foreign key constraint failed" },

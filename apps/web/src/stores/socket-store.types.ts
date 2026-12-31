@@ -267,7 +267,7 @@ export interface SocketState extends ConnectionState {
   ) => void;
   dismissCardOffer: () => void;
   clearResolvedCardEffect: () => void;
-  consumeSecondChance: (playerId?: string) => void;
+  consumeSecondChance: (playerId?: string, roundNo?: number) => void;
   submitAnswer: (
     matchId: string,
     roundNo: number,

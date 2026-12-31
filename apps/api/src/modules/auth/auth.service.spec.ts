@@ -48,6 +48,7 @@ type ServiceInternals = {
 
 function buildService(jwtExpiresIn: string): AuthService {
   const configValues: Record<string, string | number> = {
+    NODE_ENV: "test",
     JWT_SECRET: "test-secret",
     JWT_EXPIRES_IN: jwtExpiresIn,
     REFRESH_EXPIRES_IN: 604800,
@@ -167,6 +168,7 @@ describe("AuthService.guestLogin", () => {
   function buildServiceWithPrisma() {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "24h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -530,6 +532,7 @@ describe("AuthService.verifyToken", () => {
   function buildServiceForVerify() {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -714,6 +717,7 @@ describe("AuthService.refreshAccessToken", () => {
   function buildServiceForRefresh(jwtExpiresIn = "1h") {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return jwtExpiresIn;
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -1616,6 +1620,7 @@ describe("AuthService.logout", () => {
   it("rejects delimiter-bearing refresh tokens before touching Redis in logout and refreshAccessToken", async () => {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -1643,6 +1648,7 @@ describe("AuthService.logout", () => {
   it("deletes the refresh token from Redis", async () => {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -1666,6 +1672,7 @@ describe("AuthService.logout", () => {
   it("derives keyPrefix-safe prefixes from KEYS[1] and KEYS[2] in the logout Lua script", async () => {
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -1711,7 +1718,7 @@ describe("AuthService.getRefreshTokenTtlSeconds", () => {
 describe("AuthService.adminLogin", () => {
   function buildAdminService(config: Record<string, string | number> = {}) {
     const configValues: Record<string, string | number> = {
-      JWT_SECRET: "test-secret",
+      JWT_SECRET: "test-secret-that-is-at-least-32-chars",
       JWT_EXPIRES_IN: "1h",
       REFRESH_EXPIRES_IN: 604800,
       NODE_ENV: "test",
@@ -2010,6 +2017,7 @@ describe("AuthService.refreshAccessToken (real Redis Lua CAS)", () => {
 
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -2382,6 +2390,7 @@ describe("AuthService.refreshAccessToken (real Redis Lua CAS)", () => {
 
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;
@@ -2455,6 +2464,7 @@ describe("AuthService.refreshAccessToken (real Redis Lua CAS)", () => {
 
     const configService = {
       get: vi.fn((key: string, fallback?: string | number) => {
+        if (key === "NODE_ENV") return "test";
         if (key === "JWT_SECRET") return "test-secret";
         if (key === "JWT_EXPIRES_IN") return "1h";
         if (key === "REFRESH_EXPIRES_IN") return 604800;

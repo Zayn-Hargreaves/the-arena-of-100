@@ -87,7 +87,19 @@ export function applyMatchStartedState(
     return {};
   }
 
+  const isNewMatch =
+    state.match?.id !== data.matchId &&
+    state.room?.currentMatchId !== data.matchId;
+
   return {
+    ...(isNewMatch
+      ? {
+          remainingCount: null,
+          cardState: createInitialCardState(),
+          lastAnswerResult: null,
+          pendingAnswer: null,
+        }
+      : {}),
     isEliminated: false,
     eliminationReason: null,
     room: state.room
@@ -572,7 +584,10 @@ export function applySnapshotState(
       state.room && !hasRoomMismatch
         ? {
             ...state.room,
-            status: RoomStatus.IN_GAME,
+            status:
+              matchStatus === MatchStatus.FINISHED
+                ? RoomStatus.FINISHED
+                : RoomStatus.IN_GAME,
             currentMatchId: data.matchId,
             countdownEndsAt: null,
           }
@@ -827,7 +842,7 @@ export function applyAnswerResultState(
   );
 
   const consumed = isRetry
-    ? applyConsumeSecondChance(state, state.userId ?? undefined)
+    ? applyConsumeSecondChance(state, state.userId ?? undefined, data.roundNo)
     : {};
 
   return {

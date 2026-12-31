@@ -212,6 +212,52 @@ export function applyCardResolvedState(
   const currentActive = state.cardState.activeRoundEffects ?? [];
   const currentPending = state.cardState.pendingNextRoundEffects ?? [];
 
+  if (state.userId && data.blockedTargetIds?.includes(state.userId)) {
+    const userId = state.userId;
+    const isActiveShieldForSelf = (e: CardEffectEvent) =>
+      e.playedByPlayerId === userId &&
+      e.effect.kind === "SHIELD" &&
+      e.effect.expiresAtRound >= data.roundNo;
+    const consumedShieldIds: string[] = [];
+    const nextActive = currentActive.filter((e) => {
+      if (isActiveShieldForSelf(e)) {
+        consumedShieldIds.push(getEffectId(e));
+        return false;
+      }
+      return true;
+    });
+    const nextPending = currentPending.filter((e) => {
+      if (isActiveShieldForSelf(e)) {
+        consumedShieldIds.push(getEffectId(e));
+        return false;
+      }
+      return true;
+    });
+    const lastResolved = state.cardState.lastResolvedEffect;
+    const consumeLast = Boolean(
+      lastResolved && isActiveShieldForSelf(lastResolved),
+    );
+    if (consumeLast && lastResolved) {
+      consumedShieldIds.push(getEffectId(lastResolved));
+    }
+    const nextConsumed = Array.from(
+      new Set([
+        ...(state.cardState.consumedEffectIds ?? []),
+        ...consumedShieldIds,
+      ]),
+    );
+    return {
+      cardState: {
+        ...state.cardState,
+        playedCardIds: nextPlayed,
+        lastResolvedEffect: consumeLast ? null : lastResolved,
+        activeRoundEffects: nextActive,
+        pendingNextRoundEffects: nextPending,
+        consumedEffectIds: nextConsumed,
+      },
+    };
+  }
+
   const effectId = getEffectId(data);
   const consumedIds = state.cardState.consumedEffectIds ?? [];
   if (consumedIds.includes(effectId)) {
@@ -259,9 +305,13 @@ export function applyCardResolvedState(
 export function applyConsumeSecondChance(
   state: SocketState,
   playerId?: string,
+  roundNo?: number,
 ): Partial<SocketState> {
   const targetId = playerId ?? state.userId;
   if (!targetId) return {};
+
+  const matchesRound = (e: { targetRoundNo?: number; roundNo: number }) =>
+    roundNo === undefined || (e.targetRoundNo ?? e.roundNo) === roundNo;
 
   const currentActive = state.cardState.activeRoundEffects ?? [];
   const consumedFromActive: string[] = [];
@@ -269,7 +319,8 @@ export function applyConsumeSecondChance(
     const isTarget =
       (e.playedByPlayerId === targetId ||
         e.targetPlayerIds?.includes(targetId)) &&
-      e.effect.kind === "SECOND_CHANCE";
+      e.effect.kind === "SECOND_CHANCE" &&
+      matchesRound(e);
     if (isTarget) {
       consumedFromActive.push(getEffectId(e));
       return false;
@@ -277,20 +328,20 @@ export function applyConsumeSecondChance(
     return true;
   });
 
-  const isLastResolvedTarget =
-    (state.cardState.lastResolvedEffect?.playedByPlayerId === targetId ||
-      state.cardState.lastResolvedEffect?.targetPlayerIds?.includes(
-        targetId,
-      )) &&
-    state.cardState.lastResolvedEffect?.effect.kind === "SECOND_CHANCE";
+  const lastResolved = state.cardState.lastResolvedEffect;
+  const isLastResolvedTarget = Boolean(
+    lastResolved &&
+    (lastResolved.playedByPlayerId === targetId ||
+      lastResolved.targetPlayerIds?.includes(targetId)) &&
+    lastResolved.effect.kind === "SECOND_CHANCE" &&
+    matchesRound(lastResolved),
+  );
 
-  if (isLastResolvedTarget && state.cardState.lastResolvedEffect) {
-    consumedFromActive.push(getEffectId(state.cardState.lastResolvedEffect));
+  if (isLastResolvedTarget && lastResolved) {
+    consumedFromActive.push(getEffectId(lastResolved));
   }
 
-  const nextLastResolved = isLastResolvedTarget
-    ? null
-    : state.cardState.lastResolvedEffect;
+  const nextLastResolved = isLastResolvedTarget ? null : lastResolved;
 
   const currentConsumed = state.cardState.consumedEffectIds ?? [];
   const nextConsumed = Array.from(

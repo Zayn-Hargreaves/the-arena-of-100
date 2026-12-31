@@ -25,7 +25,7 @@ export interface CardAnimationProps {
  */
 export const MUTATION_ANIMATION_DURATION_MS = 2500;
 
-function getCardDefinitionSafe(cardId: CardId | undefined) {
+export function getCardDefinitionSafe(cardId: CardId | undefined) {
   if (!cardId) return null;
   try {
     return getCardDefinition(cardId);

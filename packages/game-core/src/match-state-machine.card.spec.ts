@@ -1449,4 +1449,71 @@ describe("MatchStateMachine — captureCardMoveCheckpoint / restoreCardMoveCheck
     );
     expect(m.getCurrentRound()?.answers.get("p1")?.submissionId).toBe("sub-2");
   });
+
+  it("records blockedTargetIds on SHIELD block and consumes shield once", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    const startedAt = m.getCurrentRound()!.startedAt;
+
+    const shieldRes = m.playCard(
+      "p1",
+      "TN-4",
+      1,
+      { kind: "SHIELD", expiresAtRound: 1 },
+      ["p1"],
+      startedAt + 10,
+    );
+    expect(shieldRes.blockedTargetIds).toEqual([]);
+
+    const firstAttack = m.playCard(
+      "p2",
+      "CB-1",
+      2,
+      { kind: "TIMER_MODIFY", deltaMs: -5000, targetCount: 1 },
+      ["p1"],
+      startedAt + 20,
+    );
+    expect(firstAttack.blockedTargetIds).toEqual(["p1"]);
+    const loggedFirst = m
+      .getEventLog()
+      .find((e) => e.seqNo === firstAttack.seqNo);
+    expect(
+      (loggedFirst?.payload as { blockedTargetIds?: string[] })
+        .blockedTargetIds,
+    ).toEqual(["p1"]);
+
+    // Second attack hits because the shield was consumed on the first block.
+    const secondAttack = m.playCard(
+      "p2",
+      "CB-1",
+      3,
+      { kind: "TIMER_MODIFY", deltaMs: -5000, targetCount: 1 },
+      ["p1"],
+      startedAt + 30,
+    );
+    expect(secondAttack.blockedTargetIds).toEqual([]);
+  });
+
+  it("getPendingExtendedDeadline returns extended deadline until the player answers", () => {
+    const m = makeMachine();
+    makeActiveRound(m);
+    const round = m.getCurrentRound()!;
+
+    expect(m.getPendingExtendedDeadline(round.endsAt)).toBeNull();
+
+    m.playCard(
+      "p1",
+      "TN-5",
+      1,
+      { kind: "QUESTION_REPLAY", extraMs: 5000 },
+      ["p1"],
+      round.startedAt + 10,
+    );
+    expect(m.getPendingExtendedDeadline(round.endsAt)).toBe(
+      round.endsAt + 5000,
+    );
+
+    m.submitAnswer("p1", "B", round.endsAt + 1000, "sub-ext");
+    expect(m.getPendingExtendedDeadline(round.endsAt)).toBeNull();
+  });
 });

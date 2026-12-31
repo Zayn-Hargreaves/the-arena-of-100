@@ -2399,5 +2399,39 @@ describe("socket-store connect heartbeat ownership", () => {
         vi.useRealTimers();
       }
     });
+
+    it("cleans up REQUEST_SNAPSHOT listeners after timeout even without fallbackSnapshot", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          off: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const offSpy = vi.spyOn(socket, "off");
+
+        useSocketStore.getState().requestSnapshot("m-timeout", 7);
+        expect(offSpy).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        expect(offSpy).toHaveBeenCalledWith(
+          ServerEvent.EVENT_BATCH,
+          expect.any(Function),
+        );
+        expect(offSpy).toHaveBeenCalledWith(
+          ServerEvent.SNAPSHOT,
+          expect.any(Function),
+        );
+        expect(offSpy).toHaveBeenCalledWith(
+          ServerEvent.ERROR,
+          expect.any(Function),
+        );
+        expect(offSpy).toHaveBeenCalledWith("disconnect", expect.any(Function));
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

@@ -70,8 +70,8 @@ const REMOVE_TICKET_IF_SOCKET_LUA = `
   if not raw then
     return 0
   end
-  local ticket = cjson.decode(raw)
-  if ticket.socketId ~= ARGV[2] then
+  local ok, ticket = pcall(cjson.decode, raw)
+  if not ok or type(ticket) ~= 'table' or ticket.socketId ~= ARGV[2] then
     return 0
   end
   redis.call('DEL', KEYS[1])

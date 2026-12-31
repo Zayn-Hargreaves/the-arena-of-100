@@ -97,6 +97,7 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 redis.call('DEL', KEYS[2])
 redis.call('DEL', KEYS[3])
+redis.call('DEL', KEYS[4])
 return 1
 `;
 
@@ -787,6 +788,9 @@ export class MatchService implements OnModuleDestroy {
         });
         this.bootstrapPinnedMatches.delete(matchId);
       } else {
+        if (!this.bootstrapPinnedMatches.has(matchId)) {
+          this.evictStateMachine(matchId);
+        }
         this.logger.warn(
           `persistStateMachine: fenced CAS RETRY for ${matchId} (lost ownership / stale fence); state NOT written, broadcast must be skipped`,
         );
@@ -1297,7 +1301,7 @@ export class MatchService implements OnModuleDestroy {
           );
           const survivedRounds = isWinner
             ? rounds.length + 1
-            : (findEliminatedRound(stats?.correctByRoundId) ?? 0);
+            : (findEliminatedRound(stats?.correctByRoundId) ?? rounds.length);
           return {
             userId: player.userId,
             score: player.score ?? 0,
@@ -1413,7 +1417,12 @@ export class MatchService implements OnModuleDestroy {
         // owner lease.
         const deleted = await this.redis.eval(
           DELETE_MATCH_STATE_IF_UNOWNED_SCRIPT,
-          [ownerKey(matchId), stateKey(matchId), revisionKey(matchId)],
+          [
+            ownerKey(matchId),
+            stateKey(matchId),
+            revisionKey(matchId),
+            answerHashKey(matchId),
+          ],
           [],
         );
         if (deleted !== 1) {
@@ -1736,7 +1745,7 @@ export class MatchService implements OnModuleDestroy {
         survivedRounds:
           p.userId === winnerId
             ? totalRounds
-            : (eliminatedRoundByUser.get(p.userId) ?? 0),
+            : (eliminatedRoundByUser.get(p.userId) ?? totalRounds),
         isWinner: p.userId === winnerId,
       })),
       winnerId,

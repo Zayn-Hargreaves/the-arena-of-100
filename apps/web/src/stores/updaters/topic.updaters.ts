@@ -113,12 +113,17 @@ export function applyTopicVotingFinishedState(
   if (state.topicVoting?.matchId !== data.matchId) {
     return {};
   }
+  const totalVotes = Object.values(data.voteCounts).reduce(
+    (sum, count) => sum + count,
+    0,
+  );
   return {
     topicVoting: {
       ...state.topicVoting,
       bannedTopics: data.bannedTopics,
       activeTopics: data.activeTopics,
       voteCounts: data.voteCounts,
+      totalVotes,
       isFinished: true,
     },
   };

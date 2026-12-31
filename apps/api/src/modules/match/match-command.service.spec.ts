@@ -2970,6 +2970,7 @@ describe("MatchCommandService (B4a)", () => {
         playerId: "p1",
         selectedCardId: "CB-1",
         offerSeqNo: 2,
+        commandId: "cmd-pick-1",
       });
     });
 
@@ -4483,6 +4484,7 @@ describe("MatchCommandService (B4a)", () => {
       async ({ cardId, sensitiveField, clearedValue, effectKind, isCong }) => {
         const { sm, offerSeqNo } = pickOfferSmForSanitize(cardId);
         matchService.getStateMachine.mockResolvedValue(sm);
+        const targetHandBefore = [...sm.getHand("p2")];
         const recorder = makeMockServer();
 
         const outcome = await applyPlayAuthoritative(
@@ -4524,9 +4526,9 @@ describe("MatchCommandService (B4a)", () => {
           options: ["A", "B", "C", "D"],
           correctAnswer: "A",
           currentRoundNo,
-          // HAND_DESTROY needs the target's hand.
+          // HAND_DESTROY needs the target's hand before playCard removed the burned card.
           ...(targetChannel === "player:p2"
-            ? { targetHand: sm.getHand("p2") }
+            ? { targetHand: targetHandBefore }
             : {}),
         });
         const targetPayload = targetFrames[0]?.[1] as Record<string, unknown>;

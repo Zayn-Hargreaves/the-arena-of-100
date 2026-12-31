@@ -5,7 +5,8 @@
 // Extracted verbatim from AdminService.terminateRoom + helpers.
 // ============================================================
 
-import { Logger } from "@nestjs/common";
+import { Logger, NotFoundException } from "@nestjs/common";
+import { ErrorCode, RoomError } from "@arena/shared";
 import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { RoomService } from "../../room/room.service";
@@ -149,8 +150,16 @@ export async function terminateRoom(
     throw new Error("terminateRoom: adminUserId is required");
   }
 
-  // 1. Resolve room — throws RoomError(ROOM_NOT_FOUND) → 404
-  const room = await roomService.getRoom(roomId);
+  // 1. Resolve room — map RoomError(ROOM_NOT_FOUND) to NotFoundException (404)
+  let room;
+  try {
+    room = await roomService.getRoom(roomId);
+  } catch (error) {
+    if (error instanceof RoomError && error.code === ErrorCode.ROOM_NOT_FOUND) {
+      throw new NotFoundException(error.message);
+    }
+    throw error;
+  }
   const matchId = room.currentMatchId;
   const matchSuffix = matchId ? ` (match ${matchId})` : "";
 

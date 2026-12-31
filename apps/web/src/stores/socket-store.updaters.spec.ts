@@ -3074,6 +3074,57 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.cardState?.lastResolvedEffect).toBeNull();
     });
 
+    it("applyCardResolvedState consumes self SHIELD and ignores blocked incoming attack", () => {
+      const shieldEvent: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 1,
+        targetRoundNo: 1,
+        cardId: "TN-4",
+        offerSeqNo: 1,
+        playedByPlayerId: "p1",
+        targetPlayerIds: ["p1"],
+        effect: { kind: "SHIELD", expiresAtRound: 1 },
+        resolution: "MUTATION",
+        serverTimestamp: 1000,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const blockedAttack: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 1,
+        targetRoundNo: 1,
+        cardId: "CB-1",
+        offerSeqNo: 2,
+        playedByPlayerId: "p2",
+        targetPlayerIds: ["p1"],
+        blockedTargetIds: ["p1"],
+        effect: { kind: "TIMER_MODIFY", deltaMs: -5000, targetCount: 1 },
+        resolution: "MUTATION",
+        serverTimestamp: 1100,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const state = makeState({
+        userId: "p1",
+        match: {
+          id: "m1",
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 1,
+          players: [],
+        },
+        cardState: {
+          ...INITIAL_CARD_STATE,
+          activeRoundEffects: [shieldEvent],
+          lastResolvedEffect: shieldEvent,
+        },
+      });
+
+      const res = applyCardResolvedState(state, blockedAttack);
+      expect(res.cardState?.activeRoundEffects).toEqual([]);
+      expect(res.cardState?.lastResolvedEffect).toBeNull();
+      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+    });
+
     it("applyRoundEndedState updates eliminated players and remainingCount from delta payload", () => {
       const state = makeState({
         userId: "p5",

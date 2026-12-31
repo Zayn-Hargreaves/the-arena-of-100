@@ -8,13 +8,20 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mutable auth state so a test can simulate a signed-out admin.
-const storeState: { accessToken: string | null } = { accessToken: "tok-123" };
-vi.mock("@/stores/socket-store", () => ({
+const storeState: { userId: string | null; accessToken: string | null } = {
+  userId: "admin-1",
+  accessToken: "tok-123",
+};
+vi.mock("@/stores/socket-store", () => {
   // The hook subscribes via a selector — honor it so we return just
   // the slice it asked for, mirroring zustand's real behavior.
-  useSocketStore: (selector?: (s: typeof storeState) => unknown) =>
-    selector ? selector(storeState) : storeState,
-}));
+  const hook = (selector?: (s: typeof storeState) => unknown) =>
+    selector ? selector(storeState) : storeState;
+  hook.getState = () => storeState;
+  return {
+    useSocketStore: hook,
+  };
+});
 
 const getAuditEvents = vi.fn();
 vi.mock("@/lib/api/audit", () => ({
@@ -36,6 +43,7 @@ function makeWrapper() {
 
 describe("useAuditEvents", () => {
   beforeEach(() => {
+    storeState.userId = "admin-1";
     storeState.accessToken = "tok-123";
     getAuditEvents.mockReset();
     getAuditEvents.mockResolvedValue({ events: [], total: 100 });

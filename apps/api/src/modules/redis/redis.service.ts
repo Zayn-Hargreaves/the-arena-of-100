@@ -93,7 +93,13 @@ export class RedisService implements OnModuleDestroy {
       }
     }
     if (this.subscriber) {
-      await this.subscriber.quit().catch(() => undefined);
+      await this.subscriber.quit().catch(() => {
+        try {
+          this.subscriber?.disconnect();
+        } catch {
+          // best-effort
+        }
+      });
       this.subscriber = null;
     }
     await core.quitRedisClient(this.client, this.logger);
@@ -626,6 +632,13 @@ export class RedisService implements OnModuleDestroy {
     if (!this.subscriber) {
       this.subscriber = this.client.duplicate();
       if (typeof this.subscriber.on === "function") {
+        this.subscriber.on("error", (err: unknown) => {
+          this.logger.error(
+            `Subscriber Redis error: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
         this.subscriber.on("ready", () => {
           for (const listener of this.subscriberReadyListeners) {
             try {

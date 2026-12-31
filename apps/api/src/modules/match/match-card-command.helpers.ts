@@ -147,6 +147,7 @@ export interface BuildCardResolvedPayloadInput {
   offerSeqNo: number;
   playedByPlayerId: string;
   targetPlayerIds: string[];
+  blockedTargetIds?: string[];
   serverTimestamp: number;
   expiresAtServer: number | null;
   remainingMs: number | null;
@@ -170,6 +171,9 @@ export function buildCardResolvedPayload(
     offerSeqNo: input.offerSeqNo,
     playedByPlayerId: input.playedByPlayerId,
     targetPlayerIds: input.targetPlayerIds,
+    ...(input.blockedTargetIds && input.blockedTargetIds.length > 0
+      ? { blockedTargetIds: input.blockedTargetIds }
+      : {}),
     resolution: input.expiresAtServer === null ? "MUTATION" : "TEMPORARY",
     serverTimestamp: input.serverTimestamp,
     expiresAtServer: input.expiresAtServer,
@@ -212,6 +216,13 @@ export function emitCardResolved(
     );
     return;
   }
+  const rawBlocked = payload.blockedTargetIds;
+  const blockedTargetIds =
+    Array.isArray(rawBlocked) &&
+    rawBlocked.every((id) => typeof id === "string") &&
+    rawBlocked.length > 0
+      ? rawBlocked
+      : undefined;
   const baseFrame = {
     matchId,
     roundNo: payload.roundNo,
@@ -223,6 +234,7 @@ export function emitCardResolved(
     offerSeqNo: payload.offerSeqNo,
     playedByPlayerId: payload.playedByPlayerId as string,
     targetPlayerIds: targetPlayerIds.slice(),
+    ...(blockedTargetIds ? { blockedTargetIds: blockedTargetIds.slice() } : {}),
     resolution: payload.resolution,
     serverTimestamp: payload.serverTimestamp,
     seqNo: payload.seqNo,

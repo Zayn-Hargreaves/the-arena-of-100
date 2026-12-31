@@ -375,8 +375,8 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const handleLeaveRoom = () => {
     if (room?.id) {
       leaveRoom(room.id);
-      router.push("/room/create");
     }
+    router.push("/room/create");
   };
 
   // Drop-in spectator entry: the user explicitly opts to leave the
@@ -406,6 +406,8 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
     joinError === "lobby.unknownError" || !joinError
       ? t("joinFailedFallback")
       : joinError;
+
+  const roomMaxPlayers = room?.maxPlayers ?? GAME_CONFIG.MAX_PLAYERS;
 
   const onlineCount = useMemo(
     () => playersList.filter((p) => p.isOnline).length,
@@ -492,7 +494,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                   {t("opponentsCount")}
                 </span>
                 <span className="font-display font-black text-lg px-2.5 py-0.5 rounded-xl bg-candy-pink text-white border-[1.5px] border-candy-ink shadow-[1px_1px_0_0_#2B2D42]">
-                  {playersList.length} / {GAME_CONFIG.MAX_PLAYERS}
+                  {playersList.length} / {roomMaxPlayers}
                 </span>
               </div>
 
@@ -546,7 +548,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                   </span>
                   <span className="font-display font-black text-candy-ink">
                     {tPlayerGrid("scaleValue", {
-                      count: GAME_CONFIG.MAX_PLAYERS,
+                      count: roomMaxPlayers,
                     })}
                   </span>
                 </div>
@@ -601,7 +603,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
               currentUserId={userId}
               hostId={roomHostId}
               emptyStateMessage={tPlayerGrid("empty")}
-              capacity={GAME_CONFIG.MAX_PLAYERS}
+              capacity={roomMaxPlayers}
             />
           </div>
         </div>

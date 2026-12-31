@@ -248,7 +248,16 @@ describe("HealthController", () => {
 
       expect(result.roomCount).toBe(7);
       expect(prisma.room.count).toHaveBeenCalledWith({
-        where: { status: { in: [RoomStatus.WAITING, RoomStatus.IN_GAME] } },
+        where: {
+          status: {
+            in: [
+              RoomStatus.WAITING,
+              RoomStatus.COUNTDOWN,
+              RoomStatus.STARTING,
+              RoomStatus.IN_GAME,
+            ],
+          },
+        },
       });
       expect(redis.set).toHaveBeenCalledWith(
         "health:active-room-count",
@@ -680,6 +689,17 @@ describe("HealthController", () => {
   });
 
   describe("metrics", () => {
+    it("is marked @SkipThrottle so scrapers are never rate-limited", () => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        HealthController.prototype,
+        "metrics",
+      );
+      expect(descriptor).toBeDefined();
+      expect(
+        Reflect.getMetadata(`${THROTTLER_SKIP}default`, descriptor?.value),
+      ).toBe(true);
+    });
+
     it("exports Prometheus text format using non-destructive lag snapshot without calling sample()", async () => {
       const { controller, prisma, redis, eventLoopLag, runtimeMetrics } =
         createController();

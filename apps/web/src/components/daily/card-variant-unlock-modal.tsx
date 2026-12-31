@@ -147,8 +147,13 @@ export function CardVariantUnlockModal({
         text: shareText,
         url: typeof window !== "undefined" ? window.location.origin : "",
       });
-    } catch {
+    } catch (err) {
       // User cancellation is not a failure — leave quietly.
+      const isAbort =
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError");
+      if (isAbort) return;
+      await handleCopy();
     }
   };
 

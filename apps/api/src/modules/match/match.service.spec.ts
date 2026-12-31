@@ -356,13 +356,9 @@ describe("MatchService", () => {
       // answer attached (L3 re-attach).
       const restoredRound = sm!.getCurrentRound();
       expect(restoredRound).not.toBeNull();
-      // The `correctAnswer` field is internal on the round
-      // shape; verify it via the typed access.
-      const internalAnswer = (
-        restoredRound as unknown as {
-          correctAnswer: string;
-        }
-      ).correctAnswer;
+      // The `correctAnswer` field is omitted from `getCurrentRound()` and
+      // exposed exclusively via the server-only `getCorrectAnswer()` accessor.
+      const internalAnswer = sm!.getCorrectAnswer();
       expect(internalAnswer).toBe("A");
     });
 
@@ -3741,6 +3737,7 @@ describe("MatchService", () => {
           "match:owner:m-owned-by-b",
           "match:state:m-owned-by-b",
           "match:state-revision:m-owned-by-b",
+          "match:answers:m-owned-by-b",
         ],
         [],
       );
@@ -3761,6 +3758,7 @@ describe("MatchService", () => {
           "match:owner:m-unowned-orphan",
           "match:state:m-unowned-orphan",
           "match:state-revision:m-unowned-orphan",
+          "match:answers:m-unowned-orphan",
         ],
         [],
       );

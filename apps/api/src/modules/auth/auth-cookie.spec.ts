@@ -96,6 +96,14 @@ describe("auth-cookie", () => {
       const out = clearCookie("arena_access_token", false);
       expect(out).not.toContain("Secure");
     });
+
+    it("omits HttpOnly when options.httpOnly is false", () => {
+      const out = clearCookie("csrf_token", true, { httpOnly: false });
+      expect(out).toContain("csrf_token=");
+      expect(out).toContain("Max-Age=0");
+      expect(out).not.toContain("HttpOnly");
+      expect(out).toContain("Secure");
+    });
   });
 
   describe("getCookieValue", () => {
@@ -134,13 +142,15 @@ describe("auth-cookie", () => {
   });
 
   describe("shouldUseSecureCookies", () => {
-    it("is true when NODE_ENV is 'production'", () => {
+    it("is true when NODE_ENV is 'production' or unset (fail closed)", () => {
       expect(shouldUseSecureCookies("production")).toBe(true);
+      expect(shouldUseSecureCookies(undefined)).toBe(true);
+      expect(shouldUseSecureCookies("staging")).toBe(true);
     });
 
-    it("is false for non-production values", () => {
+    it("is false only for development and test", () => {
       expect(shouldUseSecureCookies("development")).toBe(false);
-      expect(shouldUseSecureCookies(undefined)).toBe(false);
+      expect(shouldUseSecureCookies("test")).toBe(false);
     });
   });
 

@@ -148,7 +148,7 @@ describe("GameGateway", () => {
       );
     });
 
-    it("successfully authenticates with auth.token", () => {
+    it("does not populate socket.data from handshake auth.token (AUTHENTICATE is the single auth path)", () => {
       const mockSocket = {
         handshake: {
           auth: { token: "valid-token" },
@@ -157,20 +157,16 @@ describe("GameGateway", () => {
         data: {},
       } as any;
       const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockReturnValue({
-        userId: "user-123",
-        username: "test-user",
-      } as any);
 
       middleware(mockSocket, next);
 
-      expect(authService.verifyToken).toHaveBeenCalledWith("valid-token");
-      expect(mockSocket.data.userId).toBe("user-123");
-      expect(mockSocket.data.username).toBe("test-user");
+      expect(authService.verifyToken).not.toHaveBeenCalled();
+      expect(mockSocket.data.userId).toBeUndefined();
+      expect(mockSocket.data.username).toBeUndefined();
       expect(next).toHaveBeenCalled();
     });
 
-    it("successfully authenticates with authorization header (Bearer)", () => {
+    it("does not populate socket.data from authorization header", () => {
       const mockSocket = {
         handshake: {
           auth: {},
@@ -179,40 +175,12 @@ describe("GameGateway", () => {
         data: {},
       } as any;
       const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockReturnValue({
-        userId: "user-456",
-        username: "bearer-user",
-      } as any);
 
       middleware(mockSocket, next);
 
-      expect(authService.verifyToken).toHaveBeenCalledWith(
-        "valid-token-bearer",
-      );
-      expect(mockSocket.data.userId).toBe("user-456");
-      expect(mockSocket.data.username).toBe("bearer-user");
-      expect(next).toHaveBeenCalled();
-    });
-
-    it("successfully authenticates with authorization header (plain)", () => {
-      const mockSocket = {
-        handshake: {
-          auth: {},
-          headers: { authorization: "valid-token-plain" },
-        },
-        data: {},
-      } as any;
-      const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockReturnValue({
-        userId: "user-789",
-        username: "plain-user",
-      } as any);
-
-      middleware(mockSocket, next);
-
-      expect(authService.verifyToken).toHaveBeenCalledWith("valid-token-plain");
-      expect(mockSocket.data.userId).toBe("user-789");
-      expect(mockSocket.data.username).toBe("plain-user");
+      expect(authService.verifyToken).not.toHaveBeenCalled();
+      expect(mockSocket.data.userId).toBeUndefined();
+      expect(mockSocket.data.username).toBeUndefined();
       expect(next).toHaveBeenCalled();
     });
 
@@ -229,26 +197,6 @@ describe("GameGateway", () => {
       middleware(mockSocket, next);
 
       expect(authService.verifyToken).not.toHaveBeenCalled();
-      expect(mockSocket.data.userId).toBeUndefined();
-      expect(next).toHaveBeenCalled();
-    });
-
-    it("handles invalid token gracefully without throwing", () => {
-      const mockSocket = {
-        handshake: {
-          auth: { token: "invalid-token" },
-          headers: {},
-        },
-        data: {},
-      } as any;
-      const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockImplementation(() => {
-        throw new Error("Invalid token");
-      });
-
-      middleware(mockSocket, next);
-
-      expect(authService.verifyToken).toHaveBeenCalledWith("invalid-token");
       expect(mockSocket.data.userId).toBeUndefined();
       expect(next).toHaveBeenCalled();
     });
@@ -1114,6 +1062,7 @@ describe("GameGateway", () => {
           code: ErrorCode.RATE_LIMITED,
           message: expect.any(String),
           failedEvent: ClientEvent.SUBMIT_ANSWER,
+          matchId: "m1",
           submissionId: "sub-over",
         });
 
@@ -1149,6 +1098,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.CARD_PICK,
+        matchId: "m1",
         commandId: "pick-over",
       });
     });
@@ -1176,6 +1126,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.CARD_PLAY,
+        matchId: "m1",
         commandId: "play-over",
       });
     });
@@ -1198,6 +1149,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        matchId: "m1",
         commandId: "vote-over",
       });
 
@@ -1221,6 +1173,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        matchId: "m1",
       });
       expect(matchHandler.handleVoteBanTopic).toHaveBeenCalledTimes(20);
     });
@@ -1291,7 +1244,12 @@ describe("GameGateway", () => {
         undefined,
         runtimeMetrics,
       );
-      (gw as any)._server = { disconnectSockets, sockets: localSockets };
+      // Nest injects the `/game` Namespace when `namespace` is configured, so
+      // `_server.sockets` is directly the Map<SocketId, Socket>.
+      (gw as any)._server = {
+        disconnectSockets,
+        sockets: localSockets,
+      };
 
       expect(gw.isDraining()).toBe(false);
       gw.beginDrain();

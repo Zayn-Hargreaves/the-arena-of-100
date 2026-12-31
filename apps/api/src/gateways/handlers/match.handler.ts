@@ -155,7 +155,7 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error submitting answer:",
           ClientEvent.SUBMIT_ANSWER,
-          { submissionId: payload.submissionId },
+          { matchId: payload.matchId, submissionId: payload.submissionId },
         );
       },
     );
@@ -309,7 +309,7 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error handling card pick:",
           ClientEvent.CARD_PICK,
-          { commandId: payload.commandId },
+          { matchId: payload.matchId, commandId: payload.commandId },
         );
       },
     );
@@ -370,7 +370,7 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error handling card play:",
           ClientEvent.CARD_PLAY,
-          { commandId: payload.commandId },
+          { matchId: payload.matchId, commandId: payload.commandId },
         );
       },
     );
@@ -477,7 +477,10 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error voting ban topic:",
           ClientEvent.VOTE_BAN_TOPIC,
-          { commandId: payload.commandId },
+          {
+            matchId: payload.matchId,
+            ...(payload.commandId ? { commandId: payload.commandId } : {}),
+          },
         );
       },
     );

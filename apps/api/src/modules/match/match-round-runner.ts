@@ -352,18 +352,55 @@ export class MatchRoundRunner {
    * Defence-in-depth (M5): re-check the state machine still exists — the
    * match may have been torn down between the timer firing and this line.
    */
+  private schedulePhaseRetry(
+    matchId: string,
+    runtimeGen: number,
+    label: string,
+    retryFn: (attempt: number) => () => Promise<void>,
+    attempt: number,
+  ): void {
+    if (this.timers.getRuntimeGeneration(matchId) !== runtimeGen) {
+      return;
+    }
+    const MAX_PHASE_RETRIES = 3;
+    if (attempt >= MAX_PHASE_RETRIES) {
+      this.logger.error(
+        `${label}: exhausted ${MAX_PHASE_RETRIES} retries for match ${matchId}`,
+      );
+      return;
+    }
+    const delayMs = 1000 * (attempt + 1);
+    this.logger.warn(
+      `${label}: scheduling retry ${attempt + 1}/${MAX_PHASE_RETRIES} for match ${matchId} in ${delayMs}ms`,
+    );
+    this.armPhaseTimer(matchId, retryFn(attempt + 1), delayMs);
+  }
+
   private countdownTimerCallback(
     matchId: string,
     roomId: string,
     server: Server,
+    attempt = 0,
+    expectedRuntimeGen?: number,
   ): () => Promise<void> {
-    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
+    const runtimeGen =
+      expectedRuntimeGen ?? this.timers.getRuntimeGeneration(matchId);
     return async () => {
+      if (this.timers.getRuntimeGeneration(matchId) !== runtimeGen) {
+        return;
+      }
       try {
         const sm = await this.matchService.getStateMachine(matchId);
         if (!sm) {
           this.logger.log(
             `executeCountdown callback: state machine gone for match ${matchId}, skipping executeRound`,
+          );
+          return;
+        }
+        const status = sm.getState().status;
+        if (status !== MatchStatus.COUNTDOWN) {
+          this.logger.log(
+            `executeCountdown callback: match ${matchId} is in ${status}, skipping executeRound`,
           );
           return;
         }
@@ -374,6 +411,25 @@ export class MatchRoundRunner {
           `Failed to execute round for match ${matchId}:`,
           error,
         );
+        if (
+          (await this.ownership.assertOwnership(matchId)) &&
+          this.timers.getRuntimeGeneration(matchId) === runtimeGen
+        ) {
+          this.schedulePhaseRetry(
+            matchId,
+            runtimeGen,
+            "countdownTimerCallback",
+            (next) =>
+              this.countdownTimerCallback(
+                matchId,
+                roomId,
+                server,
+                next,
+                runtimeGen,
+              ),
+            attempt,
+          );
+        }
       }
     };
   }
@@ -383,9 +439,36 @@ export class MatchRoundRunner {
     matchId: string,
     roomId: string,
     server: Server,
+    attempt = 0,
+    expectedRuntimeGen?: number,
   ): () => Promise<void> {
+    const runtimeGen =
+      expectedRuntimeGen ?? this.timers.getRuntimeGeneration(matchId);
     return async () => {
+      if (this.timers.getRuntimeGeneration(matchId) !== runtimeGen) {
+        return;
+      }
       try {
+        const sm = await this.matchService.getStateMachine(matchId);
+        if (this.timers.getRuntimeGeneration(matchId) !== runtimeGen) {
+          return;
+        }
+        const now = Date.now();
+        const extendedDeadline = sm?.getPendingExtendedDeadline(now) ?? null;
+        if (extendedDeadline !== null) {
+          this.armPhaseTimer(
+            matchId,
+            this.roundEndTimerCallback(
+              matchId,
+              roomId,
+              server,
+              attempt,
+              runtimeGen,
+            ),
+            Math.max(0, extendedDeadline - now),
+          );
+          return;
+        }
         await this.endRound(matchId, roomId, server);
         /* c8 ignore next 6 */
       } catch (error) {
@@ -393,6 +476,25 @@ export class MatchRoundRunner {
           `Error in endRound timeout callback for match ${matchId}:`,
           error,
         );
+        if (
+          (await this.ownership.assertOwnership(matchId)) &&
+          this.timers.getRuntimeGeneration(matchId) === runtimeGen
+        ) {
+          this.schedulePhaseRetry(
+            matchId,
+            runtimeGen,
+            "roundEndTimerCallback",
+            (next) =>
+              this.roundEndTimerCallback(
+                matchId,
+                roomId,
+                server,
+                next,
+                runtimeGen,
+              ),
+            attempt,
+          );
+        }
       }
     };
   }
@@ -402,8 +504,15 @@ export class MatchRoundRunner {
     matchId: string,
     roomId: string,
     server: Server,
+    attempt = 0,
+    expectedRuntimeGen?: number,
   ): () => Promise<void> {
+    const runtimeGen =
+      expectedRuntimeGen ?? this.timers.getRuntimeGeneration(matchId);
     return async () => {
+      if (this.timers.getRuntimeGeneration(matchId) !== runtimeGen) {
+        return;
+      }
       try {
         await this.checkMatchEnd(matchId, roomId, server);
         /* c8 ignore next 6 */
@@ -412,6 +521,25 @@ export class MatchRoundRunner {
           `Error in checkMatchEnd timeout callback for match ${matchId}:`,
           error,
         );
+        if (
+          (await this.ownership.assertOwnership(matchId)) &&
+          this.timers.getRuntimeGeneration(matchId) === runtimeGen
+        ) {
+          this.schedulePhaseRetry(
+            matchId,
+            runtimeGen,
+            "matchEndCheckCallback",
+            (next) =>
+              this.matchEndCheckCallback(
+                matchId,
+                roomId,
+                server,
+                next,
+                runtimeGen,
+              ),
+            attempt,
+          );
+        }
       }
     };
   }
@@ -1001,7 +1129,8 @@ export class MatchRoundRunner {
         if (state.status === MatchStatus.FINISHED) return;
 
         const survivingSet = new Set(state.survivingPlayerIds);
-        const pendingOffers = sm
+        const now = Date.now();
+        const roundOffers = sm
           .getPendingCardOffers()
           .filter(
             (offer) =>
@@ -1009,7 +1138,36 @@ export class MatchRoundRunner {
               survivingSet.has(offer.playerId) &&
               offer.offeredCardIds.length > 0,
           );
-        if (pendingOffers.length === 0) return;
+        const pendingOffers = roundOffers.filter(
+          (offer) => offer.expiresAt === null || offer.expiresAt <= now,
+        );
+        if (pendingOffers.length === 0) {
+          const nextExpiry = roundOffers
+            .map((o) => o.expiresAt)
+            .filter((t): t is number => t !== null && t > now)
+            .sort((a, b) => a - b)[0];
+          if (
+            nextExpiry !== undefined &&
+            this.timers.getRuntimeGeneration(matchId) === runtimeGen &&
+            (expectedTimerSet === undefined ||
+              this.timers.getOfferTimerSet(matchId) === expectedTimerSet)
+          ) {
+            this.armOfferTimer(
+              matchId,
+              this.cardOfferExpiryCallback(
+                matchId,
+                roomId,
+                server,
+                expectedRoundNo,
+                attempt,
+                expectedTimerSet,
+                runtimeGen,
+              ),
+              Math.max(0, nextExpiry - now),
+            );
+          }
+          return;
+        }
 
         const checkpoint = sm.captureStateCheckpoint();
         const autoPicked: Array<{
@@ -1733,6 +1891,12 @@ export class MatchRoundRunner {
 
     const stateMachine = await this.matchService.getStateMachine(matchId);
     if (!stateMachine) return;
+    if (stateMachine.getState().status !== MatchStatus.ROUND_RESULT) {
+      this.logger.log(
+        `checkMatchEnd: match ${matchId} is in ${stateMachine.getState().status}, skipping`,
+      );
+      return;
+    }
 
     // H5 fix: pass MAX_ROUNDS so the state machine can end the match
     // even if more than 1 player is still alive — a hard safety cap.

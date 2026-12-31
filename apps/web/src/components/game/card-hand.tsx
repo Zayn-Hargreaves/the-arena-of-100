@@ -3,7 +3,8 @@
 import React from "react";
 import { useTranslations } from "next-intl";
 import { cn } from "@/lib/utils";
-import { type CardId, getCardDefinition, type ClassId } from "@arena/shared";
+import { type CardId, type ClassId } from "@arena/shared";
+import { getCardDefinitionSafe } from "./card-animation";
 import { CardTile } from "./card-tile";
 
 export interface CardHandProps {
@@ -36,9 +37,10 @@ export const CardHand = React.memo(function CardHand({
   );
   const classFiltered = React.useMemo(
     () =>
-      classId
-        ? hand.filter((c) => getCardDefinition(c).classId === classId)
-        : hand,
+      hand.filter((c) => {
+        const def = getCardDefinitionSafe(c);
+        return def !== null && (!classId || def.classId === classId);
+      }),
     [hand, classId],
   );
   if (classFiltered.length === 0) {

@@ -223,6 +223,7 @@ export class HealthController {
    */
   @Get("metrics")
   @Public()
+  @SkipThrottle()
   @UseGuards(MetricsAuthGuard)
   @ApiBearerAuth()
   @ApiProduces(PROMETHEUS_CONTENT_TYPE)
@@ -276,7 +277,16 @@ export class HealthController {
     }
 
     const roomCount = await this.prisma.room.count({
-      where: { status: { in: [RoomStatus.WAITING, RoomStatus.IN_GAME] } },
+      where: {
+        status: {
+          in: [
+            RoomStatus.WAITING,
+            RoomStatus.COUNTDOWN,
+            RoomStatus.STARTING,
+            RoomStatus.IN_GAME,
+          ],
+        },
+      },
     });
 
     void this.redis

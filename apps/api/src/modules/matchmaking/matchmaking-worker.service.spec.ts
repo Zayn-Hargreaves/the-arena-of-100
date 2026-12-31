@@ -38,7 +38,7 @@ describe("MatchmakingWorkerService", () => {
       MatchmakingQueueStore,
       | "getAllTickets"
       | "atomicPopTickets"
-      | "addTicket"
+      | "addTicketIfLatest"
       | "getQueueCount"
       | "isResetInProgress"
       | "tryEnterWorkerBatch"
@@ -48,7 +48,10 @@ describe("MatchmakingWorkerService", () => {
   >;
   let mockBotService: Mocked<Pick<BotService, "ensureBotUsers">>;
   let mockRoomService: Mocked<
-    Pick<RoomService, "createRoomWithMembership" | "updateRoomStatus">
+    Pick<
+      RoomService,
+      "createRoomWithMembership" | "disbandRoom" | "reconcileRoomCaches"
+    >
   >;
   let mockGameLoopService: Mocked<Pick<GameLoopService, "forceStartRoomMatch">>;
   let mockPrisma: {
@@ -91,7 +94,7 @@ describe("MatchmakingWorkerService", () => {
           })),
         ),
       ),
-      addTicket: vi.fn().mockResolvedValue(true),
+      addTicketIfLatest: vi.fn().mockResolvedValue(true),
       getQueueCount: vi.fn().mockResolvedValue(1),
       isResetInProgress: vi.fn().mockResolvedValue(false),
       tryEnterWorkerBatch: vi.fn().mockResolvedValue(true),
@@ -113,7 +116,8 @@ describe("MatchmakingWorkerService", () => {
           code: "ARENA1",
         },
       }),
-      updateRoomStatus: vi.fn().mockResolvedValue({}),
+      disbandRoom: vi.fn().mockResolvedValue({ safetyNetMatchIds: [] }),
+      reconcileRoomCaches: vi.fn().mockResolvedValue(undefined),
     };
 
     mockGameLoopService = {
@@ -391,7 +395,7 @@ describe("MatchmakingWorkerService", () => {
     );
 
     await expect(worker.tick()).resolves.toBeUndefined();
-    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledTimes(2);
   });
 
   it("re-enqueues tickets, cleans up room players, and closes room if forceStartRoomMatch fails after room creation", async () => {
@@ -419,13 +423,10 @@ describe("MatchmakingWorkerService", () => {
 
     await expect(worker.tick()).resolves.toBeUndefined();
     expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledTimes(1);
-    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledTimes(2);
     expect(mockPrisma.roomPlayer.deleteMany).toHaveBeenCalled();
     expect(mockRedis.srem).toHaveBeenCalled();
-    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
-      "room_123",
-      RoomStatus.FINISHED,
-    );
+    expect(mockRoomService.disbandRoom).toHaveBeenCalledWith("room_123");
     expect(socketEmitters.get("s1")?.emit).not.toHaveBeenCalledWith(
       ServerEvent.MATCHMAKING_MATCHED,
       expect.anything(),
@@ -452,11 +453,8 @@ describe("MatchmakingWorkerService", () => {
 
     await expect(worker.tick()).resolves.toBeUndefined();
     expect(mockRoomService.createRoomWithMembership).toHaveBeenCalledTimes(1);
-    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(1);
-    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
-      "room_123",
-      RoomStatus.FINISHED,
-    );
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledTimes(1);
+    expect(mockRoomService.disbandRoom).toHaveBeenCalledWith("room_123");
     expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
     expect(socketEmitters.get("s1")?.emit).not.toHaveBeenCalledWith(
       ServerEvent.MATCHMAKING_MATCHED,
@@ -584,11 +582,8 @@ describe("MatchmakingWorkerService", () => {
     });
 
     await expect(worker.tick()).resolves.toBeUndefined();
-    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(1);
-    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
-      "room_123",
-      RoomStatus.FINISHED,
-    );
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledTimes(1);
+    expect(mockRoomService.disbandRoom).toHaveBeenCalledWith("room_123");
     expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
   });
 
@@ -753,7 +748,7 @@ describe("MatchmakingWorkerService", () => {
       ServerEvent.MATCHMAKING_MATCHED,
       expect.objectContaining({ roomId: "room_123" }),
     );
-    expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+    expect(mockQueueStore.addTicketIfLatest).not.toHaveBeenCalled();
   });
 
   it("re-enqueues ticket and emits MATCHMAKING_STATUS event when RoomPlayer creation fails and membership does not exist", async () => {
@@ -795,7 +790,7 @@ describe("MatchmakingWorkerService", () => {
       "u2",
     );
     // Ticket re-enqueued for failed player
-    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(tickets[1]);
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledWith(tickets[1]);
     // Matchmaking status emitted to failed player's socket with isQueued: true
     expect(mockServer.to).toHaveBeenCalledWith("s2");
     expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
@@ -856,7 +851,7 @@ describe("MatchmakingWorkerService", () => {
       "u2",
     );
     // Verify player is not lost from queue: ticket is re-enqueued
-    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(tickets[1]);
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledWith(tickets[1]);
     // Matchmaking status emitted to failed player's socket so client receives authoritative queue status
     expect(mockServer.to).toHaveBeenCalledWith("s2");
     expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
@@ -874,7 +869,7 @@ describe("MatchmakingWorkerService", () => {
     );
   });
 
-  it("emits ERROR event when re-enqueuing ticket fails in queueStore.addTicket", async () => {
+  it("emits ERROR event when re-enqueuing ticket fails in queueStore.addTicketIfLatest", async () => {
     const tickets: MatchmakingTicket[] = [
       {
         userId: "u1",
@@ -898,13 +893,13 @@ describe("MatchmakingWorkerService", () => {
       new Error("RoomPlayer create DB error"),
     );
     mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
-    mockQueueStore.addTicket.mockRejectedValueOnce(
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
       new Error("Redis addTicket error"),
     );
 
     await worker.tick();
 
-    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(tickets[1]);
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledWith(tickets[1]);
     expect(mockServer.to).toHaveBeenCalledWith("s2");
     expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
       ServerEvent.ERROR,
@@ -951,7 +946,7 @@ describe("MatchmakingWorkerService", () => {
     await worker.tick();
 
     // Re-enqueue skipped due to cleanup failure
-    expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+    expect(mockQueueStore.addTicketIfLatest).not.toHaveBeenCalled();
     // Error event still sent to client
     expect(mockServer.to).toHaveBeenCalledWith("s2");
     expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
@@ -1091,7 +1086,7 @@ describe("MatchmakingWorkerService", () => {
     );
   });
 
-  it("deletes bot RoomPlayers before releasing room reservations if updateRoomStatus fails during rollback", async () => {
+  it("deletes bot RoomPlayers before releasing room reservations if disbandRoom fails during rollback", async () => {
     const tickets: MatchmakingTicket[] = [
       {
         userId: "u1",
@@ -1107,7 +1102,7 @@ describe("MatchmakingWorkerService", () => {
     mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
       new Error("Launch failed"),
     );
-    mockRoomService.updateRoomStatus.mockRejectedValueOnce(
+    mockRoomService.disbandRoom.mockRejectedValueOnce(
       new Error("Close room failed"),
     );
 
@@ -1171,13 +1166,13 @@ describe("MatchmakingWorkerService", () => {
     mockRoomService.createRoomWithMembership.mockRejectedValueOnce(
       new Error("createRoom failed"),
     );
-    mockQueueStore.addTicket
-      .mockResolvedValueOnce(undefined)
+    mockQueueStore.addTicketIfLatest
+      .mockResolvedValueOnce(true)
       .mockRejectedValueOnce(new Error("requeue failed"));
 
     await worker.tick();
 
-    expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledTimes(2);
     expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
   });
 
@@ -1196,7 +1191,7 @@ describe("MatchmakingWorkerService", () => {
     mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
       new Error("Launch failed"),
     );
-    mockRoomService.updateRoomStatus.mockRejectedValueOnce(
+    mockRoomService.disbandRoom.mockRejectedValueOnce(
       new Error("Close room failed"),
     );
     mockRedis.smembers.mockRejectedValueOnce(new Error("smembers failed"));
@@ -1214,7 +1209,7 @@ describe("MatchmakingWorkerService", () => {
     mockGameLoopService.forceStartRoomMatch.mockRejectedValueOnce(
       new Error("Launch failed 2"),
     );
-    mockRoomService.updateRoomStatus.mockRejectedValueOnce(
+    mockRoomService.disbandRoom.mockRejectedValueOnce(
       new Error("Close room failed 2"),
     );
     mockRedis.smembers.mockResolvedValueOnce(["bot_1"]);
@@ -1347,11 +1342,8 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
-      "room_throw",
-      RoomStatus.FINISHED,
-    );
-    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+    expect(mockRoomService.disbandRoom).toHaveBeenCalledWith("room_throw");
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledWith(
       expect.objectContaining({ userId: "u1" }),
     );
     expect(releaseSpy).toHaveBeenCalledWith("room_throw", {
@@ -1528,7 +1520,7 @@ describe("MatchmakingWorkerService", () => {
     mockRoomService.createRoomWithMembership.mockRejectedValueOnce(
       new Error("DB reset in progress"),
     );
-    mockQueueStore.addTicket.mockRejectedValue(
+    mockQueueStore.addTicketIfLatest.mockRejectedValue(
       new RoomError(ErrorCode.INTERNAL_ERROR, MATCHMAKING_RESET_PAUSED_MESSAGE),
     );
 
@@ -1670,7 +1662,7 @@ describe("MatchmakingWorkerService", () => {
       new Error("RoomPlayer create DB error"),
     );
     mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
-    mockQueueStore.addTicket.mockRejectedValueOnce(
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
       new Error("Redis addTicket error"),
     );
     mockQueueStore.isResetInProgress
@@ -1683,9 +1675,9 @@ describe("MatchmakingWorkerService", () => {
       ServerEvent.ERROR,
       expect.objectContaining({ message: "Failed to join matched room" }),
     );
-    expect(socketEmitters.get("s2")?.emit).not.toHaveBeenCalledWith(
+    expect(socketEmitters.get("s2")?.emit).toHaveBeenCalledWith(
       ServerEvent.MATCHMAKING_STATUS,
-      expect.anything(),
+      expect.objectContaining({ isQueued: false }),
     );
   });
 
@@ -1712,7 +1704,7 @@ describe("MatchmakingWorkerService", () => {
       new Error("RoomPlayer create DB error"),
     );
     mockPrisma.roomPlayer.findUnique.mockResolvedValueOnce(null);
-    mockQueueStore.addTicket.mockRejectedValueOnce(
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
       new Error("generic redis write failure"),
     );
     mockQueueStore.isResetInProgress
@@ -1767,7 +1759,7 @@ describe("MatchmakingWorkerService", () => {
       await tickPromise;
 
       expect(mockRoomService.createRoomWithMembership).not.toHaveBeenCalled();
-      expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+      expect(mockQueueStore.addTicketIfLatest).not.toHaveBeenCalled();
       expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
         ServerEvent.MATCHMAKING_STATUS,
         expect.objectContaining({ isQueued: false, queueAttemptId: "t1" }),
@@ -1826,15 +1818,12 @@ describe("MatchmakingWorkerService", () => {
       expect(mockRedis.sadd).not.toHaveBeenCalled();
       expect(mockBotService.ensureBotUsers).not.toHaveBeenCalled();
       expect(mockGameLoopService.forceStartRoomMatch).not.toHaveBeenCalled();
-      expect(mockQueueStore.addTicket).not.toHaveBeenCalled();
+      expect(mockQueueStore.addTicketIfLatest).not.toHaveBeenCalled();
       expect(mockPrisma.roomPlayer.deleteMany).toHaveBeenCalledWith({
         where: { roomId: "room_123" },
       });
       expect(mockRedis.srem).toHaveBeenCalled();
-      expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
-        "room_123",
-        RoomStatus.FINISHED,
-      );
+      expect(mockRoomService.disbandRoom).toHaveBeenCalledWith("room_123");
       expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
         ServerEvent.MATCHMAKING_STATUS,
         expect.objectContaining({ isQueued: false, queueAttemptId: "t1" }),
@@ -2126,15 +2115,16 @@ describe("MatchmakingWorkerService", () => {
           .mockRejectedValueOnce(new Error("socket join err")),
         fetchSockets: vi.fn().mockResolvedValue([]),
       }));
-      // Delay addTicket slightly so renewWorkerBatch flips leaseLost during rollbackMatchedRoom.
-      mockQueueStore.addTicket.mockImplementation(async () => {
+      // Delay addTicketIfLatest slightly so renewWorkerBatch flips leaseLost during rollbackMatchedRoom.
+      mockQueueStore.addTicketIfLatest.mockImplementation(async () => {
         await vi.advanceTimersByTimeAsync(20_000);
+        return true;
       });
 
       await worker.tick();
 
       // Tickets were re-queued and must NOT receive a second lost-lease cancel event.
-      expect(mockQueueStore.addTicket).toHaveBeenCalledTimes(2);
+      expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledTimes(2);
       expect(socketEmitters.get("s1")?.emit).toHaveBeenCalledWith(
         ServerEvent.MATCHMAKING_STATUS,
         expect.objectContaining({ isQueued: true, queueAttemptId: "t1" }),
@@ -2201,11 +2191,8 @@ describe("MatchmakingWorkerService", () => {
 
     await worker.tick();
 
-    expect(mockRoomService.updateRoomStatus).toHaveBeenCalledWith(
-      "room_123",
-      RoomStatus.FINISHED,
-    );
-    expect(mockQueueStore.addTicket).toHaveBeenCalledWith(
+    expect(mockRoomService.disbandRoom).toHaveBeenCalledWith("room_123");
+    expect(mockQueueStore.addTicketIfLatest).toHaveBeenCalledWith(
       expect.objectContaining({ userId: "u1" }),
     );
   });

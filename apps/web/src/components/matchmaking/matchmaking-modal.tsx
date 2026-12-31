@@ -59,6 +59,8 @@ export function MatchmakingModal() {
   );
   const dialogRef = useRef<HTMLDialogElement>(null);
   const previouslyFocusedElementRef = useRef<FocusableElement | null>(null);
+  const tErrorsRef = useRef(tErrors);
+  tErrorsRef.current = tErrors;
   const routerRef = useRef(router);
   routerRef.current = router;
   const joinRoomRef = useRef(joinRoom);
@@ -218,7 +220,10 @@ export function MatchmakingModal() {
     } | null,
   ) => {
     if (!error) return "";
-    if (!error.isTranslationKey) {
+    if (
+      !error.isTranslationKey ||
+      !tErrors.has(error.message as Parameters<typeof tErrors>[0])
+    ) {
       return error.message || tErrors("UNKNOWN_ERROR");
     }
     try {
@@ -312,9 +317,12 @@ export function MatchmakingModal() {
           }
           const errorCode =
             err instanceof Error && err.message ? err.message : "UNKNOWN_ERROR";
+          const isTranslationKey = tErrorsRef.current.has(
+            errorCode as Parameters<typeof tErrors>[0],
+          );
           setJoinError({
             message: errorCode,
-            isTranslationKey: true,
+            isTranslationKey,
             retryable: true,
           });
         })

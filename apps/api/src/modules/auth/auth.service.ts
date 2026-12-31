@@ -19,6 +19,10 @@ import { Prisma, Role, type User } from "@prisma/client";
 import { sanitizeNickname, baseNormalize } from "../../common/moderation";
 import crypto from "node:crypto";
 import { invalidateLeaderboardCache } from "../rankings/leaderboard-cache.helper";
+import { positiveIntEnv } from "../../common/config/env";
+
+const DEFAULT_JWT_SECRET = "arena-100-secret-key";
+const MIN_JWT_SECRET_LENGTH = 32;
 
 const FIXED_ADMIN_USERNAME = "admin";
 
@@ -272,16 +276,29 @@ export class AuthService {
     private readonly redis: RedisService,
     private readonly configService: ConfigService,
   ) {
-    this.jwtSecret = this.configService.get<string>(
-      "JWT_SECRET",
-      "arena-100-secret-key",
-    );
+    const nodeEnv = this.configService.get<string>("NODE_ENV");
+    const configuredSecret = this.configService.get<string>("JWT_SECRET");
+    if (
+      nodeEnv !== "development" &&
+      nodeEnv !== "test" &&
+      (!configuredSecret ||
+        configuredSecret.length < MIN_JWT_SECRET_LENGTH ||
+        configuredSecret === DEFAULT_JWT_SECRET)
+    ) {
+      throw new Error(
+        `JWT_SECRET must be set to at least ${MIN_JWT_SECRET_LENGTH} characters and must not use the default value outside development/test`,
+      );
+    }
+    this.jwtSecret = configuredSecret || DEFAULT_JWT_SECRET;
     this.jwtExpiresIn = this.configService.get<string>("JWT_EXPIRES_IN", "24h");
     this.accessTokenTtlSeconds = this.parseExpiresInToSeconds(
       this.jwtExpiresIn,
     );
-    this.refreshExpiresIn = this.configService.get<number>(
+    const rawRefreshExpiresIn = this.configService.get<string | number>(
       "REFRESH_EXPIRES_IN",
+    );
+    this.refreshExpiresIn = positiveIntEnv(
+      rawRefreshExpiresIn == null ? undefined : String(rawRefreshExpiresIn),
       604800,
     ); // 7 days
   }

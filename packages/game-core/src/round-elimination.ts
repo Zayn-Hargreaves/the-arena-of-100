@@ -14,7 +14,6 @@ export type RoundWithEliminationInputs = RoundState & {
  * Supports:
  * 1. Direct text match (case-insensitive, trimmed)
  * 2. Letter code ("A", "B", "C", "D") vs question options content
- * 3. Position index matching within options array
  */
 export function isAnswerMatch(
   submittedAnswer: string | undefined | null,
@@ -54,17 +53,6 @@ export function isAnswerMatch(
       ) {
         return true;
       }
-    }
-
-    // 3. Both are matching option text in the options array
-    const subIdx = options.findIndex(
-      (opt) => opt.trim().toLowerCase() === subClean.toLowerCase(),
-    );
-    const corrIdx = options.findIndex(
-      (opt) => opt.trim().toLowerCase() === corrClean.toLowerCase(),
-    );
-    if (subIdx >= 0 && corrIdx >= 0 && subIdx === corrIdx) {
-      return true;
     }
   }
 

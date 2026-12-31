@@ -73,4 +73,20 @@ describe("resolveCorsOrigins", () => {
       resolveCorsOrigins("http://localhost:3000, http://192.168.1.106:3000"),
     ).toEqual(["http://localhost:3000", "http://192.168.1.106:3000"]);
   });
+
+  it("does not expand localhost to LAN dev origins in production", () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      expect(resolveCorsOrigins("http://localhost:3000")).toEqual([
+        "http://localhost:3000",
+      ]);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prev;
+      }
+    }
+  });
 });

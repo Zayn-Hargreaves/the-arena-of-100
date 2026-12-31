@@ -66,11 +66,14 @@ export class JwtAuthGuard implements CanActivate {
 
       return true;
     } catch (error) {
-      // Log original error for debugging while returning generic message for security
-      this.logger.error(
-        "JWT verification failed",
-        error instanceof Error ? error.stack : String(error),
-      );
+      if (error instanceof UnauthorizedException) {
+        this.logger.warn(`JWT verification failed: ${error.message}`);
+      } else {
+        this.logger.error(
+          "JWT verification failed",
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
       throw new UnauthorizedException("Invalid or expired token");
     }
   }

@@ -470,14 +470,6 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
 
       match = await this.matchService.createMatch(roomId);
 
-      checkLaunchGuard?.();
-      emitMatchStarting(
-        server,
-        roomId,
-        match.id,
-        GAME_CONFIG.COUNTDOWN_DURATION_MS / 1000,
-      );
-
       const acquired = await this.matchOwnership.acquireOnLaunch(
         match.id,
         roomId,
@@ -488,6 +480,14 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         );
       }
       ownershipAcquired = true;
+
+      checkLaunchGuard?.();
+      emitMatchStarting(
+        server,
+        roomId,
+        match.id,
+        GAME_CONFIG.COUNTDOWN_DURATION_MS / 1000,
+      );
 
       checkLaunchGuard?.();
       await this.matchCommand.registerMatch(match.id, server);
@@ -953,71 +953,88 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     }
 
     this.roundRunner.cancelMatchLoop(matchId);
-    // B2b: release the owner lease + match:active entry once for this teardown,
-    // covering every remaining branch below (idempotent no-op, finish).
-    await this.matchOwnership.release(matchId);
 
-    // Capture the state machine's totalRounds BEFORE finishMatch() so we
-    // can return the canonical value to the caller. Mirror the natural
-    // path (see `match-round-runner.ts` `finishMatchLoopInner`): the wire
-    // uses `state.currentRoundNo` for the MATCH_FINISHED payload.
+    // Keep the owner lease held while persisting the FINISHED SM state and
+    // committing finishMatch() in DB, then release the lease + active index in
+    // `finally` so no early release causes persistStateMachine to return RETRY
+    // or drops match:active before terminal DB state lands.
     let totalRounds = 0;
     try {
-      const stateMachine = await this.matchService.getStateMachine(matchId);
-      if (stateMachine) {
-        const status = stateMachine.getState().status;
-        if (status !== MatchStatus.FINISHED) {
-          if (stateMachine.canTransition(MatchStatus.FINISHED)) {
-            stateMachine.transition(MatchStatus.FINISHED);
+      try {
+        const stateMachine = await this.matchService.getStateMachine(matchId);
+        if (stateMachine) {
+          const status = stateMachine.getState().status;
+          if (status !== MatchStatus.FINISHED) {
+            if (stateMachine.canTransition(MatchStatus.FINISHED)) {
+              stateMachine.transition(MatchStatus.FINISHED);
+            }
+            stateMachine.finishMatch();
+            const outcome =
+              await this.matchService.persistStateMachine(matchId);
+            if (outcome !== "APPLIED" && outcome !== "BLIND") {
+              this.logger.warn(
+                `forceFinishMatchForDisband: persistStateMachine returned ${outcome} for match ${matchId}`,
+              );
+            }
           }
-          stateMachine.finishMatch();
-          await this.matchService.persistStateMachine(matchId);
+          totalRounds = stateMachine.getState().currentRoundNo;
         }
-        totalRounds = stateMachine.getState().currentRoundNo;
-      }
-    } catch (error) {
-      this.logger.warn(
-        `forceFinishMatchForDisband: state-machine terminalization failed for match ${matchId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      throw error;
-    }
-
-    try {
-      // Admin-termination flag: no score recompute; winnerId null.
-      const match = await this.matchService.finishMatch(
-        matchId,
-        null,
-        roomId,
-        true,
-      );
-      // B4b: stop the command consumer + drop match:cmd / match:applied. Disband
-      // does not go through stopRoomRuntime, so this path must clean them itself.
-      this.matchCommand.deregisterMatch(matchId);
-      await this.matchCommand.disposeStream(matchId);
-      // Idempotent no-op (count: 0 in finishMatch): a prior finish
-      // already won the race. Return null so the caller skips its
-      // emission — the prior caller already broadcast MATCH_FINISHED.
-      if (!match) {
+      } catch (error) {
         this.logger.warn(
-          `forceFinishMatchForDisband: match ${matchId} finishMatch returned null (idempotent no-op); caller will skip MATCH_FINISHED emission`,
+          `forceFinishMatchForDisband: state-machine terminalization failed for match ${matchId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
         );
-        return null;
+        throw error;
       }
-      return {
-        matchId,
-        winnerId: match.winnerId ?? null,
-        totalRounds,
-        finishedAt: match.endedAt ?? new Date(),
-      };
-    } catch (error) {
-      this.logger.warn(
-        `forceFinishMatchForDisband: finishMatch failed for match ${matchId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      throw error;
+
+      try {
+        // Admin-termination flag: no score recompute; winnerId null.
+        const match = await this.matchService.finishMatch(
+          matchId,
+          null,
+          roomId,
+          true,
+        );
+        // B4b: stop the command consumer + drop match:cmd / match:applied. Disband
+        // does not go through stopRoomRuntime, so this path must clean them itself.
+        this.matchCommand.deregisterMatch(matchId);
+        await this.matchCommand.disposeStream(matchId);
+        // Idempotent no-op (count: 0 in finishMatch): a prior finish
+        // already won the race. Return null so the caller skips its
+        // emission — the prior caller already broadcast MATCH_FINISHED.
+        if (!match) {
+          this.logger.warn(
+            `forceFinishMatchForDisband: match ${matchId} finishMatch returned null (idempotent no-op); caller will skip MATCH_FINISHED emission`,
+          );
+          return null;
+        }
+        return {
+          matchId,
+          winnerId: match.winnerId ?? null,
+          totalRounds,
+          finishedAt: match.endedAt ?? new Date(),
+        };
+      } catch (error) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: finishMatch failed for match ${matchId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        throw error;
+      }
+    } finally {
+      try {
+        await this.matchOwnership.release(matchId);
+      } catch (releaseErr) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: lease release failed for match ${matchId} (returning committed finish result): ${
+            releaseErr instanceof Error
+              ? releaseErr.message
+              : String(releaseErr)
+          }`,
+        );
+      }
     }
   }
 

@@ -113,7 +113,20 @@ const MATCH_EVENT_RATE_LIMIT_MAX = 10;
 
 @WebSocketGateway({
   cors: {
-    origin: resolveCorsOrigins(process.env.CORS_ORIGIN),
+    origin: (
+      origin: string | undefined,
+      callback: (err: Error | null, allow?: boolean) => void,
+    ) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const allowed = resolveCorsOrigins(process.env.CORS_ORIGIN).some(
+        (entry) =>
+          typeof entry === "string" ? entry === origin : entry.test(origin),
+      );
+      callback(null, allowed);
+    },
     credentials: true,
   },
   namespace: "/game",
@@ -153,7 +166,7 @@ export class GameGateway
     private readonly roomHandler: RoomHandler,
     private readonly matchHandler: MatchHandler,
     private readonly matchmakingHandler: MatchmakingHandler,
-    private readonly authService: AuthService,
+    _authService: AuthService,
     private readonly presenceService: PresenceService,
     private readonly gameLoopService: GameLoopService,
     private readonly clusterService: ClusterService,
@@ -181,20 +194,17 @@ export class GameGateway
     this.logger.log(
       "GameGateway entering drain mode; rejecting new connections and closing local sockets",
     );
-    const server = this._server as
-      | {
-          sockets?: Map<
-            string,
-            {
-              client?: { close?: () => void };
-              conn?: { close?: () => void };
-            }
-          >;
-        }
-      | undefined;
-    if (server?.sockets instanceof Map) {
-      // Snapshot values before closing because client.close() removes entries from the map.
-      for (const socket of Array.from(server.sockets.values())) {
+    // Because @WebSocketGateway specifies namespace: "/game", Nest injects a
+    // Socket.IO Namespace whose `.sockets` property is already Map<SocketId, Socket>.
+    const localSockets = (
+      this._server as unknown as { sockets?: unknown } | undefined
+    )?.sockets;
+    if (localSockets instanceof Map) {
+      // Snapshot values before closing because closing removes entries from the map.
+      for (const socket of Array.from(localSockets.values()) as Array<{
+        client?: { close?: () => void };
+        conn?: { close?: () => void };
+      }>) {
         if (typeof socket.client?.close === "function") {
           socket.client.close();
         } else if (typeof socket.conn?.close === "function") {
@@ -215,7 +225,7 @@ export class GameGateway
     this.matchmakingWorkerService.setServer(server);
     this.roomHandler.bindAutoLeftRoomsHook(server);
 
-    server.use((socket: Socket, next: (err?: Error) => void) => {
+    server.use((_socket: Socket, next: (err?: Error) => void) => {
       if (this.draining) {
         const err = new Error("SERVER_SHUTTING_DOWN") as Error & {
           data?: Record<string, unknown>;
@@ -225,34 +235,9 @@ export class GameGateway
         return;
       }
 
-      let token = socket.handshake.auth?.token;
-
-      if (!token) {
-        const authHeader = socket.handshake.headers?.authorization;
-        if (authHeader) {
-          token = authHeader.startsWith("Bearer ")
-            ? authHeader.replace("Bearer ", "").trim()
-            : authHeader.trim();
-        }
-      }
-
-      if (token) {
-        try {
-          const decoded = this.authService.verifyToken(token);
-          socket.data.userId = decoded.userId;
-          socket.data.username = decoded.username;
-          this.logger.debug(
-            `Handshake authentication successful for user: ${decoded.username}`,
-          );
-        } catch (error) {
-          this.logger.warn(
-            `Handshake authentication failed: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-        }
-      }
-
+      // Authentication is handled exclusively via ClientEvent.AUTHENTICATE
+      // (AuthHandler), which joins `player:${userId}`, tracks connection
+      // ownership/eviction, and runs reconnection sync.
       next();
     });
   }
@@ -368,7 +353,7 @@ export class GameGateway
         ClientEvent.SUBMIT_ANSWER,
         MATCH_EVENT_RATE_LIMIT_MAX,
         EVENT_RATE_LIMIT_WINDOW_MS,
-        { submissionId: payload.submissionId },
+        { matchId: payload.matchId, submissionId: payload.submissionId },
       )
     ) {
       return;
@@ -388,7 +373,7 @@ export class GameGateway
         ClientEvent.CARD_PICK,
         MATCH_EVENT_RATE_LIMIT_MAX,
         EVENT_RATE_LIMIT_WINDOW_MS,
-        { commandId: payload.commandId },
+        { matchId: payload.matchId, commandId: payload.commandId },
       )
     ) {
       return;
@@ -408,7 +393,7 @@ export class GameGateway
         ClientEvent.CARD_PLAY,
         MATCH_EVENT_RATE_LIMIT_MAX,
         EVENT_RATE_LIMIT_WINDOW_MS,
-        { commandId: payload.commandId },
+        { matchId: payload.matchId, commandId: payload.commandId },
       )
     ) {
       return;
@@ -428,7 +413,10 @@ export class GameGateway
         ClientEvent.VOTE_BAN_TOPIC,
         MATCH_EVENT_RATE_LIMIT_MAX,
         EVENT_RATE_LIMIT_WINDOW_MS,
-        payload.commandId ? { commandId: payload.commandId } : {},
+        {
+          matchId: payload.matchId,
+          ...(payload.commandId ? { commandId: payload.commandId } : {}),
+        },
       )
     ) {
       return;
