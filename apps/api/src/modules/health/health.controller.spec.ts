@@ -889,12 +889,12 @@ describe("HealthController", () => {
           matchOwnership,
         } = createController();
         const controller = new HealthController(
-          prisma,
-          redis,
+          prisma as never,
+          redis as never,
           cpuSampler,
-          eventLoopLag,
-          cluster,
-          matchOwnership,
+          eventLoopLag as never,
+          cluster as never,
+          matchOwnership as never,
         );
         vi.mocked(cluster.getLocalSocketCount).mockReturnValue(7);
         vi.mocked(redis.get).mockResolvedValue("4");
@@ -931,12 +931,12 @@ describe("HealthController", () => {
         const runtimeMetrics = new RuntimeMetricsService();
         runtimeMetrics.setBackpressureActive(true);
         const controllerWithMetrics = new HealthController(
-          prisma,
-          redis,
+          prisma as never,
+          redis as never,
           cpuSampler,
-          eventLoopLag,
-          cluster,
-          matchOwnership,
+          eventLoopLag as never,
+          cluster as never,
+          matchOwnership as never,
           runtimeMetrics,
         );
         vi.mocked(redis.get).mockResolvedValue("4");

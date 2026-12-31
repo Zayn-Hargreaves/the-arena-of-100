@@ -49,6 +49,7 @@ type RedisClientMock = {
   defineCommand: ReturnType<typeof vi.fn>;
   fencedStateSet: ReturnType<typeof vi.fn>;
   fencedStateSetWithAnswers: ReturnType<typeof vi.fn>;
+  getStateWithAnswers: ReturnType<typeof vi.fn>;
   fencedAnswerHset: ReturnType<typeof vi.fn>;
   fencedStateDeleteWithAnswers: ReturnType<typeof vi.fn>;
   setIfGenMatches: ReturnType<typeof vi.fn>;
@@ -135,6 +136,7 @@ describe("RedisService", () => {
       defineCommand: vi.fn(),
       fencedStateSet: vi.fn(),
       fencedStateSetWithAnswers: vi.fn(),
+      getStateWithAnswers: vi.fn(),
       fencedAnswerHset: vi.fn(),
       fencedStateDeleteWithAnswers: vi.fn(),
       setIfGenMatches: vi.fn(),
@@ -895,6 +897,36 @@ describe("RedisService", () => {
         "0",
         "1",
       );
+    });
+
+    it("getStateWithAnswers atomically reads snapshot and answer hash and rejects malformed replies", async () => {
+      client.getStateWithAnswers.mockResolvedValueOnce([null, []]);
+      await expect(
+        service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
+      ).resolves.toEqual({ json: null, rawAnswerHash: {} });
+      expect(client.defineCommand).toHaveBeenCalledWith(
+        "getStateWithAnswers",
+        expect.objectContaining({ numberOfKeys: 2 }),
+      );
+
+      client.getStateWithAnswers.mockResolvedValueOnce([
+        '{"state":true}',
+        ["1:u1", '{"answer":{}}', "1:u2", '{"answer":{}}'],
+      ]);
+      await expect(
+        service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
+      ).resolves.toEqual({
+        json: '{"state":true}',
+        rawAnswerHash: {
+          "1:u1": '{"answer":{}}',
+          "1:u2": '{"answer":{}}',
+        },
+      });
+
+      client.getStateWithAnswers.mockResolvedValueOnce("BAD");
+      await expect(
+        service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
+      ).rejects.toThrow("getStateWithAnswers: unexpected Lua reply");
     });
 
     it("fencedAnswerHset handles APPLIED, RETRY, and unexpected Lua replies", async () => {

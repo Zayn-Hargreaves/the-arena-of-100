@@ -1244,6 +1244,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
     });
   });
@@ -1268,9 +1269,15 @@ describe("GameGateway", () => {
       expect(options.httpCompression).toBe(false);
     });
 
-    it("beginDrain() and onModuleDestroy() enter drain mode idempotently and disconnect sockets cleanly", () => {
+    it("beginDrain() and onModuleDestroy() enter drain mode idempotently and close only local sockets at transport layer", () => {
       const runtimeMetrics = new RuntimeMetricsService();
       const disconnectSockets = vi.fn();
+      const clientClose = vi.fn();
+      const connClose = vi.fn();
+      const localSockets = new Map<string, any>([
+        ["s1", { client: { close: clientClose } }],
+        ["s2", { conn: { close: connClose } }],
+      ]);
       const gw = new GameGateway(
         authHandler,
         roomHandler,
@@ -1284,15 +1291,16 @@ describe("GameGateway", () => {
         undefined,
         runtimeMetrics,
       );
-      (gw as any)._server = { disconnectSockets };
+      (gw as any)._server = { disconnectSockets, sockets: localSockets };
 
       expect(gw.isDraining()).toBe(false);
       gw.beginDrain();
       gw.onModuleDestroy();
 
       expect(gw.isDraining()).toBe(true);
-      expect(disconnectSockets).toHaveBeenCalledTimes(1);
-      expect(disconnectSockets).toHaveBeenCalledWith(false);
+      expect(disconnectSockets).not.toHaveBeenCalled();
+      expect(clientClose).toHaveBeenCalledTimes(1);
+      expect(connClose).toHaveBeenCalledTimes(1);
       expect(runtimeMetrics.getSnapshot().draining).toBe(true);
     });
 
@@ -1354,12 +1362,17 @@ describe("GameGateway", () => {
         failedEvent: ClientEvent.CREATE_ROOM,
       });
 
-      gateway.handleJoinRoom(drainingClient, { roomCode: "ABC" });
+      gateway.handleJoinRoom(drainingClient, {
+        roomCode: "ABC",
+        requestId: "req-drain-1",
+      });
       expect(roomHandler.handleJoinRoom).not.toHaveBeenCalled();
       expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: "SERVICE_UNAVAILABLE",
         message: "SERVER_SHUTTING_DOWN",
         failedEvent: ClientEvent.JOIN_ROOM,
+        roomCode: "ABC",
+        requestId: "req-drain-1",
       });
 
       gateway.handleStartMatch(drainingClient, { roomId: "r1" });
@@ -1416,7 +1429,10 @@ describe("GameGateway", () => {
         roomType: "PUBLIC",
         maxPlayers: 10,
       });
-      overloadedGateway.handleJoinRoom(client, { roomCode: "ABC" });
+      overloadedGateway.handleJoinRoom(client, {
+        roomCode: "ABC",
+        requestId: "req-shed-1",
+      });
       overloadedGateway.handleJoinMatchmaking(client, { category: "ALL" });
 
       expect(
@@ -1430,6 +1446,14 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
+      });
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: ClientEvent.JOIN_ROOM,
+        roomCode: "ABC",
+        requestId: "req-shed-1",
       });
       expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
         code: ErrorCode.RATE_LIMITED,
@@ -1518,7 +1542,7 @@ describe("GameGateway", () => {
       process.env.GATEWAY_OVERLOAD_LAG_MS = "250";
       const lagService = {
         getCachedLagSnapshot: vi.fn().mockReturnValue({
-          maxMs: 80,
+          maxMs: 400,
           meanMs: 20,
           p99Ms: 50,
         }),

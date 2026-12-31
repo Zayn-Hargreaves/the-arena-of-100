@@ -74,6 +74,78 @@ function getRoomStatusMessage(
     : tStatus("publicCanStart");
 }
 
+function LobbyConnectionStatusText({
+  joinError,
+  displayJoinError,
+  joining,
+  isConnected,
+  roomStatus,
+  countdownEndsAt,
+  countdownRemainingSeconds,
+  isPrivateRoom,
+  playersCount,
+  t,
+  tStatus,
+}: {
+  joinError: string | null | undefined;
+  displayJoinError: string;
+  joining: boolean;
+  isConnected: boolean;
+  roomStatus: RoomStatus | undefined;
+  countdownEndsAt: number | null | undefined;
+  countdownRemainingSeconds: number;
+  isPrivateRoom: boolean;
+  playersCount: number;
+  t: TranslatorFn;
+  tStatus: TranslatorFn;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  const isCountdownActive =
+    !joinError &&
+    !joining &&
+    isConnected &&
+    roomStatus === RoomStatus.COUNTDOWN &&
+    Boolean(countdownEndsAt);
+
+  useEffect(() => {
+    if (!isCountdownActive || !countdownEndsAt) {
+      return;
+    }
+    setNow(Date.now());
+    const interval = window.setInterval(() => {
+      setNow(Date.now());
+    }, 250);
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [isCountdownActive, countdownEndsAt]);
+
+  const displaySeconds = countdownEndsAt
+    ? Math.ceil(Math.max(countdownEndsAt - now, 0) / 1000)
+    : countdownRemainingSeconds;
+
+  const roomStatusMessage = getRoomStatusMessage(
+    roomStatus,
+    displaySeconds,
+    isPrivateRoom,
+    playersCount,
+    tStatus,
+  );
+
+  return (
+    <span className="font-sans font-bold text-candy-ink/80 text-[11px] leading-tight">
+      {getConnectionStatusText(
+        joinError,
+        displayJoinError,
+        joining,
+        isConnected,
+        roomStatusMessage,
+        t,
+      )}
+    </span>
+  );
+}
+
 function getConnectionStatusText(
   joinError: string | null | undefined,
   displayJoinError: string,
@@ -335,14 +407,6 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
       ? t("joinFailedFallback")
       : joinError;
 
-  const roomStatusMessage = getRoomStatusMessage(
-    roomStatus,
-    countdownRemainingSeconds,
-    isPrivateRoom,
-    playersList.length,
-    tStatus,
-  );
-
   const onlineCount = useMemo(
     () => playersList.filter((p) => p.isOnline).length,
     [playersList],
@@ -437,16 +501,19 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                 <span
                   className={`w-3 h-3 rounded-full border border-candy-ink shrink-0 ${isConnected ? "bg-candy-mint animate-pulse" : "bg-candy-red animate-ping"}`}
                 />
-                <span className="font-sans font-bold text-candy-ink/80 text-[11px] leading-tight">
-                  {getConnectionStatusText(
-                    joinError,
-                    displayJoinError,
-                    joining,
-                    isConnected,
-                    roomStatusMessage,
-                    t,
-                  )}
-                </span>
+                <LobbyConnectionStatusText
+                  joinError={joinError}
+                  displayJoinError={displayJoinError}
+                  joining={joining}
+                  isConnected={isConnected}
+                  roomStatus={roomStatus}
+                  countdownEndsAt={room?.countdownEndsAt}
+                  countdownRemainingSeconds={countdownRemainingSeconds}
+                  isPrivateRoom={isPrivateRoom}
+                  playersCount={playersList.length}
+                  t={t}
+                  tStatus={tStatus}
+                />
               </div>
 
               {/* Giant Host Launch Action — suppressed for spectators */}
@@ -457,6 +524,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                   canHostStart={canHostStart}
                   roomStatus={roomStatus}
                   countdownRemainingSeconds={countdownRemainingSeconds}
+                  countdownEndsAt={room?.countdownEndsAt}
                   onStart={handleStartGame}
                 />
               )}

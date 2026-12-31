@@ -483,14 +483,20 @@ export class MatchStateMachine {
         existing.submissionId !== answer.submissionId &&
         secondChanceConsumed);
     if (!shouldReplace) {
-      if (secondChanceConsumed) {
-        this.secondChancePlayers.delete(playerId);
+      if (secondChanceConsumed && this.secondChancePlayers.delete(playerId)) {
+        this.logEvent("SECOND_CHANCE_CONSUMED", {
+          playerId,
+          roundNo: this.currentRound.roundNo,
+        });
       }
       return false;
     }
     this.currentRound.answers.set(playerId, { ...answer });
-    if (secondChanceConsumed) {
-      this.secondChancePlayers.delete(playerId);
+    if (secondChanceConsumed && this.secondChancePlayers.delete(playerId)) {
+      this.logEvent("SECOND_CHANCE_CONSUMED", {
+        playerId,
+        roundNo: this.currentRound.roundNo,
+      });
     }
     return true;
   }

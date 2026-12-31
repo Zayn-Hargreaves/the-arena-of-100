@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand";
 import {
   ClientEvent,
+  ErrorCode,
   ServerEvent,
   type EliminationReason,
   type ErrorPayload,
@@ -161,15 +162,17 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
       lastSeenSeqNo,
     });
 
-    if (!fallbackSnapshot) return;
-
     const TIMEOUT_MS = 5000;
+    const MAX_RATE_LIMIT_RETRIES = 3;
     let resolved = false;
+    let retryAttempts = 0;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let retryTimerId: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
       resolved = true;
       if (timeoutId) clearTimeout(timeoutId);
+      if (retryTimerId) clearTimeout(retryTimerId);
       socket.off(ServerEvent.EVENT_BATCH, handleMatchEvent);
       socket.off(ServerEvent.SNAPSHOT, handleMatchEvent);
       socket.off(ServerEvent.ERROR, handleError);
@@ -179,6 +182,8 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     const applyFallback = () => {
       if (resolved) return;
       cleanup();
+
+      if (!fallbackSnapshot) return;
 
       // Ignore fallback from a previous socket generation after reconnect churn.
       if (get().socket !== socket) return;
@@ -205,13 +210,36 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
     const handleError = (data: ErrorPayload) => {
       if (get().socket !== socket) return;
-      // Only fall back on errors tied to this snapshot request.
+      // Only handle errors tied to this snapshot request.
       // Unrelated ERRORs (e.g. SUBMIT_ANSWER or another match's REQUEST_SNAPSHOT)
       // must not clobber match state.
       if (
         data.failedEvent === ClientEvent.REQUEST_SNAPSHOT &&
         (data.matchId === undefined || data.matchId === matchId)
       ) {
+        if (
+          data.code === ErrorCode.RATE_LIMITED &&
+          retryAttempts < MAX_RATE_LIMIT_RETRIES
+        ) {
+          const attempt = retryAttempts++;
+          const baseDelayMs = 500 * 2 ** attempt;
+          const delayMs = Math.round(
+            baseDelayMs * (0.75 + Math.random() * 0.5),
+          );
+          if (retryTimerId) clearTimeout(retryTimerId);
+          retryTimerId = setTimeout(() => {
+            retryTimerId = null;
+            if (resolved || get().socket !== socket || !socket.connected) {
+              return;
+            }
+            recordRequestedSnapshotMatch(matchId);
+            emitIfConnected(socket, ClientEvent.REQUEST_SNAPSHOT, {
+              matchId,
+              lastSeenSeqNo: get().lastSeenSeqNo,
+            });
+          }, delayMs);
+          return;
+        }
         applyFallback();
       }
     };
@@ -229,13 +257,15 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     socket.on(ServerEvent.ERROR, handleError);
     socket.on("disconnect", handleDisconnect);
 
-    timeoutId = setTimeout(() => {
-      if (!resolved) {
-        debugLog(
-          `⏱️ Delta request for match ${matchId} timed out after ${TIMEOUT_MS}ms.`,
-        );
-        applyFallback();
-      }
-    }, TIMEOUT_MS);
+    if (fallbackSnapshot) {
+      timeoutId = setTimeout(() => {
+        if (!resolved) {
+          debugLog(
+            `⏱️ Delta request for match ${matchId} timed out after ${TIMEOUT_MS}ms.`,
+          );
+          applyFallback();
+        }
+      }, TIMEOUT_MS);
+    }
   },
 });

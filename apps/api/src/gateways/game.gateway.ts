@@ -168,8 +168,10 @@ export class GameGateway
 
   /**
    * Enter graceful drain mode: reject new socket connections, room joins/creates,
-   * match starts, and matchmaking joins, then cleanly close connected sockets
-   * (`disconnectSockets(false)`) so clients can reconnect to healthy nodes.
+   * match starts, and matchmaking joins, then close only sockets attached to
+   * this instance at the transport layer (without emitting a namespace
+   * DISCONNECT packet) so clients auto-reconnect to healthy nodes and other
+   * replicas are never disconnected via the Redis adapter.
    * Idempotent across explicit `gracefulShutdown` and Nest `onModuleDestroy()`.
    */
   beginDrain(): void {
@@ -177,13 +179,28 @@ export class GameGateway
     this.draining = true;
     this.runtimeMetrics?.setDraining(true);
     this.logger.log(
-      "GameGateway entering drain mode; rejecting new connections and disconnecting sockets",
+      "GameGateway entering drain mode; rejecting new connections and closing local sockets",
     );
     const server = this._server as
-      | (Server & { disconnectSockets?: (close?: boolean) => void })
+      | {
+          sockets?: Map<
+            string,
+            {
+              client?: { close?: () => void };
+              conn?: { close?: () => void };
+            }
+          >;
+        }
       | undefined;
-    if (server && typeof server.disconnectSockets === "function") {
-      server.disconnectSockets(false);
+    if (server?.sockets instanceof Map) {
+      // Snapshot values before closing because client.close() removes entries from the map.
+      for (const socket of Array.from(server.sockets.values())) {
+        if (typeof socket.client?.close === "function") {
+          socket.client.close();
+        } else if (typeof socket.conn?.close === "function") {
+          socket.conn.close();
+        }
+      }
     }
   }
 
@@ -309,8 +326,14 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(JoinRoomPayloadPipe) payload: JoinRoomPayload,
   ) {
-    if (this.rejectIfDraining(client, ClientEvent.JOIN_ROOM)) return;
-    if (this.shouldShedLoad(client, ClientEvent.JOIN_ROOM)) return;
+    const extra: Record<string, unknown> = {
+      roomCode: payload.roomCode,
+      ...(payload.requestId !== undefined
+        ? { requestId: payload.requestId }
+        : {}),
+    };
+    if (this.rejectIfDraining(client, ClientEvent.JOIN_ROOM, extra)) return;
+    if (this.shouldShedLoad(client, ClientEvent.JOIN_ROOM, extra)) return;
     this.runtimeMetrics?.recordWsEventHandled();
     return this.roomHandler.handleJoinRoom(client, payload);
   }
@@ -419,13 +442,17 @@ export class GameGateway
     @ConnectedSocket() client: Socket,
     @MessageBody(RequestSnapshotPayloadPipe) payload: RequestSnapshotPayload,
   ) {
-    if (this.shouldShedLoad(client, ClientEvent.REQUEST_SNAPSHOT)) return;
+    const extra = { matchId: payload.matchId };
+    if (this.shouldShedLoad(client, ClientEvent.REQUEST_SNAPSHOT, extra)) {
+      return;
+    }
     if (
       !this.allowEvent(
         client,
         ClientEvent.REQUEST_SNAPSHOT,
         MATCH_EVENT_RATE_LIMIT_MAX,
         EVENT_RATE_LIMIT_WINDOW_MS,
+        extra,
       )
     ) {
       return;
@@ -469,17 +496,26 @@ export class GameGateway
     }
   }
 
-  private rejectIfDraining(client: Socket, event: ClientEvent): boolean {
+  private rejectIfDraining(
+    client: Socket,
+    event: ClientEvent,
+    extra: Record<string, unknown> = {},
+  ): boolean {
     if (!this.draining) return false;
     client.emit(ServerEvent.ERROR, {
       code: "SERVICE_UNAVAILABLE",
       message: "SERVER_SHUTTING_DOWN",
       failedEvent: event,
+      ...extra,
     });
     return true;
   }
 
-  private shouldShedLoad(client: Socket, event: ClientEvent): boolean {
+  private shouldShedLoad(
+    client: Socket,
+    event: ClientEvent,
+    extra: Record<string, unknown> = {},
+  ): boolean {
     const overloadThresholdMs = resolveGatewayOverloadLagMs();
     if (overloadThresholdMs <= 0 || !this.eventLoopLagService) {
       this.runtimeMetrics?.setBackpressureActive(false);
@@ -499,6 +535,7 @@ export class GameGateway
       code: ErrorCode.RATE_LIMITED,
       message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
       failedEvent: event,
+      ...extra,
     });
     return true;
   }

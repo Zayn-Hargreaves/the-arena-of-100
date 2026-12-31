@@ -310,6 +310,13 @@ export class RedisService implements OnModuleDestroy {
     );
   }
 
+  getStateWithAnswers(
+    stateKey: string,
+    answerHashKey: string,
+  ): Promise<{ json: string | null; rawAnswerHash: Record<string, string> }> {
+    return lease.getStateWithAnswers(this, stateKey, answerHashKey);
+  }
+
   fencedAnswerHset(
     ownerKey: string,
     fenceKey: string,

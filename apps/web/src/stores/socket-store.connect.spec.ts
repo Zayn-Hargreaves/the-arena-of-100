@@ -2324,5 +2324,80 @@ describe("socket-store connect heartbeat ownership", () => {
         vi.useRealTimers();
       }
     });
+
+    it("retries socket.connect() with bounded backoff on SERVER_SHUTTING_DOWN connect_error and ignores non-drain errors", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          connect: () => void;
+        } & TriggerableSocket;
+        socket.connected = false;
+        const connectSpy = vi.spyOn(socket, "connect");
+
+        // Non-drain connect_error does NOT schedule manual retry
+        triggerSocketEvent(socket, "connect_error", new Error("AUTH_FAILED"));
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(connectSpy).not.toHaveBeenCalled();
+
+        // Drain rejection retries up to 5 times max
+        const drainErr = Object.assign(new Error("SERVER_SHUTTING_DOWN"), {
+          data: { code: "SERVICE_UNAVAILABLE" },
+        });
+        for (let i = 0; i < 6; i++) {
+          triggerSocketEvent(socket, "connect_error", drainErr);
+          await vi.advanceTimersByTimeAsync(20_000);
+        }
+        expect(connectSpy).toHaveBeenCalledTimes(5);
+
+        // Successful connect resets retry budget
+        connectSpy.mockClear();
+        triggerSocketEvent(socket, "connect");
+        socket.connected = false;
+        triggerSocketEvent(socket, "connect_error", drainErr);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(connectSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("retries REQUEST_SNAPSHOT with bounded backoff on RATE_LIMITED even without fallbackSnapshot", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        useSocketStore.setState({ lastSeenSeqNo: 7 });
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.getState().requestSnapshot("m-shed", 7);
+        expect(emitSpy).toHaveBeenCalledTimes(1);
+        emitSpy.mockClear();
+
+        const shedErr = {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-shed",
+        };
+        for (let i = 0; i < 4; i++) {
+          triggerSocketEvent(socket, ServerEvent.ERROR, shedErr);
+          await vi.advanceTimersByTimeAsync(5_000);
+        }
+        // Bounded to 3 retries max
+        expect(emitSpy).toHaveBeenCalledTimes(3);
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+          matchId: "m-shed",
+          lastSeenSeqNo: 7,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

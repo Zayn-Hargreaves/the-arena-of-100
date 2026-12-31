@@ -143,7 +143,36 @@ function shouldReconnectAfterRefreshUserSwitch(
   );
 }
 
-function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
+function clearReauthRefreshFailure(
+  newSocket: Socket,
+  get: SliceGet,
+  set: SliceSet,
+): void {
+  if (get().socket !== newSocket) return;
+  const { heartbeatInterval: hb } = get();
+  if (hb) {
+    clearInterval(hb);
+  }
+  clearPendingJoinMatchmakingEpoch();
+  clearJoinRoomTrackingState();
+  clearCancelledQueueAttempts();
+  clearRequestedSnapshotMatch();
+  clearTopicVoteState();
+  clearCardCommandState();
+  set((state) => ({
+    ...applySocketDisconnectedState(state),
+    socket: null,
+  }));
+  newSocket.removeAllListeners();
+  newSocket.io?.off?.("reconnect_failed");
+  newSocket.disconnect();
+}
+
+function reauthenticateOnReconnect(
+  newSocket: Socket,
+  get: SliceGet,
+  set: SliceSet,
+): void {
   const stateToken = get().accessToken;
   if (stateToken) {
     newSocket.emit(ClientEvent.AUTHENTICATE, { token: stateToken });
@@ -151,15 +180,15 @@ function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
   }
 
   const prevUserId = get().userId;
+  const startedGeneration = get().getAuthGeneration();
   void get()
     .refreshAccessToken()
     .then((refreshedToken) => {
+      if (get().getAuthGeneration() !== startedGeneration) {
+        return;
+      }
       if (!refreshedToken) {
-        if (get().socket === newSocket) {
-          newSocket.removeAllListeners();
-          newSocket.io?.off?.("reconnect_failed");
-          newSocket.disconnect();
-        }
+        clearReauthRefreshFailure(newSocket, get, set);
         return;
       }
       if (get().socket === newSocket) {
@@ -175,10 +204,10 @@ function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
       }
     })
     .catch(() => {
-      if (get().socket !== newSocket) return;
-      newSocket.removeAllListeners();
-      newSocket.io?.off?.("reconnect_failed");
-      newSocket.disconnect();
+      if (get().getAuthGeneration() !== startedGeneration) {
+        return;
+      }
+      clearReauthRefreshFailure(newSocket, get, set);
     });
 }
 
@@ -329,19 +358,19 @@ async function resolveConnectToken(get: SliceGet): Promise<ConnectTokenResult> {
   const stateToken = get().accessToken;
   if (stateToken) return { status: "token", token: stateToken };
 
-  const refreshPromise = get().refreshAccessToken();
   const startedGeneration = get().getAuthGeneration();
+  const refreshPromise = get().refreshAccessToken();
   let refreshedToken: string | null;
   try {
     refreshedToken = await refreshPromise;
   } catch {
     refreshedToken = null;
   }
-  if (refreshedToken) {
-    return { status: "token", token: refreshedToken };
-  }
   if (get().getAuthGeneration() !== startedGeneration) {
     return { status: "stale" };
+  }
+  if (refreshedToken) {
+    return { status: "token", token: refreshedToken };
   }
   return { status: "missing" };
 }
@@ -457,9 +486,39 @@ export const createConnectionSlice: StateCreator<
 
           set({ socket: newSocket });
 
+          const MAX_DRAIN_RECONNECT_ATTEMPTS = 5;
+          let drainRetryAttempts = 0;
+          let drainRetryTimer: ReturnType<typeof setTimeout> | null = null;
+          const clearDrainRetryTimer = () => {
+            if (drainRetryTimer !== null) {
+              clearTimeout(drainRetryTimer);
+              drainRetryTimer = null;
+            }
+          };
+
           newSocket.on("connect_error", (err: Error) => {
             if (get().socket !== newSocket) return;
             set({ error: err?.message || "Connection failed" });
+            const errData = (err as Error & { data?: { code?: string } })?.data;
+            const isDrainRejection =
+              err?.message === "SERVER_SHUTTING_DOWN" ||
+              errData?.code === "SERVICE_UNAVAILABLE";
+            if (
+              isDrainRejection &&
+              drainRetryAttempts < MAX_DRAIN_RECONNECT_ATTEMPTS
+            ) {
+              const attempt = drainRetryAttempts++;
+              const baseDelayMs = Math.min(1000 * 2 ** attempt, 10_000);
+              const delayMs = Math.round(
+                baseDelayMs * (0.75 + Math.random() * 0.5),
+              );
+              clearDrainRetryTimer();
+              drainRetryTimer = setTimeout(() => {
+                drainRetryTimer = null;
+                if (get().socket !== newSocket || newSocket.connected) return;
+                newSocket.connect();
+              }, delayMs);
+            }
           });
 
           newSocket.io?.on?.("reconnect_failed", () => {
@@ -596,6 +655,8 @@ export const createConnectionSlice: StateCreator<
           let isInitialConnect = true;
           newSocket.on("connect", () => {
             if (get().socket !== newSocket) return;
+            drainRetryAttempts = 0;
+            clearDrainRetryTimer();
             set({ isConnected: true, error: null });
             debugLog("🔌 Connected to game server");
 
@@ -605,11 +666,13 @@ export const createConnectionSlice: StateCreator<
             }
 
             hasCompletedExplicitRoomEntry = false;
-            reauthenticateOnReconnect(newSocket, get);
+            reauthenticateOnReconnect(newSocket, get, set);
           });
 
           newSocket.on("disconnect", () => {
             if (get().socket !== newSocket) return;
+            drainRetryAttempts = 0;
+            clearDrainRetryTimer();
             const { heartbeatInterval: hb } = get();
             if (hb) {
               clearInterval(hb);

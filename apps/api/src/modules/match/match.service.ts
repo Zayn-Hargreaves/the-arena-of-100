@@ -583,18 +583,26 @@ export class MatchService implements OnModuleDestroy {
     const cached = this.getCachedStateMachine(matchId);
     if (cached) return cached;
 
-    // Try restore from Redis (fetch canonical snapshot + uncommitted answer delta in parallel)
-    const [json, rawAnswerHash] = await Promise.all([
-      this.redis.get(stateKey(matchId)),
-      typeof this.redis.hgetall === "function"
-        ? this.redis.hgetall(answerHashKey(matchId)).catch((error) => {
-            this.logger.warn(
-              `getStateMachine: failed to read incremental answers for ${matchId}: ${error instanceof Error ? error.message : String(error)}`,
-            );
-            return {} as Record<string, string>;
-          })
-        : Promise.resolve({} as Record<string, string>),
-    ]);
+    // Try restore from Redis: read canonical snapshot + uncommitted answer delta
+    // atomically in one Lua call so a concurrent fencedStateSet + DEL answers
+    // cannot slip between the two reads and drop acknowledged answers.
+    // Propagate read errors so hydrateRecoveryState retries instead of caching
+    // an incomplete state.
+    const { json, rawAnswerHash } =
+      typeof this.redis.getStateWithAnswers === "function"
+        ? await this.redis.getStateWithAnswers(
+            stateKey(matchId),
+            answerHashKey(matchId),
+          )
+        : await Promise.all([
+            this.redis.get(stateKey(matchId)),
+            typeof this.redis.hgetall === "function"
+              ? this.redis.hgetall(answerHashKey(matchId))
+              : Promise.resolve({} as Record<string, string>),
+          ]).then(([stateJson, answers]) => ({
+            json: stateJson,
+            rawAnswerHash: answers,
+          }));
     if (!json) return undefined;
 
     let restored: MatchStateMachine;
@@ -606,9 +614,23 @@ export class MatchService implements OnModuleDestroy {
         `Failed to deserialize match state for ${matchId}`,
         error,
       );
-      // Optionally remove corrupted key
-      await this.redis.del(stateKey(matchId));
-      await this.redis.del(answerHashKey(matchId));
+      // Only the owning node may delete a corrupted snapshot, and it must do
+      // so via fenced Lua CAS so a stale read can never wipe a live owner's
+      // newer state or incremental answer hash.
+      const ownerSnapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
+      if (ownerSnapshot) {
+        await this.redis.fencedStateDelete(
+          ownerKey(matchId),
+          fenceKey(matchId),
+          stateKey(matchId),
+          revisionKey(matchId),
+          {
+            leaseValue: ownerSnapshot.leaseValue,
+            expectedFence: ownerSnapshot.fence,
+            answerHashKey: answerHashKey(matchId),
+          },
+        );
+      }
       return undefined;
     }
 

@@ -10,7 +10,7 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { RoomService } from "../../room/room.service";
 import { roomPlayersKey, roomSnapshotKey } from "../../room/room-cache.store";
-import { MatchService } from "../../match/match.service";
+import { MatchService, answerHashKey } from "../../match/match.service";
 import { GameLoopService } from "../../match/game-loop.service";
 import { ROOM_STOP_RUNTIME_CHANNEL } from "../../match/game-loop.types";
 import { appendAudit } from "./admin-audit.ops";
@@ -340,7 +340,7 @@ async function cleanupRoomRedisKeys(
   }
 
   if (matchId) {
-    keysToDelete.push(`match:state:${matchId}`, `match:answers:${matchId}`);
+    keysToDelete.push(`match:state:${matchId}`, answerHashKey(matchId));
   }
 
   if (keysToDelete.length > 0) {

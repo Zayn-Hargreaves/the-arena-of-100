@@ -6864,6 +6864,156 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     expect(store.getState().error).toBeNull();
   });
 
+  it("ignores stale null/rejected reconnect refresh when updateAuth() bumped authGeneration", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    // Case 1: stale null after updateAuth() bumped authGeneration
+    let resolveStaleNull!: (value: string | null) => void;
+    store.setState({ accessToken: null });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveStaleNull = resolve;
+        }),
+    );
+
+    socket.trigger("connect"); // initial connect marker
+    socket.trigger("connect"); // reconnect triggers refreshAccessToken
+
+    const update1 = store.getState().updateAuth({
+      accessToken: "alice-token-2",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+    });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await update1;
+
+    socket.disconnect.mockClear();
+    socket.removeAllListeners.mockClear();
+    resolveStaleNull(null);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(socket.removeAllListeners).not.toHaveBeenCalled();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+    expect(store.getState().isConnected).toBe(true);
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    // Case 2: stale rejection after updateAuth() bumped authGeneration
+    let rejectStale!: (reason?: unknown) => void;
+    store.setState({ accessToken: null });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+      () =>
+        new Promise<string | null>((_, reject) => {
+          rejectStale = reject;
+        }),
+    );
+
+    socket.trigger("connect");
+    const update2 = store.getState().updateAuth({
+      accessToken: "alice-token-3",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+    });
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await update2;
+
+    socket.disconnect.mockClear();
+    socket.removeAllListeners.mockClear();
+    rejectStale(new Error("stale refresh failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(socket.removeAllListeners).not.toHaveBeenCalled();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+    expect(store.getState().isConnected).toBe(true);
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("synchronizes disconnected store state when reconnect refresh genuinely fails", async () => {
+    resetSocketStateMaps();
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    store.setState({
+      accessToken: "alice-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await expect(connectPromise).resolves.toBeUndefined();
+
+    store.setState({ accessToken: null });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockResolvedValueOnce(
+      null,
+    );
+
+    socket.trigger("connect"); // initial connect marker
+    socket.trigger("connect"); // reconnect triggers refreshAccessToken
+
+    await vi.waitFor(() => expect(socket.disconnect).toHaveBeenCalledTimes(1));
+    expect(socket.removeAllListeners).toHaveBeenCalledTimes(1);
+    expect(store.getState().socket).toBeNull();
+    expect(store.getState().isConnected).toBe(false);
+    expect(store.getState().isAuthenticated).toBe(false);
+    expect(store.getState().heartbeatInterval).toBeNull();
+  });
+
   it("does not re-mark room B for compensation when grace timer fires after ROOM_JOINED(B) confirmed B", async () => {
     vi.useFakeTimers();
     try {

@@ -92,7 +92,7 @@ describe("MetricsAuthGuard", () => {
       verifyToken: vi.fn().mockReturnValue({
         userId: "u1",
         username: "player",
-        role: Role.USER,
+        role: Role.GUEST,
       }),
     } as unknown as AuthService);
 

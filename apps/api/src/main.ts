@@ -47,9 +47,11 @@ async function bootstrap() {
         process.env.FASTIFY_REQUEST_TIMEOUT_MS,
         30_000,
       ),
+      // Keep connectionTimeout above Engine.IO pingInterval (25s) + pingTimeout (20s)
+      // so idle HTTP long-polling clients are never dropped mid-heartbeat.
       connectionTimeout: positiveIntEnv(
         process.env.FASTIFY_CONNECTION_TIMEOUT_MS,
-        10_000,
+        65_000,
       ),
     }),
   );

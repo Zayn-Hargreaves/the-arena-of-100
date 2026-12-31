@@ -152,6 +152,14 @@ redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[4])
 redis.call('DEL', KEYS[5])
 return 'APPLIED'`;
 
+const GET_STATE_WITH_ANSWERS_LUA = `
+local state = redis.call('GET', KEYS[1])
+if state == false then
+  return {false, {}}
+end
+local answers = redis.call('HGETALL', KEYS[2])
+return {state, answers}`;
+
 const FENCED_ANSWER_HSET_LUA = `
 local currentOwner = redis.call('GET', KEYS[1])
 if currentOwner == false or currentOwner ~= ARGV[1] then
@@ -479,6 +487,38 @@ export async function fencedStateSet(
 // HSET + EXPIRE without rewriting or re-serializing the full match:state blob.
 // Does NOT touch match:state-revision so full phase snapshots keep advancing
 // revisions sequentially and atomically DEL the answer hash on commit.
+export async function getStateWithAnswers(
+  redis: RedisService,
+  stateKey: string,
+  answerHashKey: string,
+): Promise<{ json: string | null; rawAnswerHash: Record<string, string> }> {
+  const result = await evalLeaseCommand(
+    redis,
+    "getStateWithAnswers",
+    GET_STATE_WITH_ANSWERS_LUA,
+    [stateKey, answerHashKey],
+    [],
+  );
+  if (!Array.isArray(result) || result.length !== 2) {
+    throw new Error(
+      `getStateWithAnswers: unexpected Lua reply for ${stateKey}`,
+    );
+  }
+  const [rawState, rawAnswers] = result as [unknown, unknown];
+  const json = typeof rawState === "string" ? rawState : null;
+  const rawAnswerHash: Record<string, string> = {};
+  if (Array.isArray(rawAnswers)) {
+    for (let i = 0; i + 1 < rawAnswers.length; i += 2) {
+      const k = rawAnswers[i];
+      const v = rawAnswers[i + 1];
+      if (typeof k === "string" && typeof v === "string") {
+        rawAnswerHash[k] = v;
+      }
+    }
+  }
+  return { json, rawAnswerHash };
+}
+
 export async function fencedAnswerHset(
   redis: RedisService,
   ownerKey: string,

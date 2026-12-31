@@ -255,11 +255,26 @@ describe("MatchService", () => {
       expect(sm).toBeUndefined();
     });
 
-    it("returns undefined and cleans up on corrupted Redis data", async () => {
+    it("returns undefined and cleans up via fencedStateDelete on corrupted Redis data when owner", async () => {
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValueOnce({
+        leaseValue: "node-a:1",
+        fence: 1,
+      });
       vi.mocked(redis.get).mockResolvedValue("invalid json{{{");
       const sm = await service.getStateMachine("bad");
       expect(sm).toBeUndefined();
-      expect(redis.del).toHaveBeenCalledWith("match:state:bad");
+      expect(redis.fencedStateDelete).toHaveBeenCalledWith(
+        "match:owner:bad",
+        "match:fence:bad",
+        "match:state:bad",
+        "match:state-revision:bad",
+        {
+          leaseValue: "node-a:1",
+          expectedFence: 1,
+          answerHashKey: answerHashKey("bad"),
+        },
+      );
+      expect(redis.del).not.toHaveBeenCalled();
     });
 
     // L3 coverage: rehydrateCorrectAnswer runs when getStateMachine
@@ -3924,20 +3939,25 @@ describe("MatchService", () => {
       );
     });
 
-    it("falls back to empty incremental answers when hgetall rejects or is absent", async () => {
+    it("propagates hgetall errors so recovery retries instead of caching incomplete state", async () => {
       const sm = createActiveMatch("m-hgetall-fail");
       const snapshotJson = sm.serialize();
 
       vi.mocked(redis.get).mockResolvedValueOnce(snapshotJson);
       vi.mocked(redis.hgetall).mockRejectedValueOnce(new Error("hgetall err"));
-      const restoredAfterErr = await service.getStateMachine("m-hgetall-fail");
-      expect(restoredAfterErr).toBeDefined();
+      await expect(service.getStateMachine("m-hgetall-fail")).rejects.toThrow(
+        "hgetall err",
+      );
+      expect((service as any).stateMachines.has("m-hgetall-fail")).toBe(false);
 
       vi.mocked(redis.get).mockResolvedValueOnce(snapshotJson);
       vi.mocked(redis.hgetall).mockRejectedValueOnce("non-error string");
-      const restoredAfterNonErr =
-        await service.getStateMachine("m-hgetall-nonerr");
-      expect(restoredAfterNonErr).toBeDefined();
+      await expect(service.getStateMachine("m-hgetall-nonerr")).rejects.toBe(
+        "non-error string",
+      );
+      expect((service as any).stateMachines.has("m-hgetall-nonerr")).toBe(
+        false,
+      );
 
       // Test hgetall unavailable branch
       const origHgetall = redis.hgetall;
@@ -3960,16 +3980,93 @@ describe("MatchService", () => {
       parseSpy.mockRestore();
     });
 
-    it("deletes answerHashKey alongside corrupted snapshot in getStateMachine", async () => {
+    it("deletes corrupted snapshot and answerHashKey via fencedStateDelete only on the owner", async () => {
+      // Non-owner must not delete canonical state or answer hash unconditionally.
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValueOnce(
+        undefined,
+      );
       vi.mocked(redis.get).mockResolvedValueOnce("{corrupt-json");
       vi.mocked(redis.hgetall).mockResolvedValueOnce({});
       vi.mocked(redis.del).mockClear();
+      vi.mocked(redis.fencedStateDelete).mockClear();
+
+      await expect(
+        service.getStateMachine("m-corrupt-non-owner"),
+      ).resolves.toBeUndefined();
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.fencedStateDelete).not.toHaveBeenCalled();
+
+      // Owner deletes state + answer hash atomically via fenced Lua CAS.
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValueOnce({
+        leaseValue: "node-a:3",
+        fence: 3,
+      });
+      vi.mocked(redis.get).mockResolvedValueOnce("{corrupt-json");
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      vi.mocked(redis.del).mockClear();
+      vi.mocked(redis.fencedStateDelete).mockClear();
 
       await expect(
         service.getStateMachine("m-corrupt"),
       ).resolves.toBeUndefined();
-      expect(redis.del).toHaveBeenCalledWith("match:state:m-corrupt");
-      expect(redis.del).toHaveBeenCalledWith(answerHashKey("m-corrupt"));
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.fencedStateDelete).toHaveBeenCalledWith(
+        "match:owner:m-corrupt",
+        "match:fence:m-corrupt",
+        "match:state:m-corrupt",
+        "match:state-revision:m-corrupt",
+        {
+          leaseValue: "node-a:3",
+          expectedFence: 3,
+          answerHashKey: answerHashKey("m-corrupt"),
+        },
+      );
+    });
+
+    it("uses atomic getStateWithAnswers when available and propagates read failures", async () => {
+      const sm = createActiveMatch("m-atomic-read");
+      const snapshotJson = sm.serialize();
+      const getStateWithAnswers = vi.fn().mockResolvedValueOnce({
+        json: snapshotJson,
+        rawAnswerHash: {
+          "1:u1": JSON.stringify({
+            answer: sampleAnswer,
+            secondChanceConsumed: false,
+          }),
+        },
+      });
+      (
+        redis as unknown as {
+          getStateWithAnswers?: typeof getStateWithAnswers;
+        }
+      ).getStateWithAnswers = getStateWithAnswers;
+      vi.mocked(redis.get).mockClear();
+      vi.mocked(redis.hgetall).mockClear();
+
+      const restored = await service.getStateMachine("m-atomic-read");
+      expect(getStateWithAnswers).toHaveBeenCalledWith(
+        "match:state:m-atomic-read",
+        answerHashKey("m-atomic-read"),
+      );
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.hgetall).not.toHaveBeenCalled();
+      expect(restored?.getCurrentRound()?.answers.get("u1")).toEqual(
+        sampleAnswer,
+      );
+
+      getStateWithAnswers.mockRejectedValueOnce(new Error("lua read failed"));
+      await expect(
+        service.getStateMachine("m-atomic-read-fail"),
+      ).rejects.toThrow("lua read failed");
+      expect((service as any).stateMachines.has("m-atomic-read-fail")).toBe(
+        false,
+      );
+
+      delete (
+        redis as unknown as {
+          getStateWithAnswers?: typeof getStateWithAnswers;
+        }
+      ).getStateWithAnswers;
     });
   });
 });

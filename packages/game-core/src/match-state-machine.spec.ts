@@ -2599,5 +2599,127 @@ describe("MatchStateMachine phase deadlines (B1b)", () => {
         "sub-newer",
       );
     });
+
+    it("persists SECOND_CHANCE_CONSUMED across serialize/deserialize for both replace and no-replace recovery branches", () => {
+      const makeMachineWithGrantedSecondChance = () => {
+        const machine = new MatchStateMachine(
+          "m-sc-persist",
+          "r-sc-persist",
+          makePlayers(),
+        );
+        machine.transition(MatchStatus.COUNTDOWN);
+        machine.transition(MatchStatus.ROUND_ACTIVE);
+        machine.startRound({
+          id: "q1",
+          content: "1+1?",
+          options: ["1", "2", "3", "4"],
+          correctAnswer: "2",
+        });
+        (
+          machine as unknown as {
+            logEvent: (type: string, payload: Record<string, unknown>) => void;
+          }
+        ).logEvent("SECOND_CHANCE_GRANTED", { playerId: "p1", roundNo: 1 });
+        (
+          machine as unknown as { secondChancePlayers: Set<string> }
+        ).secondChancePlayers.add("p1");
+        return MatchStateMachine.deserialize(machine.serialize());
+      };
+
+      // Replace branch: wrong retry consumes SECOND_CHANCE and survives deserialize
+      const replaced = makeMachineWithGrantedSecondChance();
+      expect(replaced.hasSecondChance("p1")).toBe(true);
+      expect(
+        replaced.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "1",
+            isCorrect: false,
+            responseTimeMs: 500,
+            submittedAt: 2000,
+            submissionId: "sub-sc-1",
+          },
+          true,
+        ),
+      ).toBe(true);
+      const consumedAfterReplace = replaced
+        .getEventLog()
+        .filter((e) => e.type === "SECOND_CHANCE_CONSUMED");
+      expect(consumedAfterReplace).toHaveLength(1);
+      expect(consumedAfterReplace[0]?.payload).toEqual({
+        playerId: "p1",
+        roundNo: 1,
+      });
+      const restoredReplaced = MatchStateMachine.deserialize(
+        replaced.serialize(),
+      );
+      expect(restoredReplaced.hasSecondChance("p1")).toBe(false);
+
+      // Re-applying does not emit duplicate SECOND_CHANCE_CONSUMED events
+      restoredReplaced.applyRecoveredRoundAnswer(
+        1,
+        "p1",
+        {
+          playerId: "p1",
+          answer: "1",
+          isCorrect: false,
+          responseTimeMs: 500,
+          submittedAt: 2000,
+          submissionId: "sub-sc-1",
+        },
+        true,
+      );
+      expect(
+        restoredReplaced
+          .getEventLog()
+          .filter((e) => e.type === "SECOND_CHANCE_CONSUMED"),
+      ).toHaveLength(1);
+
+      // No-replace branch: older answer with secondChanceConsumed=true still logs consumption
+      const noReplace = makeMachineWithGrantedSecondChance();
+      noReplace.applyRecoveredRoundAnswer(
+        1,
+        "p1",
+        {
+          playerId: "p1",
+          answer: "2",
+          isCorrect: true,
+          responseTimeMs: 400,
+          submittedAt: 2000,
+          submissionId: "sub-correct",
+        },
+        false,
+      );
+      expect(noReplace.hasSecondChance("p1")).toBe(true);
+      expect(
+        noReplace.applyRecoveredRoundAnswer(
+          1,
+          "p1",
+          {
+            playerId: "p1",
+            answer: "3",
+            isCorrect: false,
+            responseTimeMs: 600,
+            submittedAt: 1500,
+            submissionId: "sub-older-sc",
+          },
+          true,
+        ),
+      ).toBe(false);
+      const consumedAfterNoReplace = noReplace
+        .getEventLog()
+        .filter((e) => e.type === "SECOND_CHANCE_CONSUMED");
+      expect(consumedAfterNoReplace).toHaveLength(1);
+      expect(consumedAfterNoReplace[0]?.payload).toEqual({
+        playerId: "p1",
+        roundNo: 1,
+      });
+      const restoredNoReplace = MatchStateMachine.deserialize(
+        noReplace.serialize(),
+      );
+      expect(restoredNoReplace.hasSecondChance("p1")).toBe(false);
+    });
   });
 });
