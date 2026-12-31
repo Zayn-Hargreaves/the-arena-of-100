@@ -191,6 +191,7 @@ export function applyCardPickedState(
 export function applyCardResolvedState(
   state: SocketState,
   data: CardEffectEvent,
+  options?: { isReplay?: boolean; now?: number },
 ): Partial<SocketState> {
   const activeMatchId = state.room?.currentMatchId ?? state.match?.id ?? null;
   if (activeMatchId === null || data.matchId !== activeMatchId) {
@@ -214,10 +215,23 @@ export function applyCardResolvedState(
 
   if (state.userId && data.blockedTargetIds?.includes(state.userId)) {
     const userId = state.userId;
+    const lastResolved = state.cardState.lastResolvedEffect;
+    const hasExactShieldForRound = [
+      ...currentActive,
+      ...currentPending,
+      ...(lastResolved ? [lastResolved] : []),
+    ].some(
+      (e) =>
+        e.playedByPlayerId === userId &&
+        e.effect.kind === "SHIELD" &&
+        e.effect.expiresAtRound === data.roundNo,
+    );
     const isActiveShieldForSelf = (e: CardEffectEvent) =>
       e.playedByPlayerId === userId &&
       e.effect.kind === "SHIELD" &&
-      e.effect.expiresAtRound === data.roundNo;
+      (hasExactShieldForRound
+        ? e.effect.expiresAtRound === data.roundNo
+        : e.roundNo <= data.roundNo && e.effect.expiresAtRound >= data.roundNo);
     const consumedShieldIds: string[] = [];
     const nextActive = currentActive.filter((e) => {
       if (isActiveShieldForSelf(e)) {
@@ -233,7 +247,6 @@ export function applyCardResolvedState(
       }
       return true;
     });
-    const lastResolved = state.cardState.lastResolvedEffect;
     const consumeLast = Boolean(
       lastResolved && isActiveShieldForSelf(lastResolved),
     );
@@ -258,7 +271,51 @@ export function applyCardResolvedState(
     };
   }
 
-  const effectId = getEffectId(data);
+  let resolvedData = data;
+  if (options?.isReplay) {
+    const now = options.now ?? Date.now();
+    if (
+      data.resolution === "TEMPORARY" &&
+      data.expiresAtServer != null &&
+      data.expiresAtServer <= now
+    ) {
+      const expiredId = getEffectId(data);
+      const consumedIds = state.cardState.consumedEffectIds ?? [];
+      return {
+        cardState: {
+          ...state.cardState,
+          playedCardIds: nextPlayed,
+          consumedEffectIds: consumedIds.includes(expiredId)
+            ? consumedIds
+            : [...consumedIds, expiredId],
+        },
+      };
+    }
+    if (data.effect.kind === "DELAY_RENDER" && data.expiresAtServer == null) {
+      const expiresAt = data.serverTimestamp + data.effect.delayMs;
+      const remaining = expiresAt - now;
+      if (remaining <= 0) {
+        const expiredId = getEffectId(data);
+        const consumedIds = state.cardState.consumedEffectIds ?? [];
+        return {
+          cardState: {
+            ...state.cardState,
+            playedCardIds: nextPlayed,
+            consumedEffectIds: consumedIds.includes(expiredId)
+              ? consumedIds
+              : [...consumedIds, expiredId],
+          },
+        };
+      }
+      resolvedData = {
+        ...data,
+        expiresAtServer: expiresAt,
+        remainingMs: remaining,
+      } as unknown as CardEffectEvent;
+    }
+  }
+
+  const effectId = getEffectId(resolvedData);
   const consumedIds = state.cardState.consumedEffectIds ?? [];
   if (consumedIds.includes(effectId)) {
     return {
@@ -281,21 +338,23 @@ export function applyCardResolvedState(
       cardState: {
         ...state.cardState,
         playedCardIds: nextPlayed,
-        lastResolvedEffect: data,
+        lastResolvedEffect: resolvedData,
       },
     };
   }
 
-  const nextActive = isCurrentRound ? [...currentActive, data] : currentActive;
+  const nextActive = isCurrentRound
+    ? [...currentActive, resolvedData]
+    : currentActive;
   const nextPending = isCurrentRound
     ? currentPending
-    : [...currentPending, data];
+    : [...currentPending, resolvedData];
 
   return {
     cardState: {
       ...state.cardState,
       playedCardIds: nextPlayed,
-      lastResolvedEffect: data,
+      lastResolvedEffect: resolvedData,
       activeRoundEffects: nextActive,
       pendingNextRoundEffects: nextPending,
     },

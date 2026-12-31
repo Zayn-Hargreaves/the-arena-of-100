@@ -45,6 +45,12 @@ export class MatchTimerRegistry {
   private nextRuntimeGen = 1;
   /** matchId -> active runtime generation. */
   private readonly runtimeGenerations = new Map<string, number>();
+  /**
+   * matchId -> runtime generation whose FINISHED state persisted to Redis
+   * (`APPLIED`) but whose post-persist finalize (DB finish, broadcast,
+   * release, dispose) has not yet completed.
+   */
+  private readonly pendingFinalizeGenerations = new Map<string, number>();
 
   // ---- Runtime generations ------------------------------------
 
@@ -213,6 +219,20 @@ export class MatchTimerRegistry {
     return this.finishingPromises.get(matchId) ?? Promise.resolve();
   }
 
+  // ---- Post-persist match finalize tracking -------------------
+
+  markPendingFinalize(matchId: string, runtimeGen: number): void {
+    this.pendingFinalizeGenerations.set(matchId, runtimeGen);
+  }
+
+  clearPendingFinalize(matchId: string): void {
+    this.pendingFinalizeGenerations.delete(matchId);
+  }
+
+  isPendingFinalize(matchId: string, runtimeGen: number): boolean {
+    return this.pendingFinalizeGenerations.get(matchId) === runtimeGen;
+  }
+
   // ---- Lifecycle ----------------------------------------------
 
   /**
@@ -227,6 +247,7 @@ export class MatchTimerRegistry {
     this.usedQuestionIds.delete(matchId);
     this.expectedAnswers.delete(matchId);
     this.runtimeGenerations.delete(matchId);
+    this.pendingFinalizeGenerations.delete(matchId);
     // NOTE: finishingPromises is intentionally NOT deleted here.
     // endFinish() is the sole method responsible for removing that entry so
     // that concurrent callers (e.g. forceFinishMatchForDisband) can still

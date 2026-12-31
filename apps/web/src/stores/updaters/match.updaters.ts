@@ -22,7 +22,10 @@ import {
   type TopicVotingState,
 } from "../socket-store.types";
 import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
-import { applyConsumeSecondChance } from "./card.updaters";
+import {
+  applyCardResolvedState,
+  applyConsumeSecondChance,
+} from "./card.updaters";
 
 export function shouldApplyMatchStarting(
   state: SocketState,
@@ -730,6 +733,20 @@ function foldReplayEvent(
       });
       return mergeAccumulator(acc, res);
     }
+    case "CARD_RESOLVED": {
+      const res = applyCardResolvedState(synthState, event.payload, {
+        isReplay: true,
+      });
+      return mergeAccumulator(acc, res);
+    }
+    case "SECOND_CHANCE_CONSUMED": {
+      const res = applyConsumeSecondChance(
+        synthState,
+        event.payload.playerId,
+        event.payload.roundNo,
+      );
+      return mergeAccumulator(acc, res);
+    }
     default:
       return acc;
   }
@@ -751,6 +768,8 @@ const HANDLED_REPLAY_EVENT_TYPES = new Set([
   "ROUND_STARTED",
   "ROUND_EVALUATED",
   "MATCH_FINISHED",
+  "CARD_RESOLVED",
+  "SECOND_CHANCE_CONSUMED",
 ]);
 
 export function applyEventBatchState(

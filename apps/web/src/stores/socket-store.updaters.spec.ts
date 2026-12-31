@@ -3125,6 +3125,346 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.cardState?.consumedEffectIds).toHaveLength(1);
     });
 
+    it("applyEventBatchState applies CARD_RESOLVED and consumes self SHIELD via blockedTargetIds while advancing cursor", () => {
+      const shieldEvent: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 1,
+        targetRoundNo: 1,
+        cardId: "TN-4",
+        offerSeqNo: 1,
+        playedByPlayerId: "p1",
+        targetPlayerIds: ["p1"],
+        effect: { kind: "SHIELD", expiresAtRound: 1 },
+        resolution: "MUTATION",
+        serverTimestamp: 1000,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const blockedAttack: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 1,
+        targetRoundNo: 1,
+        cardId: "CB-1",
+        offerSeqNo: 2,
+        playedByPlayerId: "p2",
+        targetPlayerIds: ["p1"],
+        blockedTargetIds: ["p1"],
+        effect: { kind: "TIMER_MODIFY", deltaMs: -5000, targetCount: 1 },
+        resolution: "MUTATION",
+        serverTimestamp: 1100,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const state = makeState({
+        userId: "p1",
+        lastSeenSeqNo: 5,
+        match: {
+          id: "m1",
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 1,
+          players: [],
+        },
+        cardState: {
+          ...INITIAL_CARD_STATE,
+        },
+      });
+
+      const batch: EventBatchPayload = {
+        matchId: "m1",
+        events: [
+          {
+            id: "m1:6",
+            type: "CARD_RESOLVED",
+            timestamp: 1000,
+            seqNo: 6,
+            payload: shieldEvent,
+          },
+          {
+            id: "m1:7",
+            type: "CARD_RESOLVED",
+            timestamp: 1100,
+            seqNo: 7,
+            payload: blockedAttack,
+          },
+        ],
+      };
+
+      const res = applyEventBatchState(state, batch);
+      expect(res.lastSeenSeqNo).toBe(7);
+      expect(res.cardState?.activeRoundEffects).toEqual([]);
+      expect(res.cardState?.lastResolvedEffect).toBeNull();
+      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+    });
+
+    it("applyEventBatchState consumes legacy round 5 SHIELD(expiresAtRound=6) when round 5 records blockedTargetIds", () => {
+      const legacyShieldRound5: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 5,
+        targetRoundNo: 6,
+        cardId: "TN-4",
+        offerSeqNo: 1,
+        playedByPlayerId: "p1",
+        targetPlayerIds: ["p1"],
+        effect: { kind: "SHIELD", expiresAtRound: 6 },
+        resolution: "MUTATION",
+        serverTimestamp: 1000,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const blockedAttackRound5: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 5,
+        targetRoundNo: 5,
+        cardId: "CB-1",
+        offerSeqNo: 2,
+        playedByPlayerId: "p2",
+        targetPlayerIds: ["p1"],
+        blockedTargetIds: ["p1"],
+        effect: { kind: "TIMER_MODIFY", deltaMs: -3000, targetCount: 1 },
+        resolution: "MUTATION",
+        serverTimestamp: 1100,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const state = makeState({
+        userId: "p1",
+        lastSeenSeqNo: 10,
+        match: {
+          id: "m1",
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 5,
+          players: [],
+        },
+        cardState: { ...INITIAL_CARD_STATE },
+      });
+
+      const res = applyEventBatchState(state, {
+        matchId: "m1",
+        events: [
+          {
+            id: "m1:11",
+            type: "CARD_RESOLVED",
+            timestamp: 1000,
+            seqNo: 11,
+            payload: legacyShieldRound5,
+          },
+          {
+            id: "m1:12",
+            type: "CARD_RESOLVED",
+            timestamp: 1100,
+            seqNo: 12,
+            payload: blockedAttackRound5,
+          },
+          {
+            id: "m1:13",
+            type: "ROUND_STARTED",
+            timestamp: 2000,
+            seqNo: 13,
+            payload: {
+              roundNo: 6,
+              questionId: "q6",
+              question: { id: "q6", content: "Q?", options: ["A", "B"] },
+              endsAt: 17000,
+            },
+          },
+        ],
+      });
+
+      expect(res.lastSeenSeqNo).toBe(13);
+      expect(res.cardState?.activeRoundEffects).toEqual([]);
+      expect(res.cardState?.pendingNextRoundEffects).toEqual([]);
+      expect(res.cardState?.lastResolvedEffect).toBeNull();
+      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+    });
+
+    it("applyEventBatchState skips expired DELAY_RENDER replay while keeping playedCardIds, and restores remainingMs when still active", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_000);
+      try {
+        const expiredDelay: CardEffectEvent = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-5",
+          offerSeqNo: 1,
+          playedByPlayerId: "p1",
+          targetPlayerIds: ["p2"],
+          effect: { kind: "DELAY_RENDER", delayMs: 3000, targetCount: 1 },
+          resolution: "MUTATION",
+          serverTimestamp: 6000, // expired at 9000 (< 10000)
+          expiresAtServer: null,
+          remainingMs: null,
+        };
+        const activeDelay: CardEffectEvent = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-5",
+          offerSeqNo: 2,
+          playedByPlayerId: "p2",
+          targetPlayerIds: ["p1"],
+          effect: { kind: "DELAY_RENDER", delayMs: 3000, targetCount: 1 },
+          resolution: "MUTATION",
+          serverTimestamp: 8500, // expires at 11500 (1500ms left)
+          expiresAtServer: null,
+          remainingMs: null,
+        };
+        const state = makeState({
+          userId: "p1",
+          lastSeenSeqNo: 0,
+          match: {
+            id: "m1",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+          },
+          cardState: { ...INITIAL_CARD_STATE },
+        });
+
+        const res = applyEventBatchState(state, {
+          matchId: "m1",
+          events: [
+            {
+              id: "m1:1",
+              type: "CARD_RESOLVED",
+              timestamp: 6000,
+              seqNo: 1,
+              payload: expiredDelay,
+            },
+            {
+              id: "m1:2",
+              type: "CARD_RESOLVED",
+              timestamp: 8500,
+              seqNo: 2,
+              payload: activeDelay,
+            },
+          ],
+        });
+
+        expect(res.lastSeenSeqNo).toBe(2);
+        expect(res.cardState?.playedCardIds).toEqual(["CB-5"]);
+        expect(res.cardState?.activeRoundEffects).toHaveLength(1);
+        expect(res.cardState?.activeRoundEffects?.[0]?.expiresAtServer).toBe(
+          11500,
+        );
+        expect(res.cardState?.activeRoundEffects?.[0]?.remainingMs).toBe(1500);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("applyEventBatchState folds SECOND_CHANCE_CONSUMED after CARD_RESOLVED(SECOND_CHANCE)", () => {
+      const secondChanceEvent: CardEffectEvent = {
+        matchId: "m1",
+        roundNo: 2,
+        targetRoundNo: 2,
+        cardId: "TN-6",
+        offerSeqNo: 1,
+        playedByPlayerId: "p1",
+        targetPlayerIds: ["p1"],
+        effect: { kind: "SECOND_CHANCE" },
+        resolution: "MUTATION",
+        serverTimestamp: 1000,
+        expiresAtServer: null,
+        remainingMs: null,
+      };
+      const state = makeState({
+        userId: "p1",
+        lastSeenSeqNo: 3,
+        match: {
+          id: "m1",
+          status: MatchStatus.ROUND_ACTIVE,
+          currentRoundNo: 2,
+          players: [],
+        },
+        cardState: { ...INITIAL_CARD_STATE },
+      });
+
+      const res = applyEventBatchState(state, {
+        matchId: "m1",
+        events: [
+          {
+            id: "m1:4",
+            type: "CARD_RESOLVED",
+            timestamp: 1000,
+            seqNo: 4,
+            payload: secondChanceEvent,
+          },
+          {
+            id: "m1:5",
+            type: "SECOND_CHANCE_CONSUMED",
+            timestamp: 1500,
+            seqNo: 5,
+            payload: { playerId: "p1", roundNo: 2 },
+          },
+        ],
+      });
+
+      expect(res.lastSeenSeqNo).toBe(5);
+      expect(res.cardState?.activeRoundEffects).toEqual([]);
+      expect(res.cardState?.lastResolvedEffect).toBeNull();
+      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+    });
+
+    it("applyEventBatchState skips expired TEMPORARY OPTION_DISABLE replay while keeping playedCardIds", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_000);
+      try {
+        const expiredDisable: CardEffectEvent = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-2",
+          offerSeqNo: 1,
+          playedByPlayerId: "p1",
+          targetPlayerIds: ["p2"],
+          effect: {
+            kind: "OPTION_DISABLE",
+            indexes: [1],
+            count: 1,
+            availableAtResolution: 3,
+            durationMs: 5000,
+          },
+          resolution: "TEMPORARY",
+          serverTimestamp: 1100,
+          expiresAtServer: 6100, // expired before 10000
+          remainingMs: 5000,
+        };
+        const state = makeState({
+          userId: "p1",
+          lastSeenSeqNo: 0,
+          match: {
+            id: "m1",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+          },
+          cardState: { ...INITIAL_CARD_STATE },
+        });
+
+        const res = applyEventBatchState(state, {
+          matchId: "m1",
+          events: [
+            {
+              id: "m1:1",
+              type: "CARD_RESOLVED",
+              timestamp: 1100,
+              seqNo: 1,
+              payload: expiredDisable,
+            },
+          ],
+        });
+
+        expect(res.lastSeenSeqNo).toBe(1);
+        expect(res.cardState?.playedCardIds).toEqual(["CB-2"]);
+        expect(res.cardState?.activeRoundEffects).toEqual([]);
+        expect(res.cardState?.lastResolvedEffect).toBeNull();
+        expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("applyRoundEndedState updates eliminated players and remainingCount from delta payload", () => {
       const state = makeState({
         userId: "p5",

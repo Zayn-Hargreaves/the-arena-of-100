@@ -1892,9 +1892,21 @@ export class MatchRoundRunner {
 
     const stateMachine = await this.matchService.getStateMachine(matchId);
     if (!stateMachine) return;
-    if (stateMachine.getState().status !== MatchStatus.ROUND_RESULT) {
+    const status = stateMachine.getState().status;
+    if (status === MatchStatus.FINISHED) {
+      const runtimeGen = this.timers.getRuntimeGeneration(matchId);
+      if (this.timers.isPendingFinalize(matchId, runtimeGen)) {
+        await this.finishMatchLoop(matchId, roomId, server);
+        return;
+      }
       this.logger.log(
-        `checkMatchEnd: match ${matchId} is in ${stateMachine.getState().status}, skipping`,
+        `checkMatchEnd: match ${matchId} is in ${status}, skipping`,
+      );
+      return;
+    }
+    if (status !== MatchStatus.ROUND_RESULT) {
+      this.logger.log(
+        `checkMatchEnd: match ${matchId} is in ${status}, skipping`,
       );
       return;
     }
@@ -1990,6 +2002,25 @@ export class MatchRoundRunner {
     const stateMachine = await this.matchService.getStateMachine(matchId);
     if (!stateMachine) return;
 
+    const currentState = stateMachine.getState();
+    if (currentState.status === MatchStatus.FINISHED) {
+      if (!this.timers.isPendingFinalize(matchId, runtimeGen)) {
+        this.logger.log(
+          `finishMatchLoopInner: match ${matchId} already FINISHED without pending finalize in runtime ${runtimeGen}, skipping`,
+        );
+        return;
+      }
+      await this.finalizePersistedMatch(
+        matchId,
+        roomId,
+        server,
+        currentState,
+        currentState.winnerId ?? null,
+        runtimeGen,
+      );
+      return;
+    }
+
     // 2. Transition to FINISHED
     stateMachine.transition(MatchStatus.FINISHED);
 
@@ -2017,13 +2048,33 @@ export class MatchRoundRunner {
       return;
     }
 
+    this.timers.markPendingFinalize(matchId, runtimeGen);
+    await this.finalizePersistedMatch(
+      matchId,
+      roomId,
+      server,
+      state,
+      winnerId,
+      runtimeGen,
+    );
+  }
+
+  private async finalizePersistedMatch(
+    matchId: string,
+    roomId: string,
+    server: Server,
+    state: ReturnType<MatchStateMachine["getState"]>,
+    winnerId: string | null,
+    runtimeGen: number,
+  ): Promise<void> {
     // 3. Persist match result to DB (updates room status, cleans memory + Redis).
     await this.matchService.finishMatch(matchId, winnerId, roomId, false);
 
     // 4. Broadcast MATCH_FINISHED
     emitMatchFinished(server, roomId, matchId, state, winnerId);
 
-    // 5. Cleanup
+    // 5. Cleanup (clear pending-finalize after emit so a later failure cannot double-emit).
+    this.timers.clearPendingFinalize(matchId);
     this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
 
     // B2b/B2c: release the owner lease + match:active index + in-memory owned
@@ -2141,21 +2192,25 @@ export class MatchRoundRunner {
     const round = stateMachine.getCurrentRound();
     const expected = this.timers.getExpectedAnswers(matchId);
 
-    // 3. All surviving players answered while the round is still ACTIVE?
-    if (
-      round &&
-      expected > 0 &&
-      round.answers.size >= expected &&
-      round.status === "ACTIVE"
-    ) {
-      this.logger.log(
-        `Early termination triggered for match ${matchId} - all players answered`,
-      );
+    // 3. All surviving players finished answering while the round is still ACTIVE?
+    // Wrong answers with an unused SECOND_CHANCE still leave a retry open.
+    if (round && expected > 0 && round.status === "ACTIVE") {
+      let completedAnswers = 0;
+      for (const [playerId, answer] of round.answers.entries()) {
+        if (answer.isCorrect || !stateMachine.hasSecondChance(playerId)) {
+          completedAnswers += 1;
+        }
+      }
+      if (completedAnswers >= expected) {
+        this.logger.log(
+          `Early termination triggered for match ${matchId} - all players answered`,
+        );
 
-      // Clear the 15s timer (scoped to this match) then end immediately.
-      // The `endingRounds` guard inside endRound is defence-in-depth.
-      this.timers.clearTimers(matchId);
-      await this.endRound(matchId, roomId, server);
+        // Clear the 15s timer (scoped to this match) then end immediately.
+        // The `endingRounds` guard inside endRound is defence-in-depth.
+        this.timers.clearTimers(matchId);
+        await this.endRound(matchId, roomId, server);
+      }
     }
   }
 }

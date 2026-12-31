@@ -844,6 +844,63 @@ describe("MatchRoundRunner", () => {
     vi.useRealTimers();
   });
 
+  it("should NOT trigger early termination when a player answered wrong with active SECOND_CHANCE", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    vi.setSystemTime(now);
+
+    stateMachine.transition(MatchStatus.COUNTDOWN);
+    stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+    stateMachine.startRound({
+      id: "q1",
+      content: "Test question",
+      options: ["A", "B", "C", "D"],
+      correctAnswer: "A",
+      difficulty: "MEDIUM",
+    });
+    stateMachine.playCard(
+      "p2",
+      "TN-6",
+      1,
+      { kind: "SECOND_CHANCE" },
+      ["p2"],
+      now,
+    );
+
+    const endRoundSpy = vi
+      .spyOn(runner as any, "endRound")
+      .mockResolvedValue(undefined);
+    (runner as any).timers.setExpectedAnswers("match-1", 2);
+    const timer = setTimeout(() => {}, 15_000);
+    (runner as any).timers.addTimer("match-1", timer);
+
+    stateMachine.submitAnswer("p1", "A", now + 100, "sub-p1");
+    stateMachine.submitAnswer("p2", "B", now + 200, "sub-p2-1");
+
+    await runner.checkEarlyTermination(
+      "match-1",
+      "room-1",
+      mockServer as unknown as Server,
+    );
+
+    expect(endRoundSpy).not.toHaveBeenCalled();
+    expect((runner as any).timers.hasTimers("match-1")).toBe(true);
+
+    // Retry consumes SECOND_CHANCE -> early termination may now proceed.
+    stateMachine.submitAnswer("p2", "C", now + 300, "sub-p2-2");
+
+    await runner.checkEarlyTermination(
+      "match-1",
+      "room-1",
+      mockServer as unknown as Server,
+    );
+
+    expect(endRoundSpy).toHaveBeenCalledWith("match-1", "room-1", mockServer);
+    expect((runner as any).timers.hasTimers("match-1")).toBe(false);
+
+    vi.useRealTimers();
+  });
+
   it("should handle player disconnect, mark player disconnected/offline, and broadcast PLAYER_LEFT", async () => {
     const emitSpy = vi.fn();
     const toMock = vi.fn().mockReturnValue({ emit: emitSpy });
@@ -2124,6 +2181,58 @@ describe("MatchRoundRunner", () => {
       expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
     });
 
+    it("checkMatchEnd: retries post-persist finalize when FINISHED is pending in same runtimeGen, and skips when finished elsewhere", async () => {
+      const emitSpy = vi.fn();
+      (mockServer.to as any).mockReturnValue({ emit: emitSpy });
+      const release = vi.fn().mockResolvedValue(undefined);
+      const disposeCommandStream = vi.fn().mockResolvedValue(undefined);
+      const runner2 = makeRunner({ release }, disposeCommandStream);
+
+      const runtimeGen = (runner2 as any).timers.beginRuntime("match-1");
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+      stateMachine.transition(MatchStatus.ROUND_RESULT);
+
+      // Persist succeeds (FINISHED), DB finish fails once.
+      vi.mocked(matchService.finishMatch).mockRejectedValueOnce(
+        new Error("transient DB error"),
+      );
+      await expect(
+        (runner2 as any).finishMatchLoop("match-1", "room-1", mockServer),
+      ).rejects.toThrow("transient DB error");
+
+      expect(stateMachine.getState().status).toBe(MatchStatus.FINISHED);
+      expect(
+        (runner2 as any).timers.isPendingFinalize("match-1", runtimeGen),
+      ).toBe(true);
+      expect(emitSpy).not.toHaveBeenCalledWith(
+        ServerEvent.MATCH_FINISHED,
+        expect.anything(),
+      );
+      expect(release).not.toHaveBeenCalled();
+
+      // Retry via checkMatchEnd completes finalize without re-transitioning.
+      const transitionSpy = vi.spyOn(stateMachine, "transition");
+      await (runner2 as any).checkMatchEnd("match-1", "room-1", mockServer);
+
+      expect(transitionSpy).not.toHaveBeenCalled();
+      expect(matchService.finishMatch).toHaveBeenCalledTimes(2);
+      expect(emitSpy).toHaveBeenCalledTimes(1);
+      expect(emitSpy).toHaveBeenCalledWith(
+        ServerEvent.MATCH_FINISHED,
+        expect.objectContaining({ matchId: "match-1" }),
+      );
+      expect(release).toHaveBeenCalledWith("match-1");
+      expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
+
+      // Subsequent checkMatchEnd on FINISHED without pending-finalize flag is a no-op.
+      (runner2 as any).timers.beginRuntime("match-1");
+      await (runner2 as any).checkMatchEnd("match-1", "room-1", mockServer);
+      expect(matchService.finishMatch).toHaveBeenCalledTimes(2);
+      expect(emitSpy).toHaveBeenCalledTimes(1);
+    });
+
     it("handlePlayerDisconnect: a non-APPLIED persist skips the disconnect broadcast and propagates the outcome", async () => {
       // B5 hardening: the runner now returns the underlying persist outcome so
       // the command-stream wrapper can decide XACK vs RETRY. A non-APPLIED
@@ -2371,6 +2480,7 @@ describe("MatchRoundRunner", () => {
           ]),
         }),
         getCurrentRound: () => round,
+        getCorrectAnswer: () => round.correctAnswer,
         getEventLog: () => [],
         forEachEvent: () => {},
         transition: vi.fn(),
@@ -2455,6 +2565,7 @@ describe("MatchRoundRunner", () => {
           ]),
         }),
         getCurrentRound: () => round,
+        getCorrectAnswer: () => round.correctAnswer,
         getEventLog: () => [],
         forEachEvent: () => {},
         transition: vi.fn(),
@@ -2522,6 +2633,7 @@ describe("MatchRoundRunner", () => {
           ]),
         }),
         getCurrentRound: () => round,
+        getCorrectAnswer: () => round.correctAnswer,
         getEventLog: () => [],
         forEachEvent: () => {},
         transition: vi.fn(),
@@ -2599,6 +2711,7 @@ describe("MatchRoundRunner", () => {
           ]),
         }),
         getCurrentRound: () => round,
+        getCorrectAnswer: () => round.correctAnswer,
         getEventLog: () => [],
         forEachEvent: () => {},
         transition: vi.fn(),
@@ -2667,6 +2780,7 @@ describe("MatchRoundRunner", () => {
           ]),
         }),
         getCurrentRound: () => round,
+        getCorrectAnswer: () => round.correctAnswer,
         getEventLog: () => [],
         forEachEvent: () => {},
         transition: vi.fn(),
