@@ -744,26 +744,26 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async isTicketStillQueued(
+  private async checkTicketQueueState(
     player: MatchmakingTicket,
-  ): Promise<boolean> {
+  ): Promise<"QUEUED" | "ABSENT" | "UNKNOWN"> {
     if (typeof this.queueStore.getTicket !== "function") {
-      return false;
+      return "ABSENT";
     }
     try {
       const current = await this.queueStore.getTicket(player.userId);
-      if (!current) return false;
-      return (
-        current.joinSeq === player.joinSeq &&
+      if (!current) return "ABSENT";
+      return current.joinSeq === player.joinSeq &&
         current.ticketId === player.ticketId &&
         current.socketId === player.socketId
-      );
+        ? "QUEUED"
+        : "ABSENT";
     } catch (checkErr) {
       this.logger.warn(
         `Failed to verify queue ticket state for user ${player.userId} after requeue error`,
         checkErr,
       );
-      return false;
+      return "UNKNOWN";
     }
   }
 
@@ -798,10 +798,10 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
             `Failed to re-enqueue ticket for user ${player.userId}`,
             reErr,
           );
-          const stillQueued =
-            !isMatchmakingResetError(reErr) &&
-            (await this.isTicketStillQueued(player));
-          if (!stillQueued) {
+          const ticketState = isMatchmakingResetError(reErr)
+            ? "ABSENT"
+            : await this.checkTicketQueueState(player);
+          if (ticketState === "ABSENT") {
             this.notifyQueueCanceled([
               {
                 socketId: player.socketId,
@@ -1534,12 +1534,12 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           `Failed to re-enqueue ticket for user ${player.userId}`,
           reErr,
         );
-        const stillQueued =
-          !isMatchmakingResetError(reErr) &&
-          (await this.isTicketStillQueued(player));
-        if (stillQueued) {
+        const ticketState = isMatchmakingResetError(reErr)
+          ? "ABSENT"
+          : await this.checkTicketQueueState(player);
+        if (ticketState === "QUEUED") {
           requeued = true;
-        } else {
+        } else if (ticketState === "ABSENT") {
           this.notifyQueueCanceled([
             {
               socketId: player.socketId,

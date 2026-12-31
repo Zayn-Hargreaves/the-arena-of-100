@@ -275,18 +275,70 @@ export function waitForAuthAck(
   socket: Socket,
   expectedUserId?: string,
 ): Promise<void> {
-  return waitForSocketAck<void, AuthenticatedPayload>({
-    socket,
-    successEvent: ServerEvent.AUTHENTICATED,
-    timeoutMs: AUTH_TIMEOUT_MS,
-    timeoutMessage: "Authentication timed out",
-    mapSuccess: () => undefined,
-    matchesSuccess: expectedUserId
-      ? (data) => data?.userId === expectedUserId
-      : undefined,
-    shouldRejectOnError: (data) =>
-      data.code === ErrorCode.INVALID_TOKEN ||
-      data.code === ErrorCode.UNAUTHORIZED,
-    getErrorMessage: (data) => data.message || "Authentication timed out",
+  if (socket.connected) {
+    return waitForSocketAck<void, AuthenticatedPayload>({
+      socket,
+      successEvent: ServerEvent.AUTHENTICATED,
+      timeoutMs: AUTH_TIMEOUT_MS,
+      timeoutMessage: "Authentication timed out",
+      mapSuccess: () => undefined,
+      matchesSuccess: expectedUserId
+        ? (data) => data?.userId === expectedUserId
+        : undefined,
+      shouldRejectOnError: (data) =>
+        data.code === ErrorCode.INVALID_TOKEN ||
+        data.code === ErrorCode.UNAUTHORIZED,
+      getErrorMessage: (data) => data.message || "Authentication timed out",
+    });
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      socket.off("connect", armAuthTimeout);
+      socket.off(ServerEvent.AUTHENTICATED, onAuthenticated);
+      socket.off(ServerEvent.ERROR, onError);
+    };
+
+    const armAuthTimeout = () => {
+      if (settled || timeoutId !== null) return;
+      timeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("Authentication timed out"));
+      }, AUTH_TIMEOUT_MS);
+    };
+
+    const onAuthenticated = (data: AuthenticatedPayload) => {
+      if (settled) return;
+      if (expectedUserId && data?.userId !== expectedUserId) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const onError = (data: ErrorPayload) => {
+      if (settled) return;
+      if (
+        data.code !== ErrorCode.INVALID_TOKEN &&
+        data.code !== ErrorCode.UNAUTHORIZED
+      ) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(new Error(data.message || "Authentication timed out"));
+    };
+
+    socket.on("connect", armAuthTimeout);
+    socket.on(ServerEvent.AUTHENTICATED, onAuthenticated);
+    socket.on(ServerEvent.ERROR, onError);
   });
 }

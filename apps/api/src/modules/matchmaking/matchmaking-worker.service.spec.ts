@@ -2465,4 +2465,37 @@ describe("MatchmakingWorkerService", () => {
       }),
     );
   });
+
+  it("does not emit notifyQueueCanceled when addTicketIfLatest fails and getTicket read also fails (UNKNOWN state)", async () => {
+    const player: MatchmakingTicket = {
+      userId: "u3",
+      username: "Carol",
+      elo: 1300,
+      socketId: "s3",
+      joinedAt: Date.now() - 1000,
+      ticketId: "attempt-c1",
+      joinSeq: 15,
+    };
+    const notifySpy = vi.spyOn(worker, "notifyQueueCanceled");
+
+    // Path 1: requeueTicketsBestEffort
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
+      new Error("Redis timeout after write"),
+    );
+    mockQueueStore.getTicket.mockRejectedValueOnce(
+      new Error("Redis read timeout"),
+    );
+    await (worker as any).requeueTicketsBestEffort([player]);
+    expect(notifySpy).not.toHaveBeenCalled();
+
+    // Path 2: failPlayerAndRequeue
+    mockQueueStore.addTicketIfLatest.mockRejectedValueOnce(
+      new Error("Redis timeout after write"),
+    );
+    mockQueueStore.getTicket.mockRejectedValueOnce(
+      new Error("Redis read timeout"),
+    );
+    await (worker as any).failPlayerAndRequeue("room_123", player);
+    expect(notifySpy).not.toHaveBeenCalled();
+  });
 });
