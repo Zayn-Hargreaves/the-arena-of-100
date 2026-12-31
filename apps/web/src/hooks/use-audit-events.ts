@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { getAuditEvents } from "@/lib/api/audit";
 import type { AuditEvent, AuditEventsResponse } from "@arena/shared";
 import { useSocketStore } from "@/stores/socket-store";
@@ -125,7 +125,8 @@ export function useAuditEvents({
     },
     enabled: enabled && hasAccessToken,
     staleTime: 15_000,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === userId ? previousData : undefined,
   });
 
   const total = query.data?.total ?? 0;

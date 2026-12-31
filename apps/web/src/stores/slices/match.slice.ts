@@ -150,6 +150,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     matchId: string,
     lastSeenSeqNo: number,
     fallbackSnapshot?: SnapshotPayload,
+    options?: { allowRoomMismatch?: boolean },
   ) => {
     const socket = get().socket;
     if (!socket) return;
@@ -205,6 +206,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
         set((state) =>
           applySnapshotState(state, fallbackSnapshot, {
             preserveMyVotedTopic: true,
+            allowRoomMismatch: options?.allowRoomMismatch,
           }),
         );
         console.warn(
@@ -229,6 +231,16 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
         data.failedEvent === ClientEvent.REQUEST_SNAPSHOT &&
         (data.matchId === undefined || data.matchId === matchId)
       ) {
+        const activeMatchId =
+          get().room?.currentMatchId ?? get().match?.id ?? null;
+        if (
+          !options?.allowRoomMismatch &&
+          activeMatchId !== null &&
+          activeMatchId !== matchId
+        ) {
+          cleanup();
+          return;
+        }
         if (
           data.code === ErrorCode.RATE_LIMITED &&
           retryAttempts < MAX_RATE_LIMIT_RETRIES
@@ -242,13 +254,30 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
           armTimeout();
           retryTimerId = setTimeout(() => {
             retryTimerId = null;
-            if (resolved || get().socket !== socket || !socket.connected) {
+            if (resolved || get().socket !== socket) {
+              return;
+            }
+            if (!socket.connected) {
+              cleanup();
+              return;
+            }
+            const nextActiveMatchId =
+              get().room?.currentMatchId ?? get().match?.id ?? null;
+            if (
+              !options?.allowRoomMismatch &&
+              nextActiveMatchId !== null &&
+              nextActiveMatchId !== matchId
+            ) {
+              cleanup();
               return;
             }
             recordRequestedSnapshotMatch(matchId);
             emitIfConnected(socket, ClientEvent.REQUEST_SNAPSHOT, {
               matchId,
-              lastSeenSeqNo: get().lastSeenSeqNo,
+              lastSeenSeqNo:
+                get().match?.id === matchId
+                  ? get().lastSeenSeqNo
+                  : lastSeenSeqNo,
             });
             armTimeout();
           }, delayMs);

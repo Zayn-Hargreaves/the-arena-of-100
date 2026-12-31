@@ -118,6 +118,7 @@ export interface DeserializedMatch {
     startedAt?: unknown;
     phaseEndsAt?: unknown;
     roundResultStartedAt?: unknown;
+    terminationReason?: unknown;
     endedAt: number | null;
   };
   currentRound: SerializedRoundState | null;
@@ -476,11 +477,19 @@ function decodeMatchState(
     }
   }
 
+  const { terminationReason: rawTerminationReason, ...restState } =
+    parsed.state;
+  const terminationReason =
+    rawTerminationReason === "ADMIN" || rawTerminationReason === "NATURAL"
+      ? rawTerminationReason
+      : undefined;
+
   return {
-    ...parsed.state,
+    ...restState,
     startedAt: timing.startedAt === undefined ? null : timing.startedAt,
     phaseEndsAt,
     roundResultStartedAt,
+    ...(terminationReason !== undefined ? { terminationReason } : {}),
     players: new Map(parsed.state.players),
   } as MatchState;
 }

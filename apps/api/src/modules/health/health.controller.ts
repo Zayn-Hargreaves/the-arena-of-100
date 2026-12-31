@@ -107,6 +107,8 @@ const MONITORING_ROOM_COUNT_CACHE_TTL_SECONDS = 5;
 
 @Controller("health")
 export class HealthController {
+  private activeRoomCountInFlight: Promise<number> | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
@@ -261,7 +263,20 @@ export class HealthController {
       .send(body);
   }
 
-  private async getActiveRoomCount(): Promise<number> {
+  private getActiveRoomCount(): Promise<number> {
+    if (this.activeRoomCountInFlight) {
+      return this.activeRoomCountInFlight;
+    }
+    const promise = this.loadActiveRoomCount().finally(() => {
+      if (this.activeRoomCountInFlight === promise) {
+        this.activeRoomCountInFlight = null;
+      }
+    });
+    this.activeRoomCountInFlight = promise;
+    return promise;
+  }
+
+  private async loadActiveRoomCount(): Promise<number> {
     try {
       const cachedRoomCount = await this.redis.get(
         MONITORING_ROOM_COUNT_CACHE_KEY,

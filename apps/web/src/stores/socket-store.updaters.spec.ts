@@ -3122,7 +3122,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       const res = applyCardResolvedState(state, blockedAttack);
       expect(res.cardState?.activeRoundEffects).toEqual([]);
       expect(res.cardState?.lastResolvedEffect).toBeNull();
-      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+      expect(res.cardState?.consumedEffectIds).toHaveLength(2);
     });
 
     it("applyEventBatchState applies CARD_RESOLVED and consumes self SHIELD via blockedTargetIds while advancing cursor", () => {
@@ -3193,7 +3193,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.lastSeenSeqNo).toBe(7);
       expect(res.cardState?.activeRoundEffects).toEqual([]);
       expect(res.cardState?.lastResolvedEffect).toBeNull();
-      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+      expect(res.cardState?.consumedEffectIds).toEqual(["m1:7", "m1:6"]);
     });
 
     it("applyEventBatchState consumes legacy round 5 SHIELD(expiresAtRound=6) when round 5 records blockedTargetIds", () => {
@@ -3274,7 +3274,7 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       expect(res.cardState?.activeRoundEffects).toEqual([]);
       expect(res.cardState?.pendingNextRoundEffects).toEqual([]);
       expect(res.cardState?.lastResolvedEffect).toBeNull();
-      expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+      expect(res.cardState?.consumedEffectIds).toEqual(["m1:12", "m1:11"]);
     });
 
     it("applyEventBatchState skips expired DELAY_RENDER replay while keeping playedCardIds, and restores remainingMs when still active", () => {
@@ -3460,6 +3460,220 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
         expect(res.cardState?.activeRoundEffects).toEqual([]);
         expect(res.cardState?.lastResolvedEffect).toBeNull();
         expect(res.cardState?.consumedEffectIds).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("applyEventBatchState recalculates remainingMs for active TEMPORARY effect replay and deduplicates against live frame by matchId:seqNo", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(4_000);
+      try {
+        // Live frame: has seqNo, omits eventId/commandId (matches emitCardResolved).
+        const liveDisable = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-2",
+          offerSeqNo: 1,
+          playedByPlayerId: "p2",
+          targetPlayerIds: ["p1"],
+          effect: {
+            kind: "OPTION_DISABLE",
+            indexes: [1],
+            count: 1,
+            availableAtResolution: 3,
+            durationMs: 5000,
+          },
+          resolution: "TEMPORARY",
+          serverTimestamp: 1100,
+          seqNo: 9,
+          expiresAtServer: 6100,
+          remainingMs: 5000,
+        } as unknown as CardEffectEvent;
+
+        const initial = makeState({
+          userId: "p1",
+          lastSeenSeqNo: 8,
+          match: {
+            id: "m1",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+          },
+          cardState: { ...INITIAL_CARD_STATE },
+        });
+
+        const afterLive = {
+          ...initial,
+          ...applyCardResolvedState(initial, liveDisable),
+        };
+        expect(afterLive.cardState.activeRoundEffects).toHaveLength(1);
+
+        // Replayed event: has eventId/commandId AND same seqNo (9).
+        const replayDisable = {
+          ...liveDisable,
+          eventId: "evt-9",
+          commandId: "cmd-9",
+        };
+        const afterReplay = applyEventBatchState(afterLive, {
+          matchId: "m1",
+          events: [
+            {
+              id: "m1:9",
+              type: "CARD_RESOLVED",
+              timestamp: 1100,
+              seqNo: 9,
+              payload: replayDisable,
+            },
+          ],
+        });
+
+        expect(afterReplay.lastSeenSeqNo).toBe(9);
+        expect(afterReplay.cardState?.activeRoundEffects).toHaveLength(1);
+        expect(afterReplay.cardState?.activeRoundEffects[0]?.remainingMs).toBe(
+          2100,
+        );
+        expect(afterReplay.cardState?.lastResolvedEffect?.remainingMs).toBe(
+          2100,
+        );
+
+        // Variant where replayed payload omits `seqNo` while event envelope carries seqNo: 9
+        const { seqNo: _omittedSeqNo, ...liveDisableWithoutSeqNo } =
+          liveDisable as unknown as Record<string, unknown>;
+        const replayDisableWithoutSeqNo = {
+          ...liveDisableWithoutSeqNo,
+          eventId: "evt-9",
+          commandId: "cmd-9",
+        } as unknown as CardEffectEvent;
+        const afterReplayWithoutSeqNo = applyEventBatchState(afterLive, {
+          matchId: "m1",
+          events: [
+            {
+              id: "m1:9",
+              type: "CARD_RESOLVED",
+              timestamp: 1100,
+              seqNo: 9,
+              payload: replayDisableWithoutSeqNo,
+            },
+          ],
+        });
+
+        expect(afterReplayWithoutSeqNo.lastSeenSeqNo).toBe(9);
+        expect(
+          afterReplayWithoutSeqNo.cardState?.activeRoundEffects,
+        ).toHaveLength(1);
+        expect(
+          afterReplayWithoutSeqNo.cardState?.activeRoundEffects[0]?.remainingMs,
+        ).toBe(2100);
+        expect(
+          afterReplayWithoutSeqNo.cardState?.lastResolvedEffect?.remainingMs,
+        ).toBe(2100);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("applyCardResolvedState replaces only the matching effect on replay and ignores replayed blocked attacks", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(4_000);
+      try {
+        const otherEffect = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "TN-4",
+          offerSeqNo: 1,
+          playedByPlayerId: "p1",
+          targetPlayerIds: ["p1"],
+          effect: { kind: "SHIELD", expiresAtRound: 1 },
+          resolution: "MUTATION",
+          serverTimestamp: 1000,
+          seqNo: 7,
+          expiresAtServer: null,
+          remainingMs: null,
+        } as unknown as CardEffectEvent;
+        const liveDisable = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-2",
+          offerSeqNo: 2,
+          playedByPlayerId: "p2",
+          targetPlayerIds: ["p1"],
+          effect: {
+            kind: "OPTION_DISABLE",
+            indexes: [1],
+            count: 1,
+            availableAtResolution: 3,
+            durationMs: 5000,
+          },
+          resolution: "TEMPORARY",
+          serverTimestamp: 1100,
+          seqNo: 9,
+          expiresAtServer: 6100,
+          remainingMs: 5000,
+        } as unknown as CardEffectEvent;
+
+        const base = makeState({
+          userId: "p1",
+          match: {
+            id: "m1",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+          },
+          cardState: {
+            ...INITIAL_CARD_STATE,
+            activeRoundEffects: [otherEffect, liveDisable],
+          },
+        });
+
+        const afterReplay = applyCardResolvedState(base, liveDisable, {
+          isReplay: true,
+        });
+        expect(afterReplay.cardState?.activeRoundEffects).toHaveLength(2);
+        expect(afterReplay.cardState?.activeRoundEffects[0]).toBe(otherEffect);
+        expect(afterReplay.cardState?.activeRoundEffects[1]?.remainingMs).toBe(
+          2100,
+        );
+
+        // Blocked attack consumes shield A, records attack ID, and replay does NOT consume shield B.
+        const shieldA = { ...otherEffect, seqNo: 10 } as CardEffectEvent;
+        const shieldB = { ...otherEffect, seqNo: 12 } as CardEffectEvent;
+        const blockedAttack = {
+          ...liveDisable,
+          seqNo: 11,
+          blockedTargetIds: ["p1"],
+        } as unknown as CardEffectEvent;
+
+        const withShieldA = makeState({
+          userId: "p1",
+          match: base.match,
+          cardState: { ...INITIAL_CARD_STATE, activeRoundEffects: [shieldA] },
+        });
+        const afterBlock = {
+          ...withShieldA,
+          ...applyCardResolvedState(withShieldA, blockedAttack),
+        };
+        expect(afterBlock.cardState.activeRoundEffects).toHaveLength(0);
+
+        const withShieldB = {
+          ...afterBlock,
+          ...applyCardResolvedState(afterBlock, shieldB),
+        };
+        const afterBlockedReplay = {
+          ...withShieldB,
+          ...applyCardResolvedState(withShieldB, blockedAttack),
+        };
+        expect(afterBlockedReplay.cardState.activeRoundEffects).toHaveLength(1);
+        expect(
+          (
+            afterBlockedReplay.cardState.activeRoundEffects[0] as {
+              seqNo?: number;
+            }
+          ).seqNo,
+        ).toBe(12);
       } finally {
         vi.useRealTimers();
       }

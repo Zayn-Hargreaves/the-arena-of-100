@@ -101,6 +101,8 @@ services:
       - random_page_cost=1.1
       - -c
       - checkpoint_completion_target=0.9
+      - -c
+      - statement_timeout=${PG_STATEMENT_TIMEOUT:-5000}
     ports:
       - "127.0.0.1:5442:5432" # distinct host port so it can coexist with the dev stack (:5432)
     healthcheck:
@@ -141,6 +143,7 @@ services:
     restart: "no"
     environment:
       DATABASE_URL: postgresql://arena:arena123@postgres:5432/arena_of_100
+      PGOPTIONS: "-c statement_timeout=0"
     depends_on:
       postgres: { condition: service_healthy }
     command:
@@ -269,7 +272,7 @@ services:
       RESERVE_POOL_SIZE: ${PGBOUNCER_RESERVE_POOL_SIZE:-10}
       RESERVE_POOL_TIMEOUT: ${PGBOUNCER_RESERVE_POOL_TIMEOUT:-3}
       MAX_DB_CONNECTIONS: ${PGBOUNCER_MAX_DB_CONNECTIONS:-60}
-      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,statement_timeout
       ADMIN_USERS: arena
     ports:
       - "127.0.0.1:6432:6432"

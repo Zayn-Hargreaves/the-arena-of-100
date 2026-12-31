@@ -670,6 +670,7 @@ function foldReplayEvent(
   event: ReplayEvent,
   matchId: string,
   userId: SocketState["userId"],
+  eventSeqNo: number,
 ): ReplayAccumulator {
   const synthState = {
     userId,
@@ -734,7 +735,11 @@ function foldReplayEvent(
       return mergeAccumulator(acc, res);
     }
     case "CARD_RESOLVED": {
-      const res = applyCardResolvedState(synthState, event.payload, {
+      const payload =
+        event.payload.seqNo !== undefined
+          ? event.payload
+          : { ...event.payload, seqNo: eventSeqNo };
+      const res = applyCardResolvedState(synthState, payload, {
         isReplay: true,
       });
       return mergeAccumulator(acc, res);
@@ -815,7 +820,13 @@ export function applyEventBatchState(
       continue;
     }
     cursor = rawEvent.seqNo;
-    current = foldReplayEvent(current, parsed.data, data.matchId, state.userId);
+    current = foldReplayEvent(
+      current,
+      parsed.data,
+      data.matchId,
+      state.userId,
+      rawEvent.seqNo,
+    );
   }
 
   const selfEliminated = computeIsEliminated(

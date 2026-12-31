@@ -28,15 +28,16 @@ export class MetricsAuthGuard implements CanActivate {
     }
 
     const request = context.switchToHttp().getRequest();
-    const authHeader = request.headers?.authorization as string | undefined;
-    const headerToken = authHeader?.startsWith("Bearer ")
-      ? authHeader.replace("Bearer ", "").trim()
-      : undefined;
+    const rawAuthHeader = request.headers?.authorization;
+    const authHeader =
+      typeof rawAuthHeader === "string" ? rawAuthHeader : undefined;
+    const bearerMatch = authHeader?.match(/^Bearer\s+(.*)$/i);
+    const headerToken = bearerMatch ? bearerMatch[1].trim() : undefined;
     const cookieToken = getCookieValue(
       request.headers?.cookie,
       ACCESS_TOKEN_COOKIE,
     );
-    const token = headerToken ?? cookieToken ?? undefined;
+    const token = headerToken || cookieToken || undefined;
 
     if (!token || !this.authService) {
       throw new UnauthorizedException(

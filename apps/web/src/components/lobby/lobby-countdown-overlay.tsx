@@ -40,7 +40,7 @@ export const LobbyCountdownOverlay: FC<LobbyCountdownOverlayProps> = ({
   }
 
   const displaySeconds = countdownEndsAt
-    ? Math.ceil(Math.max(countdownEndsAt - now, 0) / 1000)
+    ? Math.ceil(Math.max(countdownEndsAt - Math.max(now, Date.now()), 0) / 1000)
     : secondsRemaining;
 
   return (

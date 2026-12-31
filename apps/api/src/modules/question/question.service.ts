@@ -247,32 +247,36 @@ export class QuestionService {
       };
     }
 
-    const existingQuestions = await this.prisma.question.findMany({
-      where: { content: { in: uniqueQuestions.map((q) => q.content) } },
-      select: { content: true },
-    });
-    const existingContents = new Set(existingQuestions.map((q) => q.content));
-    const data = uniqueQuestions
-      .filter((q) => !existingContents.has(q.content))
-      .map((q) => ({
-        content: q.content,
-        options: q.options,
-        correctAnswer: q.correctAnswer,
-        difficulty: q.difficulty,
-        category: q.category,
-        active: q.active ?? true,
-      }));
-
-    if (data.length === 0) {
-      return {
-        count: 0,
-        message: "Successfully imported 0 questions",
-      };
-    }
-
     try {
-      const result = await this.prisma.question.createMany({
-        data,
+      const result = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`
+          SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('questions:bulk-import', 0))
+        `;
+        const existingQuestions = await tx.question.findMany({
+          where: { content: { in: uniqueQuestions.map((q) => q.content) } },
+          select: { content: true },
+        });
+        const existingContents = new Set(
+          existingQuestions.map((q) => q.content),
+        );
+        const data = uniqueQuestions
+          .filter((q) => !existingContents.has(q.content))
+          .map((q) => ({
+            content: q.content,
+            options: q.options,
+            correctAnswer: q.correctAnswer,
+            difficulty: q.difficulty,
+            category: q.category,
+            active: q.active ?? true,
+          }));
+
+        if (data.length === 0) {
+          return { count: 0 };
+        }
+
+        return tx.question.createMany({
+          data,
+        });
       });
 
       return {

@@ -506,10 +506,7 @@ export class MatchStateMachine {
     const shouldReplace =
       !existing ||
       answer.submittedAt > existing.submittedAt ||
-      (secondChanceConsumed && !existing.isCorrect) ||
-      (answer.submittedAt === existing.submittedAt &&
-        existing.submissionId !== answer.submissionId &&
-        secondChanceConsumed);
+      (secondChanceConsumed && !existing.isCorrect);
     if (!shouldReplace) {
       if (secondChanceConsumed && this.secondChancePlayers.delete(playerId)) {
         this.logEvent("SECOND_CHANCE_CONSUMED", {
@@ -925,8 +922,9 @@ export class MatchStateMachine {
   // winner is resolved, log an event, and store `null` in
   // `state.winnerId` so the wire payload and Prisma update both
   // carry the explicit "no winner" signal.
-  finishMatch(): void {
-    const winnerId = this.determineWinner();
+  finishMatch(opts?: { adminTermination?: boolean }): void {
+    const isAdminTermination = opts?.adminTermination === true;
+    const winnerId = isAdminTermination ? null : this.determineWinner();
 
     if (winnerId !== null) {
       // Set winner status
@@ -938,6 +936,7 @@ export class MatchStateMachine {
 
     this.state.winnerId = winnerId;
     this.state.endedAt = Date.now();
+    this.state.terminationReason = isAdminTermination ? "ADMIN" : "NATURAL";
 
     this.logEvent("MATCH_FINISHED", {
       winnerId,

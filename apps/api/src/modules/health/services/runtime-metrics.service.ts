@@ -143,7 +143,7 @@ export function formatPrometheusMetrics(input: PrometheusMetricsInput): string {
     },
     {
       name: "arena_active_rooms",
-      help: "Current number of active rooms (WAITING or IN_GAME).",
+      help: "Current number of active rooms (WAITING, COUNTDOWN, STARTING, or IN_GAME).",
       type: "gauge",
       value: input.activeRoomCount,
     },

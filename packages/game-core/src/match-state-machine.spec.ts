@@ -2559,7 +2559,8 @@ describe("MatchStateMachine phase deadlines (B1b)", () => {
       expect(machine.hasSecondChance("p1")).toBe(false);
       expect(machine.getCurrentRound()?.answers.get("p1")?.answer).toBe("2");
 
-      // Equal submittedAt, different submissionId, secondChanceConsumed=true -> replaces
+      // Equal submittedAt, different submissionId, secondChanceConsumed=true,
+      // existing is already correct -> must NOT overwrite the correct answer
       expect(
         machine.applyRecoveredRoundAnswer(
           1,
@@ -2574,9 +2575,10 @@ describe("MatchStateMachine phase deadlines (B1b)", () => {
           },
           true,
         ),
-      ).toBe(true);
-      expect(machine.getCurrentRound()?.answers.get("p1")?.submissionId).toBe(
-        "sub-sc-tie",
+      ).toBe(false);
+      expect(machine.getCurrentRound()?.answers.get("p1")?.answer).toBe("2");
+      expect(machine.getCurrentRound()?.answers.get("p1")?.isCorrect).toBe(
+        true,
       );
 
       // Newer submittedAt -> replaces
@@ -2720,6 +2722,34 @@ describe("MatchStateMachine phase deadlines (B1b)", () => {
         noReplace.serialize(),
       );
       expect(restoredNoReplace.hasSecondChance("p1")).toBe(false);
+    });
+
+    it("persists terminationReason ADMIN and forces winnerId null on finishMatch({ adminTermination: true })", () => {
+      const machine = new MatchStateMachine(
+        "m-admin",
+        "r-admin",
+        makePlayers(),
+      );
+      machine.transition(MatchStatus.COUNTDOWN);
+      machine.transition(MatchStatus.ROUND_ACTIVE);
+      machine.transition(MatchStatus.FINISHED);
+      machine.finishMatch({ adminTermination: true });
+
+      expect(machine.getState().winnerId).toBeNull();
+      expect(machine.getState().terminationReason).toBe("ADMIN");
+      expect(machine.getState().players.get("p1")?.status).not.toBe(
+        PlayerStatus.WINNER,
+      );
+
+      const restored = MatchStateMachine.deserialize(machine.serialize());
+      expect(restored.getState().winnerId).toBeNull();
+      expect(restored.getState().terminationReason).toBe("ADMIN");
+
+      // Invalid terminationReason on the wire is stripped rather than trusted.
+      const tampered = JSON.parse(machine.serialize());
+      tampered.state.terminationReason = "BOGUS";
+      const sanitized = MatchStateMachine.deserialize(JSON.stringify(tampered));
+      expect(sanitized.getState().terminationReason).toBeUndefined();
     });
   });
 });

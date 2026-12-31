@@ -89,4 +89,39 @@ describe("resolveCorsOrigins", () => {
       }
     }
   });
+
+  it("does not expand localhost to LAN dev origins when NODE_ENV is unset", () => {
+    const prev = process.env.NODE_ENV;
+    delete process.env.NODE_ENV;
+    try {
+      expect(resolveCorsOrigins("http://localhost:3000")).toEqual([
+        "http://localhost:3000",
+      ]);
+      expect(resolveCorsOrigins(undefined)).toEqual([]);
+      expect(resolveCorsOrigins("")).toEqual([]);
+      expect(resolveCorsOrigins("   ")).toEqual([]);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prev;
+      }
+    }
+  });
+
+  it("fails closed to empty allowlist when CORS_ORIGIN is unset or blank in production", () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      expect(resolveCorsOrigins(undefined)).toEqual([]);
+      expect(resolveCorsOrigins("")).toEqual([]);
+      expect(resolveCorsOrigins("   ")).toEqual([]);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prev;
+      }
+    }
+  });
 });

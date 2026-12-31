@@ -1468,8 +1468,12 @@ describe("AdminService", () => {
         where: { status: { not: RoomStatus.FINISHED } },
         select: { id: true, currentMatchId: true },
       });
-      expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith("r1", "m1");
-      expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith("r2", null);
+      expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith("r1", "m1", {
+        cancelMatchBeforeClear: true,
+      });
+      expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith("r2", null, {
+        cancelMatchBeforeClear: true,
+      });
       expect(redis.publish).toHaveBeenCalledWith(
         ROOM_STOP_RUNTIME_CHANNEL,
         expect.stringContaining('"roomId":"r1"'),
@@ -1489,6 +1493,53 @@ describe("AdminService", () => {
       expect(prisma.room.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(
         gameLoopService.stopRoomRuntime.mock.invocationCallOrder[0],
       );
+    });
+
+    it("does not block remaining rooms (21 total) when one stopRoomRuntime hangs in the first batch", async () => {
+      vi.useFakeTimers();
+      try {
+        const rooms = Array.from({ length: 21 }, (_, idx) => ({
+          id: `r-${idx + 1}`,
+          currentMatchId: idx === 0 ? "m-hung" : null,
+        }));
+        prisma.room.findMany.mockResolvedValueOnce(rooms);
+        gameLoopService.stopRoomRuntime.mockImplementation((roomId: string) =>
+          roomId === "r-1"
+            ? new Promise<void>(() => undefined)
+            : Promise.resolve(),
+        );
+
+        const resetPromise = service.resetSystem("u-admin");
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Rooms 2..21 must all have stopped and received ROOM_TERMINATED
+        // even while r-1's stopRoomRuntime is still pending.
+        for (let i = 2; i <= 21; i++) {
+          const roomId = `r-${i}`;
+          expect(gameLoopService.stopRoomRuntime).toHaveBeenCalledWith(
+            roomId,
+            null,
+            { cancelMatchBeforeClear: true },
+          );
+          expect(gameLoopService.emitRoomTerminated).toHaveBeenCalledWith(
+            roomId,
+            {
+              matchId: null,
+              message: "System reset by admin",
+            },
+          );
+        }
+
+        // Advancing past the per-op timeout completes r-1 cleanly and resolves resetSystem.
+        await vi.advanceTimersByTimeAsync(10_000);
+        await expect(resetPromise).resolves.toBeDefined();
+        expect(gameLoopService.emitRoomTerminated).toHaveBeenCalledWith("r-1", {
+          matchId: "m-hung",
+          message: "System reset by admin",
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

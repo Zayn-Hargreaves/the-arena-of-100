@@ -313,12 +313,12 @@ const ReplayCardIdSchema = z.enum([
 const ReplayMutationEffectSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("TIMER_MODIFY"),
-    deltaMs: z.number(),
+    deltaMs: z.number().finite(),
     targetCount: z.number().int().nonnegative(),
   }),
   z.object({
     kind: z.literal("DELAY_RENDER"),
-    delayMs: z.number().nonnegative(),
+    delayMs: z.number().finite().nonnegative(),
     targetCount: z.number().int().nonnegative(),
   }),
   z.object({
@@ -327,7 +327,7 @@ const ReplayMutationEffectSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("QUESTION_REPLAY"),
-    extraMs: z.number().nonnegative(),
+    extraMs: z.number().finite().nonnegative(),
   }),
   z.object({
     kind: z.literal("SHIELD"),
@@ -335,7 +335,7 @@ const ReplayMutationEffectSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("SCORE_MULT"),
-    factor: z.number().positive(),
+    factor: z.number().finite().positive(),
   }),
   z.object({
     kind: z.literal("HAND_DESTROY"),
@@ -354,25 +354,25 @@ const ReplayTemporaryEffectSchema = z.discriminatedUnion("kind", [
     indexes: z.array(z.number().int().nonnegative()),
     count: z.number().int().nonnegative(),
     availableAtResolution: z.number().int().nonnegative(),
-    durationMs: z.number().nonnegative(),
+    durationMs: z.number().finite().nonnegative(),
   }),
   z.object({
     kind: z.literal("OPTION_FAKE"),
     indexes: z.array(z.number().int().nonnegative()),
-    durationMs: z.number().nonnegative(),
+    durationMs: z.number().finite().nonnegative(),
   }),
   z.object({
     kind: z.literal("OPTION_LOCK"),
-    durationMs: z.number().nonnegative(),
+    durationMs: z.number().finite().nonnegative(),
   }),
   z.object({
     kind: z.literal("VISUAL_OVERLAY"),
     flag: z.enum(["BRAIN_FOG", "DEEP_READ"]),
-    durationMs: z.number().nonnegative(),
+    durationMs: z.number().finite().nonnegative(),
   }),
   z.object({
     kind: z.literal("SEMANTIC_FLIP"),
-    durationMs: z.number().nonnegative(),
+    durationMs: z.number().finite().nonnegative(),
   }),
 ]);
 

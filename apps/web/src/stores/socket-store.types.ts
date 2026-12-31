@@ -277,5 +277,6 @@ export interface SocketState extends ConnectionState {
     matchId: string,
     lastSeenSeqNo: number,
     fallbackSnapshot?: SnapshotPayload,
+    options?: { allowRoomMismatch?: boolean },
   ) => void;
 }

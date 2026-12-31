@@ -169,8 +169,11 @@ local currentFence = redis.call('GET', KEYS[2])
 if currentFence == false or currentFence ~= ARGV[2] then
   return 'RETRY'
 end
-redis.call('HSET', KEYS[3], ARGV[3], ARGV[4])
-redis.call('EXPIRE', KEYS[3], ARGV[5])
+if redis.call('EXISTS', KEYS[3]) ~= 1 then
+  return 'RETRY'
+end
+redis.call('HSET', KEYS[4], ARGV[3], ARGV[4])
+redis.call('EXPIRE', KEYS[4], ARGV[5])
 return 'APPLIED'`;
 
 const FENCED_STATE_DELETE_LUA = `
@@ -505,16 +508,27 @@ export async function getStateWithAnswers(
     );
   }
   const [rawState, rawAnswers] = result as [unknown, unknown];
+  if (rawState !== null && rawState !== false && typeof rawState !== "string") {
+    throw new Error(
+      `getStateWithAnswers: unexpected state reply for ${stateKey}`,
+    );
+  }
   const json = typeof rawState === "string" ? rawState : null;
-  const rawAnswerHash: Record<string, string> = {};
-  if (Array.isArray(rawAnswers)) {
-    for (let i = 0; i + 1 < rawAnswers.length; i += 2) {
-      const k = rawAnswers[i];
-      const v = rawAnswers[i + 1];
-      if (typeof k === "string" && typeof v === "string") {
-        rawAnswerHash[k] = v;
-      }
+  if (!Array.isArray(rawAnswers) || rawAnswers.length % 2 !== 0) {
+    throw new Error(
+      `getStateWithAnswers: unexpected answer hash reply for ${answerHashKey}`,
+    );
+  }
+  const rawAnswerHash: Record<string, string> = Object.create(null);
+  for (let i = 0; i < rawAnswers.length; i += 2) {
+    const k = rawAnswers[i];
+    const v = rawAnswers[i + 1];
+    if (typeof k !== "string" || typeof v !== "string") {
+      throw new Error(
+        `getStateWithAnswers: non-string entry in answer hash reply for ${answerHashKey}`,
+      );
     }
+    rawAnswerHash[k] = v;
   }
   return { json, rawAnswerHash };
 }
@@ -523,6 +537,7 @@ export async function fencedAnswerHset(
   redis: RedisService,
   ownerKey: string,
   fenceKey: string,
+  stateKey: string,
   answerHashKey: string,
   opts: {
     leaseValue: string;
@@ -536,7 +551,7 @@ export async function fencedAnswerHset(
     redis,
     "fencedAnswerHset",
     FENCED_ANSWER_HSET_LUA,
-    [ownerKey, fenceKey, answerHashKey],
+    [ownerKey, fenceKey, stateKey, answerHashKey],
     [
       opts.leaseValue,
       String(opts.expectedFence),
@@ -583,7 +598,11 @@ export async function fencedStateDelete(
     opts.leaseValue,
     String(opts.expectedFence),
   ]);
-  return result === 1;
+  if (result === 1) return true;
+  if (result === 0) return false;
+  throw new Error(
+    `${commandName}: unexpected Lua reply for ${stateKey}: ${JSON.stringify(result)} (expected 0 or 1)`,
+  );
 }
 
 // ============================================================

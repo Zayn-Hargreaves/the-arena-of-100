@@ -104,8 +104,8 @@ return 1
 const MAX_GENERATION_INVALIDATION_ATTEMPTS = 5;
 export const GENERATION_INVALIDATION_TIMEOUT_MS = 2_000;
 
-const stateKey = (matchId: string): string => `match:state:${matchId}`;
-const revisionKey = (matchId: string): string =>
+export const stateKey = (matchId: string): string => `match:state:${matchId}`;
+export const revisionKey = (matchId: string): string =>
   `match:state-revision:${matchId}`;
 export const answerHashKey = (matchId: string): string =>
   `match:answers:${matchId}`;
@@ -746,6 +746,9 @@ export class MatchService implements OnModuleDestroy {
           this.bootstrapPinnedMatches.delete(matchId);
           return "BLIND";
         }
+        if (!this.bootstrapPinnedMatches.has(matchId)) {
+          this.evictStateMachine(matchId);
+        }
         this.logger.warn(
           `persistStateMachine: no ownership snapshot for ${matchId} and not a bootstrap write; refusing blind canonical write (RETRY, broadcast must be skipped)`,
         );
@@ -843,6 +846,7 @@ export class MatchService implements OnModuleDestroy {
     if (!this.stateMachines.has(matchId)) return "BLIND";
     const snapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
     if (!snapshot) {
+      this.evictStateMachine(matchId);
       this.logger.warn(
         `persistIncrementalAnswer: no ownership snapshot for ${matchId}; refusing blind write (RETRY)`,
       );
@@ -852,6 +856,7 @@ export class MatchService implements OnModuleDestroy {
       const outcome = await this.redis.fencedAnswerHset(
         ownerKey(matchId),
         fenceKey(matchId),
+        stateKey(matchId),
         answerHashKey(matchId),
         {
           leaseValue: snapshot.leaseValue,
@@ -862,6 +867,7 @@ export class MatchService implements OnModuleDestroy {
         },
       );
       if (outcome !== "APPLIED") {
+        this.evictStateMachine(matchId);
         this.logger.warn(
           `persistIncrementalAnswer: fenced HSET RETRY for ${matchId} (lost ownership / stale fence); broadcast must be skipped`,
         );
@@ -1467,6 +1473,7 @@ export class MatchService implements OnModuleDestroy {
     winnerId: string | null,
     roomId: string,
     isAdminTermination = false,
+    returnNullOnClaimMiss = false,
   ) {
     let stateMachine: MatchStateMachine | null = null;
     let playerScores: ReturnType<MatchStateMachine["getPlayerScores"]> = [];
@@ -1525,7 +1532,7 @@ export class MatchService implements OnModuleDestroy {
 
     const { match, claimed, roomCode } = txResult;
     if (!claimed) {
-      return match;
+      return returnNullOnClaimMiss ? null : match;
     }
 
     // Increment cache generation immediately after the DB transaction

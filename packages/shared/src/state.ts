@@ -97,6 +97,9 @@ export interface MatchState {
   // other phase. B1c's result-display anchor; invariant for v2 blobs:
   // phaseEndsAt === roundResultStartedAt + RESULT_DISPLAY_MS.
   roundResultStartedAt: number | null;
+  // Distinguishes admin/disband termination from natural match completion so
+  // recovery preserves winnerId: null and isAdminTermination: true.
+  terminationReason?: "ADMIN" | "NATURAL";
   // Topic Ban Voting (Pre-match draft)
   candidateTopics?: string[];
   topicVotes?: Record<string, string>; // playerId -> topic

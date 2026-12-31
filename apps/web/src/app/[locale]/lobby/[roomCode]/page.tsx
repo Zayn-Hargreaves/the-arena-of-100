@@ -121,7 +121,7 @@ function LobbyConnectionStatusText({
   }, [isCountdownActive, countdownEndsAt]);
 
   const displaySeconds = countdownEndsAt
-    ? Math.ceil(Math.max(countdownEndsAt - now, 0) / 1000)
+    ? Math.ceil(Math.max(countdownEndsAt - Math.max(now, Date.now()), 0) / 1000)
     : countdownRemainingSeconds;
 
   const roomStatusMessage = getRoomStatusMessage(

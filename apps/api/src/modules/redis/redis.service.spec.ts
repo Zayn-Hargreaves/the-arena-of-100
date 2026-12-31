@@ -927,6 +927,23 @@ describe("RedisService", () => {
       await expect(
         service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
       ).rejects.toThrow("getStateWithAnswers: unexpected Lua reply");
+
+      client.getStateWithAnswers.mockResolvedValueOnce([123, []]);
+      await expect(
+        service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
+      ).rejects.toThrow("getStateWithAnswers: unexpected state reply");
+
+      client.getStateWithAnswers.mockResolvedValueOnce(["{}", ["1:u1"]]);
+      await expect(
+        service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
+      ).rejects.toThrow("getStateWithAnswers: unexpected answer hash reply");
+
+      client.getStateWithAnswers.mockResolvedValueOnce(["{}", ["1:u1", 42]]);
+      await expect(
+        service.getStateWithAnswers("match:state:m1", "match:answers:m1"),
+      ).rejects.toThrow(
+        "getStateWithAnswers: non-string entry in answer hash reply",
+      );
     });
 
     it("fencedAnswerHset handles APPLIED, RETRY, and unexpected Lua replies", async () => {
@@ -935,6 +952,7 @@ describe("RedisService", () => {
         service.fencedAnswerHset(
           "match:owner:m1",
           "match:fence:m1",
+          "match:state:m1",
           "match:answers:m1",
           {
             leaseValue: "node-a:2",
@@ -951,6 +969,7 @@ describe("RedisService", () => {
         service.fencedAnswerHset(
           "match:owner:m1",
           "match:fence:m1",
+          "match:state:m1",
           "match:answers:m1",
           {
             leaseValue: "node-a:2",
@@ -967,6 +986,7 @@ describe("RedisService", () => {
         service.fencedAnswerHset(
           "match:owner:m1",
           "match:fence:m1",
+          "match:state:m1",
           "match:answers:m1",
           {
             leaseValue: "node-a:2",
@@ -1001,6 +1021,17 @@ describe("RedisService", () => {
           answerHashKey: "match:answers:m1",
         }),
       ).resolves.toBe(false);
+
+      client.fencedStateDeleteWithAnswers.mockResolvedValueOnce("BAD");
+      await expect(
+        service.fencedStateDelete("o", "f", "s", "r", {
+          leaseValue: "n:3",
+          expectedFence: 3,
+          answerHashKey: "match:answers:m1",
+        }),
+      ).rejects.toThrow(
+        "fencedStateDeleteWithAnswers: unexpected Lua reply for s",
+      );
     });
 
     it("serverTimeMs converts redis TIME [sec, micros] to epoch ms", async () => {
@@ -1424,6 +1455,9 @@ describe("RedisService", () => {
         expect(listeners.get("close")?.size ?? 0).toBe(0);
         expect(listeners.get("reconnecting")?.size ?? 0).toBe(0);
         expect(listeners.get("end")?.size ?? 0).toBe(0);
+        if (event === "end") {
+          expect(reader.disconnect).toHaveBeenCalled();
+        }
       },
     );
 
@@ -2821,6 +2855,59 @@ describe("RedisService", () => {
 
       expect(reader.disconnect).toHaveBeenCalled();
       expect(reader.quit).toHaveBeenCalled();
+    });
+
+    it("discardBlockingReader wakes a queued waiter when pool is full and a reader ends after resolving", async () => {
+      const makeReader = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        return {
+          listeners,
+          xreadgroup: vi.fn().mockResolvedValue(null),
+          quit: vi.fn().mockResolvedValue("OK"),
+          disconnect: vi.fn(),
+          on: vi.fn((event: string, cb: () => void) => {
+            if (!listeners.has(event)) listeners.set(event, new Set());
+            listeners.get(event)!.add(cb);
+          }),
+          removeListener: vi.fn((event: string, cb: () => void) => {
+            listeners.get(event)?.delete(cb);
+          }),
+        };
+      };
+
+      const heldReaders = Array.from({ length: 15 }, () => makeReader());
+      const endedReader = makeReader();
+      let resolveEndedRead!: (v: null) => void;
+      endedReader.xreadgroup = vi.fn(
+        () =>
+          new Promise<null>((resolve) => {
+            resolveEndedRead = resolve;
+          }),
+      );
+      const replacementReader = makeReader();
+      client.duplicate.mockImplementationOnce(() => endedReader as never);
+      for (const r of heldReaders) {
+        client.duplicate.mockImplementationOnce(() => r as never);
+      }
+      client.duplicate.mockImplementationOnce(() => replacementReader as never);
+
+      // Occupy all 16 slots (1 endedReader + 15 held).
+      const endedCall = service.xreadgroup("g", "c", "s", 1, 0);
+      for (let i = 0; i < 15; i++) {
+        // Fill remaining 15 slots synchronously via acquireBlockingReader.
+        await service.acquireBlockingReader();
+      }
+      // 17th caller queues as waiter.
+      const waiterPromise = service.acquireBlockingReader();
+
+      // Resolve read and emit "end" before finally runs.
+      for (const cb of endedReader.listeners.get("end") ?? []) cb();
+      resolveEndedRead(null);
+      await endedCall;
+
+      const acquired = await waiterPromise;
+      expect(acquired).toBe(replacementReader);
+      expect(endedReader.disconnect).toHaveBeenCalled();
     });
 
     it("awaitResetBarrier waits for an in-flight subscriber reset to resolve", async () => {

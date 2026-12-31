@@ -6969,7 +6969,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     if (hb) clearInterval(hb);
   });
 
-  it("synchronizes disconnected store state when reconnect refresh genuinely fails", async () => {
+  it("keeps the socket alive when reconnect refresh returns null (transient failure)", async () => {
     resetSocketStateMaps();
     const store = create<SocketState>((...a) => ({
       ...createConnectionSlice(...a),
@@ -6999,19 +6999,140 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     await expect(connectPromise).resolves.toBeUndefined();
 
     store.setState({ accessToken: null });
-    vi.spyOn(store.getState(), "refreshAccessToken").mockResolvedValueOnce(
-      null,
-    );
+    const refreshSpy = vi
+      .spyOn(store.getState(), "refreshAccessToken")
+      .mockResolvedValueOnce(null);
 
     socket.trigger("connect"); // initial connect marker
     socket.trigger("connect"); // reconnect triggers refreshAccessToken
 
-    await vi.waitFor(() => expect(socket.disconnect).toHaveBeenCalledTimes(1));
-    expect(socket.removeAllListeners).toHaveBeenCalledTimes(1);
-    expect(store.getState().socket).toBeNull();
-    expect(store.getState().isConnected).toBe(false);
-    expect(store.getState().isAuthenticated).toBe(false);
-    expect(store.getState().heartbeatInterval).toBeNull();
+    await vi.waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.removeAllListeners).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+    expect(store.getState().isConnected).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("retries refreshAccessToken with bounded backoff on transient reconnect failure while socket stays connected", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      socket.connected = true;
+
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await connectPromise;
+
+      store.setState({ accessToken: null, isAuthenticated: false });
+      const refreshSpy = vi
+        .spyOn(store.getState(), "refreshAccessToken")
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce("alice-token-recovered");
+      socket.emit.mockClear();
+
+      socket.trigger("connect"); // initial connect marker
+      socket.trigger("connect"); // reconnect triggers attempt 0 -> returns null
+      await vi.advanceTimersByTimeAsync(0);
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(socket.emit).not.toHaveBeenCalledWith(
+        ClientEvent.AUTHENTICATE,
+        expect.anything(),
+      );
+
+      // After 1000ms backoff, retry succeeds and emits AUTHENTICATE.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+      expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "alice-token-recovered",
+      });
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tears down the socket and sets auth error after exhausting MAX_REAUTH_REFRESH_RETRIES", async () => {
+    vi.useFakeTimers();
+    try {
+      resetSocketStateMaps();
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      store.setState({
+        accessToken: "alice-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      socket.connected = true;
+
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+      });
+      await connectPromise;
+
+      store.setState({ accessToken: null, isAuthenticated: false });
+      const refreshSpy = vi
+        .spyOn(store.getState(), "refreshAccessToken")
+        .mockResolvedValue(null);
+
+      socket.trigger("connect"); // initial
+      socket.trigger("connect"); // reconnect attempt 0
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1_000); // attempt 1
+      await vi.advanceTimersByTimeAsync(2_000); // attempt 2
+      await vi.advanceTimersByTimeAsync(4_000); // attempt 3 -> exhausted
+
+      expect(refreshSpy).toHaveBeenCalledTimes(4);
+      expect(socket.disconnect).toHaveBeenCalled();
+      expect(store.getState().socket).toBeNull();
+      expect(store.getState().isConnected).toBe(false);
+      expect(store.getState().error).toBe("Authentication required");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not re-mark room B for compensation when grace timer fires after ROOM_JOINED(B) confirmed B", async () => {

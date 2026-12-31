@@ -326,6 +326,7 @@ export class RedisService implements OnModuleDestroy {
   fencedAnswerHset(
     ownerKey: string,
     fenceKey: string,
+    stateKey: string,
     answerHashKey: string,
     opts: {
       leaseValue: string;
@@ -339,6 +340,7 @@ export class RedisService implements OnModuleDestroy {
       this,
       ownerKey,
       fenceKey,
+      stateKey,
       answerHashKey,
       opts,
     );
@@ -501,7 +503,12 @@ export class RedisService implements OnModuleDestroy {
   }
 
   discardBlockingReader(reader: Redis): void {
-    streams.discardBlockingReader(this.getBlockingReaderPoolRefs(), reader);
+    streams.discardBlockingReader(
+      this.getBlockingReaderPoolRefs(),
+      reader,
+      this.client,
+      this.logger,
+    );
   }
 
   xack(stream: string, group: string, ...ids: string[]): Promise<number> {

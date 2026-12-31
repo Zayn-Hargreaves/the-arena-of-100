@@ -12,6 +12,10 @@ import type {
 } from "../socket-store.state-maps";
 
 function getEffectId(eff: CardEffectEvent): string {
+  const seqNo = (eff as { seqNo?: number }).seqNo;
+  if (typeof seqNo === "number" && Number.isFinite(seqNo) && seqNo > 0) {
+    return `${eff.matchId}:${seqNo}`;
+  }
   if (eff.eventId) return eff.eventId;
   if (eff.commandId) return eff.commandId;
   return `${eff.matchId}-${eff.roundNo}-${eff.cardId}-${eff.playedByPlayerId}-${eff.offerSeqNo}-${eff.serverTimestamp}`;
@@ -212,6 +216,17 @@ export function applyCardResolvedState(
 
   const currentActive = state.cardState.activeRoundEffects ?? [];
   const currentPending = state.cardState.pendingNextRoundEffects ?? [];
+  const incomingEffectId = getEffectId(data);
+  const currentConsumedIds = state.cardState.consumedEffectIds ?? [];
+
+  if (currentConsumedIds.includes(incomingEffectId)) {
+    return {
+      cardState: {
+        ...state.cardState,
+        playedCardIds: nextPlayed,
+      },
+    };
+  }
 
   if (state.userId && data.blockedTargetIds?.includes(state.userId)) {
     const userId = state.userId;
@@ -254,10 +269,7 @@ export function applyCardResolvedState(
       consumedShieldIds.push(getEffectId(lastResolved));
     }
     const nextConsumed = Array.from(
-      new Set([
-        ...(state.cardState.consumedEffectIds ?? []),
-        ...consumedShieldIds,
-      ]),
+      new Set([...currentConsumedIds, incomingEffectId, ...consumedShieldIds]),
     );
     return {
       cardState: {
@@ -274,43 +286,55 @@ export function applyCardResolvedState(
   let resolvedData = data;
   if (options?.isReplay) {
     const now = options.now ?? Date.now();
-    if (
+    const isExpiredTemporary =
       data.resolution === "TEMPORARY" &&
       data.expiresAtServer != null &&
-      data.expiresAtServer <= now
-    ) {
+      data.expiresAtServer - now <= 0;
+    const isExpiredDelayRender =
+      data.effect.kind === "DELAY_RENDER" &&
+      data.expiresAtServer == null &&
+      data.serverTimestamp + data.effect.delayMs - now <= 0;
+    if (isExpiredTemporary || isExpiredDelayRender) {
       const expiredId = getEffectId(data);
       const consumedIds = state.cardState.consumedEffectIds ?? [];
+      const nextActive = currentActive.filter(
+        (e) => getEffectId(e) !== expiredId,
+      );
+      const nextPending = currentPending.filter(
+        (e) => getEffectId(e) !== expiredId,
+      );
+      const currentLast = state.cardState.lastResolvedEffect;
+      const nextLast =
+        currentLast && getEffectId(currentLast) === expiredId
+          ? null
+          : currentLast;
       return {
         cardState: {
           ...state.cardState,
           playedCardIds: nextPlayed,
+          activeRoundEffects: nextActive,
+          pendingNextRoundEffects: nextPending,
+          lastResolvedEffect: nextLast,
           consumedEffectIds: consumedIds.includes(expiredId)
             ? consumedIds
             : [...consumedIds, expiredId],
         },
       };
     }
-    if (data.effect.kind === "DELAY_RENDER" && data.expiresAtServer == null) {
+    if (data.resolution === "TEMPORARY" && data.expiresAtServer != null) {
+      resolvedData = {
+        ...data,
+        remainingMs: data.expiresAtServer - now,
+      } as unknown as CardEffectEvent;
+    } else if (
+      data.effect.kind === "DELAY_RENDER" &&
+      data.expiresAtServer == null
+    ) {
       const expiresAt = data.serverTimestamp + data.effect.delayMs;
-      const remaining = expiresAt - now;
-      if (remaining <= 0) {
-        const expiredId = getEffectId(data);
-        const consumedIds = state.cardState.consumedEffectIds ?? [];
-        return {
-          cardState: {
-            ...state.cardState,
-            playedCardIds: nextPlayed,
-            consumedEffectIds: consumedIds.includes(expiredId)
-              ? consumedIds
-              : [...consumedIds, expiredId],
-          },
-        };
-      }
       resolvedData = {
         ...data,
         expiresAtServer: expiresAt,
-        remainingMs: remaining,
+        remainingMs: expiresAt - now,
       } as unknown as CardEffectEvent;
     }
   }
@@ -334,11 +358,28 @@ export function applyCardResolvedState(
   );
 
   if (alreadyInActive || alreadyInPending) {
+    const nextActive = alreadyInActive
+      ? currentActive.map((e) =>
+          getEffectId(e) === effectId ? resolvedData : e,
+        )
+      : currentActive;
+    const nextPending = alreadyInPending
+      ? currentPending.map((e) =>
+          getEffectId(e) === effectId ? resolvedData : e,
+        )
+      : currentPending;
+    const currentLast = state.cardState.lastResolvedEffect;
+    const shouldUpdateLast =
+      !options?.isReplay ||
+      currentLast === null ||
+      getEffectId(currentLast) === effectId;
     return {
       cardState: {
         ...state.cardState,
         playedCardIds: nextPlayed,
-        lastResolvedEffect: resolvedData,
+        lastResolvedEffect: shouldUpdateLast ? resolvedData : currentLast,
+        activeRoundEffects: nextActive,
+        pendingNextRoundEffects: nextPending,
       },
     };
   }

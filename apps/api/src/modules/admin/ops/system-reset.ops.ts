@@ -363,46 +363,111 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
 
     // Stop active match/room runtimes across all nodes and notify connected clients
     // only after the DB reset commits so a rolled-back reset never kicks live rooms.
+    // Use a bounded-concurrency worker pool with per-op timeouts so a single
+    // hung stop/publish call never stalls the remaining rooms (including later ones).
     if (activeRooms.length > 0) {
+      const RESET_ROOM_STOP_CONCURRENCY = 20;
+      const RESET_ROOM_OP_TIMEOUT_MS = 10_000;
       const terminatedAt = Date.now();
-      await Promise.all(
-        activeRooms.map(async ({ id: roomId, currentMatchId: matchId }) => {
-          if (deps.gameLoopService) {
-            try {
-              await deps.gameLoopService.stopRoomRuntime(roomId, matchId);
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              logger.warn(
-                `Failed to stop runtime for room ${roomId} during resetSystem: ${msg}`,
-              );
-            }
+      const withOpTimeout = async <T>(
+        promise: Promise<T>,
+        label: string,
+      ): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        promise.catch((err) => {
+          if (timedOut) {
+            const msg = err instanceof Error ? err.message : String(err);
+            logger.warn(
+              `Late failure for ${label} after timeout during resetSystem: ${msg}`,
+            );
           }
+        });
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(
+              new Error(
+                `${label} timed out after ${RESET_ROOM_OP_TIMEOUT_MS}ms`,
+              ),
+            );
+          }, RESET_ROOM_OP_TIMEOUT_MS);
+          timer.unref?.();
+        });
+        try {
+          return await Promise.race([promise, timeoutPromise]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+      };
+      const stopActiveRoom = async ({
+        id: roomId,
+        currentMatchId: matchId,
+      }: {
+        id: string;
+        currentMatchId: string | null;
+      }) => {
+        if (deps.gameLoopService) {
           try {
-            await redis.publish(
-              ROOM_STOP_RUNTIME_CHANNEL,
-              JSON.stringify({ roomId, matchId, terminatedAt }),
+            await withOpTimeout(
+              deps.gameLoopService.stopRoomRuntime(roomId, matchId, {
+                cancelMatchBeforeClear: true,
+              }),
+              `stopRoomRuntime(${roomId})`,
             );
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             logger.warn(
-              `Failed to publish ${ROOM_STOP_RUNTIME_CHANNEL} for room ${roomId} during resetSystem: ${msg}`,
+              `Failed to stop runtime for room ${roomId} during resetSystem: ${msg}`,
             );
           }
-          if (deps.gameLoopService) {
-            try {
-              deps.gameLoopService.emitRoomTerminated(roomId, {
-                matchId,
-                message: "System reset by admin",
-              });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              logger.warn(
-                `Failed to emit ROOM_TERMINATED for room ${roomId} during resetSystem: ${msg}`,
-              );
-            }
+        }
+        assertResetLeaseHeld();
+        try {
+          await withOpTimeout(
+            redis.publish(
+              ROOM_STOP_RUNTIME_CHANNEL,
+              JSON.stringify({ roomId, matchId, terminatedAt }),
+            ),
+            `publish(${ROOM_STOP_RUNTIME_CHANNEL}, ${roomId})`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn(
+            `Failed to publish ${ROOM_STOP_RUNTIME_CHANNEL} for room ${roomId} during resetSystem: ${msg}`,
+          );
+        }
+        assertResetLeaseHeld();
+        if (deps.gameLoopService) {
+          try {
+            deps.gameLoopService.emitRoomTerminated(roomId, {
+              matchId,
+              message: "System reset by admin",
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            logger.warn(
+              `Failed to emit ROOM_TERMINATED for room ${roomId} during resetSystem: ${msg}`,
+            );
           }
-        }),
+        }
+      };
+
+      let nextIndex = 0;
+      const workerCount = Math.min(
+        RESET_ROOM_STOP_CONCURRENCY,
+        activeRooms.length,
       );
+      const runWorker = async () => {
+        while (nextIndex < activeRooms.length) {
+          assertResetLeaseHeld();
+          const room = activeRooms[nextIndex++];
+          await stopActiveRoom(room);
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, runWorker));
     }
 
     assertResetLeaseHeld();

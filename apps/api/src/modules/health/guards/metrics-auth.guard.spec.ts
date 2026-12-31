@@ -124,5 +124,29 @@ describe("MetricsAuthGuard", () => {
     expect(guard.canActivate(makeContext(cookieReq))).toBe(true);
     expect(cookieReq.user).toEqual(payload);
     expect(verifyToken).toHaveBeenCalledWith("admin-cookie");
+
+    const emptyBearerReq: Record<string, unknown> = {
+      headers: {
+        authorization: "Bearer ",
+        cookie: `${ACCESS_TOKEN_COOKIE}=admin-fallback-cookie`,
+      },
+    };
+    expect(guard.canActivate(makeContext(emptyBearerReq))).toBe(true);
+    expect(verifyToken).toHaveBeenCalledWith("admin-fallback-cookie");
+
+    const lowerBearerReq: Record<string, unknown> = {
+      headers: { authorization: "bearer   admin-lower-header" },
+    };
+    expect(guard.canActivate(makeContext(lowerBearerReq))).toBe(true);
+    expect(verifyToken).toHaveBeenCalledWith("admin-lower-header");
+
+    const nonStringAuthReq: Record<string, unknown> = {
+      headers: {
+        authorization: ["Bearer ignored"],
+        cookie: `${ACCESS_TOKEN_COOKIE}=admin-nonstring-cookie`,
+      },
+    };
+    expect(guard.canActivate(makeContext(nonStringAuthReq))).toBe(true);
+    expect(verifyToken).toHaveBeenCalledWith("admin-nonstring-cookie");
   });
 });

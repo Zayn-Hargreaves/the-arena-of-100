@@ -205,10 +205,18 @@ export class GameGateway
         client?: { close?: () => void };
         conn?: { close?: () => void };
       }>) {
-        if (typeof socket.client?.close === "function") {
-          socket.client.close();
-        } else if (typeof socket.conn?.close === "function") {
-          socket.conn.close();
+        try {
+          if (typeof socket.client?.close === "function") {
+            socket.client.close();
+          } else if (typeof socket.conn?.close === "function") {
+            socket.conn.close();
+          }
+        } catch (err) {
+          this.logger.warn(
+            `beginDrain: failed to close local socket: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
         }
       }
     }

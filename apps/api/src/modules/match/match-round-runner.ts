@@ -365,8 +365,21 @@ export class MatchRoundRunner {
     const MAX_PHASE_RETRIES = 3;
     if (attempt >= MAX_PHASE_RETRIES) {
       this.logger.error(
-        `${label}: exhausted ${MAX_PHASE_RETRIES} retries for match ${matchId}`,
+        `${label}: exhausted ${MAX_PHASE_RETRIES} retries for match ${matchId}; handing off for recovery`,
       );
+      this.timers.clearPendingFinalize(matchId);
+      this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
+      this.matchService.evictStateMachine?.(matchId);
+      this.deregisterCommandConsumer?.(matchId);
+      void this.ownership.handoffForRecovery(matchId).catch((handoffErr) => {
+        this.logger.warn(
+          `${label}: handoffForRecovery failed after retry exhaustion for ${matchId}: ${
+            handoffErr instanceof Error
+              ? handoffErr.message
+              : String(handoffErr)
+          }`,
+        );
+      });
       return;
     }
     const delayMs = 1000 * (attempt + 1);
@@ -398,6 +411,13 @@ export class MatchRoundRunner {
           return;
         }
         const status = sm.getState().status;
+        if (
+          status === MatchStatus.FINISHED &&
+          this.timers.isPendingFinalize(matchId, runtimeGen)
+        ) {
+          await this.finishMatchLoop(matchId, roomId, server);
+          return;
+        }
         if (status !== MatchStatus.COUNTDOWN) {
           this.logger.log(
             `executeCountdown callback: match ${matchId} is in ${status}, skipping executeRound`,
@@ -653,11 +673,30 @@ export class MatchRoundRunner {
         );
         return;
       case MatchStatus.FINISHED:
-        // Already finished before we took over: nothing to drive. Drop the
-        // in-memory runtime and release the lease so the heartbeat stops
-        // renewing it and B3b recovery never re-adopts it from match:active.
-        // Also drop match:cmd / match:applied so the consumer does not keep
-        // polling a terminal match.
+        // Already FINISHED in Redis before we took over (e.g. previous owner
+        // crashed after CAS or forceFinishMatchForDisband handed off after
+        // RETRY/DB error). Ensure DB finalization commits idempotently BEFORE
+        // dropping the lease, match:active, and command stream, preserving
+        // admin/disband termination semantics.
+        if (!roomId) {
+          this.logger.warn(
+            `resumeMatchLoop: match ${matchId} is FINISHED with empty roomId; handing off for recovery without releasing match:active or disposing stream`,
+          );
+          this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
+          this.matchService.evictStateMachine?.(matchId);
+          this.deregisterCommandConsumer?.(matchId);
+          await this.ownership.handoffForRecovery(matchId);
+          return;
+        }
+        {
+          const isAdminTermination = state.terminationReason === "ADMIN";
+          await this.matchService.finishMatch(
+            matchId,
+            isAdminTermination ? null : (state.winnerId ?? null),
+            roomId,
+            isAdminTermination,
+          );
+        }
         this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
         await this.ownership.release(matchId);
         if (this.disposeCommandStream) {
@@ -2000,7 +2039,18 @@ export class MatchRoundRunner {
 
     // 1. Get state machine
     const stateMachine = await this.matchService.getStateMachine(matchId);
-    if (!stateMachine) return;
+    if (!stateMachine) {
+      if (this.timers.isPendingFinalize(matchId, runtimeGen)) {
+        this.logger.warn(
+          `finishMatchLoopInner: match ${matchId} state missing while pending finalize in runtime ${runtimeGen}; handing off for recovery without removing match:active or disposing stream`,
+        );
+        this.timers.clearPendingFinalize(matchId);
+        this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
+        this.deregisterCommandConsumer?.(matchId);
+        await this.ownership.handoffForRecovery(matchId);
+      }
+      return;
+    }
 
     const currentState = stateMachine.getState();
     if (currentState.status === MatchStatus.FINISHED) {
@@ -2089,7 +2139,9 @@ export class MatchRoundRunner {
 
     // B4b: stop the command consumer + drop match:cmd / match:applied so a
     // finished match does not leave a polling consumer and Redis keys behind.
-    // Mirrors stopRoomRuntime / forceFinishMatchForDisband cleanup.
+    // Mirrors stopRoomRuntime / forceFinishMatchForDisband cleanup. Runs only
+    // after ownership.release() succeeds so a failed release leaves the stream
+    // intact for recovery to finish cleanup consistently.
     if (this.disposeCommandStream) {
       await this.disposeCommandStream(matchId);
     }

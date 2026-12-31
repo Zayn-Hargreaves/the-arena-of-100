@@ -2233,6 +2233,90 @@ describe("MatchRoundRunner", () => {
       expect(emitSpy).toHaveBeenCalledTimes(1);
     });
 
+    it("countdownTimerCallback: retries finishMatchLoop when FINISHED has pending finalize in same runtimeGen", async () => {
+      const emitSpy = vi.fn();
+      (mockServer.to as any).mockReturnValue({ emit: emitSpy });
+      const release = vi.fn().mockResolvedValue(undefined);
+      const disposeCommandStream = vi.fn().mockResolvedValue(undefined);
+      const runner2 = makeRunner({ release }, disposeCommandStream);
+
+      const runtimeGen = (runner2 as any).timers.beginRuntime("match-1");
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.FINISHED);
+      (runner2 as any).timers.markPendingFinalize("match-1", runtimeGen);
+
+      const finishLoopSpy = vi
+        .spyOn(runner2 as any, "finishMatchLoop")
+        .mockResolvedValue(undefined);
+
+      const cb = (runner2 as any).countdownTimerCallback(
+        "match-1",
+        "room-1",
+        mockServer,
+        0,
+        runtimeGen,
+      );
+      await cb();
+
+      expect(finishLoopSpy).toHaveBeenCalledWith(
+        "match-1",
+        "room-1",
+        mockServer,
+      );
+    });
+
+    it("finishMatchLoopInner: clears pending finalize, deregisters consumer, and hands off for recovery without releasing match:active or disposing stream when SM is missing during pending finalize", async () => {
+      const order: string[] = [];
+      const release = vi.fn().mockResolvedValue(undefined);
+      const deregisterCommandConsumer = vi.fn(() => {
+        order.push("deregister");
+      });
+      const handoffForRecovery = vi.fn().mockImplementation(async () => {
+        order.push("handoff");
+      });
+      const disposeCommandStream = vi.fn().mockResolvedValue(undefined);
+      const runner2 = makeRunner(
+        { release, handoffForRecovery },
+        disposeCommandStream,
+        deregisterCommandConsumer,
+      );
+      const runtimeGen = (runner2 as any).timers.beginRuntime("match-1");
+      (runner2 as any).timers.markPendingFinalize("match-1", runtimeGen);
+      vi.mocked(matchService.getStateMachine).mockResolvedValueOnce(undefined);
+
+      await (runner2 as any).finishMatchLoopInner(
+        "match-1",
+        "room-1",
+        mockServer,
+      );
+
+      expect(
+        (runner2 as any).timers.isPendingFinalize("match-1", runtimeGen),
+      ).toBe(false);
+      expect(deregisterCommandConsumer).toHaveBeenCalledWith("match-1");
+      expect(handoffForRecovery).toHaveBeenCalledWith("match-1");
+      expect(order).toEqual(["deregister", "handoff"]);
+      expect(release).not.toHaveBeenCalled();
+      expect(disposeCommandStream).not.toHaveBeenCalled();
+    });
+
+    it("finishMatchLoopInner: does not dispose command stream when ownership.release rejects", async () => {
+      const release = vi.fn().mockRejectedValueOnce(new Error("redis timeout"));
+      const disposeCommandStream = vi.fn().mockResolvedValue(undefined);
+      const runner2 = makeRunner({ release }, disposeCommandStream);
+      const runtimeGen = (runner2 as any).timers.beginRuntime("match-1");
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.FINISHED);
+      (runner2 as any).timers.markPendingFinalize("match-1", runtimeGen);
+
+      await expect(
+        (runner2 as any).finishMatchLoopInner("match-1", "room-1", mockServer),
+      ).rejects.toThrow("redis timeout");
+
+      expect(release).toHaveBeenCalledWith("match-1");
+      expect(disposeCommandStream).not.toHaveBeenCalled();
+    });
+
     it("handlePlayerDisconnect: a non-APPLIED persist skips the disconnect broadcast and propagates the outcome", async () => {
       // B5 hardening: the runner now returns the underlying persist outcome so
       // the command-stream wrapper can decide XACK vs RETRY. A non-APPLIED

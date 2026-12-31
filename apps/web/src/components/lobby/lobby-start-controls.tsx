@@ -58,7 +58,7 @@ export const LobbyStartControls: FC<LobbyStartControlsProps> = ({
 
   const labelKey = ROOM_STATUS_LABEL_KEYS[roomStatus] ?? "waiting";
   const displaySeconds = countdownEndsAt
-    ? Math.ceil(Math.max(countdownEndsAt - now, 0) / 1000)
+    ? Math.ceil(Math.max(countdownEndsAt - Math.max(now, Date.now()), 0) / 1000)
     : countdownRemainingSeconds;
 
   const label =

@@ -14,6 +14,7 @@ describe("QuestionService", () => {
 
   const mockPrismaService = {
     $queryRaw: vi.fn(),
+    $transaction: vi.fn(),
     question: {
       create: vi.fn(),
       findMany: vi.fn(),
@@ -31,6 +32,11 @@ describe("QuestionService", () => {
   };
 
   beforeEach(() => {
+    mockPrismaService.$transaction.mockImplementation(
+      async (fn: (tx: typeof mockPrismaService) => unknown) =>
+        fn(mockPrismaService),
+    );
+    mockPrismaService.$queryRaw.mockResolvedValue([{ "?column?": 1 }]);
     service = new QuestionService(
       mockPrismaService as unknown as PrismaService,
     );

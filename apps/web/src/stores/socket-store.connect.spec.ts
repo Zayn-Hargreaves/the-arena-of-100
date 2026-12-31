@@ -2400,6 +2400,52 @@ describe("socket-store connect heartbeat ownership", () => {
       }
     });
 
+    it("keeps retrying REQUEST_SNAPSHOT on RATE_LIMITED during expected cross-room transition when allowRoomMismatch is true", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        useSocketStore.setState({
+          match: {
+            id: "m-old",
+            roomId: "r-old",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          lastSeenSeqNo: 3,
+        });
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.getState().requestSnapshot("m-new", 0, undefined, {
+          allowRoomMismatch: true,
+        });
+        expect(emitSpy).toHaveBeenCalledTimes(1);
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-new",
+        });
+        await vi.advanceTimersByTimeAsync(2_000);
+
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+          matchId: "m-new",
+          lastSeenSeqNo: 0,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("cleans up REQUEST_SNAPSHOT listeners after timeout even without fallbackSnapshot", async () => {
       vi.useFakeTimers();
       try {
@@ -2429,6 +2475,34 @@ describe("socket-store connect heartbeat ownership", () => {
           expect.any(Function),
         );
         expect(offSpy).toHaveBeenCalledWith("disconnect", expect.any(Function));
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels pending drain retry timer on disconnect()", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          connect: ReturnType<typeof vi.fn>;
+        } & TriggerableSocket;
+        socket.connected = false;
+        const reconnectSpy = vi.fn();
+        socket.connect = reconnectSpy;
+
+        const drainError = Object.assign(new Error("SERVER_SHUTTING_DOWN"), {
+          data: { code: "SERVICE_UNAVAILABLE" },
+        });
+        triggerSocketEvent(socket, "connect_error", drainError);
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+        useSocketStore.getState().disconnect();
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(15_000);
+
+        expect(reconnectSpy).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }

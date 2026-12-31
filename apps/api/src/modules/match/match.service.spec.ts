@@ -3488,6 +3488,19 @@ describe("MatchService", () => {
       );
     });
 
+    it("finishMatch returns null on claim miss when returnNullOnClaimMiss is true", async () => {
+      vi.mocked(prisma.match.updateMany).mockResolvedValueOnce({ count: 0 });
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        id: "m1",
+        winnerId: "u1",
+        endedAt: new Date(),
+      } as any);
+
+      const result = await service.finishMatch("m1", null, "r1", true, true);
+
+      expect(result).toBeNull();
+    });
+
     it("saveRoundAndAnswers short-circuits when the pre-check finds the round already persisted", async () => {
       // The pre-check inside the transaction finds an existing round row,
       // so the function logs a warning and returns the existing row
@@ -3866,6 +3879,7 @@ describe("MatchService", () => {
       expect(redis.fencedAnswerHset).toHaveBeenCalledWith(
         "match:owner:m-inc-1",
         "match:fence:m-inc-1",
+        "match:state:m-inc-1",
         answerHashKey("m-inc-1"),
         expect.objectContaining({
           leaseValue: "node-a:2",
@@ -3888,6 +3902,7 @@ describe("MatchService", () => {
           false,
         ),
       ).resolves.toBe("RETRY");
+      expect((service as any).stateMachines.has("m-inc-1")).toBe(false);
     });
 
     it("evicts state machine and rethrows when fencedAnswerHset fails", async () => {

@@ -4,7 +4,10 @@ import { vi, beforeEach, afterEach, it, expect, describe } from "vitest";
 import { PresenceService } from "./presence.service";
 import { RoomService } from "../room/room.service";
 import { LobbyCountdownService } from "./lobby-countdown.service";
-import { GameLoopService } from "./game-loop.service";
+import {
+  GameLoopService,
+  MatchDisbandDeferredError,
+} from "./game-loop.service";
 import { RedisService } from "../redis/redis.service";
 import { ClusterService } from "../cluster/cluster.service";
 import { MatchOwnershipService } from "./match-ownership.service";
@@ -976,6 +979,41 @@ describe("PresenceService", () => {
             (e.payload as any).roomId === "rPrivMatch",
         ),
       ).toBeUndefined();
+    });
+
+    it("defers disband without tearing down room when forceFinishMatchForDisband throws MatchDisbandDeferredError", async () => {
+      service.setServer(mockServer as unknown as Server);
+      (service as any).hostStaleStrikes.set("rPrivDefer", {
+        hostId: "host1",
+        strikes: 1,
+      });
+      vi.mocked(gameLoopService.forceFinishMatchForDisband).mockRejectedValue(
+        new MatchDisbandDeferredError("m-defer"),
+      );
+      vi.mocked(roomService.getActiveRooms).mockResolvedValueOnce([
+        makeActiveRoom({
+          id: "rPrivDefer",
+          code: "PRIVD",
+          type: "PRIVATE",
+          hostId: "host1",
+          status: RoomStatus.IN_GAME,
+          currentMatchId: "m-defer",
+          createdAt: new Date(Date.now() - 60_000),
+          players: [{ userId: "host1" }, { userId: "p2" }],
+        }),
+      ]);
+      vi.mocked(roomService.checkPresence).mockImplementation(
+        async (_room, userId) => userId !== "host1",
+      );
+
+      await (service as any).sweep();
+
+      expect(gameLoopService.forceFinishMatchForDisband).toHaveBeenCalledWith(
+        "m-defer",
+        "rPrivDefer",
+      );
+      expect(roomService.disbandRoom).not.toHaveBeenCalled();
+      expect(mockServer.emissions).toEqual([]);
     });
 
     it("treats a stale host in a PUBLIC room as a regular batch removal (not disband)", async () => {
