@@ -443,6 +443,17 @@ export const createConnectionSlice: StateCreator<
             matchId: string;
             lastSeenSeqNo: number;
           } | null = null;
+          let pendingRestoreSnapshotTimer: ReturnType<
+            typeof setTimeout
+          > | null = null;
+          let pendingRestoreSnapshotMatchId: string | null = null;
+          const clearPendingRestoreSnapshot = () => {
+            if (pendingRestoreSnapshotTimer !== null) {
+              clearTimeout(pendingRestoreSnapshotTimer);
+              pendingRestoreSnapshotTimer = null;
+            }
+            pendingRestoreSnapshotMatchId = null;
+          };
           let hasCompletedExplicitRoomEntry = false;
           let ignoringStaleAuthRestore = false;
           let authenticatedUserId: string | null = null;
@@ -587,6 +598,7 @@ export const createConnectionSlice: StateCreator<
             deferredSnapshotMatchByRoom.clear();
             hasCompletedExplicitRoomEntry = false;
             pendingSnapshotRequest = null;
+            clearPendingRestoreSnapshot();
             clearPendingJoinMatchmakingEpoch();
             clearJoinRoomTrackingState();
             clearCancelledQueueAttempts();
@@ -622,6 +634,7 @@ export const createConnectionSlice: StateCreator<
               terminatedMatchQueueEpoch.clear();
               deferredSnapshotMatchByRoom.clear();
               hasCompletedExplicitRoomEntry = false;
+              clearPendingRestoreSnapshot();
               clearPendingJoinMatchmakingEpoch();
               clearJoinRoomTrackingState();
               clearCancelledQueueAttempts();
@@ -682,6 +695,7 @@ export const createConnectionSlice: StateCreator<
             clearRoomNeedsCompensation();
             clearRequestedSnapshotMatch();
             pendingSnapshotRequest = null;
+            clearPendingRestoreSnapshot();
             hasCompletedExplicitRoomEntry = true;
             pendingTerminatedRooms.clear();
             clearTopicVoteState();
@@ -866,6 +880,7 @@ export const createConnectionSlice: StateCreator<
             }
             pendingTerminatedRooms.clear();
             if (compRoomCode !== null) {
+              clearPendingRestoreSnapshot();
               const currentState = get();
               const sameRoom = currentState.room?.id === data.roomId;
               const sameMatch =
@@ -904,7 +919,47 @@ export const createConnectionSlice: StateCreator<
               data.currentMatchId &&
               deferredMatchId === data.currentMatchId
             ) {
+              clearPendingRestoreSnapshot();
               get().requestSnapshot(data.currentMatchId, 0);
+            } else if (data.requestId === undefined && data.currentMatchId) {
+              // If the server skipped its automatic SNAPSHOT (e.g.
+              // waitForApplied timed out while player_reconnect was in flight),
+              // pull a snapshot after a short grace window. Cleared immediately
+              // when the automatic SNAPSHOT arrives on the happy path.
+              clearPendingRestoreSnapshot();
+              const restoreMatchId = data.currentMatchId;
+              const restoreRoomId = data.roomId;
+              pendingRestoreSnapshotMatchId = restoreMatchId;
+              pendingRestoreSnapshotTimer = setTimeout(() => {
+                if (pendingRestoreSnapshotMatchId === restoreMatchId) {
+                  pendingRestoreSnapshotTimer = null;
+                  pendingRestoreSnapshotMatchId = null;
+                } else {
+                  return;
+                }
+                const currentState = get();
+                const matchMismatch =
+                  (currentState.match?.id !== undefined &&
+                    currentState.match.id !== restoreMatchId) ||
+                  (currentState.room?.currentMatchId != null &&
+                    currentState.room.currentMatchId !== restoreMatchId);
+                if (
+                  currentState.socket !== newSocket ||
+                  isTerminatedMatch(restoreMatchId) ||
+                  isTerminatedRoom(restoreRoomId) ||
+                  currentState.room?.id !== restoreRoomId ||
+                  matchMismatch
+                ) {
+                  return;
+                }
+                const cursor =
+                  currentState.match?.id === restoreMatchId
+                    ? currentState.lastSeenSeqNo
+                    : 0;
+                currentState.requestSnapshot(restoreMatchId, cursor);
+              }, 1000);
+            } else {
+              clearPendingRestoreSnapshot();
             }
             debugLog("🏠 Room joined", {
               code: data.code,
@@ -1365,6 +1420,9 @@ export const createConnectionSlice: StateCreator<
                 allowRoomMismatch: isExpectedCrossRoomSnapshot,
               });
 
+            if (pendingRestoreSnapshotMatchId === data.matchId) {
+              clearPendingRestoreSnapshot();
+            }
             const pending = pendingSnapshotRequest;
             pendingSnapshotRequest = null;
             if (pending?.matchId === data.matchId) {
@@ -1570,6 +1628,7 @@ export const createConnectionSlice: StateCreator<
                 return;
               }
               pendingSnapshotRequest = null;
+              clearPendingRestoreSnapshot();
               const activeMatchBelongsToOtherMatchedRoom = Boolean(
                 currentState.match?.id &&
                 currentState.matchmaking.matchedRoomId &&

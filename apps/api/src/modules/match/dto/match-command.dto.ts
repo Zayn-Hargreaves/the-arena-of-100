@@ -17,6 +17,11 @@ export const playerDisconnectBodySchema = z.object({
   userId: z.string(),
 });
 
+export const playerReconnectBodySchema = z.object({
+  type: z.literal("player_reconnect"),
+  userId: z.string().min(1),
+});
+
 // Card command bodies forwarded to the owner via the durable command
 // channel (see MatchHandler.handleCardPick / handleCardPlay and
 // MatchCommandService.dispatchBuiltin). The handler at the boundary
@@ -50,6 +55,7 @@ export const voteBanTopicBodySchema = z.object({
 export const commandBodySchema = z.discriminatedUnion("type", [
   submitAnswerBodySchema,
   playerDisconnectBodySchema,
+  playerReconnectBodySchema,
   cardPickBodySchema,
   cardPlayBodySchema,
   voteBanTopicBodySchema,
@@ -68,6 +74,7 @@ export const commandEnvelopeSchema = z.object({
 
 export type SubmitAnswerBody = z.infer<typeof submitAnswerBodySchema>;
 export type PlayerDisconnectBody = z.infer<typeof playerDisconnectBodySchema>;
+export type PlayerReconnectBody = z.infer<typeof playerReconnectBodySchema>;
 export type CardPickBody = z.infer<typeof cardPickBodySchema>;
 export type CardPlayBody = z.infer<typeof cardPlayBodySchema>;
 export type VoteBanTopicBody = z.infer<typeof voteBanTopicBodySchema>;

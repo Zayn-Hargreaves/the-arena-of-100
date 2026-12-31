@@ -144,6 +144,7 @@ export class MatchRoundRunner {
         this.logger.warn(
           `startMatchLoop: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping TOPIC_VOTING broadcast`,
         );
+        this.matchService.evictStateMachine(matchId);
         await this.disposeIfNotOwner(matchId, runtimeGen);
         return;
       }
@@ -185,6 +186,7 @@ export class MatchRoundRunner {
       this.logger.warn(
         `startMatchLoop: persist ${startOutcome} for ${matchId} — no confirmed canonical write, skipping MATCH_STARTED broadcast and countdown`,
       );
+      this.matchService.evictStateMachine(matchId);
       await this.disposeIfNotOwner(matchId, runtimeGen);
       return;
     }

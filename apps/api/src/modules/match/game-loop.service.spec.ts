@@ -136,6 +136,7 @@ describe("GameLoopService", () => {
     return {
       acquireOnLaunch: vi.fn().mockResolvedValue(true),
       release: vi.fn().mockResolvedValue(undefined),
+      handoffForRecovery: vi.fn().mockResolvedValue(undefined),
       getOwnedMatchIds: vi.fn().mockReturnValue([]),
       isOwner: vi.fn().mockReturnValue(true),
       getLeaseValue: vi.fn().mockReturnValue(undefined),
@@ -794,6 +795,7 @@ describe("GameLoopService", () => {
 
         // Let one microtask tick pass; the in-flight promise is still pending
         await Promise.resolve();
+        expect((svc as any).matchOwnership.release).not.toHaveBeenCalled();
         // Resolve the in-flight finish
         resolveFinish();
         expect(await result).toBeNull();
@@ -801,6 +803,169 @@ describe("GameLoopService", () => {
         // finishMatch must NOT have been called (the natural finish owns the emission)
         expect(matchService.finishMatch).not.toHaveBeenCalled();
         expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      });
+
+      it("hands off lease (preserving match:active), cancels runtime bookkeeping, and deregisters match before handoff when awaitFinish rejects", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const order: string[] = [];
+        ownership.getOwnershipSnapshot.mockReturnValue({
+          fence: 1,
+          leaseValue: "lease-1",
+        });
+        ownership.handoffForRecovery.mockImplementation(async () => {
+          order.push("handoffForRecovery");
+        });
+        matchCommand.deregisterMatch.mockImplementation(() => {
+          order.push("deregisterMatch");
+        });
+        let rejectFinish!: (err: Error) => void;
+        const finishPromise = new Promise<void>((_, r) => {
+          rejectFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-fail");
+        runner.timers.registerFinishPromise("m-fail", finishPromise);
+        runner.timers.markQuestionUsed("m-fail", "q-1");
+        runner.timers.setExpectedAnswers("m-fail", 4);
+        runner.timers.beginRuntime("m-fail");
+
+        const result = svc.forceFinishMatchForDisband("m-fail", "r-fail");
+        rejectFinish(new Error("db write failed"));
+
+        await expect(result).rejects.toThrow("db write failed");
+        expect(runner.timers.getUsedQuestions("m-fail")).toBeUndefined();
+        expect(runner.timers.getExpectedAnswers("m-fail")).toBe(0);
+        expect(runner.timers.getRuntimeGeneration("m-fail")).toBe(0);
+        expect(matchCommand.deregisterMatch).toHaveBeenCalledWith("m-fail");
+        expect(ownership.handoffForRecovery).toHaveBeenCalledWith("m-fail");
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(order).toEqual(["deregisterMatch", "handoffForRecovery"]);
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+      });
+
+      it("deregisters local consumer without releasing lease or disposing stream when snapshot is undefined after awaitFinish", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 1, leaseValue: "lease-lost" })
+          .mockReturnValueOnce(undefined);
+
+        let resolveFinish!: () => void;
+        const finishPromise = new Promise<void>((r) => {
+          resolveFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-lost-ok");
+        runner.timers.registerFinishPromise("m-lost-ok", finishPromise);
+
+        const okTask = svc.forceFinishMatchForDisband("m-lost-ok", "r-1");
+        resolveFinish();
+        expect(await okTask).toBeNull();
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect((svc as any).matchCommand.deregisterMatch).toHaveBeenCalledWith(
+          "m-lost-ok",
+        );
+        expect((svc as any).matchCommand.disposeStream).not.toHaveBeenCalled();
+
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 2, leaseValue: "lease-lost-2" })
+          .mockReturnValueOnce(undefined);
+        let rejectFinish!: (err: Error) => void;
+        const failingPromise = new Promise<void>((_, r) => {
+          rejectFinish = r;
+        });
+        runner.timers.beginFinish("m-lost-err");
+        runner.timers.registerFinishPromise("m-lost-err", failingPromise);
+        runner.timers.beginRuntime("m-lost-err");
+
+        const errTask = svc.forceFinishMatchForDisband("m-lost-err", "r-1");
+        rejectFinish(new Error("lost finish failed"));
+        await expect(errTask).rejects.toThrow("lost finish failed");
+        expect(runner.timers.getRuntimeGeneration("m-lost-err")).toBe(0);
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect((svc as any).matchCommand.deregisterMatch).toHaveBeenCalledWith(
+          "m-lost-err",
+        );
+        expect((svc as any).matchCommand.disposeStream).not.toHaveBeenCalled();
+      });
+
+      it("skips cleanup when ownership lease changed while awaiting finish (resolve & reject)", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 1, leaseValue: "lease-old" })
+          .mockReturnValueOnce({ fence: 2, leaseValue: "lease-new" });
+
+        let resolveFinish!: () => void;
+        const finishPromise = new Promise<void>((r) => {
+          resolveFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-reacq-ok");
+        runner.timers.registerFinishPromise("m-reacq-ok", finishPromise);
+
+        const okTask = svc.forceFinishMatchForDisband("m-reacq-ok", "r-1");
+        resolveFinish();
+        expect(await okTask).toBeNull();
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(
+          (svc as any).matchCommand.deregisterMatch,
+        ).not.toHaveBeenCalled();
+        expect((svc as any).matchCommand.disposeStream).not.toHaveBeenCalled();
+
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 3, leaseValue: "lease-old-2" })
+          .mockReturnValueOnce({ fence: 4, leaseValue: "lease-new-2" });
+        let rejectFinish!: (err: Error) => void;
+        const failingPromise = new Promise<void>((_, r) => {
+          rejectFinish = r;
+        });
+        runner.timers.beginFinish("m-reacq-err");
+        runner.timers.registerFinishPromise("m-reacq-err", failingPromise);
+        runner.timers.beginRuntime("m-reacq-err");
+
+        const errTask = svc.forceFinishMatchForDisband("m-reacq-err", "r-1");
+        rejectFinish(new Error("old finish failed"));
+        await expect(errTask).rejects.toThrow("old finish failed");
+        expect(runner.timers.getRuntimeGeneration("m-reacq-err")).toBe(1);
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect(
+          (svc as any).matchCommand.deregisterMatch,
+        ).not.toHaveBeenCalled();
+      });
+
+      it("cancels runtime bookkeeping when awaitFinish resolves with the same lease still held", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        ownership.getOwnershipSnapshot.mockReturnValue({
+          fence: 5,
+          leaseValue: "lease-still-held",
+        });
+        let resolveFinish!: () => void;
+        const finishPromise = new Promise<void>((r) => {
+          resolveFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-still-held");
+        runner.timers.registerFinishPromise("m-still-held", finishPromise);
+        runner.timers.beginRuntime("m-still-held");
+
+        const task = svc.forceFinishMatchForDisband("m-still-held", "r-1");
+        resolveFinish();
+        expect(await task).toBeNull();
+        expect(runner.timers.getRuntimeGeneration("m-still-held")).toBe(0);
+        expect(ownership.release).toHaveBeenCalledWith("m-still-held");
+        expect((svc as any).matchCommand.deregisterMatch).toHaveBeenCalledWith(
+          "m-still-held",
+        );
+        expect((svc as any).matchCommand.disposeStream).toHaveBeenCalledWith(
+          "m-still-held",
+        );
       });
 
       it("skips canTransition + transition when state machine is already FINISHED", async () => {

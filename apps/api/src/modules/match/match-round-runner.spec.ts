@@ -1901,6 +1901,7 @@ describe("MatchRoundRunner", () => {
 
       const emittedEvents = emitSpy.mock.calls.map((c) => c[0]);
       expect(emittedEvents).not.toContain(ServerEvent.MATCH_STARTED);
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("match-1");
       // No countdown was armed → advancing past it drives no round.
       await vi.advanceTimersByTimeAsync(
         GAME_CONFIG.COUNTDOWN_DURATION_MS + 100,
@@ -4206,6 +4207,9 @@ describe("MatchRoundRunner", () => {
       const server = { to: () => ({ emit }) } as unknown as Server;
 
       await runner.startMatchLoop("match-tv-retry", "room-1", server);
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+        "match-tv-retry",
+      );
       expect(emit).not.toHaveBeenCalledWith(
         ServerEvent.TOPIC_VOTING_STARTED,
         expect.anything(),

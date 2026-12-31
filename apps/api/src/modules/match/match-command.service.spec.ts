@@ -446,6 +446,7 @@ describe("MatchCommandService (B4a)", () => {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
+      retryQueue: [],
     });
 
     await service.pollOnce("m1", server);
@@ -502,6 +503,7 @@ describe("MatchCommandService (B4a)", () => {
       server,
       abort: new AbortController(),
       lastClaimAt: 0,
+      retryQueue: [],
     };
     (service as any).registered.set("m1", reg);
 
@@ -532,15 +534,23 @@ describe("MatchCommandService (B4a)", () => {
   });
 
   it("pollOnce does not stamp lastClaimAt if registration was deregistered mid-sweep", async () => {
-    const reg = { server, abort: new AbortController(), lastClaimAt: 0 };
+    const reg = {
+      server,
+      abort: new AbortController(),
+      lastClaimAt: 0,
+      retryQueue: [],
+    };
     (service as any).registered.set("m-dereg", reg);
+    let sweepRan = false;
 
     redis.xautoclaim.mockImplementationOnce(async () => {
+      sweepRan = true;
       service.deregisterMatch("m-dereg");
       return { nextCursor: "0-0", claimed: [] };
     });
 
     await service.pollOnce("m-dereg", server);
+    expect(sweepRan).toBe(true);
     expect(reg.lastClaimAt).toBe(0);
   });
 
@@ -569,16 +579,24 @@ describe("MatchCommandService (B4a)", () => {
   });
 
   it("pollOnce does not stamp lastClaimAt if the poll signal is independently aborted after the final empty XAUTOCLAIM page", async () => {
-    const reg = { server, abort: new AbortController(), lastClaimAt: 0 };
+    const reg = {
+      server,
+      abort: new AbortController(),
+      lastClaimAt: 0,
+      retryQueue: [],
+    };
     (service as any).registered.set("m-signal-abort", reg);
     const pollAc = new AbortController();
+    let sweepRan = false;
 
     redis.xautoclaim.mockImplementationOnce(async () => {
+      sweepRan = true;
       pollAc.abort();
       return { nextCursor: "0-0", claimed: [] };
     });
 
     await service.pollOnce("m-signal-abort", server, pollAc.signal);
+    expect(sweepRan).toBe(true);
     expect(reg.lastClaimAt).toBe(0);
     expect(reg.abort.signal.aborted).toBe(false);
   });
@@ -595,6 +613,50 @@ describe("MatchCommandService (B4a)", () => {
     await service.registerMatch("m1", server);
     expect(redis.xgroupCreate).not.toHaveBeenCalled();
     service.deregisterMatch("m1");
+  });
+
+  describe("waitForApplied", () => {
+    it("returns true immediately when eventId is already in the applied set", async () => {
+      redis.sismember.mockResolvedValueOnce(true);
+
+      await expect(
+        service.waitForApplied("m1", "evt-1", 100, 10),
+      ).resolves.toBe(true);
+      expect(redis.sismember).toHaveBeenCalledWith("match:applied:m1", "evt-1");
+    });
+
+    it("polls until eventId appears in the applied set", async () => {
+      redis.sismember.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+      await expect(service.waitForApplied("m1", "evt-2", 200, 1)).resolves.toBe(
+        true,
+      );
+      expect(redis.sismember).toHaveBeenCalledTimes(2);
+    });
+
+    it("returns false after timeout when eventId is never applied", async () => {
+      redis.sismember.mockResolvedValue(false);
+
+      await expect(service.waitForApplied("m1", "evt-3", 0, 1)).resolves.toBe(
+        false,
+      );
+      expect(redis.sismember).toHaveBeenCalledTimes(1);
+    });
+
+    it("logs a warning and returns false when sismember throws", async () => {
+      redis.sismember.mockRejectedValueOnce(new Error("redis read error"));
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
+
+      await expect(service.waitForApplied("m1", "evt-4", 100, 1)).resolves.toBe(
+        false,
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("redis read error"),
+      );
+    });
   });
 
   describe("applyAnswerAuthoritative (B4b single-writer)", () => {
@@ -782,24 +844,38 @@ describe("MatchCommandService (B4a)", () => {
       service.deregisterMatch("m1");
     });
 
-    it("registerMatch logs but keeps the registration when xgroupCreate throws", async () => {
+    it("registerMatch logs, removes registration, and rethrows when xgroupCreate throws non-BUSYGROUP", async () => {
       const err = new Error("redis down");
       redis.xgroupCreate.mockRejectedValue(err);
 
-      await service.registerMatch("m1", server);
+      await expect(service.registerMatch("m1", server)).rejects.toThrow(
+        "redis down",
+      );
 
-      // The service must not propagate — the consumer will retry on the next
-      // register, and the in-memory `registered` entry is set first.
       const registered = (
         service as unknown as { registered: Map<string, unknown> }
       ).registered;
-      expect(registered.has("m1")).toBe(true);
+      expect(registered.has("m1")).toBe(false);
 
-      // And the error must be surfaced via logger.error (mocked in `make`).
       expect(
         vi.mocked((service as unknown as { logger: Logger }).logger.error),
       ).toHaveBeenCalledWith(expect.stringContaining("xgroupCreate failed"));
-      service.deregisterMatch("m1");
+    });
+
+    it("registerMatch ignores BUSYGROUP errors from xgroupCreate and keeps registration", async () => {
+      redis.xgroupCreate.mockRejectedValue(
+        new Error("BUSYGROUP Consumer Group name already exists"),
+      );
+
+      await expect(
+        service.registerMatch("m-busy", server),
+      ).resolves.toBeUndefined();
+
+      const registered = (
+        service as unknown as { registered: Map<string, unknown> }
+      ).registered;
+      expect(registered.has("m-busy")).toBe(true);
+      service.deregisterMatch("m-busy");
     });
 
     it("deregisterMatch aborts the in-flight blocking read and is safe to call for an unknown match", () => {
@@ -899,7 +975,7 @@ describe("MatchCommandService (B4a)", () => {
       ]);
       const processSpy = vi
         .spyOn(service, "processEntry")
-        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce("APPLIED")
         .mockRejectedValueOnce(new Error("boom-entry-2"));
       const warnSpy = vi.spyOn(
         (service as unknown as { logger: Logger }).logger,
@@ -911,6 +987,375 @@ describe("MatchCommandService (B4a)", () => {
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("boom-entry-2"),
       );
+    });
+
+    it("halts batch and preserves FIFO ordering across batches when an entry returns RETRY", async () => {
+      (service as any).registered.set("m1", {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        retryQueue: [],
+      });
+      redis.xautoclaim.mockResolvedValue({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      const reconnectEntry = {
+        id: "1-0",
+        data: JSON.stringify({ type: "player_reconnect" }),
+      };
+      const answerEntry = {
+        id: "2-0",
+        data: JSON.stringify({ type: "submit_answer" }),
+      };
+      redis.xreadgroup.mockResolvedValueOnce([reconnectEntry, answerEntry]);
+      const processSpy = vi
+        .spyOn(service, "processEntry")
+        .mockResolvedValueOnce("RETRY")
+        .mockResolvedValueOnce("RETRY")
+        .mockResolvedValueOnce("APPLIED")
+        .mockResolvedValueOnce("APPLIED");
+
+      // First poll: entry 1 returns RETRY -> entry 2 must NOT run yet.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(0);
+      expect(processSpy).toHaveBeenCalledTimes(1);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        1,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+
+      // Second poll: retryQueue still blocks xreadgroup while entry 1 retries.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(0);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(1);
+      expect(processSpy).toHaveBeenCalledTimes(2);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        2,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+
+      // Third poll: retryQueue drains entry 1 then entry 2 before reading new entries.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(2);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        3,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+      expect(processSpy).toHaveBeenNthCalledWith(4, "m1", answerEntry, server);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m1");
+    });
+
+    it("queues the throwing entry and trailing entries for retry before reading newer entries", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m1", reg);
+      redis.xautoclaim.mockResolvedValue({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      const reconnectEntry = {
+        id: "1-0",
+        data: JSON.stringify({ type: "player_reconnect" }),
+      };
+      const answerEntry = {
+        id: "2-0",
+        data: JSON.stringify({ type: "submit_answer" }),
+      };
+      redis.xreadgroup.mockResolvedValueOnce([reconnectEntry, answerEntry]);
+      const processSpy = vi
+        .spyOn(service, "processEntry")
+        .mockRejectedValueOnce(new Error("transient-reconnect-error"))
+        .mockResolvedValueOnce("APPLIED")
+        .mockResolvedValueOnce("APPLIED");
+      const warnSpy = vi.spyOn(
+        (service as unknown as { logger: Logger }).logger,
+        "warn",
+      );
+
+      // First poll: entry 1 throws -> queued with entry 2, xreadgroup won't run again yet.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(0);
+      expect(reg.retryQueue).toEqual([reconnectEntry, answerEntry]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("transient-reconnect-error"),
+      );
+
+      // Second poll: retries entry 1 then entry 2 before reading newer `>` entries.
+      await expect(service.pollOnce("m1", server)).resolves.toBe(2);
+      expect(reg.retryQueue).toEqual([]);
+      expect(processSpy).toHaveBeenNthCalledWith(
+        2,
+        "m1",
+        reconnectEntry,
+        server,
+      );
+      expect(processSpy).toHaveBeenNthCalledWith(3, "m1", answerEntry, server);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m1");
+    });
+
+    it("takeover claims young pending entries (minIdleMs=0) and blocks xreadgroup while reconnect returns RETRY", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-handoff", reg);
+      const pendingReconnect = {
+        id: "1-0",
+        data: JSON.stringify({
+          eventId: "evt-rc",
+          schemaVersion: 1,
+          matchId: "m-handoff",
+          emittedByNodeId: "node-old",
+          emittedAt: 1000,
+          body: { type: "player_reconnect", userId: "p1" },
+        }),
+      };
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [pendingReconnect],
+      });
+      // Reconnect keeps returning RETRY across the handoff takeover.
+      service.setDispatcher(vi.fn().mockResolvedValue("RETRY"));
+
+      await expect(service.pollOnce("m-handoff", server)).resolves.toBe(0);
+
+      expect(redis.xautoclaim).toHaveBeenCalledWith(
+        "match:cmd:m-handoff",
+        OWNER_GROUP,
+        "node-a",
+        0,
+        "0-0",
+        expect.any(Number),
+      );
+      expect(reg.lastClaimAt).toBe(0);
+      expect(reg.retryQueue).toEqual([pendingReconnect]);
+      expect(redis.xreadgroup).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+
+      // Next poll retries the pending reconnect without reading newer `>` entries.
+      await expect(service.pollOnce("m-handoff", server)).resolves.toBe(0);
+      expect(redis.xreadgroup).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+      service.deregisterMatch("m-handoff");
+    });
+
+    it("drains PEL with minIdleMs=0 before reading `>` again after an ambiguous xreadgroup read", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: Date.now(),
+        needsPelDrain: false,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-ambig", reg);
+
+      // Simulate an ambiguous xreadgroup outcome (e.g. grace timeout / lost reply).
+      redis.xreadgroup.mockImplementationOnce(
+        async (
+          _g: string,
+          _c: string,
+          _s: string,
+          _n: number,
+          _b: number,
+          _sig?: AbortSignal,
+          opts?: { onAmbiguous?: () => void },
+        ) => {
+          opts?.onAmbiguous?.();
+          return [];
+        },
+      );
+
+      await expect(service.pollOnce("m-ambig", server)).resolves.toBe(0);
+      expect(reg.needsPelDrain).toBe(true);
+
+      // Next poll drains with minIdleMs=0. Simulate a RETRY entry in the PEL
+      // so drain is NOT yet complete — xreadgroup must NOT be called yet.
+      const strandedEntry = {
+        id: "2-0",
+        data: JSON.stringify({
+          eventId: "evt-stranded",
+          schemaVersion: 1,
+          matchId: "m-ambig",
+          emittedByNodeId: "node-a",
+          emittedAt: 1000,
+          body: { type: "player_reconnect", userId: "p1" },
+        }),
+      };
+      service.setDispatcher(
+        vi.fn().mockResolvedValueOnce("RETRY").mockResolvedValueOnce("APPLIED"),
+      );
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [strandedEntry],
+      });
+      await expect(service.pollOnce("m-ambig", server)).resolves.toBe(0);
+      expect(redis.xautoclaim).toHaveBeenCalledWith(
+        "match:cmd:m-ambig",
+        OWNER_GROUP,
+        "node-a",
+        0,
+        "0-0",
+        expect.any(Number),
+      );
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(1);
+      expect(reg.needsPelDrain).toBe(true);
+
+      // Next poll retries the stranded entry (now APPLIED), completes the
+      // minIdleMs=0 drain, clears needsPelDrain, and resumes reading `>`.
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      redis.xreadgroup.mockResolvedValueOnce([]);
+      await expect(service.pollOnce("m-ambig", server)).resolves.toBe(1);
+      expect(reg.needsPelDrain).toBe(false);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m-ambig");
+    });
+
+    it("marks needsPelDrain when xreadgroup rejects so the next poll drains with minIdleMs=0", async () => {
+      const reg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: Date.now(),
+        needsPelDrain: false,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-ambig-throw", reg);
+      redis.xreadgroup.mockRejectedValueOnce(new Error("read lost"));
+
+      await expect(service.pollOnce("m-ambig-throw", server)).resolves.toBe(0);
+      expect(reg.needsPelDrain).toBe(true);
+
+      // When drain itself fails, needsPelDrain stays true and xreadgroup stays paused.
+      redis.xautoclaim.mockRejectedValueOnce(new Error("claim still down"));
+      await expect(service.pollOnce("m-ambig-throw", server)).resolves.toBe(0);
+      expect(reg.needsPelDrain).toBe(true);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(1);
+
+      // Once drain succeeds completely with minIdleMs=0, needsPelDrain clears and `>` resumes.
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [],
+      });
+      redis.xreadgroup.mockResolvedValueOnce([]);
+      await expect(service.pollOnce("m-ambig-throw", server)).resolves.toBe(0);
+      expect(redis.xautoclaim).toHaveBeenCalledWith(
+        "match:cmd:m-ambig-throw",
+        OWNER_GROUP,
+        "node-a",
+        0,
+        "0-0",
+        expect.any(Number),
+      );
+      expect(reg.needsPelDrain).toBe(false);
+      expect(redis.xreadgroup).toHaveBeenCalledTimes(2);
+      service.deregisterMatch("m-ambig-throw");
+    });
+
+    it("does not overwrite a replacement registration's retryQueue when a stale claimIdlePage hits RETRY", async () => {
+      const oldReg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        needsPelDrain: false,
+        retryQueue: [],
+      };
+      (service as any).registered.set("m-aba", oldReg);
+
+      const staleEntry = {
+        id: "1-0",
+        data: JSON.stringify({
+          eventId: "evt-old",
+          schemaVersion: 1,
+          matchId: "m-aba",
+          emittedByNodeId: "node-a",
+          emittedAt: 1000,
+          body: { type: "player_reconnect", userId: "p1" },
+        }),
+      };
+      const newEntry = {
+        id: "2-0",
+        data: JSON.stringify({
+          eventId: "evt-new",
+          schemaVersion: 1,
+          matchId: "m-aba",
+          emittedByNodeId: "node-a",
+          emittedAt: 2000,
+          body: { type: "player_reconnect", userId: "p2" },
+        }),
+      };
+
+      let resolveApply!: (outcome: "RETRY") => void;
+      service.setDispatcher(
+        () =>
+          new Promise((resolve) => {
+            resolveApply = resolve;
+          }),
+      );
+      redis.xautoclaim.mockResolvedValueOnce({
+        nextCursor: "0-0",
+        claimed: [staleEntry],
+      });
+
+      const pollTask = service.pollOnce("m-aba", server, oldReg.abort.signal);
+      await vi.waitFor(() => expect(resolveApply).toBeDefined());
+
+      // Replace the registration directly without aborting oldReg.abort.signal
+      // so neither !signal?.aborted nor !newReg.abort.signal.aborted masks
+      // the reg === expectedReg identity guard.
+      const newReg = {
+        server,
+        abort: new AbortController(),
+        lastClaimAt: 0,
+        needsPelDrain: false,
+        retryQueue: [newEntry],
+      };
+      (service as any).registered.set("m-aba", newReg);
+
+      resolveApply("RETRY");
+      await pollTask;
+
+      expect(oldReg.abort.signal.aborted).toBe(false);
+      expect(newReg.abort.signal.aborted).toBe(false);
+      expect(newReg.retryQueue).toEqual([newEntry]);
+      service.deregisterMatch("m-aba");
+    });
+
+    it("does not poll initializing registrations or restart pollTimer if deregistered during xgroupCreate", async () => {
+      let resolveGroup!: () => void;
+      redis.xgroupCreate.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveGroup = resolve;
+          }),
+      );
+
+      const regTask = service.registerMatch("m-init", server);
+      await vi.waitFor(() => expect(resolveGroup).toBeDefined());
+
+      // dispatchPolls must skip the match while xgroupCreate is still in flight.
+      (service as any).dispatchPolls();
+      expect(redis.xautoclaim).not.toHaveBeenCalled();
+      expect(redis.xreadgroup).not.toHaveBeenCalled();
+
+      // Deregister before xgroupCreate resolves; ensurePolling must not restart.
+      service.deregisterMatch("m-init");
+      resolveGroup();
+      await regTask;
+
+      expect((service as any).pollTimer).toBeNull();
     });
   });
 
@@ -1371,6 +1816,39 @@ describe("MatchCommandService (B4a)", () => {
       expect("commandId" in invalidNoCmdPayload).toBe(false);
     });
 
+    it("rejects vote_ban_topic from a DISCONNECTED player with PLAYER_DISCONNECTED and acks as DUPLICATE_SUBMISSION", async () => {
+      const sm = new MatchStateMachine("m1", "r1", [
+        {
+          id: "p1",
+          name: "Alice",
+          status: PlayerStatus.DISCONNECTED,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: false,
+        },
+      ]);
+      sm.initTopicVoting(["SCIENCE", "HISTORY", "LOGIC"], 10_000);
+      matchService.getStateMachine.mockResolvedValue(sm);
+
+      const recorder = makeMockServer();
+      const outcome = await service.applyVoteBanTopicAuthoritative(
+        voteEnv("evt-vote-disc", "p1", "SCIENCE", "cmd-vote-disc"),
+        OWNER,
+        recorder.server,
+      );
+
+      expect(outcome).toBe("DUPLICATE_SUBMISSION");
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      const errorCalls = recorder.callsByEvent(ServerEvent.ERROR);
+      expect(errorCalls).toHaveLength(1);
+      expect(errorCalls[0]?.[1]).toMatchObject({
+        code: ErrorCode.PLAYER_DISCONNECTED,
+        failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        commandId: "cmd-vote-disc",
+      });
+    });
+
     it("DUPLICATE_EVENT: a redelivered canonical vote emits summary during active voting, and suppresses broadcast after deadline", async () => {
       vi.useFakeTimers();
       try {
@@ -1686,6 +2164,7 @@ describe("MatchCommandService (B4a)", () => {
         abort: new AbortController(),
         // lastClaimAt = "now" (the most recent possible value).
         lastClaimAt: Date.now(),
+        retryQueue: [],
       };
       (
         service as unknown as {
@@ -1695,11 +2174,16 @@ describe("MatchCommandService (B4a)", () => {
 
       const lastClaimAt = reg.lastClaimAt;
       const autoclaimBefore = vi.mocked(redis.xautoclaim).mock.calls.length;
+      const xreadgroupBefore = vi.mocked(redis.xreadgroup).mock.calls.length;
       await expect(service.pollOnce(matchId, server)).resolves.toBe(0);
       // xautoclaim was not called because the rate-limiter
       // short-circuited claimIdleEntries.
       expect(vi.mocked(redis.xautoclaim).mock.calls.length).toBe(
         autoclaimBefore,
+      );
+      // pollOnce proceeded past claimIdleEntries to xreadgroup.
+      expect(vi.mocked(redis.xreadgroup).mock.calls.length).toBe(
+        xreadgroupBefore + 1,
       );
       // lastClaimAt was NOT updated (the rate-limit
       // early-return did not run the post-sweep stamp).
@@ -1941,6 +2425,275 @@ describe("MatchCommandService (B4a)", () => {
       // Entry left in the PEL: no ack, no xdel.
       expect(redis.xack).not.toHaveBeenCalled();
       expect(redis.xdel).not.toHaveBeenCalled();
+    });
+
+    it("applies TTL and trims dead-letter set when above cardinality cap", async () => {
+      const expire = vi.fn().mockResolvedValue(1);
+      const scard = vi.fn().mockResolvedValue(1005);
+      const spop = vi.fn().mockResolvedValue(["old-1"]);
+      redis.getClient = vi.fn().mockReturnValue({ expire, scard, spop });
+
+      await service.processEntry("m1", { id: "1-0", data: "garbage" }, server);
+
+      expect(expire).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 604_800);
+      expect(scard).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET);
+      expect(spop).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 5);
+    });
+
+    it("does not stick cooldown or fail dead-letter when boundDeadLetterSet scard throws", async () => {
+      const expire = vi.fn().mockResolvedValue(1);
+      const scard = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("redis timeout"))
+        .mockResolvedValueOnce(1002);
+      const spop = vi.fn().mockResolvedValue(["old-1", "old-2"]);
+      redis.getClient = vi.fn().mockReturnValue({ expire, scard, spop });
+
+      await service.processEntry("m1", { id: "1-1", data: "garbage" }, server);
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "1-1",
+      );
+      expect(spop).not.toHaveBeenCalled();
+
+      // Next dead-letter entry must retry scard immediately instead of waiting 1h
+      await service.processEntry("m1", { id: "1-2", data: "garbage" }, server);
+      expect(scard).toHaveBeenCalledTimes(2);
+      expect(spop).toHaveBeenCalledWith(CMD_DEAD_LETTER_SET, 2);
+
+      // Once a sweep succeeds, the next entry within the interval skips scard
+      await service.processEntry("m1", { id: "1-3", data: "garbage" }, server);
+      expect(scard).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("player_reconnect (B4b single-writer)", () => {
+    const reconnectEnv = (eventId = "evt-rc-1") => ({
+      eventId,
+      schemaVersion: 1 as const,
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      emittedAt: 1000,
+      body: { type: "player_reconnect" as const, userId: "u1" },
+    });
+
+    it("reconnects player, fenced-persists, records eventId, and XACKs", async () => {
+      const sm = { reconnectPlayer: vi.fn() };
+      matchService.getStateMachine.mockResolvedValue(sm);
+      matchService.persistStateMachine.mockResolvedValue("APPLIED");
+
+      await service.processEntry(
+        "m1",
+        { id: "10-0", data: JSON.stringify(reconnectEnv()) },
+        server,
+      );
+
+      expect(sm.reconnectPlayer).toHaveBeenCalledWith("u1");
+      expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
+      expect(redis.sadd).toHaveBeenCalledWith("match:applied:m1", "evt-rc-1");
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "10-0",
+      );
+    });
+
+    it("acks duplicate player_reconnect eventId without re-applying", async () => {
+      redis.sismember.mockResolvedValue(true);
+
+      await service.processEntry(
+        "m1",
+        { id: "10-1", data: JSON.stringify(reconnectEnv("evt-rc-dup")) },
+        server,
+      );
+
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "10-1",
+      );
+    });
+
+    it("evicts state machine and leaves entry pending when persist returns RETRY", async () => {
+      const sm = { reconnectPlayer: vi.fn() };
+      matchService.getStateMachine.mockResolvedValue(sm);
+      matchService.persistStateMachine.mockResolvedValue("RETRY");
+
+      await service.processEntry(
+        "m1",
+        { id: "10-2", data: JSON.stringify(reconnectEnv("evt-rc-retry")) },
+        server,
+      );
+
+      expect(matchService.evictStateMachine).toHaveBeenCalledWith("m1");
+      expect(redis.sadd).not.toHaveBeenCalledWith(
+        "match:applied:m1",
+        "evt-rc-retry",
+      );
+      expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("leaves player_reconnect pending when dedup sismember throws", async () => {
+      redis.sismember.mockRejectedValueOnce(new Error("redis down"));
+
+      await service.processEntry(
+        "m1",
+        { id: "10-3", data: JSON.stringify(reconnectEnv("evt-rc-sismember")) },
+        server,
+      );
+
+      expect(matchService.getStateMachine).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("leaves player_reconnect pending when state machine is missing", async () => {
+      matchService.getStateMachine.mockResolvedValueOnce(undefined);
+
+      await service.processEntry(
+        "m1",
+        { id: "10-4", data: JSON.stringify(reconnectEnv("evt-rc-missing")) },
+        server,
+      );
+
+      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("still XACKs player_reconnect when sadd applied marker fails after APPLIED persist", async () => {
+      const sm = { reconnectPlayer: vi.fn() };
+      matchService.getStateMachine.mockResolvedValueOnce(sm);
+      matchService.persistStateMachine.mockResolvedValueOnce("APPLIED");
+      redis.sadd.mockRejectedValueOnce(new Error("sadd failed"));
+
+      await service.processEntry(
+        "m1",
+        { id: "10-5", data: JSON.stringify(reconnectEnv("evt-rc-sadd-fail")) },
+        server,
+      );
+
+      expect(sm.reconnectPlayer).toHaveBeenCalledWith("u1");
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "10-5",
+      );
+    });
+  });
+
+  describe("submit_answer roster and disconnected authoritative checks", () => {
+    beforeEach(() => {
+      service.setSideEffects({
+        publishAnswerResult: vi.fn(),
+        checkEarlyTermination: vi.fn().mockResolvedValue(undefined),
+      });
+    });
+
+    const answerEnv = (
+      eventId: string,
+      userId: string,
+      submissionId: string,
+    ) => ({
+      eventId,
+      schemaVersion: 1 as const,
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      emittedAt: 1000,
+      body: {
+        type: "submit_answer" as const,
+        userId,
+        answer: "A",
+        submissionId,
+        clientTs: 1000,
+        commandId: `cmd-${submissionId}`,
+      },
+    });
+
+    it("rejects spectator with SPECTATOR_CANNOT_ANSWER and XACKs without calling submitAnswer", async () => {
+      const sm = {
+        getState: () => ({
+          roomId: "r1",
+          currentRoundNo: 1,
+          players: new Map([["u-other", { status: "ACTIVE" }]]),
+        }),
+        getCurrentRound: () => ({ roundNo: 1, answers: new Map() }),
+        submitAnswer: vi.fn(),
+      };
+      matchService.getStateMachine.mockResolvedValueOnce(sm);
+      const emit = vi.fn();
+      const serverWithTo = {
+        ...server,
+        to: vi.fn().mockReturnValue({ emit }),
+      } as unknown as Server;
+
+      await service.processEntry(
+        "m1",
+        {
+          id: "11-0",
+          data: JSON.stringify(answerEnv("evt-spec", "u-spec", "sub-spec")),
+        },
+        serverWithTo,
+      );
+
+      expect(sm.submitAnswer).not.toHaveBeenCalled();
+      expect(serverWithTo.to).toHaveBeenCalledWith("player:u-spec");
+      expect(emit).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({
+          code: ErrorCode.SPECTATOR_CANNOT_ANSWER,
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          submissionId: "sub-spec",
+        }),
+      );
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "11-0",
+      );
+    });
+
+    it("rejects disconnected player with PLAYER_DISCONNECTED and XACKs without calling submitAnswer", async () => {
+      const sm = {
+        getState: () => ({
+          roomId: "r1",
+          currentRoundNo: 1,
+          players: new Map([["u-dc", { status: "DISCONNECTED" }]]),
+        }),
+        getCurrentRound: () => ({ roundNo: 1, answers: new Map() }),
+        submitAnswer: vi.fn(),
+      };
+      matchService.getStateMachine.mockResolvedValueOnce(sm);
+      const emit = vi.fn();
+      const serverWithTo = {
+        ...server,
+        to: vi.fn().mockReturnValue({ emit }),
+      } as unknown as Server;
+
+      await service.processEntry(
+        "m1",
+        {
+          id: "11-1",
+          data: JSON.stringify(answerEnv("evt-dc", "u-dc", "sub-dc")),
+        },
+        serverWithTo,
+      );
+
+      expect(sm.submitAnswer).not.toHaveBeenCalled();
+      expect(serverWithTo.to).toHaveBeenCalledWith("player:u-dc");
+      expect(emit).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.objectContaining({
+          code: ErrorCode.PLAYER_DISCONNECTED,
+          failedEvent: ClientEvent.SUBMIT_ANSWER,
+          submissionId: "sub-dc",
+        }),
+      );
+      expect(redis.xack).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        OWNER_GROUP,
+        "11-1",
+      );
     });
   });
 

@@ -2164,5 +2164,165 @@ describe("socket-store connect heartbeat ownership", () => {
       expect(useSocketStore.getState().eliminationReason).toBeNull();
       expect(useSocketStore.getState().cardState).toEqual(INITIAL_CARD_STATE);
     });
+
+    it("requests a snapshot fallback after server-initiated ROOM_JOINED when SNAPSHOT is skipped", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        triggerSocketEvent(socket, ServerEvent.ROOM_JOINED, {
+          roomId: "r-restore",
+          code: "RST1",
+          hostId: "u1",
+          roomType: "PUBLIC",
+          roomStatus: RoomStatus.IN_GAME,
+          maxPlayers: 100,
+          currentMatchId: "m-restore",
+          joinedAs: "PLAYER",
+          players: [],
+        });
+
+        // No request immediately on ROOM_JOINED.
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+          matchId: "m-restore",
+          lastSeenSeqNo: 0,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels restore snapshot fallback when SNAPSHOT arrives before the grace window", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        triggerSocketEvent(socket, ServerEvent.ROOM_JOINED, {
+          roomId: "r-restore-ok",
+          code: "RST2",
+          hostId: "u1",
+          roomType: "PUBLIC",
+          roomStatus: RoomStatus.IN_GAME,
+          maxPlayers: 100,
+          currentMatchId: "m-restore-ok",
+          joinedAs: "PLAYER",
+          players: [],
+        });
+
+        triggerSocketEvent(
+          socket,
+          ServerEvent.SNAPSHOT,
+          buildMockSnapshot({ matchId: "m-restore-ok", lastEventSeqNo: 9 }),
+        );
+
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels restore snapshot fallback when AUTHENTICATED switches user on the same socket", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        triggerSocketEvent(socket, ServerEvent.AUTHENTICATED, {
+          userId: "u1",
+          username: "Alice",
+        });
+
+        triggerSocketEvent(socket, ServerEvent.ROOM_JOINED, {
+          roomId: "r-switch",
+          code: "SWC1",
+          hostId: "u1",
+          roomType: "PUBLIC",
+          roomStatus: RoomStatus.IN_GAME,
+          maxPlayers: 100,
+          currentMatchId: "m-switch",
+          joinedAs: "PLAYER",
+          players: [],
+        });
+
+        useSocketStore.setState({ userId: "u2" });
+        triggerSocketEvent(socket, ServerEvent.AUTHENTICATED, {
+          userId: "u2",
+          username: "Bob",
+        });
+
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not request snapshot for old match if current match changes in the same room before timer fires", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        triggerSocketEvent(socket, ServerEvent.ROOM_JOINED, {
+          roomId: "r-match-change",
+          code: "MCH1",
+          hostId: "u1",
+          roomType: "PUBLIC",
+          roomStatus: RoomStatus.IN_GAME,
+          maxPlayers: 100,
+          currentMatchId: "m1",
+          joinedAs: "PLAYER",
+          players: [],
+        });
+
+        // Simulate same room advancing from m1 to m2 before the 1s timer fires.
+        useSocketStore.setState((state) => ({
+          room: state.room ? { ...state.room, currentMatchId: "m2" } : null,
+        }));
+
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

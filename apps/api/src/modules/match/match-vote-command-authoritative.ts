@@ -5,6 +5,7 @@ import {
   ClientEvent,
   ErrorCode,
   MatchStatus,
+  PlayerStatus,
   RoomError,
   type MatchState,
 } from "@arena/shared";
@@ -148,6 +149,19 @@ export async function applyVoteBanTopicCommand(
   if (hasTopicVoteEvent(stateMachine, env.eventId)) {
     await recoverDuplicateVoteBanTopic(context, env, server);
     return "DUPLICATE_EVENT";
+  }
+
+  const player = stateMachine.getState().players?.get(env.body.userId);
+  if (player?.status === PlayerStatus.DISCONNECTED) {
+    emitPlayerCommandError(
+      context.logger,
+      server,
+      env.body.userId,
+      ClientEvent.VOTE_BAN_TOPIC,
+      env.body.commandId,
+      new RoomError(ErrorCode.PLAYER_DISCONNECTED),
+    );
+    return "DUPLICATE_SUBMISSION";
   }
 
   const serialized = stateMachine.serialize();

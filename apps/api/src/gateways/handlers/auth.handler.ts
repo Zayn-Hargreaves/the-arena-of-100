@@ -20,6 +20,11 @@ import { MatchService } from "../../modules/match/match.service";
 import { GameLoopService } from "../../modules/match/game-loop.service";
 import { LobbyCountdownService } from "../../modules/match/lobby-countdown.service";
 import { PresenceService } from "../../modules/match/presence.service";
+import {
+  MatchCommandService,
+  makeCommandEnvelope,
+} from "../../modules/match/match-command.service";
+import { ClusterService } from "../../modules/cluster/cluster.service";
 import { BaseHandler } from "./base.handler";
 
 const AUTH_HANDOFF_TIMEOUT_MS = 5_000;
@@ -63,6 +68,8 @@ export class AuthHandler extends BaseHandler {
     private readonly gameLoopService: GameLoopService,
     private readonly lobbyCountdownService: LobbyCountdownService,
     private readonly presenceService: PresenceService,
+    private readonly matchCommand: MatchCommandService,
+    private readonly cluster: ClusterService,
   ) {
     super();
   }
@@ -141,13 +148,18 @@ export class AuthHandler extends BaseHandler {
           // B4b (revert): the per-player `player:${userId}` channel is the
           // submitter-private destination for the owner's canonical
           // ANSWER_RESULT. Cross-node delivery is handled by the Socket.io
-          // Redis adapter. Leave any other `player:*` channel first
-          // (user-switch on a reused socket), then join the new one.
+          // Redis adapter. Leave any other `player:*` channel first and await
+          // all leaves before joining the target so a re-auth cannot race and
+          // drop the socket from its own channel.
+          const stalePlayerLeaves: Promise<unknown>[] = [];
           for (const roomName of Array.from(client.rooms ?? [])) {
             if (roomName === client.id || roomName === playerChannel) continue;
             if (roomName.startsWith("player:")) {
-              void client.leave(roomName);
+              stalePlayerLeaves.push(Promise.resolve(client.leave(roomName)));
             }
+          }
+          if (stalePlayerLeaves.length > 0) {
+            await Promise.all(stalePlayerLeaves);
           }
           await client.join(playerChannel);
           if (
@@ -277,7 +289,7 @@ export class AuthHandler extends BaseHandler {
             username: decoded.username,
           } satisfies AuthenticatedPayload);
 
-          this.logger.log(`Player authenticated: ${decoded.username}`);
+          this.logger.debug(`Player authenticated: ${decoded.username}`);
         } finally {
           const attempts = this.pendingAuthAttempts.get(decoded.userId);
           if (attempts) {
@@ -350,7 +362,7 @@ export class AuthHandler extends BaseHandler {
           client,
         );
 
-        this.logger.log(`Player disconnected: ${userId}`);
+        this.logger.debug(`Player disconnected: ${userId}`);
       }
     }
   }
@@ -655,6 +667,7 @@ export class AuthHandler extends BaseHandler {
         (a, b) => b.joinedAt.getTime() - a.joinedAt.getTime(),
       );
       const mostRecent = sortedByJoinedAt[0];
+      let mostRecentReconnectEventId: string | undefined;
 
       // Pass 1: join every channel, re-attach the player to every
       // live match's state machine, AND update the presence
@@ -738,15 +751,32 @@ export class AuthHandler extends BaseHandler {
           }
 
           if (room.currentMatchId) {
-            const stateMachine = await this.matchService.getStateMachine(
-              room.currentMatchId,
-            );
+            const activeRoomId =
+              await this.matchService.getActiveRoomIdByMatchId(
+                room.currentMatchId,
+              );
             if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
               return;
             }
-            if (stateMachine) {
-              stateMachine.reconnectPlayer(userId);
-              await this.matchService.persistStateMachine(room.currentMatchId);
+            if (activeRoomId === room.id) {
+              // B4b single-writer: forward `player_reconnect` to the owner's
+              // durable command stream instead of mutating stateMachine and
+              // blind-persisting from a potentially non-owner node.
+              const reconnectEnv = makeCommandEnvelope({
+                matchId: room.currentMatchId,
+                emittedByNodeId: this.cluster.nodeId,
+                body: {
+                  type: "player_reconnect",
+                  userId,
+                },
+              });
+              if (room.id === mostRecent.room.id) {
+                mostRecentReconnectEventId = reconnectEnv.eventId;
+              }
+              await this.matchCommand.forward(reconnectEnv);
+              if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+                return;
+              }
             }
           }
         }),
@@ -762,20 +792,17 @@ export class AuthHandler extends BaseHandler {
         mostRecentRoom.id,
       );
 
-      const mostRecentRoomPlayers = await Promise.all(
-        mostRecentRoom.players.map(async (p) => {
-          const isOnline = await this.presenceService.isPresent(
-            mostRecentRoom.id,
-            p.userId,
-          );
-          return {
-            playerId: p.userId,
-            playerName: p.user.username,
-            isOnline,
-          };
-        }),
-      );
+      const playerIds = mostRecentRoom.players.map((p) => p.userId);
+      const presenceMap =
+        playerIds.length > 0
+          ? await this.presenceService.arePresent(mostRecentRoom.id, playerIds)
+          : new Map<string, boolean>();
       if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) return;
+      const mostRecentRoomPlayers = mostRecentRoom.players.map((p) => ({
+        playerId: p.userId,
+        playerName: p.user.username,
+        isOnline: presenceMap.get(p.userId) ?? false,
+      }));
 
       client.emit(ServerEvent.ROOM_JOINED, {
         roomId: mostRecentRoom.id,
@@ -797,6 +824,26 @@ export class AuthHandler extends BaseHandler {
       // rehydrates question/player state. Other matches will be
       // snapshotable on demand via REQUEST_SNAPSHOT.
       if (mostRecentRoom.currentMatchId) {
+        if (mostRecentReconnectEventId) {
+          const applied = await this.matchCommand.waitForApplied(
+            mostRecentRoom.currentMatchId,
+            mostRecentReconnectEventId,
+          );
+          if (!this.isCurrentSocketAuth(client, userId, socketAuthEpoch)) {
+            return;
+          }
+          // On non-owner nodes, drop any stale cached SM (30m TTL) so the
+          // snapshot reads the freshly persisted state from Redis.
+          if (!this.matchService.isOwnedMatch(mostRecentRoom.currentMatchId)) {
+            this.matchService.evictStateMachine(mostRecentRoom.currentMatchId);
+          }
+          if (!applied) {
+            this.logger.warn(
+              `Reconnect not yet applied for ${userId} in match ${mostRecentRoom.currentMatchId} (${mostRecentReconnectEventId}); skipping stale SNAPSHOT`,
+            );
+            return;
+          }
+        }
         const stateMachine = await this.matchService.getStateMachine(
           mostRecentRoom.currentMatchId,
         );
@@ -812,7 +859,7 @@ export class AuthHandler extends BaseHandler {
       }
 
       if (userActiveRooms.length > 1) {
-        this.logger.log(
+        this.logger.debug(
           `Reconnected user ${userId} to ${userActiveRooms.length} active rooms; ` +
             `primary channel=${mostRecentRoom.id}, also joined: ${sortedByJoinedAt
               .slice(1)
@@ -820,7 +867,7 @@ export class AuthHandler extends BaseHandler {
               .join(", ")}`,
         );
       } else {
-        this.logger.log(
+        this.logger.debug(
           `Reconnected user ${userId} to room ${mostRecentRoom.id}`,
         );
       }
