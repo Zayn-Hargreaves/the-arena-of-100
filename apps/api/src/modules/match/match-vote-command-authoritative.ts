@@ -1,6 +1,6 @@
 import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
-import { tallyTopicVotes } from "@arena/game-core";
+import { type MatchStateMachine, tallyTopicVotes } from "@arena/game-core";
 import {
   ClientEvent,
   ErrorCode,
