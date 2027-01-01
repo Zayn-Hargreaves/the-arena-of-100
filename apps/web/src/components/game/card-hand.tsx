@@ -3,7 +3,8 @@
 import React from "react";
 import { useTranslations } from "next-intl";
 import { cn } from "@/lib/utils";
-import { type CardId, getCardDefinition, type ClassId } from "@arena/shared";
+import { type CardId, type ClassId } from "@arena/shared";
+import { getCardDefinitionSafe } from "./card-animation";
 import { CardTile } from "./card-tile";
 
 export interface CardHandProps {
@@ -20,7 +21,7 @@ export interface CardHandProps {
 // shown-but-greyed. Used in the match UI beside the question
 // card so the player can pick a card at any moment during the
 // answer window.
-export function CardHand({
+export const CardHand = React.memo(function CardHand({
   hand,
   playedCardIds,
   classId,
@@ -30,10 +31,18 @@ export function CardHand({
   className,
 }: Readonly<CardHandProps>) {
   const t = useTranslations("Cards");
-  const playedSet = new Set(playedCardIds);
-  const classFiltered = classId
-    ? hand.filter((c) => getCardDefinition(c).classId === classId)
-    : hand;
+  const playedSet = React.useMemo(
+    () => new Set(playedCardIds),
+    [playedCardIds],
+  );
+  const classFiltered = React.useMemo(
+    () =>
+      hand.filter((c) => {
+        const def = getCardDefinitionSafe(c);
+        return def !== null && (!classId || def.classId === classId);
+      }),
+    [hand, classId],
+  );
   if (classFiltered.length === 0) {
     return (
       <div
@@ -69,4 +78,4 @@ export function CardHand({
       })}
     </div>
   );
-}
+});

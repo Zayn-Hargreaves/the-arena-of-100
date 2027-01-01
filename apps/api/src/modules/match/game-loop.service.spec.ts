@@ -1,4 +1,7 @@
-import { GameLoopService } from "./game-loop.service";
+import {
+  GameLoopService,
+  MatchDisbandDeferredError,
+} from "./game-loop.service";
 import { LobbyCountdownService } from "./lobby-countdown.service";
 import { MatchService } from "./match.service";
 import { QuestionService } from "../question/question.service";
@@ -719,7 +722,7 @@ describe("GameLoopService", () => {
       it("cancels timers, transitions SM to FINISHED with event log, and finishMatch with admin flag", async () => {
         const { svc } = buildService();
         const finishMatch = vi.fn().mockResolvedValue({});
-        const persistStateMachine = vi.fn().mockResolvedValue(undefined);
+        const persistStateMachine = vi.fn().mockResolvedValue("APPLIED");
         const canTransition = vi.fn().mockReturnValue(true);
         const transition = vi.fn();
         const finishMatchSm = vi.fn();
@@ -746,12 +749,15 @@ describe("GameLoopService", () => {
         );
         expect(canTransition).toHaveBeenCalledWith("FINISHED");
         expect(transition).toHaveBeenCalledWith("FINISHED");
-        expect(finishMatchSm).toHaveBeenCalled();
+        expect(finishMatchSm).toHaveBeenCalledWith({
+          adminTermination: true,
+        });
         expect(persistStateMachine).toHaveBeenCalledWith("m-disband");
         expect(finishMatch).toHaveBeenCalledWith(
           "m-disband",
           null,
           "r-disband",
+          true,
           true,
         );
       });
@@ -768,6 +774,7 @@ describe("GameLoopService", () => {
           "m-gone",
           null,
           "r-gone",
+          true,
           true,
         );
       });
@@ -1006,9 +1013,51 @@ describe("GameLoopService", () => {
           null,
           "r-already-done",
           true,
+          true,
         );
         // totalRounds comes from state machine
         expect(result?.totalRounds).toBe(3);
+      });
+
+      it("preserves NATURAL finish mode and winnerId when SM is already FINISHED with terminationReason NATURAL", async () => {
+        const { svc } = buildService();
+        const transition = vi.fn();
+        const finishMatchSm = vi.fn();
+        const persistStateMachine = vi.fn();
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          getState: vi.fn().mockReturnValue({
+            status: "FINISHED",
+            terminationReason: "NATURAL",
+            winnerId: "p-natural-win",
+            currentRoundNo: 5,
+          }),
+          canTransition: vi.fn().mockReturnValue(false),
+          transition,
+          finishMatch: finishMatchSm,
+        });
+        matchService.persistStateMachine = persistStateMachine;
+        matchService.finishMatch = vi.fn().mockResolvedValue({
+          winnerId: "p-natural-win",
+          endedAt: new Date(),
+        });
+
+        const result = await svc.forceFinishMatchForDisband(
+          "m-nat-done",
+          "r-nat-done",
+        );
+
+        expect(transition).not.toHaveBeenCalled();
+        expect(finishMatchSm).not.toHaveBeenCalled();
+        expect(persistStateMachine).not.toHaveBeenCalled();
+        expect(matchService.finishMatch).toHaveBeenCalledWith(
+          "m-nat-done",
+          "p-natural-win",
+          "r-nat-done",
+          false,
+          true,
+        );
+        expect(result?.winnerId).toBe("p-natural-win");
+        expect(result?.totalRounds).toBe(5);
       });
 
       it("returns null and logs when finishMatch is an idempotent no-op (returns null/undefined)", async () => {
@@ -1026,7 +1075,7 @@ describe("GameLoopService", () => {
           finishMatch: finishMatchSm,
           getState,
         });
-        matchService.persistStateMachine = vi.fn().mockResolvedValue(undefined);
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("APPLIED");
         // Simulate the idempotent no-op: finishMatch returns null
         matchService.finishMatch = vi.fn().mockResolvedValue(null);
         const warnSpy = vi.spyOn((svc as any).logger, "warn");
@@ -1078,8 +1127,95 @@ describe("GameLoopService", () => {
         expect(matchService.finishMatch).not.toHaveBeenCalled();
       });
 
-      it("logs a warn and re-throws when finishMatch itself throws", async () => {
+      it("hands off for recovery, evicts T0 SM, and throws MatchDisbandDeferredError when persistStateMachine returns RETRY", async () => {
         const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const ownership = (svc as any).matchOwnership;
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+          getState: vi
+            .fn()
+            .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
+        });
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("RETRY");
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-retry", "r-retry"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith("m-retry");
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).toHaveBeenCalledWith("m-retry");
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).toHaveBeenCalledWith("m-retry");
+        expect(ownership.release).not.toHaveBeenCalled();
+      });
+
+      it("still throws MatchDisbandDeferredError when deregisterMatch or handoffForRecovery fails on RETRY", async () => {
+        const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const ownership = (svc as any).matchOwnership;
+        matchCommand.deregisterMatch.mockImplementationOnce(() => {
+          throw new Error("deregister boom");
+        });
+        ownership.handoffForRecovery.mockRejectedValueOnce(
+          new Error("redis handoff boom"),
+        );
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+          getState: vi
+            .fn()
+            .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
+        });
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("RETRY");
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-retry-err", "r-retry-err"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+          "m-retry-err",
+        );
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(ownership.release).not.toHaveBeenCalled();
+      });
+
+      it("hands off for recovery and preserves match:active when persistStateMachine returns BLIND", async () => {
+        const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const ownership = (svc as any).matchOwnership;
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+          getState: vi
+            .fn()
+            .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
+        });
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("BLIND");
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-blind", "r-blind"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith("m-blind");
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).toHaveBeenCalledWith("m-blind");
+        expect(ownership.release).not.toHaveBeenCalled();
+      });
+
+      it("logs a warn, hands off for recovery without releasing match:active, and re-throws when finishMatch itself throws", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
         const dbError = new Error("DB write failed");
         matchService.getStateMachine = vi.fn().mockResolvedValue({
           canTransition: vi.fn().mockReturnValue(true),
@@ -1089,7 +1225,7 @@ describe("GameLoopService", () => {
             .fn()
             .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
         });
-        matchService.persistStateMachine = vi.fn().mockResolvedValue(undefined);
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("APPLIED");
         matchService.finishMatch = vi.fn().mockRejectedValueOnce(dbError);
         const warnSpy = vi.spyOn((svc as any).logger, "warn");
 
@@ -1102,6 +1238,8 @@ describe("GameLoopService", () => {
             "forceFinishMatchForDisband: finishMatch failed for match m-db-fail",
           ),
         );
+        expect(ownership.handoffForRecovery).toHaveBeenCalledWith("m-db-fail");
+        expect(ownership.release).not.toHaveBeenCalled();
       });
     });
 
@@ -1121,6 +1259,42 @@ describe("GameLoopService", () => {
     });
 
     describe("stopRoomRuntime", () => {
+      it("releases lease, deregisters consumer, evicts SM, and disposes stream even while clearCountdown hangs", async () => {
+        const { svc } = buildService();
+        let releaseHang!: () => void;
+        (svc as any).lobbyCountdown.clearCountdown = vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseHang = resolve;
+            }),
+        );
+        const releaseSpy = vi
+          .spyOn((svc as any).matchOwnership, "release")
+          .mockResolvedValue(undefined);
+        const deregisterSpy = vi.spyOn(
+          (svc as any).matchCommand,
+          "deregisterMatch",
+        );
+        const evictSpy = vi.spyOn(matchService, "evictStateMachine");
+        const disposeSpy = vi
+          .spyOn((svc as any).matchCommand, "disposeStream")
+          .mockResolvedValue(undefined);
+
+        const stopPromise = svc.stopRoomRuntime("r-hang", "m-hang", {
+          cancelMatchBeforeClear: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(releaseSpy).toHaveBeenCalledWith("m-hang");
+        expect(deregisterSpy).toHaveBeenCalledWith("m-hang");
+        expect(evictSpy).toHaveBeenCalledWith("m-hang");
+        expect(disposeSpy).toHaveBeenCalledWith("m-hang");
+
+        releaseHang();
+        await stopPromise;
+      });
+
       it("clears the lobby countdown timer, removes the in-memory slot, and runs clearPersistedCountdown", async () => {
         const { svc, multiSpy } = buildService();
         // Seed an active lobby countdown
@@ -1184,6 +1358,26 @@ describe("GameLoopService", () => {
         expect(
           (svc as any).roundRunner.timers.getUsedQuestions("m4"),
         ).toBeUndefined();
+      });
+
+      it("cancels match loop synchronously before awaiting clearCountdown when cancelMatchBeforeClear is true", async () => {
+        const { svc } = buildService();
+        let resolveClear!: () => void;
+        (svc as any).lobbyCountdown.clearCountdown = vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveClear = resolve;
+            }),
+        );
+        const cancelSpy = vi.spyOn((svc as any).roundRunner, "cancelMatchLoop");
+
+        const stopPromise = svc.stopRoomRuntime("r-reset", "m-reset", {
+          cancelMatchBeforeClear: true,
+        });
+
+        expect(cancelSpy).toHaveBeenCalledWith("m-reset");
+        resolveClear();
+        await stopPromise;
       });
     });
 

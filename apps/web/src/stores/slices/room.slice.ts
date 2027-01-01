@@ -25,6 +25,7 @@ import {
 import {
   beginCreateRoomRequest,
   beginJoinRoomRequest,
+  cancelPendingSnapshotRequests,
   clearCardCommandState,
   clearPendingJoinMatchmakingEpoch,
   clearRoomNeedsCompensation,
@@ -232,6 +233,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     }
     supersedeAllActiveJoinRooms();
     clearRoomNeedsCompensation();
+    cancelPendingSnapshotRequests();
     clearTopicVoteState();
     clearCardCommandState();
     set(getMatchLeavingResetState());
@@ -251,6 +253,7 @@ export const createRoomSlice: StateCreator<SocketState, [], [], RoomSlice> = (
     supersedeAllActiveJoinRooms();
     markJoinMatchmakingEpoch();
     markQueueAttemptCancelled(get().matchmaking.queueAttemptId);
+    cancelPendingSnapshotRequests();
     clearTopicVoteState();
     clearCardCommandState();
     const queueAttemptId = nextJoinRequestId();

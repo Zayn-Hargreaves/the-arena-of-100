@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import { Logger } from "@nestjs/common";
+import { RoomStatus } from "@prisma/client";
 import { PrismaService } from "../../prisma/prisma.service";
 import { RedisService } from "../../redis/redis.service";
 import { SYSTEM_RESET_DB_LOCK_NAME } from "../../room/room.service";
@@ -15,6 +16,8 @@ import {
   roomDetailsGenKey,
 } from "../../room/room-cache.store";
 import { MATCHMAKING_RESET_LOCK_KEY } from "../../matchmaking/matchmaking-queue.store";
+import type { GameLoopService } from "../../match/game-loop.service";
+import { ROOM_STOP_RUNTIME_CHANNEL } from "../../match/game-loop.types";
 import { appendAudit } from "./admin-audit.ops";
 
 const RESET_DELETE_IF_LEASE_HELD_COMMAND = "resetDeleteIfLeaseHeld";
@@ -127,6 +130,10 @@ export interface SystemResetDeps {
     targets: Array<string | CanceledQueueTarget>,
   ) => void;
   matchmakingCoordinator?: MatchmakingResetCoordinator;
+  gameLoopService?: Pick<
+    GameLoopService,
+    "stopRoomRuntime" | "emitRoomTerminated"
+  >;
 }
 
 /**
@@ -297,6 +304,8 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
     // bounded strictly below the remaining reset lease TTL.
     // Checking assertResetLeaseHeld() inside the transaction callback ensures
     // lease loss rolls back all deletes instead of committing after expiry.
+    let activeRooms: Array<{ id: string; currentMatchId: string | null }> = [];
+
     const [
       answersDeleted,
       matchRoundsDeleted,
@@ -319,6 +328,10 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
             SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${SYSTEM_RESET_DB_LOCK_NAME}, 0))
           `;
         }
+        const roomsToStop = await tx.room.findMany({
+          where: { status: { not: RoomStatus.FINISHED } },
+          select: { id: true, currentMatchId: true },
+        });
         const answers = await tx.answer.deleteMany();
         const matchRounds = await tx.matchRound.deleteMany();
         const matchPlayers = await tx.matchPlayer.deleteMany();
@@ -326,6 +339,7 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
         const roomPlayers = await tx.roomPlayer.deleteMany();
         const rooms = await tx.room.deleteMany();
         assertResetLeaseHeld();
+        activeRooms = roomsToStop;
         return [
           answers,
           matchRounds,
@@ -346,6 +360,115 @@ export async function resetSystem(deps: SystemResetDeps, adminUserId: string) {
       roomPlayers: roomPlayersDeleted.count,
       rooms: roomsDeleted.count,
     };
+
+    // Stop active match/room runtimes across all nodes and notify connected clients
+    // only after the DB reset commits so a rolled-back reset never kicks live rooms.
+    // Use a bounded-concurrency worker pool with per-op timeouts so a single
+    // hung stop/publish call never stalls the remaining rooms (including later ones).
+    if (activeRooms.length > 0) {
+      const RESET_ROOM_STOP_CONCURRENCY = 20;
+      const RESET_ROOM_OP_TIMEOUT_MS = 10_000;
+      const terminatedAt = Date.now();
+      const withOpTimeout = async <T>(
+        promise: Promise<T>,
+        label: string,
+      ): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        promise.catch((err) => {
+          if (timedOut) {
+            const msg = err instanceof Error ? err.message : String(err);
+            logger.warn(
+              `Late failure for ${label} after timeout during resetSystem: ${msg}`,
+            );
+          }
+        });
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(
+              new Error(
+                `${label} timed out after ${RESET_ROOM_OP_TIMEOUT_MS}ms`,
+              ),
+            );
+          }, RESET_ROOM_OP_TIMEOUT_MS);
+          timer.unref?.();
+        });
+        try {
+          return await Promise.race([promise, timeoutPromise]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+      };
+      const stopActiveRoom = async ({
+        id: roomId,
+        currentMatchId: matchId,
+      }: {
+        id: string;
+        currentMatchId: string | null;
+      }) => {
+        if (deps.gameLoopService) {
+          try {
+            await withOpTimeout(
+              deps.gameLoopService.stopRoomRuntime(roomId, matchId, {
+                cancelMatchBeforeClear: true,
+              }),
+              `stopRoomRuntime(${roomId})`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            logger.warn(
+              `Failed to stop runtime for room ${roomId} during resetSystem: ${msg}`,
+            );
+          }
+        }
+        assertResetLeaseHeld();
+        try {
+          await withOpTimeout(
+            redis.publish(
+              ROOM_STOP_RUNTIME_CHANNEL,
+              JSON.stringify({ roomId, matchId, terminatedAt }),
+            ),
+            `publish(${ROOM_STOP_RUNTIME_CHANNEL}, ${roomId})`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn(
+            `Failed to publish ${ROOM_STOP_RUNTIME_CHANNEL} for room ${roomId} during resetSystem: ${msg}`,
+          );
+        }
+        assertResetLeaseHeld();
+        if (deps.gameLoopService) {
+          try {
+            deps.gameLoopService.emitRoomTerminated(roomId, {
+              matchId,
+              message: "System reset by admin",
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            logger.warn(
+              `Failed to emit ROOM_TERMINATED for room ${roomId} during resetSystem: ${msg}`,
+            );
+          }
+        }
+      };
+
+      let nextIndex = 0;
+      const workerCount = Math.min(
+        RESET_ROOM_STOP_CONCURRENCY,
+        activeRooms.length,
+      );
+      const runWorker = async () => {
+        while (nextIndex < activeRooms.length) {
+          assertResetLeaseHeld();
+          const room = activeRooms[nextIndex++];
+          await stopActiveRoom(room);
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, runWorker));
+    }
 
     assertResetLeaseHeld();
 

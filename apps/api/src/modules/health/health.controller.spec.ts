@@ -11,13 +11,18 @@ import {
   FastifyAdapter,
   NestFastifyApplication,
 } from "@nestjs/platform-fastify";
-import { APP_GUARD } from "@nestjs/core";
+import { APP_GUARD, APP_INTERCEPTOR } from "@nestjs/core";
 import { IS_PUBLIC_KEY } from "../../common/decorators/public.decorator";
 import { ROLES_KEY } from "../../common/decorators/roles.decorator";
 import { THROTTLER_SKIP } from "@nestjs/throttler/dist/throttler.constants";
+import { TransformInterceptor } from "../../common/interceptors/transform.interceptor";
 import { HealthController } from "./health.controller";
 import { CpuSamplerService } from "./services/cpu-sampler.service";
 import { EventLoopLagService } from "./services/event-loop-lag.service";
+import {
+  PROMETHEUS_CONTENT_TYPE,
+  RuntimeMetricsService,
+} from "./services/runtime-metrics.service";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
 import { RolesGuard } from "../auth/guards/roles.guard";
 import { AuthService } from "../auth/auth.service";
@@ -29,6 +34,8 @@ import { MatchOwnershipService } from "../match/match-ownership.service";
 describe("HealthController", () => {
   const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
   const ORIGINAL_INSTANCE_ID = process.env.INSTANCE_ID;
+  const ORIGINAL_METRICS_PUBLIC = process.env.METRICS_PUBLIC;
+  const ORIGINAL_OVERLOAD_LAG = process.env.GATEWAY_OVERLOAD_LAG_MS;
 
   const createController = () => {
     const prisma = {
@@ -48,6 +55,7 @@ describe("HealthController", () => {
 
     const eventLoopLag = {
       sample: vi.fn().mockReturnValue(null),
+      getCachedLagSnapshot: vi.fn().mockReturnValue(null),
     };
 
     const cluster = {
@@ -61,6 +69,8 @@ describe("HealthController", () => {
       computeMaxSkew: vi.fn().mockResolvedValue(0),
     };
 
+    const runtimeMetrics = new RuntimeMetricsService();
+
     return {
       controller: new HealthController(
         prisma as never,
@@ -69,6 +79,7 @@ describe("HealthController", () => {
         eventLoopLag as never,
         cluster as never,
         matchOwnership as never,
+        runtimeMetrics,
       ),
       prisma,
       redis,
@@ -76,6 +87,7 @@ describe("HealthController", () => {
       eventLoopLag,
       cluster,
       matchOwnership,
+      runtimeMetrics,
     };
   };
 
@@ -88,6 +100,16 @@ describe("HealthController", () => {
 
     if (ORIGINAL_INSTANCE_ID === undefined) delete process.env.INSTANCE_ID;
     else process.env.INSTANCE_ID = ORIGINAL_INSTANCE_ID;
+
+    if (ORIGINAL_METRICS_PUBLIC === undefined)
+      delete process.env.METRICS_PUBLIC;
+    else process.env.METRICS_PUBLIC = ORIGINAL_METRICS_PUBLIC;
+
+    if (ORIGINAL_OVERLOAD_LAG === undefined) {
+      delete process.env.GATEWAY_OVERLOAD_LAG_MS;
+    } else {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = ORIGINAL_OVERLOAD_LAG;
+    }
   });
 
   describe("live", () => {
@@ -226,7 +248,16 @@ describe("HealthController", () => {
 
       expect(result.roomCount).toBe(7);
       expect(prisma.room.count).toHaveBeenCalledWith({
-        where: { status: { in: [RoomStatus.WAITING, RoomStatus.IN_GAME] } },
+        where: {
+          status: {
+            in: [
+              RoomStatus.WAITING,
+              RoomStatus.COUNTDOWN,
+              RoomStatus.STARTING,
+              RoomStatus.IN_GAME,
+            ],
+          },
+        },
       });
       expect(redis.set).toHaveBeenCalledWith(
         "health:active-room-count",
@@ -442,6 +473,7 @@ describe("HealthController", () => {
 
       const mockEventLoopLag = {
         sample: vi.fn().mockReturnValue(null),
+        getCachedLagSnapshot: vi.fn().mockReturnValue(null),
       };
 
       const mockCluster = {
@@ -652,6 +684,284 @@ describe("HealthController", () => {
         expect(body.nodeId).toBe("test-node");
         expect(body.ownedMatches).toEqual(["match-x"]);
         expect(body.socketCount).toBe(5);
+      });
+    });
+  });
+
+  describe("metrics", () => {
+    it("is marked @SkipThrottle so scrapers are never rate-limited", () => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        HealthController.prototype,
+        "metrics",
+      );
+      expect(descriptor).toBeDefined();
+      expect(
+        Reflect.getMetadata(`${THROTTLER_SKIP}default`, descriptor?.value),
+      ).toBe(true);
+    });
+
+    it("exports Prometheus text format using non-destructive lag snapshot without calling sample()", async () => {
+      const { controller, prisma, redis, eventLoopLag, runtimeMetrics } =
+        createController();
+      redis.get.mockResolvedValue("4");
+      eventLoopLag.getCachedLagSnapshot.mockReturnValue({
+        maxMs: 42.5,
+        meanMs: 6.25,
+        p99Ms: 31.0,
+      });
+      runtimeMetrics.onSocketConnected("s1");
+      runtimeMetrics.onSocketConnected("s2");
+      runtimeMetrics.recordWsEventHandled();
+      runtimeMetrics.recordWsEventRateLimited();
+      runtimeMetrics.recordWsEventShed();
+
+      let sentBody = "";
+      const reply = {
+        header: vi.fn().mockReturnThis(),
+        code: vi.fn().mockReturnThis(),
+        send: vi.fn((body: string) => {
+          sentBody = body;
+          return reply;
+        }),
+      };
+
+      await controller.metrics(reply as never);
+
+      expect(eventLoopLag.sample).not.toHaveBeenCalled();
+      expect(eventLoopLag.getCachedLagSnapshot).toHaveBeenCalledTimes(1);
+      expect(prisma.room.count).not.toHaveBeenCalled();
+      expect(reply.header).toHaveBeenCalledWith(
+        "Content-Type",
+        PROMETHEUS_CONTENT_TYPE,
+      );
+      expect(reply.code).toHaveBeenCalledWith(200);
+      expect(sentBody).toContain("arena_process_resident_memory_bytes ");
+      expect(sentBody).toContain("arena_process_heap_used_bytes ");
+      expect(sentBody).toContain("arena_event_loop_lag_max_ms 42.5");
+      expect(sentBody).toContain("arena_event_loop_lag_mean_ms 6.25");
+      expect(sentBody).toContain("arena_event_loop_lag_p99_ms 31");
+      expect(sentBody).toContain("arena_ws_connections_active 2");
+      expect(sentBody).toContain("arena_ws_events_handled_total 1");
+      expect(sentBody).toContain("arena_ws_events_rate_limited_total 1");
+      expect(sentBody).toContain("arena_ws_events_shed_total 1");
+      expect(sentBody).toContain("arena_ws_backpressure_active 0");
+      expect(sentBody).toContain("arena_active_rooms 4");
+    });
+
+    describe("metrics Integration/E2E", () => {
+      let app: NestFastifyApplication;
+      let originalNodeEnv: string | undefined;
+
+      const mockPrismaService = {
+        room: { count: vi.fn().mockResolvedValue(3) },
+        $queryRaw: vi.fn(),
+      };
+      const mockRedisService = {
+        get: vi.fn().mockResolvedValue("3"),
+        set: vi.fn().mockResolvedValue(undefined),
+        getClient: vi.fn().mockReturnValue({
+          ping: vi.fn().mockResolvedValue("PONG"),
+        }),
+      };
+      const mockCpuSampler = {
+        sample: vi.fn().mockReturnValue(10),
+      };
+      const mockEventLoopLag = {
+        sample: vi.fn().mockReturnValue(null),
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 310,
+          meanMs: 25,
+          p99Ms: 290,
+        }),
+      };
+      const mockCluster = {
+        nodeId: "test-node",
+        getLocalSocketCount: vi.fn().mockReturnValue(0),
+      };
+      const mockMatchOwnership = {
+        getOwnedMatchIds: vi.fn().mockReturnValue([]),
+        computeMaxSkew: vi.fn().mockResolvedValue(0),
+      };
+      const runtimeMetrics = new RuntimeMetricsService();
+      const mockAuthService = {
+        verifyToken: vi.fn((token: string) => {
+          if (token === "valid-admin-token") {
+            return { userId: "admin-1", username: "admin", role: Role.ADMIN };
+          }
+          if (token === "valid-user-token") {
+            return { userId: "user-1", username: "user", role: Role.GUEST };
+          }
+          throw new UnauthorizedException("Invalid or expired token");
+        }),
+      };
+
+      beforeAll(async () => {
+        originalNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = "test";
+
+        const moduleRef = await Test.createTestingModule({
+          controllers: [HealthController],
+          providers: [
+            { provide: PrismaService, useValue: mockPrismaService },
+            { provide: RedisService, useValue: mockRedisService },
+            { provide: CpuSamplerService, useValue: mockCpuSampler },
+            { provide: EventLoopLagService, useValue: mockEventLoopLag },
+            { provide: ClusterService, useValue: mockCluster },
+            { provide: MatchOwnershipService, useValue: mockMatchOwnership },
+            { provide: RuntimeMetricsService, useValue: runtimeMetrics },
+            { provide: AuthService, useValue: mockAuthService },
+            { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+            { provide: APP_GUARD, useClass: JwtAuthGuard },
+            { provide: APP_GUARD, useClass: RolesGuard },
+          ],
+        }).compile();
+
+        app = moduleRef.createNestApplication<NestFastifyApplication>(
+          new FastifyAdapter(),
+        );
+        app.setGlobalPrefix("api");
+        app.enableVersioning({ type: VersioningType.URI, defaultVersion: "1" });
+        await app.init();
+      });
+
+      beforeEach(() => {
+        delete process.env.METRICS_PUBLIC;
+        delete process.env.GATEWAY_OVERLOAD_LAG_MS;
+        mockRedisService.get.mockResolvedValue("3");
+        mockEventLoopLag.getCachedLagSnapshot.mockReturnValue({
+          maxMs: 310,
+          meanMs: 25,
+          p99Ms: 290,
+        });
+        mockAuthService.verifyToken.mockImplementation((token: string) => {
+          if (token === "valid-admin-token") {
+            return { userId: "admin-1", username: "admin", role: Role.ADMIN };
+          }
+          if (token === "valid-user-token") {
+            return { userId: "user-1", username: "user", role: Role.GUEST };
+          }
+          throw new UnauthorizedException("Invalid or expired token");
+        });
+      });
+
+      afterAll(async () => {
+        if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = originalNodeEnv;
+        await app.close();
+      });
+
+      it("returns 401 for anonymous requests when METRICS_PUBLIC is not enabled", async () => {
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health/metrics",
+        });
+        expect(res.statusCode).toBe(401);
+      });
+
+      it("returns 403 for non-admin users when METRICS_PUBLIC is not enabled", async () => {
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health/metrics",
+          headers: { authorization: "Bearer valid-user-token" },
+        });
+        expect(res.statusCode).toBe(403);
+      });
+
+      it("returns raw Prometheus text bypassing TransformInterceptor for admin requests", async () => {
+        runtimeMetrics.onSocketConnected("sock-1");
+        runtimeMetrics.recordWsEventHandled();
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health/metrics",
+          headers: { authorization: "Bearer valid-admin-token" },
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.headers["content-type"]).toBe(PROMETHEUS_CONTENT_TYPE);
+        expect(res.body.startsWith("# HELP ")).toBe(true);
+        expect(res.body).not.toContain('"success":true');
+        expect(res.body).toContain("arena_ws_connections_active 1");
+        expect(res.body).toContain("arena_ws_backpressure_active 1");
+        expect(res.body).toContain("arena_active_rooms 3");
+      });
+
+      it("allows unauthenticated Prometheus scraping when METRICS_PUBLIC=true", async () => {
+        process.env.METRICS_PUBLIC = "true";
+
+        const res = await app.inject({
+          method: "GET",
+          url: "/api/v1/health/metrics",
+        });
+
+        expect(res.statusCode).toBe(200);
+        expect(res.headers["content-type"]).toBe(PROMETHEUS_CONTENT_TYPE);
+        expect(res.body).toContain("arena_event_loop_lag_p99_ms 290");
+      });
+
+      it("falls back to cluster local socket count and runtimeMetrics backpressure when lag snapshot is null", async () => {
+        const {
+          prisma,
+          redis,
+          cpuSampler,
+          eventLoopLag,
+          cluster,
+          matchOwnership,
+        } = createController();
+        const controller = new HealthController(
+          prisma as never,
+          redis as never,
+          cpuSampler,
+          eventLoopLag as never,
+          cluster as never,
+          matchOwnership as never,
+        );
+        vi.mocked(cluster.getLocalSocketCount).mockReturnValue(7);
+        vi.mocked(redis.get).mockResolvedValue("4");
+        (
+          eventLoopLag as unknown as { getCachedLagSnapshot?: () => unknown }
+        ).getCachedLagSnapshot = vi.fn().mockReturnValue(null);
+
+        const sent: { body?: string; status?: number; header?: string } = {};
+        const reply = {
+          header: vi.fn((_k: string, v: string) => {
+            sent.header = v;
+            return reply;
+          }),
+          code: vi.fn((code: number) => {
+            sent.status = code;
+            return reply;
+          }),
+          send: vi.fn((body: string) => {
+            sent.body = body;
+            return reply;
+          }),
+        };
+
+        await controller.metrics(reply as never);
+
+        expect(sent.status).toBe(200);
+        expect(sent.header).toBe(PROMETHEUS_CONTENT_TYPE);
+        expect(sent.body).toContain("arena_ws_connections_active 7");
+        expect(sent.body).toContain("arena_ws_backpressure_active 0");
+        expect(sent.body).toContain("arena_event_loop_lag_p99_ms 0");
+        expect(sent.body).toContain("arena_active_rooms 4");
+
+        // With runtimeMetrics present and lag === null, falls back to metricsSnapshot.backpressureActive
+        const runtimeMetrics = new RuntimeMetricsService();
+        runtimeMetrics.setBackpressureActive(true);
+        const controllerWithMetrics = new HealthController(
+          prisma as never,
+          redis as never,
+          cpuSampler,
+          eventLoopLag as never,
+          cluster as never,
+          matchOwnership as never,
+          runtimeMetrics,
+        );
+        vi.mocked(redis.get).mockResolvedValue("4");
+        await controllerWithMetrics.metrics(reply as never);
+        expect(sent.body).toContain("arena_ws_backpressure_active 1");
       });
     });
   });

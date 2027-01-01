@@ -1,6 +1,6 @@
 "use client";
 
-import type { FC } from "react";
+import { useEffect, useState, type FC } from "react";
 import { useTranslations } from "next-intl";
 import { Gamepad } from "lucide-react";
 import { RoomStatus } from "@arena/shared";
@@ -12,6 +12,7 @@ interface LobbyStartControlsProps {
   canHostStart: boolean;
   roomStatus: RoomStatus;
   countdownRemainingSeconds: number;
+  countdownEndsAt?: number | null;
   onStart: () => void;
 }
 
@@ -30,19 +31,39 @@ export const LobbyStartControls: FC<LobbyStartControlsProps> = ({
   canHostStart,
   roomStatus,
   countdownRemainingSeconds,
+  countdownEndsAt,
   onStart,
 }) => {
   const t = useTranslations("lobby.startControls");
+  const [now, setNow] = useState(() => Date.now());
+  const isCountdownActive =
+    roomStatus === RoomStatus.COUNTDOWN && Boolean(countdownEndsAt);
+
+  useEffect(() => {
+    if (!isCountdownActive || !countdownEndsAt) {
+      return;
+    }
+    setNow(Date.now());
+    const interval = window.setInterval(() => {
+      setNow(Date.now());
+    }, 250);
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [isCountdownActive, countdownEndsAt]);
 
   if (!isHost || !isPrivateRoom) {
     return null;
   }
 
   const labelKey = ROOM_STATUS_LABEL_KEYS[roomStatus] ?? "waiting";
+  const displaySeconds = countdownEndsAt
+    ? Math.ceil(Math.max(countdownEndsAt - Math.max(now, Date.now()), 0) / 1000)
+    : countdownRemainingSeconds;
 
   const label =
     labelKey === "countdown"
-      ? t(labelKey, { seconds: countdownRemainingSeconds })
+      ? t(labelKey, { seconds: displaySeconds })
       : t(labelKey);
 
   return (

@@ -573,6 +573,34 @@ describe("DailyService", () => {
         expect(result.score).toBe(0);
       });
 
+      it("scales speed bonus proportionally by accuracy so 1/5 in 1s cannot beat 5/5 in 50s", async () => {
+        prisma.dailyAttempt.findUnique.mockResolvedValue(null);
+
+        startedAt(NOW_MS - 1_000);
+        const fastPartial = await service.submit(
+          "user-1",
+          submitInput([
+            { answer: "A", responseTimeMs: 1000 }, // correct
+            { answer: "wrong", responseTimeMs: 0 },
+            { answer: "wrong", responseTimeMs: 0 },
+            { answer: "wrong", responseTimeMs: 0 },
+            { answer: "wrong", responseTimeMs: 0 },
+          ]),
+        );
+
+        const rawFastBonus = Math.floor(
+          (DAILY_SPEED_BONUS_WINDOW_MS - 1_000) / DAILY_SPEED_BONUS_DIVISOR,
+        );
+        expect(fastPartial.score).toBe(
+          DAILY_SCORE_BASE_CORRECT + Math.floor((rawFastBonus * 1) / 5),
+        );
+
+        startedAt(NOW_MS - 50_000);
+        const slowPerfect = await service.submit("user-1", submitInput());
+
+        expect(fastPartial.score).toBeLessThan(slowPerfect.score);
+      });
+
       it("persists the server-measured elapsedMs", async () => {
         prisma.dailyAttempt.findUnique.mockResolvedValue(null);
         startedAt(NOW_MS - 12_000);

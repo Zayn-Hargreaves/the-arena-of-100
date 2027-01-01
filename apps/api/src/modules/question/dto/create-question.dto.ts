@@ -4,7 +4,7 @@ import { QuestionDifficulty, QuestionCategory } from "./get-questions.dto";
 
 // Define the base object schema separately so it can be partial()ed without effect/refinement issues in PATCH
 export const createQuestionObjectSchema = z.object({
-  content: z.string().min(10).max(1000),
+  content: z.string().trim().min(10).max(1000),
   options: z
     .array(z.string().min(1))
     .min(2)

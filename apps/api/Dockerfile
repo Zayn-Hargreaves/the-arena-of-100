@@ -100,6 +100,8 @@ RUN pnpm --filter @arena/api deploy /app/prod --prod --no-optional \
 # ---- runtime: production process ----
 FROM runtime-base AS runtime
 ENV NODE_ENV=production
+# Expand libuv worker pool from default 4 for DNS/crypto/zlib headroom under high concurrency.
+ENV UV_THREADPOOL_SIZE=16
 # main.ts reads all config from process.env (injected by compose), so no .env file is
 # baked into the image. `pnpm deploy /app/prod --prod` FLATTENS the deployed package
 # to the target root — the api's dist/ and package.json land directly under

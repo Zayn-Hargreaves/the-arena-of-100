@@ -28,7 +28,7 @@ export interface CardSlice {
   ) => void;
   dismissCardOffer: () => void;
   clearResolvedCardEffect: () => void;
-  consumeSecondChance: (playerId?: string) => void;
+  consumeSecondChance: (playerId?: string, roundNo?: number) => void;
 }
 
 export const createCardSlice: StateCreator<SocketState, [], [], CardSlice> = (
@@ -131,7 +131,7 @@ export const createCardSlice: StateCreator<SocketState, [], [], CardSlice> = (
     }));
   },
 
-  consumeSecondChance: (playerId?: string) => {
-    set((state) => applyConsumeSecondChance(state, playerId));
+  consumeSecondChance: (playerId?: string, roundNo?: number) => {
+    set((state) => applyConsumeSecondChance(state, playerId, roundNo));
   },
 });

@@ -23,6 +23,8 @@ type FakeStateInput = Partial<{
   roundResultStartedAt: number | null;
   startedAt: number | null;
   survivingPlayerIds: string[];
+  winnerId: string | null;
+  terminationReason?: "ADMIN" | "NATURAL";
 }>;
 
 /**
@@ -44,7 +46,10 @@ function fakeStateMachine(
     players: new Map(),
     survivingPlayerIds: input.survivingPlayerIds ?? ["p1", "p2"],
     eliminatedPlayerIds: [],
-    winnerId: null,
+    winnerId: input.winnerId ?? null,
+    ...(input.terminationReason !== undefined
+      ? { terminationReason: input.terminationReason }
+      : {}),
     startedAt: input.startedAt ?? 0,
     endedAt: null,
     phaseEndsAt: input.phaseEndsAt ?? null,
@@ -90,6 +95,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     ownership = {
       assertOwnership: vi.fn().mockResolvedValue(true),
       release: vi.fn().mockResolvedValue(undefined),
+      handoffForRecovery: vi.fn().mockResolvedValue(undefined),
     } as unknown as MatchOwnershipService;
 
     disposeCommandStream = vi.fn().mockResolvedValue(undefined);
@@ -193,8 +199,22 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     expect((runner as any).timers.hasTimers("match-1")).toBe(false);
   });
 
-  it("FINISHED: disposes the runtime and releases the lease, arming nothing", async () => {
-    const sm = fakeStateMachine({ status: MatchStatus.FINISHED });
+  it("FINISHED: commits DB finishMatch before releasing the lease and disposing stream, arming nothing", async () => {
+    const sm = fakeStateMachine({
+      status: MatchStatus.FINISHED,
+      winnerId: "p-win",
+    });
+    const callOrder: string[] = [];
+    vi.mocked(matchService.finishMatch).mockImplementationOnce(async () => {
+      callOrder.push("finishMatch");
+      return {} as any;
+    });
+    ownership.release.mockImplementationOnce(async () => {
+      callOrder.push("release");
+    });
+    disposeCommandStream.mockImplementationOnce(async () => {
+      callOrder.push("disposeCommandStream");
+    });
     const executeRoundSpy = vi
       .spyOn(runner as any, "executeRound")
       .mockResolvedValue(undefined);
@@ -207,6 +227,18 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
 
     await runner.resumeMatchLoop("match-1", sm, "room-1", mockServer);
 
+    expect(matchService.finishMatch).toHaveBeenCalledWith(
+      "match-1",
+      "p-win",
+      "room-1",
+      false,
+      true,
+    );
+    expect(callOrder).toEqual([
+      "finishMatch",
+      "release",
+      "disposeCommandStream",
+    ]);
     expect(ownership.release).toHaveBeenCalledWith("match-1");
     expect((runner as any).timers.hasTimers("match-1")).toBe(false);
     // B4b: terminal resume drops match:cmd / match:applied consumers + keys.
@@ -214,6 +246,60 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     expect(executeRoundSpy).not.toHaveBeenCalled();
     expect(endRoundSpy).not.toHaveBeenCalled();
     expect(checkMatchEndSpy).not.toHaveBeenCalled();
+  });
+
+  it("FINISHED: preserves lease, match:active, and stream when DB finishMatch rejects during recovery", async () => {
+    const sm = fakeStateMachine({
+      status: MatchStatus.FINISHED,
+      winnerId: "p-win",
+    });
+    vi.mocked(matchService.finishMatch).mockRejectedValueOnce(
+      new Error("db unavailable"),
+    );
+
+    await expect(
+      runner.resumeMatchLoop("match-1", sm, "room-1", mockServer),
+    ).rejects.toThrow("db unavailable");
+
+    expect(ownership.release).not.toHaveBeenCalled();
+    expect(disposeCommandStream).not.toHaveBeenCalled();
+  });
+
+  it("FINISHED (ADMIN termination): forces winnerId null and isAdminTermination true during recovery", async () => {
+    const sm = fakeStateMachine({
+      status: MatchStatus.FINISHED,
+      winnerId: "p-win",
+      terminationReason: "ADMIN",
+    });
+
+    await runner.resumeMatchLoop("match-1", sm, "room-1", mockServer);
+
+    expect(matchService.finishMatch).toHaveBeenCalledWith(
+      "match-1",
+      null,
+      "room-1",
+      true,
+      true,
+    );
+    expect(ownership.release).toHaveBeenCalledWith("match-1");
+    expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
+  });
+
+  it("FINISHED (empty roomId): throws with lease held so recovery coordinator can retry/dead-letter", async () => {
+    const sm = fakeStateMachine({
+      status: MatchStatus.FINISHED,
+      winnerId: "p-win",
+      terminationReason: "ADMIN",
+    });
+
+    await expect(
+      runner.resumeMatchLoop("match-1", sm, "", mockServer),
+    ).rejects.toThrow(/roomId is empty/);
+
+    expect(matchService.finishMatch).not.toHaveBeenCalled();
+    expect(ownership.release).not.toHaveBeenCalled();
+    expect(disposeCommandStream).not.toHaveBeenCalled();
+    expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
   });
 
   it("unexpected status (CREATED): disposes command stream without arming timers", async () => {
@@ -424,6 +510,17 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     ];
     (sm as unknown as { pickCard: typeof pickCard }).pickCard = pickCard;
     (sm as unknown as { serialize: () => string }).serialize = () => "{}";
+    (
+      sm as unknown as {
+        captureStateCheckpoint: () => Record<string, unknown>;
+        restoreStateCheckpoint: () => void;
+      }
+    ).captureStateCheckpoint = () => ({});
+    (
+      sm as unknown as {
+        restoreStateCheckpoint: () => void;
+      }
+    ).restoreStateCheckpoint = () => {};
     vi.mocked(matchService.getStateMachine).mockResolvedValue(sm);
 
     await runner.resumeMatchLoop("match-1", sm, "room-1", mockServer);

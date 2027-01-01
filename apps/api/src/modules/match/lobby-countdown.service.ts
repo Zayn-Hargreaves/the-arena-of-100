@@ -1057,7 +1057,15 @@ export class LobbyCountdownService implements OnModuleInit, OnModuleDestroy {
 
     await this.clearLobbyCountdown(roomId, countdown?.timer);
 
-    await this.roomService.updateRoomStatus(roomId, RoomStatus.WAITING);
+    const updated = await this.roomService.updateRoomStatus(
+      roomId,
+      RoomStatus.WAITING,
+      null,
+      { expectedStatus: RoomStatus.COUNTDOWN, expectedCurrentMatchId: null },
+    );
+    if (!updated) {
+      return;
+    }
     emitWaitingRoomState(roomId, server, "PLAYER_LEFT", RoomStatus.WAITING);
   }
 }

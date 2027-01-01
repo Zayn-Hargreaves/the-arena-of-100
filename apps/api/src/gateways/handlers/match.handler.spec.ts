@@ -781,6 +781,117 @@ describe("MatchHandler", () => {
       });
       expect(mockMachine.getSnapshot).not.toHaveBeenCalled();
     });
+
+    it("sanitizes private fields from EVENT_BATCH delta events for non-target requester", async () => {
+      const mockMachine = {
+        getSnapshot: vi.fn(),
+        getState: vi.fn().mockReturnValue({ roomId: "r1" }),
+        getHeadSeqNo: vi.fn().mockReturnValue(6),
+        getFloorSeqNo: vi.fn().mockReturnValue(1),
+        getDelta: vi.fn().mockReturnValue([
+          {
+            id: "m1:2",
+            type: "CARD_RESOLVED",
+            timestamp: 100,
+            seqNo: 2,
+            payload: {
+              targetPlayerIds: ["u2"],
+              effect: {
+                kind: "OPTION_DISABLE",
+                indexes: [1, 3],
+                count: 2,
+                availableAtResolution: 4,
+                durationMs: 3000,
+              },
+            },
+          },
+          {
+            id: "m1:3",
+            type: "CARD_OFFER",
+            timestamp: 101,
+            seqNo: 3,
+            payload: {
+              playerId: "u2",
+              offeredCardIds: ["CB-1"],
+              seedUsed: "s",
+            },
+          },
+          {
+            id: "m1:4",
+            type: "CARD_PICKED",
+            timestamp: 102,
+            seqNo: 4,
+            payload: { playerId: "u2", selectedCardId: "CB-1" },
+          },
+          {
+            id: "m1:5",
+            type: "CLASS_ASSIGNED",
+            timestamp: 103,
+            seqNo: 5,
+            payload: {
+              seedUsed: "secret-seed",
+              assignments: [
+                { playerId: "u1", classId: "STRATEGIST" },
+                { playerId: "u2", classId: "TANK" },
+              ],
+            },
+          },
+          {
+            id: "m1:6",
+            type: "ANSWER_SUBMITTED",
+            timestamp: 104,
+            seqNo: 6,
+            payload: { playerId: "u2", isCorrect: true },
+          },
+        ]),
+      };
+      vi.mocked(matchService.getStateMachine).mockResolvedValue(
+        mockMachine as any,
+      );
+
+      await handler.handleRequestSnapshot(client, {
+        matchId: "m1",
+        lastSeenSeqNo: 1,
+      });
+
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.EVENT_BATCH, {
+        matchId: "m1",
+        events: [
+          {
+            id: "m1:2",
+            type: "CARD_RESOLVED",
+            timestamp: 100,
+            seqNo: 2,
+            payload: {
+              targetPlayerIds: ["u2"],
+              effect: {
+                kind: "OPTION_DISABLE",
+                indexes: [],
+                count: 2,
+                availableAtResolution: 4,
+                durationMs: 3000,
+              },
+            },
+          },
+          {
+            id: "m1:5",
+            type: "CLASS_ASSIGNED",
+            timestamp: 103,
+            seqNo: 5,
+            payload: {
+              assignments: [{ playerId: "u1", classId: "STRATEGIST" }],
+            },
+          },
+          {
+            id: "m1:6",
+            type: "ANSWER_SUBMITTED",
+            timestamp: 104,
+            seqNo: 6,
+            payload: { playerId: "u2" },
+          },
+        ],
+      });
+    });
   });
 
   describe("handleCardPick", () => {
@@ -859,6 +970,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.MATCH_NOT_FOUND,
         message: ERROR_MESSAGES[ErrorCode.MATCH_NOT_FOUND],
         failedEvent: ClientEvent.CARD_PICK,
+        matchId: pickPayload.matchId,
         commandId: pickPayload.commandId,
       });
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
@@ -1007,6 +1119,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
         failedEvent: ClientEvent.CARD_PICK,
+        matchId: pickPayload.matchId,
         commandId: pickPayload.commandId,
       });
     });
@@ -1213,6 +1326,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.MATCH_NOT_FOUND,
         message: ERROR_MESSAGES[ErrorCode.MATCH_NOT_FOUND],
         failedEvent: ClientEvent.CARD_PLAY,
+        matchId: playPayload.matchId,
         commandId: playPayload.commandId,
       });
       expect(matchService.getStateMachine).not.toHaveBeenCalled();
@@ -1284,6 +1398,7 @@ describe("MatchHandler", () => {
         code: ErrorCode.INTERNAL_ERROR,
         message: ERROR_MESSAGE_KEYS[ErrorCode.INTERNAL_ERROR],
         failedEvent: ClientEvent.CARD_PLAY,
+        matchId: playPayload.matchId,
         commandId: playPayload.commandId,
       });
     });

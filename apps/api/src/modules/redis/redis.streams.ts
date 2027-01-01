@@ -35,6 +35,33 @@ export interface BlockingReaderPoolRefs {
   getLastWaiterDepth: () => number;
 }
 
+function mintBlockingReader(client: Redis, logger: Logger): Redis {
+  const minted = client.duplicate({
+    maxRetriesPerRequest: null,
+    commandTimeout: undefined,
+    // Re-enable resend on blocking XREADGROUP duplicates because ioredis drops
+    // prevCommandQueue without rejecting when autoResendUnfulfilledCommands is false,
+    // which would hang indefinite BLOCK readers across reconnects.
+    autoResendUnfulfilledCommands: true,
+  });
+  // Log-only error listener so a mid-BLOCK socket error on a fresh
+  // duplicate does not surface as an unhandled EventEmitter warning. The
+  // minted instance is added to inUse exactly once, after the listener is
+  // attached, preserving the idle+in-use ≤ MAX invariant.
+  // `maxRetriesPerRequest: null` and `commandTimeout: undefined` keep
+  // XREADGROUP BLOCK (including indefinite BLOCK 0) from being aborted
+  // by the primary client's retry or command-timeout policy; finite
+  // `blockMs` reads are already bounded by `xreadgroup`'s grace ceiling.
+  minted.on("error", (err) => {
+    logger.warn(
+      `blocking reader error (mid-XREADGROUP): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  });
+  return minted;
+}
+
 /**
  * Acquire a blocking reader. Idle first; mint only while idle+in-use is
  * below MAX; otherwise wait until a reader is released (or abort/shutdown).
@@ -55,29 +82,7 @@ export function acquireBlockingReader(
     return Promise.resolve(idle);
   }
   if (refs.inUse.size < BLOCKING_READER_POOL_MAX) {
-    const minted = client.duplicate({
-      maxRetriesPerRequest: null,
-      commandTimeout: undefined,
-      // Re-enable resend on blocking XREADGROUP duplicates because ioredis drops
-      // prevCommandQueue without rejecting when autoResendUnfulfilledCommands is false,
-      // which would hang indefinite BLOCK readers across reconnects.
-      autoResendUnfulfilledCommands: true,
-    });
-    // Log-only error listener so a mid-BLOCK socket error on a fresh
-    // duplicate does not surface as an unhandled EventEmitter warning. The
-    // minted instance is added to inUse exactly once, after the listener is
-    // attached, preserving the idle+in-use ≤ MAX invariant.
-    // `maxRetriesPerRequest: null` and `commandTimeout: undefined` keep
-    // XREADGROUP BLOCK (including indefinite BLOCK 0) from being aborted
-    // by the primary client's retry or command-timeout policy; finite
-    // `blockMs` reads are already bounded by `xreadgroup`'s grace ceiling.
-    minted.on("error", (err) => {
-      logger.warn(
-        `blocking reader error (mid-XREADGROUP): ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    });
+    const minted = mintBlockingReader(client, logger);
     refs.inUse.add(minted);
     return Promise.resolve(minted);
   }
@@ -165,6 +170,8 @@ export function releaseBlockingReader(
 export function discardBlockingReader(
   refs: BlockingReaderPoolRefs,
   reader: Redis,
+  client?: Redis,
+  logger?: Logger,
 ): void {
   refs.inUse.delete(reader);
   try {
@@ -172,6 +179,37 @@ export function discardBlockingReader(
   } catch {
     void reader.quit().catch(() => undefined);
   }
+  if (refs.isShuttingDown() || refs.waiters.length === 0) {
+    return;
+  }
+  if (refs.inUse.size >= BLOCKING_READER_POOL_MAX) {
+    return;
+  }
+  const waiter = refs.waiters.shift();
+  if (!waiter) return;
+  refs.setLastWaiterDepth(refs.waiters.length);
+  const idle = refs.pool.pop();
+  if (idle) {
+    refs.inUse.add(idle);
+    waiter.resolve(idle);
+    return;
+  }
+  if (client && logger) {
+    try {
+      const replacement = mintBlockingReader(client, logger);
+      refs.inUse.add(replacement);
+      waiter.resolve(replacement);
+    } catch (err) {
+      logger.warn(
+        `discardBlockingReader: failed to mint replacement reader: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      waiter.resolve(null);
+    }
+    return;
+  }
+  waiter.resolve(null);
 }
 
 function parseStreamReply(
@@ -256,15 +294,20 @@ export async function xreadgroup(
   if (!reader) return [];
   let failed = false;
   let interrupted = false;
+  let ended = false;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const onInterrupt = () => {
     interrupted = true;
+  };
+  const onEnd = () => {
+    interrupted = true;
+    ended = true;
   };
   const detachInterruptListeners = () => {
     if (typeof reader.removeListener !== "function") return;
     reader.removeListener("close", onInterrupt);
     reader.removeListener("reconnecting", onInterrupt);
-    reader.removeListener("end", onInterrupt);
+    reader.removeListener("end", onEnd);
   };
 
   try {
@@ -276,7 +319,7 @@ export async function xreadgroup(
     if (typeof reader.on === "function") {
       reader.on("close", onInterrupt);
       reader.on("reconnecting", onInterrupt);
-      reader.on("end", onInterrupt);
+      reader.on("end", onEnd);
     }
 
     const readPromise = reader.xreadgroup(
@@ -326,7 +369,7 @@ export async function xreadgroup(
     return parseStreamReply(reply, stream);
   } catch (err) {
     failed = true;
-    discardBlockingReader(refs, reader);
+    discardBlockingReader(refs, reader, redis.getClient(), redis.getLogger());
     const errMsg = err instanceof Error ? err.message : String(err);
     redis
       .getLogger()
@@ -341,7 +384,18 @@ export async function xreadgroup(
   } finally {
     detachInterruptListeners();
     if (timeoutId !== undefined) clearTimeout(timeoutId);
-    if (!failed) releaseBlockingReader(refs, reader);
+    if (!failed) {
+      if (ended) {
+        discardBlockingReader(
+          refs,
+          reader,
+          redis.getClient(),
+          redis.getLogger(),
+        );
+      } else {
+        releaseBlockingReader(refs, reader);
+      }
+    }
   }
 }
 

@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand";
 import {
   ClientEvent,
+  ErrorCode,
   ServerEvent,
   type EliminationReason,
   type ErrorPayload,
@@ -26,6 +27,7 @@ import {
 } from "../updaters/card.updaters";
 import {
   enqueuePendingTopicVoteCommand,
+  getSnapshotRequestCancelEpoch,
   recordPendingSecondChanceConsumption,
   recordRequestedSnapshotMatch,
 } from "../socket-store.state-maps";
@@ -130,7 +132,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     }
     set((state) => ({
       ...(hasExistingSubmission
-        ? applyConsumeSecondChance(state, currentUserId ?? undefined)
+        ? applyConsumeSecondChance(state, currentUserId ?? undefined, roundNo)
         : {}),
       pendingAnswer: { matchId, roundNo, answer, submissionId },
     }));
@@ -149,6 +151,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     matchId: string,
     lastSeenSeqNo: number,
     fallbackSnapshot?: SnapshotPayload,
+    options?: { allowRoomMismatch?: boolean },
   ) => {
     const socket = get().socket;
     if (!socket) return;
@@ -161,24 +164,41 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
       lastSeenSeqNo,
     });
 
-    if (!fallbackSnapshot) return;
-
     const TIMEOUT_MS = 5000;
+    const MAX_RATE_LIMIT_RETRIES = 3;
+    const startCancelEpoch = getSnapshotRequestCancelEpoch();
     let resolved = false;
+    let retryAttempts = 0;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let retryTimerId: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
       resolved = true;
       if (timeoutId) clearTimeout(timeoutId);
+      if (retryTimerId) clearTimeout(retryTimerId);
       socket.off(ServerEvent.EVENT_BATCH, handleMatchEvent);
       socket.off(ServerEvent.SNAPSHOT, handleMatchEvent);
       socket.off(ServerEvent.ERROR, handleError);
       socket.off("disconnect", handleDisconnect);
     };
 
+    const armTimeout = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        if (!resolved) {
+          debugLog(
+            `⏱️ Delta request for match ${matchId} timed out after ${TIMEOUT_MS}ms.`,
+          );
+          applyFallback();
+        }
+      }, TIMEOUT_MS);
+    };
+
     const applyFallback = () => {
       if (resolved) return;
       cleanup();
+
+      if (!fallbackSnapshot) return;
 
       // Ignore fallback from a previous socket generation after reconnect churn.
       if (get().socket !== socket) return;
@@ -188,6 +208,7 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
         set((state) =>
           applySnapshotState(state, fallbackSnapshot, {
             preserveMyVotedTopic: true,
+            allowRoomMismatch: options?.allowRoomMismatch,
           }),
         );
         console.warn(
@@ -205,13 +226,66 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
 
     const handleError = (data: ErrorPayload) => {
       if (get().socket !== socket) return;
-      // Only fall back on errors tied to this snapshot request.
+      // Only handle errors tied to this snapshot request.
       // Unrelated ERRORs (e.g. SUBMIT_ANSWER or another match's REQUEST_SNAPSHOT)
       // must not clobber match state.
       if (
         data.failedEvent === ClientEvent.REQUEST_SNAPSHOT &&
         (data.matchId === undefined || data.matchId === matchId)
       ) {
+        const activeMatchId =
+          get().room?.currentMatchId ?? get().match?.id ?? null;
+        if (
+          !options?.allowRoomMismatch &&
+          activeMatchId !== null &&
+          activeMatchId !== matchId
+        ) {
+          cleanup();
+          return;
+        }
+        if (
+          data.code === ErrorCode.RATE_LIMITED &&
+          retryAttempts < MAX_RATE_LIMIT_RETRIES
+        ) {
+          const attempt = retryAttempts++;
+          const baseDelayMs = 500 * 2 ** attempt;
+          const delayMs = Math.round(
+            baseDelayMs * (0.75 + Math.random() * 0.5),
+          );
+          if (retryTimerId) clearTimeout(retryTimerId);
+          armTimeout();
+          retryTimerId = setTimeout(() => {
+            retryTimerId = null;
+            if (resolved || get().socket !== socket) {
+              return;
+            }
+            if (!socket.connected) {
+              cleanup();
+              return;
+            }
+            const nextActiveMatchId =
+              get().room?.currentMatchId ?? get().match?.id ?? null;
+            if (
+              getSnapshotRequestCancelEpoch() !== startCancelEpoch ||
+              (!options?.allowRoomMismatch &&
+                nextActiveMatchId !== null &&
+                nextActiveMatchId !== matchId)
+            ) {
+              cleanup();
+              return;
+            }
+            recordRequestedSnapshotMatch(matchId);
+            emitIfConnected(socket, ClientEvent.REQUEST_SNAPSHOT, {
+              matchId,
+              lastSeenSeqNo:
+                get().match?.id === matchId
+                  ? get().lastSeenSeqNo
+                  : lastSeenSeqNo,
+            });
+            armTimeout();
+          }, delayMs);
+          return;
+        }
         applyFallback();
       }
     };
@@ -229,13 +303,6 @@ export const createMatchSlice: StateCreator<SocketState, [], [], MatchSlice> = (
     socket.on(ServerEvent.ERROR, handleError);
     socket.on("disconnect", handleDisconnect);
 
-    timeoutId = setTimeout(() => {
-      if (!resolved) {
-        debugLog(
-          `⏱️ Delta request for match ${matchId} timed out after ${TIMEOUT_MS}ms.`,
-        );
-        applyFallback();
-      }
-    }, TIMEOUT_MS);
+    armTimeout();
   },
 });

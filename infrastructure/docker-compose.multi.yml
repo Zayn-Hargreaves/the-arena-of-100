@@ -32,7 +32,7 @@ x-api-common: &api-common
   environment: &api-env
     NODE_ENV: production
     PORT: "3001"
-    DATABASE_URL: postgresql://arena:arena123@postgres:5432/arena_of_100
+    DATABASE_URL: ${DATABASE_URL:-postgresql://arena:arena123@postgres:5432/arena_of_100}
     REDIS_URL: redis://redis:6379
     JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
     # JWT_EXPIRES_IN accepts a duration string ("24h"); REFRESH_EXPIRES_IN
@@ -50,9 +50,11 @@ x-api-common: &api-common
     # test ever opens a socket. This is a load-test-only ceiling.
     THROTTLE_LIMIT: ${THROTTLE_LIMIT:-100000}
     THROTTLE_TTL_MS: ${THROTTLE_TTL_MS:-60000}
-    # Per-node Postgres pool. Cluster total = 3 x this, and it must stay under
+    # Per-node Postgres pool. Cluster total = 6 x this, and it must stay under
     # the postgres service's max_connections (below) minus reserved slots.
     DB_POOL_MAX: ${DB_POOL_MAX:-10}
+    NODE_OPTIONS: ${NODE_OPTIONS:---max-old-space-size=1024}
+    UV_THREADPOOL_SIZE: ${UV_THREADPOOL_SIZE:-16}
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }
@@ -88,9 +90,19 @@ services:
     command:
       - postgres
       - -c
-      - max_connections=${PG_MAX_CONNECTIONS:-100}
+      - max_connections=${PG_MAX_CONNECTIONS:-150}
       - -c
-      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - shared_buffers=${PG_SHARED_BUFFERS:-256MB}
+      - -c
+      - work_mem=${PG_WORK_MEM:-8MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-768MB}
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - statement_timeout=${PG_STATEMENT_TIMEOUT:-5000}
     ports:
       - "127.0.0.1:5442:5432" # distinct host port so it can coexist with the dev stack (:5432)
     healthcheck:
@@ -131,6 +143,7 @@ services:
     restart: "no"
     environment:
       DATABASE_URL: postgresql://arena:arena123@postgres:5432/arena_of_100
+      PGOPTIONS: "-c statement_timeout=0"
     depends_on:
       postgres: { condition: service_healthy }
     command:
@@ -235,3 +248,50 @@ services:
       api4: { condition: service_healthy }
       api5: { condition: service_healthy }
       api6: { condition: service_healthy }
+
+  # Optional transaction-mode connection pooler (opt in with `--profile pgbouncer`
+  # and `DATABASE_URL=postgresql://arena:arena123@pgbouncer:6432/arena_of_100`).
+  # `migrate` intentionally stays pointed at `postgres:5432` for DDL/CONCURRENTLY indexes.
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.2-p0
+    container_name: arena-multi-pgbouncer
+    restart: unless-stopped
+    profiles: ["pgbouncer"]
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: arena
+      DB_PASSWORD: arena123
+      DB_NAME: arena_of_100
+      LISTEN_PORT: "6432"
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-500}
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-40}
+      MIN_POOL_SIZE: ${PGBOUNCER_MIN_POOL_SIZE:-10}
+      RESERVE_POOL_SIZE: ${PGBOUNCER_RESERVE_POOL_SIZE:-10}
+      RESERVE_POOL_TIMEOUT: ${PGBOUNCER_RESERVE_POOL_TIMEOUT:-3}
+      MAX_DB_CONNECTIONS: ${PGBOUNCER_MAX_DB_CONNECTIONS:-60}
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,statement_timeout
+      ADMIN_USERS: arena
+    ports:
+      - "127.0.0.1:6432:6432"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-p",
+          "6432",
+          "-U",
+          "arena",
+          "-d",
+          "arena_of_100",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres: { condition: service_healthy }

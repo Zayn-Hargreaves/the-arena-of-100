@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { getAuditEvents } from "@/lib/api/audit";
 import type { AuditEvent, AuditEventsResponse } from "@arena/shared";
 import { useSocketStore } from "@/stores/socket-store";
@@ -96,7 +96,8 @@ export function useAuditEvents({
   pageSize = 50,
   enabled = true,
 }: UseAuditEventsOptions = {}): UseAuditEventsResult {
-  const accessToken = useSocketStore((state) => state.accessToken);
+  const userId = useSocketStore((state) => state.userId);
+  const hasAccessToken = useSocketStore((state) => Boolean(state.accessToken));
 
   const [page, setPage] = useState(0);
   const [filters, setFilters] = useState<AuditFilters>(EMPTY_FILTERS);
@@ -104,11 +105,12 @@ export function useAuditEvents({
   const offset = page * pageSize;
 
   const query = useQuery<AuditEventsResponse>({
-    // accessToken is part of the key so switching admin identity
-    // refetches rather than serving another admin's cached page.
-    queryKey: ["admin", "audit-events", accessToken, pageSize, offset, filters],
-    queryFn: () =>
-      getAuditEvents(
+    // userId separates cached pages per admin identity without putting
+    // the accessToken secret in the React Query cache key.
+    queryKey: ["admin", "audit-events", userId, pageSize, offset, filters],
+    queryFn: () => {
+      const token = useSocketStore.getState().accessToken;
+      return getAuditEvents(
         {
           limit: pageSize,
           offset,
@@ -118,11 +120,13 @@ export function useAuditEvents({
           createdAfter: toIsoBound(filters.createdAfter),
           createdBefore: toIsoBound(filters.createdBefore),
         },
-        accessToken ?? undefined,
-      ),
-    enabled: enabled && Boolean(accessToken),
+        token ?? undefined,
+      );
+    },
+    enabled: enabled && hasAccessToken,
     staleTime: 15_000,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === userId ? previousData : undefined,
   });
 
   const total = query.data?.total ?? 0;
@@ -160,7 +164,7 @@ export function useAuditEvents({
   // wouldn't fire.
   const queryRefetch = query.refetch;
   const refetch = () => {
-    if (!enabled || !accessToken) return;
+    if (!enabled || !hasAccessToken) return;
     void queryRefetch();
   };
 

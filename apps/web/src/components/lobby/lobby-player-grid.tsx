@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, type FC } from "react";
+import React, { useState, useEffect, useMemo, type FC } from "react";
 import { useTranslations } from "next-intl";
 import { Users, Crown, Sparkles, UserCheck, Loader2 } from "lucide-react";
 import { Avatar } from "@/components/ui/avatar";
@@ -34,7 +34,7 @@ const PLACEHOLDER_SLOT_KEYS = [
   "placeholder-slot-5",
 ];
 
-export const LobbyPlayerGrid: FC<LobbyPlayerGridProps> = ({
+const LobbyPlayerGridInner: FC<LobbyPlayerGridProps> = ({
   players,
   currentUserId,
   hostId,
@@ -58,23 +58,31 @@ export const LobbyPlayerGrid: FC<LobbyPlayerGridProps> = ({
     }
   }, []);
 
-  const getPlayerAvatar = (player: LobbyPlayer): AvatarOption => {
-    if (player.id === currentUserId) {
-      return selfAvatar;
+  const avatarByPlayerId = useMemo(() => {
+    const map = new Map<string, AvatarOption>();
+    for (const player of players) {
+      if (player.id === currentUserId) {
+        map.set(player.id, selfAvatar);
+        continue;
+      }
+      let hash = 0;
+      for (const char of player.name) {
+        hash += char.codePointAt(0) ?? 0;
+      }
+      const index = Math.abs(hash) % avatars.length;
+      const avatar = avatars[index] ?? avatars[0]!;
+      map.set(player.id, findAvatarBySeed(avatar.seed));
     }
+    return map;
+  }, [players, currentUserId, selfAvatar]);
 
-    let hash = 0;
-    for (const char of player.name) {
-      hash += char.codePointAt(0) ?? 0;
-    }
-    const index = Math.abs(hash) % avatars.length;
-    const avatar = avatars[index] ?? avatars[0]!;
-    return findAvatarBySeed(avatar.seed);
-  };
-
-  // Calculate dynamic placeholder slots to fill the arena grid nicely (minimum 6 slots)
+  // Calculate dynamic placeholder slots to fill the arena grid nicely (minimum 6 slots, capped by room capacity)
   const minSlots = 6;
-  const placeholderCount = Math.max(0, Math.min(minSlots - players.length, 5));
+  const effectiveCapacity = capacity ?? GAME_CONFIG.MAX_PLAYERS;
+  const placeholderCount = Math.max(
+    0,
+    Math.min(minSlots - players.length, effectiveCapacity - players.length, 5),
+  );
 
   if (players.length === 0) {
     return (
@@ -93,7 +101,7 @@ export const LobbyPlayerGrid: FC<LobbyPlayerGridProps> = ({
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5">
       {players.map((player) => {
-        const playerAvatar = getPlayerAvatar(player);
+        const playerAvatar = avatarByPlayerId.get(player.id) ?? selfAvatar;
         const isCurrent = player.id === currentUserId;
         const isPlayerHost = player.id === hostId;
 
@@ -215,3 +223,5 @@ export const LobbyPlayerGrid: FC<LobbyPlayerGridProps> = ({
     </div>
   );
 };
+
+export const LobbyPlayerGrid = React.memo(LobbyPlayerGridInner);

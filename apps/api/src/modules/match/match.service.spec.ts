@@ -1,5 +1,6 @@
 import {
   MatchService,
+  answerHashKey,
   matchCacheKey,
   matchRoomCacheKey,
   matchGenerationKey,
@@ -82,7 +83,9 @@ describe("MatchService", () => {
       incr: vi.fn().mockResolvedValue(1),
       eval: vi.fn().mockResolvedValue(1),
       fencedStateSet: vi.fn().mockResolvedValue("APPLIED"),
+      fencedAnswerHset: vi.fn().mockResolvedValue("APPLIED"),
       fencedStateDelete: vi.fn().mockResolvedValue(true),
+      hgetall: vi.fn().mockResolvedValue({}),
       setIfGenMatches: vi.fn().mockResolvedValue(true),
     } as unknown as RedisService;
     // B2c: default to "not owned by this node" so persistStateMachine takes the
@@ -252,11 +255,26 @@ describe("MatchService", () => {
       expect(sm).toBeUndefined();
     });
 
-    it("returns undefined and cleans up on corrupted Redis data", async () => {
+    it("returns undefined and cleans up via fencedStateDelete on corrupted Redis data when owner", async () => {
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValueOnce({
+        leaseValue: "node-a:1",
+        fence: 1,
+      });
       vi.mocked(redis.get).mockResolvedValue("invalid json{{{");
       const sm = await service.getStateMachine("bad");
       expect(sm).toBeUndefined();
-      expect(redis.del).toHaveBeenCalledWith("match:state:bad");
+      expect(redis.fencedStateDelete).toHaveBeenCalledWith(
+        "match:owner:bad",
+        "match:fence:bad",
+        "match:state:bad",
+        "match:state-revision:bad",
+        {
+          leaseValue: "node-a:1",
+          expectedFence: 1,
+          answerHashKey: answerHashKey("bad"),
+        },
+      );
+      expect(redis.del).not.toHaveBeenCalled();
     });
 
     // L3 coverage: rehydrateCorrectAnswer runs when getStateMachine
@@ -338,13 +356,9 @@ describe("MatchService", () => {
       // answer attached (L3 re-attach).
       const restoredRound = sm!.getCurrentRound();
       expect(restoredRound).not.toBeNull();
-      // The `correctAnswer` field is internal on the round
-      // shape; verify it via the typed access.
-      const internalAnswer = (
-        restoredRound as unknown as {
-          correctAnswer: string;
-        }
-      ).correctAnswer;
+      // The `correctAnswer` field is omitted from `getCurrentRound()` and
+      // exposed exclusively via the server-only `getCorrectAnswer()` accessor.
+      const internalAnswer = sm!.getCorrectAnswer();
       expect(internalAnswer).toBe("A");
     });
 
@@ -1790,14 +1804,15 @@ describe("MatchService", () => {
 
       // Redis cleanup ran only on the winner's path — the winner reaches
       // the post-transaction block which deletes stateKey + revisionKey
-      // + 2 short-lived cache keys (4 calls total). The loser returns early on `count: 0` before
-      // touching Redis, so the total delta is exactly the winner's 4
+      // + answerHashKey + 2 short-lived cache keys (5 calls total). The loser returns early on `count: 0` before
+      // touching Redis, so the total delta is exactly the winner's 5
       // calls (no doubling).
-      expect(redisDelAfter - redisDelBefore).toBe(4);
+      expect(redisDelAfter - redisDelBefore).toBe(5);
       expect(redis.del).toHaveBeenCalledWith("match:state:m_concurrent");
       expect(redis.del).toHaveBeenCalledWith(
         "match:state-revision:m_concurrent",
       );
+      expect(redis.del).toHaveBeenCalledWith("match:answers:m_concurrent");
       expect(redis.del).toHaveBeenCalledWith(matchCacheKey("m_concurrent"));
       expect(redis.del).toHaveBeenCalledWith("cache:match:room:m_concurrent");
 
@@ -3395,7 +3410,11 @@ describe("MatchService", () => {
         "match:fence:m1",
         "match:state:m1",
         "match:state-revision:m1",
-        { leaseValue: "node-a:5", expectedFence: 5 },
+        {
+          leaseValue: "node-a:5",
+          expectedFence: 5,
+          answerHashKey: "match:answers:m1",
+        },
       );
       // The unfenced blind delete must NOT be used on the owned path.
       expect(redis.del).not.toHaveBeenCalledWith("match:state:m1");
@@ -3467,6 +3486,19 @@ describe("MatchService", () => {
           "finishMatch: match m1 was already FINISHED; treating this call as a no-op",
         ),
       );
+    });
+
+    it("finishMatch returns null on claim miss when returnNullOnClaimMiss is true", async () => {
+      vi.mocked(prisma.match.updateMany).mockResolvedValueOnce({ count: 0 });
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        id: "m1",
+        winnerId: "u1",
+        endedAt: new Date(),
+      } as any);
+
+      const result = await service.finishMatch("m1", null, "r1", true, true);
+
+      expect(result).toBeNull();
     });
 
     it("saveRoundAndAnswers short-circuits when the pre-check finds the round already persisted", async () => {
@@ -3680,6 +3712,7 @@ describe("MatchService", () => {
       vi.mocked(redis.del)
         .mockResolvedValueOnce(1) // stateKey
         .mockResolvedValueOnce(1) // revisionKey
+        .mockResolvedValueOnce(1) // answerHashKey
         .mockRejectedValueOnce(new Error("cache del boom"));
 
       await (service as any).cleanupMatchRedisState("m-clean-1");
@@ -3692,6 +3725,7 @@ describe("MatchService", () => {
       vi.mocked(redis.del)
         .mockResolvedValueOnce(1) // stateKey
         .mockResolvedValueOnce(1) // revisionKey
+        .mockResolvedValueOnce(1) // answerHashKey
         .mockRejectedValueOnce("non-error-cache-del" as any);
 
       await (service as any).cleanupMatchRedisState("m-clean-2");
@@ -3716,6 +3750,7 @@ describe("MatchService", () => {
           "match:owner:m-owned-by-b",
           "match:state:m-owned-by-b",
           "match:state-revision:m-owned-by-b",
+          "match:answers:m-owned-by-b",
         ],
         [],
       );
@@ -3736,6 +3771,7 @@ describe("MatchService", () => {
           "match:owner:m-unowned-orphan",
           "match:state:m-unowned-orphan",
           "match:state-revision:m-unowned-orphan",
+          "match:answers:m-unowned-orphan",
         ],
         [],
       );
@@ -3756,6 +3792,294 @@ describe("MatchService", () => {
         eliminatedRoundByUser,
       );
       expect(eliminatedRoundByUser.size).toBe(0);
+    });
+  });
+
+  describe("incremental answer hash persistence & recovery", () => {
+    const sampleAnswer = {
+      playerId: "u1",
+      answer: "A",
+      isCorrect: true,
+      responseTimeMs: 120,
+      submittedAt: 1_000,
+      submissionId: "sub-1",
+    };
+
+    function createActiveMatch(matchId: string) {
+      const sm = new MatchStateMachine(matchId, "r1", [
+        {
+          id: "u1",
+          name: "Alice",
+          status: PlayerStatus.ACTIVE,
+          score: 0,
+          totalResponseTimeMs: 0,
+          correctAnswers: 0,
+          isOnline: true,
+        },
+      ]);
+      sm.transition(MatchStatus.COUNTDOWN);
+      sm.transition(MatchStatus.ROUND_ACTIVE);
+      sm.startRound({
+        id: "q1",
+        content: "1+1?",
+        options: ["2", "3", "4", "5"],
+        correctAnswer: "2",
+      });
+      return sm;
+    }
+
+    it("returns BLIND when match state machine is not cached", async () => {
+      await expect(
+        service.persistIncrementalAnswer(
+          "m-missing",
+          1,
+          "u1",
+          sampleAnswer,
+          false,
+        ),
+      ).resolves.toBe("BLIND");
+      expect(redis.fencedAnswerHset).not.toHaveBeenCalled();
+    });
+
+    it("returns RETRY when no ownership snapshot exists", async () => {
+      const sm = createActiveMatch("m-no-owner");
+      (service as any).stateMachines.set("m-no-owner", sm);
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue(undefined);
+
+      await expect(
+        service.persistIncrementalAnswer(
+          "m-no-owner",
+          1,
+          "u1",
+          sampleAnswer,
+          false,
+        ),
+      ).resolves.toBe("RETRY");
+      expect(redis.fencedAnswerHset).not.toHaveBeenCalled();
+    });
+
+    it("persists incremental answer via fencedAnswerHset and handles APPLIED and RETRY", async () => {
+      const sm = createActiveMatch("m-inc-1");
+      (service as any).stateMachines.set("m-inc-1", sm);
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue({
+        leaseValue: "node-a:2",
+        fence: 2,
+      });
+
+      vi.mocked(redis.fencedAnswerHset).mockResolvedValueOnce("APPLIED");
+      await expect(
+        service.persistIncrementalAnswer(
+          "m-inc-1",
+          1,
+          "u1",
+          sampleAnswer,
+          true,
+        ),
+      ).resolves.toBe("APPLIED");
+      expect(redis.fencedAnswerHset).toHaveBeenCalledWith(
+        "match:owner:m-inc-1",
+        "match:fence:m-inc-1",
+        "match:state:m-inc-1",
+        answerHashKey("m-inc-1"),
+        expect.objectContaining({
+          leaseValue: "node-a:2",
+          expectedFence: 2,
+          field: "1:u1",
+          value: JSON.stringify({
+            answer: sampleAnswer,
+            secondChanceConsumed: true,
+          }),
+        }),
+      );
+
+      vi.mocked(redis.fencedAnswerHset).mockResolvedValueOnce("RETRY");
+      await expect(
+        service.persistIncrementalAnswer(
+          "m-inc-1",
+          1,
+          "u1",
+          sampleAnswer,
+          false,
+        ),
+      ).resolves.toBe("RETRY");
+      expect((service as any).stateMachines.has("m-inc-1")).toBe(false);
+    });
+
+    it("evicts state machine and rethrows when fencedAnswerHset fails", async () => {
+      const sm = createActiveMatch("m-inc-err");
+      (service as any).stateMachines.set("m-inc-err", sm);
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValue({
+        leaseValue: "node-a:2",
+        fence: 2,
+      });
+      vi.mocked(redis.fencedAnswerHset).mockRejectedValueOnce(
+        new Error("redis unavailable"),
+      );
+
+      await expect(
+        service.persistIncrementalAnswer(
+          "m-inc-err",
+          1,
+          "u1",
+          sampleAnswer,
+          false,
+        ),
+      ).rejects.toThrow("redis unavailable");
+      expect((service as any).stateMachines.has("m-inc-err")).toBe(false);
+    });
+
+    it("recovers uncommitted incremental answers in getStateMachine and handles malformed hash entries", async () => {
+      const sm = createActiveMatch("m-rec-hash");
+      const snapshotJson = sm.serialize();
+      vi.mocked(redis.get).mockResolvedValueOnce(snapshotJson);
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({
+        badfield: JSON.stringify({ answer: sampleAnswer }),
+        "abc:u1": JSON.stringify({ answer: sampleAnswer }),
+        "2:u1": JSON.stringify({ answer: sampleAnswer }),
+        "1:": JSON.stringify({ answer: sampleAnswer }),
+        "1:u-no-ans": JSON.stringify({ secondChanceConsumed: true }),
+        "1:u-bad-json": "{not-json",
+        "1:u1": JSON.stringify({
+          answer: sampleAnswer,
+          secondChanceConsumed: true,
+        }),
+      });
+
+      const restored = await service.getStateMachine("m-rec-hash");
+      expect(restored).toBeDefined();
+      expect(restored?.getCurrentRound()?.answers.get("u1")).toEqual(
+        sampleAnswer,
+      );
+    });
+
+    it("propagates hgetall errors so recovery retries instead of caching incomplete state", async () => {
+      const sm = createActiveMatch("m-hgetall-fail");
+      const snapshotJson = sm.serialize();
+
+      vi.mocked(redis.get).mockResolvedValueOnce(snapshotJson);
+      vi.mocked(redis.hgetall).mockRejectedValueOnce(new Error("hgetall err"));
+      await expect(service.getStateMachine("m-hgetall-fail")).rejects.toThrow(
+        "hgetall err",
+      );
+      expect((service as any).stateMachines.has("m-hgetall-fail")).toBe(false);
+
+      vi.mocked(redis.get).mockResolvedValueOnce(snapshotJson);
+      vi.mocked(redis.hgetall).mockRejectedValueOnce("non-error string");
+      await expect(service.getStateMachine("m-hgetall-nonerr")).rejects.toBe(
+        "non-error string",
+      );
+      expect((service as any).stateMachines.has("m-hgetall-nonerr")).toBe(
+        false,
+      );
+
+      // Test hgetall unavailable branch
+      const origHgetall = redis.hgetall;
+      (redis as unknown as { hgetall?: unknown }).hgetall = undefined;
+      vi.mocked(redis.get).mockResolvedValueOnce(snapshotJson);
+      const restoredNoFn = await service.getStateMachine("m-hgetall-none");
+      expect(restoredNoFn).toBeDefined();
+      redis.hgetall = origHgetall;
+
+      // Test null/non-object rawAnswerHash guard directly
+      (service as any).applyRecoveredIncrementalAnswers("m-null", sm, null);
+
+      // Test non-Error thrown during applyRecoveredRoundAnswer logging path
+      const parseSpy = vi.spyOn(JSON, "parse").mockImplementationOnce(() => {
+        throw "parse-non-error";
+      });
+      (service as any).applyRecoveredIncrementalAnswers("m-non-err", sm, {
+        "1:u1": "raw",
+      });
+      parseSpy.mockRestore();
+    });
+
+    it("deletes corrupted snapshot and answerHashKey via fencedStateDelete only on the owner", async () => {
+      // Non-owner must not delete canonical state or answer hash unconditionally.
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValueOnce(
+        undefined,
+      );
+      vi.mocked(redis.get).mockResolvedValueOnce("{corrupt-json");
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      vi.mocked(redis.del).mockClear();
+      vi.mocked(redis.fencedStateDelete).mockClear();
+
+      await expect(
+        service.getStateMachine("m-corrupt-non-owner"),
+      ).resolves.toBeUndefined();
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.fencedStateDelete).not.toHaveBeenCalled();
+
+      // Owner deletes state + answer hash atomically via fenced Lua CAS.
+      vi.mocked(matchOwnership.getOwnershipSnapshot).mockReturnValueOnce({
+        leaseValue: "node-a:3",
+        fence: 3,
+      });
+      vi.mocked(redis.get).mockResolvedValueOnce("{corrupt-json");
+      vi.mocked(redis.hgetall).mockResolvedValueOnce({});
+      vi.mocked(redis.del).mockClear();
+      vi.mocked(redis.fencedStateDelete).mockClear();
+
+      await expect(
+        service.getStateMachine("m-corrupt"),
+      ).resolves.toBeUndefined();
+      expect(redis.del).not.toHaveBeenCalled();
+      expect(redis.fencedStateDelete).toHaveBeenCalledWith(
+        "match:owner:m-corrupt",
+        "match:fence:m-corrupt",
+        "match:state:m-corrupt",
+        "match:state-revision:m-corrupt",
+        {
+          leaseValue: "node-a:3",
+          expectedFence: 3,
+          answerHashKey: answerHashKey("m-corrupt"),
+        },
+      );
+    });
+
+    it("uses atomic getStateWithAnswers when available and propagates read failures", async () => {
+      const sm = createActiveMatch("m-atomic-read");
+      const snapshotJson = sm.serialize();
+      const getStateWithAnswers = vi.fn().mockResolvedValueOnce({
+        json: snapshotJson,
+        rawAnswerHash: {
+          "1:u1": JSON.stringify({
+            answer: sampleAnswer,
+            secondChanceConsumed: false,
+          }),
+        },
+      });
+      (
+        redis as unknown as {
+          getStateWithAnswers?: typeof getStateWithAnswers;
+        }
+      ).getStateWithAnswers = getStateWithAnswers;
+      vi.mocked(redis.get).mockClear();
+      vi.mocked(redis.hgetall).mockClear();
+
+      const restored = await service.getStateMachine("m-atomic-read");
+      expect(getStateWithAnswers).toHaveBeenCalledWith(
+        "match:state:m-atomic-read",
+        answerHashKey("m-atomic-read"),
+      );
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.hgetall).not.toHaveBeenCalled();
+      expect(restored?.getCurrentRound()?.answers.get("u1")).toEqual(
+        sampleAnswer,
+      );
+
+      getStateWithAnswers.mockRejectedValueOnce(new Error("lua read failed"));
+      await expect(
+        service.getStateMachine("m-atomic-read-fail"),
+      ).rejects.toThrow("lua read failed");
+      expect((service as any).stateMachines.has("m-atomic-read-fail")).toBe(
+        false,
+      );
+
+      delete (
+        redis as unknown as {
+          getStateWithAnswers?: typeof getStateWithAnswers;
+        }
+      ).getStateWithAnswers;
     });
   });
 });

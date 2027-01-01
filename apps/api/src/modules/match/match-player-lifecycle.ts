@@ -1,4 +1,5 @@
 import type { Logger } from "@nestjs/common";
+import { PlayerStatus } from "@arena/shared";
 import type { Server } from "socket.io";
 import type { MatchService, PersistOutcome } from "./match.service";
 import { emitMatchDisconnected, emitMatchPlayerLeft } from "./game-loop.events";
@@ -21,6 +22,15 @@ export async function disconnectMatchPlayer(
   const player = state.players.get(userId);
   if (!player) {
     context.logger.warn(`Player ${userId} not found in match ${matchId}`);
+    return "NOOP";
+  }
+
+  if (
+    !player.isOnline &&
+    (player.status === PlayerStatus.DISCONNECTED ||
+      player.status === PlayerStatus.ELIMINATED ||
+      player.status === PlayerStatus.WINNER)
+  ) {
     return "NOOP";
   }
 

@@ -115,6 +115,8 @@ describe("RankingsService", () => {
 
       // Prisma $queryRaw returns a SQL object; the test surface is "called exactly once"
       expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      const sql = prisma.$queryRaw.mock.calls[0][0].join("?");
+      expect(sql).toContain("a.avg_response_ms ASC NULLS LAST");
       // generatedAt is ISO; period is preserved in cache
       expect(redis.setJSON).toHaveBeenCalledWith(
         "leaderboard:v2:weekly:limit=10",
@@ -130,6 +132,8 @@ describe("RankingsService", () => {
       await service.getLeaderboard({ period: "all", limit: 10 });
 
       expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      const sql = prisma.$queryRaw.mock.calls[0][0].join("?");
+      expect(sql).toContain("a.avg_response_ms ASC NULLS LAST");
       expect(redis.setJSON).toHaveBeenCalledWith(
         "leaderboard:v2:all:limit=10",
         expect.objectContaining({ period: "all" }),

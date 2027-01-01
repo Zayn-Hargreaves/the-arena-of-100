@@ -106,7 +106,7 @@ export async function recoverRoundEnd(
     context,
     matchId,
     round,
-    recoveryRound.correctAnswer || "",
+    stateMachine.getCorrectAnswer() || recoveryRound.correctAnswer || "",
   );
 
   const startingPlayers = getRecoveryStartingPlayers(

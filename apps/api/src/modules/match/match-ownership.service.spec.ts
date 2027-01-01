@@ -276,6 +276,21 @@ describe("MatchOwnershipService (B2b)", () => {
       await service.handoffForRecovery("unknown");
       expect(redis.releaseLease).not.toHaveBeenCalled();
     });
+
+    it("drops local ownership (stopping heartbeat) and still attempts releaseLease even when addActiveMatch fails", async () => {
+      await service.acquireOnLaunch("m1", "r1");
+      redis.sadd.mockClear();
+      redis.sadd.mockRejectedValueOnce(new Error("redis unavailable"));
+
+      await service.handoffForRecovery("m1");
+
+      expect(service.isOwner("m1")).toBe(false);
+      expect(redis.releaseLease).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "node-a:1",
+      );
+      expect(redis.releaseLeaseAndIndex).not.toHaveBeenCalled();
+    });
   });
 
   describe("assertOwnership (B2c)", () => {

@@ -2,7 +2,7 @@ import { apiSendJson } from "@/lib/api-client";
 import type { AuthResponse } from "@/stores/socket-store.types";
 
 function assertValidAuthResponse(data: AuthResponse): AuthResponse {
-  if (!data?.user) {
+  if (!data?.user || !data.accessToken) {
     throw new Error("Invalid authentication response");
   }
   return data;

@@ -1,8 +1,10 @@
 import { Socket, Server } from "socket.io";
+import { GATEWAY_OPTIONS } from "@nestjs/websockets/constants";
 import {
   ServerEvent,
   ClientEvent,
   ErrorCode,
+  ERROR_MESSAGE_KEYS,
   ErrorPayload,
   GAME_CONFIG,
   SubmitAnswerPayloadSchema,
@@ -26,6 +28,8 @@ import { PresenceService } from "../modules/match/presence.service";
 import { GameLoopService } from "../modules/match/game-loop.service";
 import { ClusterService } from "../modules/cluster/cluster.service";
 import { MatchmakingWorkerService } from "../modules/matchmaking/matchmaking-worker.service";
+import { EventLoopLagService } from "../modules/health/services/event-loop-lag.service";
+import { RuntimeMetricsService } from "../modules/health/services/runtime-metrics.service";
 import { io as ioClient, Socket as ClientSocket } from "socket.io-client";
 import { Test, TestingModule } from "@nestjs/testing";
 import { INestApplication } from "@nestjs/common";
@@ -144,7 +148,7 @@ describe("GameGateway", () => {
       );
     });
 
-    it("successfully authenticates with auth.token", () => {
+    it("does not populate socket.data from handshake auth.token (AUTHENTICATE is the single auth path)", () => {
       const mockSocket = {
         handshake: {
           auth: { token: "valid-token" },
@@ -153,20 +157,16 @@ describe("GameGateway", () => {
         data: {},
       } as any;
       const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockReturnValue({
-        userId: "user-123",
-        username: "test-user",
-      } as any);
 
       middleware(mockSocket, next);
 
-      expect(authService.verifyToken).toHaveBeenCalledWith("valid-token");
-      expect(mockSocket.data.userId).toBe("user-123");
-      expect(mockSocket.data.username).toBe("test-user");
+      expect(authService.verifyToken).not.toHaveBeenCalled();
+      expect(mockSocket.data.userId).toBeUndefined();
+      expect(mockSocket.data.username).toBeUndefined();
       expect(next).toHaveBeenCalled();
     });
 
-    it("successfully authenticates with authorization header (Bearer)", () => {
+    it("does not populate socket.data from authorization header", () => {
       const mockSocket = {
         handshake: {
           auth: {},
@@ -175,40 +175,12 @@ describe("GameGateway", () => {
         data: {},
       } as any;
       const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockReturnValue({
-        userId: "user-456",
-        username: "bearer-user",
-      } as any);
 
       middleware(mockSocket, next);
 
-      expect(authService.verifyToken).toHaveBeenCalledWith(
-        "valid-token-bearer",
-      );
-      expect(mockSocket.data.userId).toBe("user-456");
-      expect(mockSocket.data.username).toBe("bearer-user");
-      expect(next).toHaveBeenCalled();
-    });
-
-    it("successfully authenticates with authorization header (plain)", () => {
-      const mockSocket = {
-        handshake: {
-          auth: {},
-          headers: { authorization: "valid-token-plain" },
-        },
-        data: {},
-      } as any;
-      const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockReturnValue({
-        userId: "user-789",
-        username: "plain-user",
-      } as any);
-
-      middleware(mockSocket, next);
-
-      expect(authService.verifyToken).toHaveBeenCalledWith("valid-token-plain");
-      expect(mockSocket.data.userId).toBe("user-789");
-      expect(mockSocket.data.username).toBe("plain-user");
+      expect(authService.verifyToken).not.toHaveBeenCalled();
+      expect(mockSocket.data.userId).toBeUndefined();
+      expect(mockSocket.data.username).toBeUndefined();
       expect(next).toHaveBeenCalled();
     });
 
@@ -225,26 +197,6 @@ describe("GameGateway", () => {
       middleware(mockSocket, next);
 
       expect(authService.verifyToken).not.toHaveBeenCalled();
-      expect(mockSocket.data.userId).toBeUndefined();
-      expect(next).toHaveBeenCalled();
-    });
-
-    it("handles invalid token gracefully without throwing", () => {
-      const mockSocket = {
-        handshake: {
-          auth: { token: "invalid-token" },
-          headers: {},
-        },
-        data: {},
-      } as any;
-      const next = vi.fn();
-      vi.mocked(authService.verifyToken).mockImplementation(() => {
-        throw new Error("Invalid token");
-      });
-
-      middleware(mockSocket, next);
-
-      expect(authService.verifyToken).toHaveBeenCalledWith("invalid-token");
       expect(mockSocket.data.userId).toBeUndefined();
       expect(next).toHaveBeenCalled();
     });
@@ -1110,6 +1062,7 @@ describe("GameGateway", () => {
           code: ErrorCode.RATE_LIMITED,
           message: expect.any(String),
           failedEvent: ClientEvent.SUBMIT_ANSWER,
+          matchId: "m1",
           submissionId: "sub-over",
         });
 
@@ -1145,6 +1098,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.CARD_PICK,
+        matchId: "m1",
         commandId: "pick-over",
       });
     });
@@ -1172,6 +1126,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.CARD_PLAY,
+        matchId: "m1",
         commandId: "play-over",
       });
     });
@@ -1194,6 +1149,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        matchId: "m1",
         commandId: "vote-over",
       });
 
@@ -1217,6 +1173,7 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.VOTE_BAN_TOPIC,
+        matchId: "m1",
       });
       expect(matchHandler.handleVoteBanTopic).toHaveBeenCalledTimes(20);
     });
@@ -1240,7 +1197,386 @@ describe("GameGateway", () => {
         code: ErrorCode.RATE_LIMITED,
         message: expect.any(String),
         failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
       });
+    });
+  });
+
+  describe("compression, graceful drain, backpressure shedding, and metrics", () => {
+    const ORIGINAL_OVERLOAD = process.env.GATEWAY_OVERLOAD_LAG_MS;
+
+    afterEach(() => {
+      if (ORIGINAL_OVERLOAD === undefined) {
+        delete process.env.GATEWAY_OVERLOAD_LAG_MS;
+      } else {
+        process.env.GATEWAY_OVERLOAD_LAG_MS = ORIGINAL_OVERLOAD;
+      }
+    });
+
+    it("configures @WebSocketGateway with perMessageDeflate=false and httpCompression=false", () => {
+      const options = Reflect.getMetadata(GATEWAY_OPTIONS, GameGateway) as {
+        perMessageDeflate?: boolean;
+        httpCompression?: boolean;
+      };
+      expect(options.perMessageDeflate).toBe(false);
+      expect(options.httpCompression).toBe(false);
+    });
+
+    it("beginDrain() and onModuleDestroy() enter drain mode idempotently and close only local sockets at transport layer", () => {
+      const runtimeMetrics = new RuntimeMetricsService();
+      const disconnectSockets = vi.fn();
+      const clientClose = vi.fn();
+      const connClose = vi.fn();
+      const localSockets = new Map<string, any>([
+        ["s1", { client: { close: clientClose } }],
+        ["s2", { conn: { close: connClose } }],
+      ]);
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        undefined,
+        runtimeMetrics,
+      );
+      // Nest injects the `/game` Namespace when `namespace` is configured, so
+      // `_server.sockets` is directly the Map<SocketId, Socket>.
+      (gw as any)._server = {
+        disconnectSockets,
+        sockets: localSockets,
+      };
+
+      expect(gw.isDraining()).toBe(false);
+      gw.beginDrain();
+      gw.onModuleDestroy();
+
+      expect(gw.isDraining()).toBe(true);
+      expect(disconnectSockets).not.toHaveBeenCalled();
+      expect(clientClose).toHaveBeenCalledTimes(1);
+      expect(connClose).toHaveBeenCalledTimes(1);
+      expect(runtimeMetrics.getSnapshot().draining).toBe(true);
+    });
+
+    it("rejects new handshake connections, handleConnection, room joins, and matchmaking during drain", () => {
+      const disconnect = vi.fn();
+      const drainingClient = {
+        id: "drain-sock",
+        emit: vi.fn(),
+        disconnect,
+        data: {},
+        rooms: new Set<string>(),
+      } as unknown as Socket;
+      let middleware:
+        | ((sock: Socket, next: (err?: Error) => void) => void)
+        | undefined;
+      const mockServer = {
+        use: vi.fn((fn) => {
+          middleware = fn;
+        }),
+        disconnectSockets: vi.fn(),
+      } as unknown as Server;
+
+      (gateway as any)._server = mockServer;
+      gateway.afterInit(mockServer);
+      gateway.beginDrain();
+
+      const next = vi.fn();
+      middleware!(drainingClient, next);
+      expect(next).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: "SERVER_SHUTTING_DOWN",
+          data: { code: "SERVICE_UNAVAILABLE" },
+        }),
+      );
+
+      gateway.handleConnection(drainingClient);
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+      });
+      expect(disconnect).toHaveBeenCalledWith(false);
+
+      gateway.handleJoinMatchmaking(drainingClient, { category: "ALL" });
+      expect(matchmakingHandler.handleJoinMatchmaking).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.JOIN_MATCHMAKING,
+      });
+
+      gateway.handleCreateRoom(drainingClient, {
+        roomType: "PUBLIC",
+        maxPlayers: 10,
+      });
+      expect(roomHandler.handleCreateRoom).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.CREATE_ROOM,
+      });
+
+      gateway.handleJoinRoom(drainingClient, {
+        roomCode: "ABC",
+        requestId: "req-drain-1",
+      });
+      expect(roomHandler.handleJoinRoom).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.JOIN_ROOM,
+        roomCode: "ABC",
+        requestId: "req-drain-1",
+      });
+
+      gateway.handleStartMatch(drainingClient, { roomId: "r1" });
+      expect(matchHandler.handleStartMatch).not.toHaveBeenCalled();
+      expect(drainingClient.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: "SERVICE_UNAVAILABLE",
+        message: "SERVER_SHUTTING_DOWN",
+        failedEvent: ClientEvent.START_MATCH,
+      });
+    });
+
+    it("sheds non-critical events under event-loop lag while prioritizing critical active gameplay", async () => {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = "250";
+      const lagService = {
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 400,
+          meanMs: 120,
+          p99Ms: 320,
+        }),
+      } as unknown as EventLoopLagService;
+      const runtimeMetrics = new RuntimeMetricsService();
+      const overloadedMatchHandler = {
+        ...matchHandler,
+        handleCardPick: vi.fn(),
+        handleCardPlay: vi.fn(),
+      } as unknown as MatchHandler;
+
+      const overloadedGateway = new GameGateway(
+        authHandler,
+        roomHandler,
+        overloadedMatchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        lagService,
+        runtimeMetrics,
+      );
+      (overloadedGateway as any)._server = {
+        to: vi.fn().mockReturnValue({ emit: vi.fn() }),
+      } as unknown as Server;
+
+      client.data.userId = "u1";
+      (client.rooms as Set<string>).add("room:r1");
+
+      // Non-critical / heavy events are shed with RATE_LIMITED
+      overloadedGateway.handleRequestSnapshot(client, {
+        matchId: "m1",
+        lastSeenSeqNo: 0,
+      });
+      overloadedGateway.handleCreateRoom(client, {
+        roomType: "PUBLIC",
+        maxPlayers: 10,
+      });
+      overloadedGateway.handleJoinRoom(client, {
+        roomCode: "ABC",
+        requestId: "req-shed-1",
+      });
+      overloadedGateway.handleJoinMatchmaking(client, { category: "ALL" });
+
+      expect(
+        overloadedMatchHandler.handleRequestSnapshot,
+      ).not.toHaveBeenCalled();
+      expect(roomHandler.handleCreateRoom).not.toHaveBeenCalled();
+      expect(roomHandler.handleJoinRoom).not.toHaveBeenCalled();
+      expect(matchmakingHandler.handleJoinMatchmaking).not.toHaveBeenCalled();
+
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+        matchId: "m1",
+      });
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: ClientEvent.JOIN_ROOM,
+        roomCode: "ABC",
+        requestId: "req-shed-1",
+      });
+      expect(client.emit).toHaveBeenCalledWith(ServerEvent.ERROR, {
+        code: ErrorCode.RATE_LIMITED,
+        message: ERROR_MESSAGE_KEYS[ErrorCode.RATE_LIMITED],
+        failedEvent: ClientEvent.JOIN_MATCHMAKING,
+      });
+
+      // Critical active gameplay events are NOT shed
+      overloadedGateway.handleSubmitAnswer(client, {
+        matchId: "m1",
+        roundNo: 1,
+        answer: "A",
+        submissionId: "s1",
+        clientTimestamp: Date.now(),
+      });
+      overloadedGateway.handleCardPick(client, {
+        matchId: "m1",
+        roundNo: 1,
+        cardId: "SHIELD" as never,
+        commandId: "cmd-1",
+      });
+      overloadedGateway.handleCardPlay(client, {
+        matchId: "m1",
+        roundNo: 1,
+        cardId: "SHIELD" as never,
+        commandId: "cmd-2",
+      });
+      await overloadedGateway.handleHeartbeat(client, {
+        roomId: "r1",
+        sentAt: Date.now(),
+      });
+      overloadedGateway.handleAuthenticate(client, { token: "t" });
+
+      expect(overloadedMatchHandler.handleSubmitAnswer).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(overloadedMatchHandler.handleCardPick).toHaveBeenCalledTimes(1);
+      expect(overloadedMatchHandler.handleCardPlay).toHaveBeenCalledTimes(1);
+      expect(presenceService.updatePresence).toHaveBeenCalledWith("r1", "u1");
+      expect(authHandler.handleAuthenticate).toHaveBeenCalledTimes(1);
+
+      expect(runtimeMetrics.getSnapshot()).toEqual({
+        connectedSockets: 0,
+        wsEventsHandled: 5,
+        wsEventsRateLimited: 0,
+        wsEventsShed: 4,
+        backpressureActive: true,
+        draining: false,
+      });
+    });
+
+    it("disables backpressure shedding when GATEWAY_OVERLOAD_LAG_MS=0", () => {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = "0";
+      const lagService = {
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 900,
+          meanMs: 500,
+          p99Ms: 800,
+        }),
+      } as unknown as EventLoopLagService;
+      const runtimeMetrics = new RuntimeMetricsService();
+
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        lagService,
+        runtimeMetrics,
+      );
+
+      gw.handleCreateRoom(client, { roomType: "PUBLIC", maxPlayers: 10 });
+
+      expect(roomHandler.handleCreateRoom).toHaveBeenCalledTimes(1);
+      expect(lagService.getCachedLagSnapshot).not.toHaveBeenCalled();
+      expect(runtimeMetrics.getSnapshot().backpressureActive).toBe(false);
+      expect(runtimeMetrics.getSnapshot().wsEventsShed).toBe(0);
+    });
+
+    it("allows non-critical events when event-loop lag is below threshold", () => {
+      process.env.GATEWAY_OVERLOAD_LAG_MS = "250";
+      const lagService = {
+        getCachedLagSnapshot: vi.fn().mockReturnValue({
+          maxMs: 400,
+          meanMs: 20,
+          p99Ms: 50,
+        }),
+      } as unknown as EventLoopLagService;
+      const runtimeMetrics = new RuntimeMetricsService();
+
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        lagService,
+        runtimeMetrics,
+      );
+
+      gw.handleCreateRoom(client, { roomType: "PUBLIC", maxPlayers: 10 });
+
+      expect(roomHandler.handleCreateRoom).toHaveBeenCalledTimes(1);
+      expect(lagService.getCachedLagSnapshot).toHaveBeenCalledTimes(1);
+      expect(runtimeMetrics.getSnapshot().backpressureActive).toBe(false);
+      expect(runtimeMetrics.getSnapshot().wsEventsShed).toBe(0);
+    });
+
+    it("tracks connected sockets and per-socket rate-limited events in RuntimeMetricsService", async () => {
+      const runtimeMetrics = new RuntimeMetricsService();
+      const gw = new GameGateway(
+        authHandler,
+        roomHandler,
+        matchHandler,
+        matchmakingHandler,
+        authService,
+        presenceService,
+        gameLoopService,
+        clusterService,
+        matchmakingWorkerService,
+        undefined,
+        runtimeMetrics,
+      );
+
+      gw.handleConnection(client);
+      expect(runtimeMetrics.getSnapshot().connectedSockets).toBe(1);
+
+      for (let i = 0; i < 11; i++) {
+        gw.handleSubmitAnswer(client, {
+          matchId: "m1",
+          roundNo: 1,
+          answer: "A",
+          submissionId: `s-${i}`,
+          clientTimestamp: Date.now(),
+        });
+      }
+
+      expect(runtimeMetrics.getSnapshot().wsEventsHandled).toBe(10);
+      expect(runtimeMetrics.getSnapshot().wsEventsRateLimited).toBe(1);
+
+      gw.handleJoinMatchmaking(client, { category: "ALL" });
+      gw.handleLeaveMatchmaking(client);
+      gw.handleJoinRoom(client, { roomCode: "ABC" });
+      gw.handleLeaveRoom(client, { roomId: "r1" });
+      gw.handleStartMatch(client, { roomId: "r1" });
+      gw.handleVoteBanTopic(client, {
+        matchId: "m1",
+        topic: "SCIENCE",
+        commandId: "cmd-v",
+      });
+      gw.handleRequestSnapshot(client, { matchId: "m1", lastSeenSeqNo: 0 });
+      gw.handlePing(client);
+      expect(runtimeMetrics.getSnapshot().wsEventsHandled).toBe(18);
+
+      await gw.handleDisconnect(client);
+      expect(runtimeMetrics.getSnapshot().connectedSockets).toBe(0);
     });
   });
 });

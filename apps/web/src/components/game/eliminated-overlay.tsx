@@ -61,9 +61,8 @@ export const EliminatedOverlay: React.FC<EliminatedOverlayProps> = ({
   };
   const reasonText = reason ? REASON_TEXT[reason] : null;
 
-  const match = useSocketStore((s) => s.match);
-  const matchId = match?.id;
-  const roundNo = match?.currentRoundNo;
+  const matchId = useSocketStore((s) => s.match?.id);
+  const roundNo = useSocketStore((s) => s.match?.currentRoundNo);
 
   const roastContext = getProfessorDialogueContext(reason);
   const roastSeed = `${reason ?? "eliminated"}-${matchId ?? "match"}-${roundNo ?? 0}`;

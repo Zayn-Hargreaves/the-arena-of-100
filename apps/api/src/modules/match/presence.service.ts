@@ -20,7 +20,11 @@ import {
   RoomStatus,
   type RoomPlayerLeftPayload,
 } from "@arena/shared";
-import { GameLoopService, type FinishResult } from "./game-loop.service";
+import {
+  GameLoopService,
+  MatchDisbandDeferredError,
+  type FinishResult,
+} from "./game-loop.service";
 import { emitMatchPlayerLeft } from "./game-loop.events";
 import { emitRoomStatusUpdated } from "./game-loop.helpers";
 
@@ -317,6 +321,12 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
           room.id,
         );
       } catch (error) {
+        if (error instanceof MatchDisbandDeferredError) {
+          this.logger.warn(
+            `Deferring host-stale disband for room ${room.code} (match ${room.currentMatchId}): ${error.message}`,
+          );
+          return;
+        }
         this.logger.error(
           `forceFinishMatchForDisband failed for match ${room.currentMatchId} during host-stale disband of room ${room.code}: ${
             error instanceof Error ? error.message : String(error)

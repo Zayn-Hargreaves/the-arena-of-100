@@ -14,7 +14,8 @@ import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import helmet from "@fastify/helmet";
 import { RedisIoAdapter } from "./adapters/redis-io.adapter";
 import { resolveCorsOrigins } from "./common/cors";
-import { resolveTrustProxy } from "./common/config/env";
+import { positiveIntEnv, resolveTrustProxy } from "./common/config/env";
+import { GameGateway } from "./gateways/game.gateway";
 
 const APP_CLOSE_TIMEOUT_MS = 10000;
 
@@ -36,6 +37,22 @@ async function bootstrap() {
     new FastifyAdapter({
       logger: resolveFastifyLogger(isProd),
       trustProxy: resolveTrustProxy(process.env.TRUST_PROXY),
+      // Align Fastify keepAliveTimeout (> nginx upstream keepalive 60s default)
+      // to avoid Node's 5s default race causing upstream 502s on reused sockets.
+      keepAliveTimeout: positiveIntEnv(
+        process.env.FASTIFY_KEEP_ALIVE_TIMEOUT_MS,
+        65_000,
+      ),
+      requestTimeout: positiveIntEnv(
+        process.env.FASTIFY_REQUEST_TIMEOUT_MS,
+        30_000,
+      ),
+      // Keep connectionTimeout above Engine.IO pingInterval (25s) + pingTimeout (20s)
+      // so idle HTTP long-polling clients are never dropped mid-heartbeat.
+      connectionTimeout: positiveIntEnv(
+        process.env.FASTIFY_CONNECTION_TIMEOUT_MS,
+        65_000,
+      ),
     }),
   );
 
@@ -175,6 +192,13 @@ async function bootstrap() {
     // only after startup has settled, never concurrently with it.
     await startupSettled.catch(() => {});
     let hadError = false;
+    // Drain WebSocket traffic before tearing down HTTP/Redis: rejects new
+    // connections, room joins, and matchmaking and disconnects sockets cleanly.
+    try {
+      app.get(GameGateway, { strict: false })?.beginDrain();
+    } catch (err) {
+      logger.warn(`WebSocket drain skipped: ${describeError(err)}`);
+    }
     // Close the app (HTTP + Socket.IO server) BEFORE quitting the Redis
     // clients: the server's per-namespace RedisAdapters publish and
     // unsubscribe through those clients, so quitting first would leave the

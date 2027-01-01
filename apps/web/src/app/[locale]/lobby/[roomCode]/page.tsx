@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useRef, useState, use } from "react";
+import React, { useEffect, useMemo, useRef, useState, use } from "react";
+import dynamic from "next/dynamic";
 import { useShallow } from "zustand/react/shallow";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
@@ -14,8 +15,6 @@ import { RoomCodeCard } from "@/components/atoms/room-code-card";
 import {
   LobbyHeader,
   LobbyPlayerGrid,
-  LeaveRoomModal,
-  LobbyCountdownOverlay,
   LobbyStartControls,
   LobbyProfessorBriefing,
 } from "@/components/lobby";
@@ -23,6 +22,20 @@ import {
   matchesLobbyTermination,
   useLobbyLifecycle,
 } from "@/hooks/use-lobby-lifecycle";
+
+const LeaveRoomModal = dynamic(
+  () =>
+    import("@/components/lobby/leave-room-modal").then((m) => m.LeaveRoomModal),
+  { ssr: false },
+);
+
+const LobbyCountdownOverlay = dynamic(
+  () =>
+    import("@/components/lobby/lobby-countdown-overlay").then(
+      (m) => m.LobbyCountdownOverlay,
+    ),
+  { ssr: false },
+);
 
 interface LobbyPageProps {
   params: Promise<{ roomCode: string }>;
@@ -59,6 +72,78 @@ function getRoomStatusMessage(
   return playersCount < 2
     ? tStatus("publicNeedPlayers")
     : tStatus("publicCanStart");
+}
+
+function LobbyConnectionStatusText({
+  joinError,
+  displayJoinError,
+  joining,
+  isConnected,
+  roomStatus,
+  countdownEndsAt,
+  countdownRemainingSeconds,
+  isPrivateRoom,
+  playersCount,
+  t,
+  tStatus,
+}: {
+  joinError: string | null | undefined;
+  displayJoinError: string;
+  joining: boolean;
+  isConnected: boolean;
+  roomStatus: RoomStatus | undefined;
+  countdownEndsAt: number | null | undefined;
+  countdownRemainingSeconds: number;
+  isPrivateRoom: boolean;
+  playersCount: number;
+  t: TranslatorFn;
+  tStatus: TranslatorFn;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  const isCountdownActive =
+    !joinError &&
+    !joining &&
+    isConnected &&
+    roomStatus === RoomStatus.COUNTDOWN &&
+    Boolean(countdownEndsAt);
+
+  useEffect(() => {
+    if (!isCountdownActive || !countdownEndsAt) {
+      return;
+    }
+    setNow(Date.now());
+    const interval = window.setInterval(() => {
+      setNow(Date.now());
+    }, 250);
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [isCountdownActive, countdownEndsAt]);
+
+  const displaySeconds = countdownEndsAt
+    ? Math.ceil(Math.max(countdownEndsAt - Math.max(now, Date.now()), 0) / 1000)
+    : countdownRemainingSeconds;
+
+  const roomStatusMessage = getRoomStatusMessage(
+    roomStatus,
+    displaySeconds,
+    isPrivateRoom,
+    playersCount,
+    tStatus,
+  );
+
+  return (
+    <span className="font-sans font-bold text-candy-ink/80 text-[11px] leading-tight">
+      {getConnectionStatusText(
+        joinError,
+        displayJoinError,
+        joining,
+        isConnected,
+        roomStatusMessage,
+        t,
+      )}
+    </span>
+  );
 }
 
 function getConnectionStatusText(
@@ -290,8 +375,8 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
   const handleLeaveRoom = () => {
     if (room?.id) {
       leaveRoom(room.id);
-      router.push("/room/create");
     }
+    router.push("/room/create");
   };
 
   // Drop-in spectator entry: the user explicitly opts to leave the
@@ -322,28 +407,32 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
       ? t("joinFailedFallback")
       : joinError;
 
-  const roomStatusMessage = getRoomStatusMessage(
-    roomStatus,
-    countdownRemainingSeconds,
-    isPrivateRoom,
-    playersList.length,
-    tStatus,
+  const roomMaxPlayers = room?.maxPlayers ?? GAME_CONFIG.MAX_PLAYERS;
+
+  const onlineCount = useMemo(
+    () => playersList.filter((p) => p.isOnline).length,
+    [playersList],
   );
 
   return (
     <AppShellLayout>
-      <LobbyCountdownOverlay
-        secondsRemaining={countdownRemainingSeconds}
-        isStarting={isStarting}
-        isInGame={isInGame}
-      />
+      {(isStarting || isInGame) && (
+        <LobbyCountdownOverlay
+          secondsRemaining={countdownRemainingSeconds}
+          countdownEndsAt={room?.countdownEndsAt}
+          isStarting={isStarting}
+          isInGame={isInGame}
+        />
+      )}
 
-      <LeaveRoomModal
-        open={showLeaveModal}
-        onOpenChange={setShowLeaveModal}
-        onConfirm={handleLeaveRoom}
-        isHost={isHost}
-      />
+      {showLeaveModal && (
+        <LeaveRoomModal
+          open={showLeaveModal}
+          onOpenChange={setShowLeaveModal}
+          onConfirm={handleLeaveRoom}
+          isHost={isHost}
+        />
+      )}
 
       <div className="max-w-6xl mx-auto w-full space-y-6 pt-2 select-none animate-slide-up">
         <LobbyHeader
@@ -405,7 +494,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                   {t("opponentsCount")}
                 </span>
                 <span className="font-display font-black text-lg px-2.5 py-0.5 rounded-xl bg-candy-pink text-white border-[1.5px] border-candy-ink shadow-[1px_1px_0_0_#2B2D42]">
-                  {playersList.length} / {GAME_CONFIG.MAX_PLAYERS}
+                  {playersList.length} / {roomMaxPlayers}
                 </span>
               </div>
 
@@ -414,16 +503,19 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                 <span
                   className={`w-3 h-3 rounded-full border border-candy-ink shrink-0 ${isConnected ? "bg-candy-mint animate-pulse" : "bg-candy-red animate-ping"}`}
                 />
-                <span className="font-sans font-bold text-candy-ink/80 text-[11px] leading-tight">
-                  {getConnectionStatusText(
-                    joinError,
-                    displayJoinError,
-                    joining,
-                    isConnected,
-                    roomStatusMessage,
-                    t,
-                  )}
-                </span>
+                <LobbyConnectionStatusText
+                  joinError={joinError}
+                  displayJoinError={displayJoinError}
+                  joining={joining}
+                  isConnected={isConnected}
+                  roomStatus={roomStatus}
+                  countdownEndsAt={room?.countdownEndsAt}
+                  countdownRemainingSeconds={countdownRemainingSeconds}
+                  isPrivateRoom={isPrivateRoom}
+                  playersCount={playersList.length}
+                  t={t}
+                  tStatus={tStatus}
+                />
               </div>
 
               {/* Giant Host Launch Action — suppressed for spectators */}
@@ -434,6 +526,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                   canHostStart={canHostStart}
                   roomStatus={roomStatus}
                   countdownRemainingSeconds={countdownRemainingSeconds}
+                  countdownEndsAt={room?.countdownEndsAt}
                   onStart={handleStartGame}
                 />
               )}
@@ -455,7 +548,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
                   </span>
                   <span className="font-display font-black text-candy-ink">
                     {tPlayerGrid("scaleValue", {
-                      count: GAME_CONFIG.MAX_PLAYERS,
+                      count: roomMaxPlayers,
                     })}
                   </span>
                 </div>
@@ -500,7 +593,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
               </h2>
               <span className="text-xs font-mono font-bold text-candy-ink/60 bg-white px-2.5 py-1 rounded-xl border-[2px] border-candy-ink shadow-[2px_2px_0_0_#2B2D42]">
                 {tPlayerGrid("online", {
-                  count: playersList.filter((p) => p.isOnline).length,
+                  count: onlineCount,
                 })}
               </span>
             </div>
@@ -510,7 +603,7 @@ export default function LobbyPage({ params }: Readonly<LobbyPageProps>) {
               currentUserId={userId}
               hostId={roomHostId}
               emptyStateMessage={tPlayerGrid("empty")}
-              capacity={GAME_CONFIG.MAX_PLAYERS}
+              capacity={roomMaxPlayers}
             />
           </div>
         </div>

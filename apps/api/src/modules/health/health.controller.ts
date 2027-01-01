@@ -7,9 +7,11 @@ import {
   Get,
   HttpStatus,
   NotFoundException,
+  Optional,
   Res,
+  UseGuards,
 } from "@nestjs/common";
-import { ApiBearerAuth } from "@nestjs/swagger";
+import { ApiBearerAuth, ApiProduces } from "@nestjs/swagger";
 import { SkipThrottle } from "@nestjs/throttler";
 import { Role } from "@prisma/client";
 import type { FastifyReply } from "fastify";
@@ -20,6 +22,13 @@ import { RedisService } from "../redis/redis.service";
 import { Public } from "../../common/decorators/public.decorator";
 import { CpuSamplerService } from "./services/cpu-sampler.service";
 import { EventLoopLagService } from "./services/event-loop-lag.service";
+import {
+  PROMETHEUS_CONTENT_TYPE,
+  RuntimeMetricsService,
+  formatPrometheusMetrics,
+  resolveGatewayOverloadLagMs,
+} from "./services/runtime-metrics.service";
+import { MetricsAuthGuard } from "./guards/metrics-auth.guard";
 import { ClusterService } from "../cluster/cluster.service";
 import { MatchOwnershipService } from "../match/match-ownership.service";
 import os from "node:os";
@@ -98,6 +107,8 @@ const MONITORING_ROOM_COUNT_CACHE_TTL_SECONDS = 5;
 
 @Controller("health")
 export class HealthController {
+  private activeRoomCountInFlight: Promise<number> | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
@@ -107,6 +118,7 @@ export class HealthController {
     // B2b: ownership moved off ClusterService (which now only knows nodeId);
     // read the owned-match view from its authoritative in-memory owner.
     private readonly matchOwnership: MatchOwnershipService,
+    @Optional() private readonly runtimeMetrics?: RuntimeMetricsService,
   ) {}
 
   // Liveness probe: confirms the process can handle HTTP without checking
@@ -205,7 +217,66 @@ export class HealthController {
     };
   }
 
-  private async getActiveRoomCount(): Promise<number> {
+  /**
+   * Prometheus text exposition endpoint. Bypasses global TransformInterceptor
+   * via `@Res()` so scrapers parse metrics natively. Uses `@Public()` +
+   * `MetricsAuthGuard` to support Admin JWT protection by default and optional
+   * unauthenticated scraping when `METRICS_PUBLIC=true`.
+   */
+  @Get("metrics")
+  @Public()
+  @SkipThrottle()
+  @UseGuards(MetricsAuthGuard)
+  @ApiBearerAuth()
+  @ApiProduces(PROMETHEUS_CONTENT_TYPE)
+  async metrics(@Res() reply: FastifyReply): Promise<void> {
+    const mem = process.memoryUsage();
+    const lag = this.eventLoopLag.getCachedLagSnapshot?.() ?? null;
+    const metricsSnapshot = this.runtimeMetrics?.getSnapshot();
+    const overloadThresholdMs = resolveGatewayOverloadLagMs();
+    const backpressureActive =
+      overloadThresholdMs > 0 && lag !== null
+        ? lag.p99Ms > overloadThresholdMs
+        : Boolean(metricsSnapshot?.backpressureActive);
+
+    const activeRoomCount = await this.getActiveRoomCount();
+    const body = formatPrometheusMetrics({
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      lagMaxMs: lag?.maxMs ?? 0,
+      lagMeanMs: lag?.meanMs ?? 0,
+      lagP99Ms: lag?.p99Ms ?? 0,
+      activeWsConnections: metricsSnapshot
+        ? metricsSnapshot.connectedSockets
+        : this.cluster.getLocalSocketCount(),
+      wsEventsHandled: metricsSnapshot?.wsEventsHandled ?? 0,
+      wsEventsRateLimited: metricsSnapshot?.wsEventsRateLimited ?? 0,
+      wsEventsShed: metricsSnapshot?.wsEventsShed ?? 0,
+      backpressureActive,
+      draining: metricsSnapshot?.draining ?? false,
+      activeRoomCount,
+    });
+
+    reply
+      .header("Content-Type", PROMETHEUS_CONTENT_TYPE)
+      .code(HttpStatus.OK)
+      .send(body);
+  }
+
+  private getActiveRoomCount(): Promise<number> {
+    if (this.activeRoomCountInFlight) {
+      return this.activeRoomCountInFlight;
+    }
+    const promise = this.loadActiveRoomCount().finally(() => {
+      if (this.activeRoomCountInFlight === promise) {
+        this.activeRoomCountInFlight = null;
+      }
+    });
+    this.activeRoomCountInFlight = promise;
+    return promise;
+  }
+
+  private async loadActiveRoomCount(): Promise<number> {
     try {
       const cachedRoomCount = await this.redis.get(
         MONITORING_ROOM_COUNT_CACHE_KEY,
@@ -221,7 +292,16 @@ export class HealthController {
     }
 
     const roomCount = await this.prisma.room.count({
-      where: { status: { in: [RoomStatus.WAITING, RoomStatus.IN_GAME] } },
+      where: {
+        status: {
+          in: [
+            RoomStatus.WAITING,
+            RoomStatus.COUNTDOWN,
+            RoomStatus.STARTING,
+            RoomStatus.IN_GAME,
+          ],
+        },
+      },
     });
 
     void this.redis

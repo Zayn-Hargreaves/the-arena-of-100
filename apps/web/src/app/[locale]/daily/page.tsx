@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import dynamic from "next/dynamic";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { DashboardSectionTitle } from "@/components/ui/dashboard-section-title";
@@ -19,15 +20,36 @@ import type {
   DailyTodayResponse,
   PublicDailyQuestion,
 } from "@arena/shared";
-import { DailyResultPanel } from "@/components/daily/daily-result-panel";
 import { DailyLeaderboard } from "@/components/daily/daily-leaderboard";
-import { DailyNicknameGate } from "@/components/daily/daily-nickname-gate";
 import { DailyShareButton } from "@/components/daily/daily-share-button";
 import { DailyStreakRewardsWidget } from "@/components/daily/daily-streak-rewards-widget";
-import { CardVariantUnlockModal } from "@/components/daily/card-variant-unlock-modal";
 import { DailyHeaderHero } from "@/components/daily/daily-header-hero";
 import { DailyIntroCard } from "@/components/daily/daily-intro-card";
 import { DailyQuizRunner } from "@/components/daily/daily-quiz-runner";
+
+const DailyResultPanel = dynamic(
+  () =>
+    import("@/components/daily/daily-result-panel").then(
+      (m) => m.DailyResultPanel,
+    ),
+  { ssr: false },
+);
+
+const DailyNicknameGate = dynamic(
+  () =>
+    import("@/components/daily/daily-nickname-gate").then(
+      (m) => m.DailyNicknameGate,
+    ),
+  { ssr: false },
+);
+
+const CardVariantUnlockModal = dynamic(
+  () =>
+    import("@/components/daily/card-variant-unlock-modal").then(
+      (m) => m.CardVariantUnlockModal,
+    ),
+  { ssr: false },
+);
 
 type NicknameIntent = "play" | "submit" | null;
 
@@ -418,15 +440,17 @@ export default function DailyPage() {
           />
         </div>
 
-        <DailyNicknameGate
-          open={submission.nicknameGateOpen}
-          onOpenChange={submission.setNicknameGateOpen}
-          onAuthenticated={submission.handleNicknameAuthenticated}
-          title={t("gate.title")}
-          description={t("gate.description")}
-          ctaLabel={t("gate.cta")}
-          cancelLabel={t("gate.cancel")}
-        />
+        {submission.nicknameGateOpen ? (
+          <DailyNicknameGate
+            open={submission.nicknameGateOpen}
+            onOpenChange={submission.setNicknameGateOpen}
+            onAuthenticated={submission.handleNicknameAuthenticated}
+            title={t("gate.title")}
+            description={t("gate.description")}
+            ctaLabel={t("gate.cta")}
+            cancelLabel={t("gate.cancel")}
+          />
+        ) : null}
 
         {submission.unlockedAt?.unlockedVariant ? (
           <CardVariantUnlockModal

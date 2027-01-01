@@ -3,6 +3,7 @@
 // ============================================================
 
 import {
+  BadRequestException,
   Controller,
   Post,
   Body,
@@ -26,7 +27,11 @@ import {
 import { AdminService } from "./admin.service";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { Role } from "@prisma/client";
-import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe";
+import {
+  ZodValidationPipe,
+  formatZodError,
+} from "../../common/pipes/zod-validation.pipe";
+import { ParseCuidPipe } from "../../common/pipes/parse-cuid.pipe";
 import { AuthenticatedRequest } from "../auth/auth.types";
 import {
   SyncQuestionsDto,
@@ -60,11 +65,14 @@ export class AdminController {
     @Req() req: AuthenticatedRequest,
     @Body() body?: SyncQuestionsDto,
   ) {
-    // Body is optional: an empty POST should default clearExisting to true
+    // Body is optional: an empty POST should default clearExisting to false
     // rather than being rejected by the validation pipe.
-    const parsed = syncQuestionsSchema.parse(body ?? {});
+    const parsed = syncQuestionsSchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException(formatZodError(parsed.error));
+    }
     return this.adminService.syncQuestions(
-      parsed.clearExisting,
+      parsed.data.clearExisting,
       req.user.userId,
     );
   }
@@ -92,16 +100,19 @@ export class AdminController {
   @ApiResponse({ status: 404, description: "Room not found" })
   async terminateRoom(
     @Req() req: AuthenticatedRequest,
-    @Param("roomId") roomId: string,
+    @Param("roomId", ParseCuidPipe) roomId: string,
     @Body() body?: TerminateRoomDto,
   ) {
     // Body is optional: an empty POST should default message to undefined
     // rather than being rejected by the validation pipe.
-    const parsed = terminateRoomSchema.parse(body ?? {});
+    const parsed = terminateRoomSchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException(formatZodError(parsed.error));
+    }
     return this.adminService.terminateRoom(
       roomId,
       req.user.userId,
-      parsed.message,
+      parsed.data.message,
     );
   }
 

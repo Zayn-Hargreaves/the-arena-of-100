@@ -267,7 +267,7 @@ export interface SocketState extends ConnectionState {
   ) => void;
   dismissCardOffer: () => void;
   clearResolvedCardEffect: () => void;
-  consumeSecondChance: (playerId?: string) => void;
+  consumeSecondChance: (playerId?: string, roundNo?: number) => void;
   submitAnswer: (
     matchId: string,
     roundNo: number,
@@ -277,5 +277,6 @@ export interface SocketState extends ConnectionState {
     matchId: string,
     lastSeenSeqNo: number,
     fallbackSnapshot?: SnapshotPayload,
+    options?: { allowRoomMismatch?: boolean },
   ) => void;
 }

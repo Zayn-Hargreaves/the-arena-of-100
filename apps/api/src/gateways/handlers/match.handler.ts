@@ -6,6 +6,7 @@ import {
   ErrorCode,
   PlayerStatus,
   RoomStatus,
+  type CardEffect,
   type MatchState,
   type SubmitAnswerPayload,
   type RequestSnapshotPayload,
@@ -29,6 +30,81 @@ import {
   assertValidCommandId,
   assertCardId,
 } from "../../modules/match/card-validator";
+import { sanitizeCardEffect } from "../../modules/match/match-card-command.helpers";
+
+type DeltaEvent = {
+  id: string;
+  type: string;
+  timestamp: number;
+  payload: unknown;
+  seqNo: number;
+};
+
+function sanitizeDeltaEvents(
+  events: DeltaEvent[],
+  userId: string,
+): DeltaEvent[] {
+  const result: DeltaEvent[] = [];
+  for (const event of events) {
+    if (!event.payload || typeof event.payload !== "object") {
+      result.push(event);
+      continue;
+    }
+    const payload = event.payload as Record<string, unknown>;
+    if (event.type === "CARD_RESOLVED") {
+      const targetPlayerIds = Array.isArray(payload.targetPlayerIds)
+        ? payload.targetPlayerIds
+        : [];
+      if (
+        payload.effect &&
+        typeof payload.effect === "object" &&
+        !targetPlayerIds.includes(userId)
+      ) {
+        result.push({
+          ...event,
+          payload: {
+            ...payload,
+            effect: sanitizeCardEffect(payload.effect as CardEffect),
+          },
+        });
+        continue;
+      }
+    } else if (event.type === "CARD_OFFER" || event.type === "CARD_PICKED") {
+      if (payload.playerId !== userId) {
+        continue;
+      }
+    } else if (event.type === "CLASS_ASSIGNED") {
+      const assignments = Array.isArray(payload.assignments)
+        ? payload.assignments.filter(
+            (a) =>
+              a &&
+              typeof a === "object" &&
+              (a as Record<string, unknown>).playerId === userId,
+          )
+        : [];
+      const sanitizedPayload: Record<string, unknown> = {
+        ...payload,
+        assignments,
+      };
+      delete sanitizedPayload.seedUsed;
+      result.push({
+        ...event,
+        payload: sanitizedPayload,
+      });
+      continue;
+    } else if (event.type === "ANSWER_SUBMITTED" && "isCorrect" in payload) {
+      const sanitizedPayload = { ...payload };
+      delete sanitizedPayload.isCorrect;
+      result.push({
+        ...event,
+        payload: sanitizedPayload,
+      });
+      continue;
+    }
+    result.push(event);
+  }
+  return result;
+}
 
 @Injectable()
 export class MatchHandler extends BaseHandler {
@@ -155,7 +231,7 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error submitting answer:",
           ClientEvent.SUBMIT_ANSWER,
-          { submissionId: payload.submissionId },
+          { matchId: payload.matchId, submissionId: payload.submissionId },
         );
       },
     );
@@ -201,7 +277,10 @@ export class MatchHandler extends BaseHandler {
           cursor > 0 && head > 0 && cursor >= floor && cursor <= head;
 
         if (canDelta) {
-          const events = stateMachine.getDelta(cursor);
+          const events = sanitizeDeltaEvents(
+            stateMachine.getDelta(cursor),
+            userId,
+          );
           client.emit(ServerEvent.EVENT_BATCH, {
             matchId: payload.matchId,
             events,
@@ -309,7 +388,7 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error handling card pick:",
           ClientEvent.CARD_PICK,
-          { commandId: payload.commandId },
+          { matchId: payload.matchId, commandId: payload.commandId },
         );
       },
     );
@@ -370,7 +449,7 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error handling card play:",
           ClientEvent.CARD_PLAY,
-          { commandId: payload.commandId },
+          { matchId: payload.matchId, commandId: payload.commandId },
         );
       },
     );
@@ -477,7 +556,10 @@ export class MatchHandler extends BaseHandler {
           error,
           "Error voting ban topic:",
           ClientEvent.VOTE_BAN_TOPIC,
-          { commandId: payload.commandId },
+          {
+            matchId: payload.matchId,
+            ...(payload.commandId ? { commandId: payload.commandId } : {}),
+          },
         );
       },
     );

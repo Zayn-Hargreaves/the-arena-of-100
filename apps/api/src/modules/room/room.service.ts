@@ -1695,6 +1695,31 @@ export class RoomService {
     });
   }
 
+  /**
+   * Invalidate derived room caches (details + public list) and reconcile the
+   * Redis snapshot playerCount from PostgreSQL. Used after batch membership
+   * writes that bypass joinRoom (e.g. matchmaking human/bot fills).
+   */
+  async reconcileRoomCaches(roomId: string): Promise<void> {
+    await Promise.all([
+      this.cache.invalidateRoomDetails(roomId),
+      this.cache.invalidatePublicRooms(),
+    ]);
+    await this.reconcileOrRecordPending(roomId, false);
+  }
+
+  private async deleteRoomPlayersSetBestEffort(roomId: string): Promise<void> {
+    try {
+      await this.redis.del(roomPlayersKey(roomId));
+    } catch (error) {
+      this.logger.warn(
+        `Failed to delete Redis room players set for finished room ${roomId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
   // Update room status
   async updateRoomStatus(
     roomId: string,
@@ -1745,6 +1770,7 @@ export class RoomService {
       this.bumpSnapshotBaselineVersion(roomId);
       if (status === RoomStatus.FINISHED) {
         this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+        await this.deleteRoomPlayersSetBestEffort(roomId);
       }
       return room;
     }
@@ -1766,6 +1792,7 @@ export class RoomService {
     this.bumpSnapshotBaselineVersion(roomId);
     if (status === RoomStatus.FINISHED) {
       this.cleanupSnapshotBaselineVersionIfIdle(roomId);
+      await this.deleteRoomPlayersSetBestEffort(roomId);
     }
     return room;
   }
@@ -2015,6 +2042,7 @@ export class RoomService {
       return { safetyNetMatchIds: [], disbanded: false };
     }
 
+    this.pendingJoinReconciles.delete(roomId);
     this.cleanupSnapshotBaselineVersionIfIdle(roomId);
 
     // Best-effort Redis cleanup: use allSettled so that a Redis failure

@@ -2,12 +2,8 @@
 import React from "react";
 import { useTranslations } from "next-intl";
 import { cn } from "@/lib/utils";
-import {
-  type CardId,
-  type CardTier,
-  type CardVariantKey,
-  getCardDefinition,
-} from "@arena/shared";
+import { type CardId, type CardTier, type CardVariantKey } from "@arena/shared";
+import { getCardDefinitionSafe } from "./card-animation";
 import { CardGlyph, getGlyphForCardId } from "./card-glyphs";
 
 export interface CardTileProps {
@@ -64,8 +60,9 @@ export function CardTile({
   isBurning = false,
   className,
 }: Readonly<CardTileProps>) {
-  const def = getCardDefinition(cardId);
+  const def = getCardDefinitionSafe(cardId);
   const t = useTranslations("Cards");
+  if (!def) return null;
   const glyph = getGlyphForCardId(cardId);
   const localizedName = t(`byId.${cardId}.name`);
   const localizedDescription = t(`byId.${cardId}.description`);

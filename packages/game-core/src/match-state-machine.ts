@@ -66,6 +66,9 @@ export interface CardMoveCheckpoint {
     }>
   >;
   readonly secondChancePlayers: Set<string>;
+  readonly pendingScoreMultipliers: Map<string, number>;
+  readonly playerShields: Map<string, number>;
+  readonly playerDeadlineDeltas: Map<string, number>;
   readonly aoeCountByRound: Map<number, number>;
   readonly playerPlayedCards: Map<string, Set<CardId>>;
   readonly playerPickedCards: Map<string, Set<CardId>>;
@@ -90,6 +93,21 @@ export interface CardMoveCheckpoint {
   >;
   readonly currentRoundRef: RoundRuntimeState | null;
   readonly currentRoundAnswers: Map<string, AnswerState> | null;
+}
+
+// Superset of CardMoveCheckpoint covering match-level phase transitions,
+// topic voting mutations, and class assignments. Avoids full JSON
+// `serialize()` / `deserialize()` round-trips on non-bot rollbacks too.
+export interface StateCheckpoint extends CardMoveCheckpoint {
+  readonly status: MatchStatus;
+  readonly startedAt: number | null;
+  readonly endedAt: number | null;
+  readonly phaseEndsAt: number | null;
+  readonly roundResultStartedAt: number | null;
+  readonly topicVotes: Record<string, string> | undefined;
+  readonly bannedTopics: string[] | undefined;
+  readonly activeTopics: string[] | undefined;
+  readonly playerClasses: Map<string, ClassId>;
 }
 
 // Valid State Transitions
@@ -162,6 +180,12 @@ export class MatchStateMachine {
   private readonly aoeCountByRound: Map<number, number> = new Map();
   // Per-round second chance active players.
   private readonly secondChancePlayers: Set<string> = new Set();
+  // Pending SCORE_MULT factor per player (consumed on next correct answer).
+  private readonly pendingScoreMultipliers: Map<string, number> = new Map();
+  // Active SHIELD per player -> expiresAtRound (blocks 1 incoming opponent card).
+  private readonly playerShields: Map<string, number> = new Map();
+  // Per-round answer deadline adjustments in ms (TIMER_MODIFY / QUESTION_REPLAY).
+  private readonly playerDeadlineDeltas: Map<string, number> = new Map();
   // Latest milestone card offer metadata per player (roundNo, offerSeqNo,
   // 3-card tuple, authoritative server deadline, and whether a pick landed).
   // Maintained incrementally and rebuilt on rehydrate.
@@ -247,6 +271,7 @@ export class MatchStateMachine {
         ),
       ),
     } as RoundRuntimeState;
+    delete round.correctAnswer;
 
     if (Array.isArray(this.currentRound.startingPlayers)) {
       round.startingPlayers = [...this.currentRound.startingPlayers];
@@ -332,6 +357,9 @@ export class MatchStateMachine {
       eventSeqCounter: this.eventSeqCounter,
       activeEffects,
       secondChancePlayers: new Set(this.secondChancePlayers),
+      pendingScoreMultipliers: new Map(this.pendingScoreMultipliers),
+      playerShields: new Map(this.playerShields),
+      playerDeadlineDeltas: new Map(this.playerDeadlineDeltas),
       aoeCountByRound: new Map(this.aoeCountByRound),
       playerPlayedCards,
       playerPickedCards,
@@ -357,6 +385,21 @@ export class MatchStateMachine {
     this.secondChancePlayers.clear();
     for (const pid of checkpoint.secondChancePlayers) {
       this.secondChancePlayers.add(pid);
+    }
+
+    this.pendingScoreMultipliers.clear();
+    for (const [pid, factor] of checkpoint.pendingScoreMultipliers.entries()) {
+      this.pendingScoreMultipliers.set(pid, factor);
+    }
+
+    this.playerShields.clear();
+    for (const [pid, round] of checkpoint.playerShields.entries()) {
+      this.playerShields.set(pid, round);
+    }
+
+    this.playerDeadlineDeltas.clear();
+    for (const [pid, delta] of checkpoint.playerDeadlineDeltas.entries()) {
+      this.playerDeadlineDeltas.set(pid, delta);
     }
 
     this.aoeCountByRound.clear();
@@ -396,6 +439,91 @@ export class MatchStateMachine {
     ) {
       this.currentRound.answers = new Map(checkpoint.currentRoundAnswers);
     }
+  }
+
+  captureStateCheckpoint(): StateCheckpoint {
+    return {
+      ...this.captureCardMoveCheckpoint(),
+      status: this.state.status,
+      startedAt: this.state.startedAt,
+      endedAt: this.state.endedAt,
+      phaseEndsAt: this.state.phaseEndsAt,
+      roundResultStartedAt: this.state.roundResultStartedAt,
+      topicVotes: this.state.topicVotes
+        ? { ...this.state.topicVotes }
+        : undefined,
+      bannedTopics: this.state.bannedTopics
+        ? [...this.state.bannedTopics]
+        : undefined,
+      activeTopics: this.state.activeTopics
+        ? [...this.state.activeTopics]
+        : undefined,
+      playerClasses: new Map(this.playerClasses),
+    };
+  }
+
+  restoreStateCheckpoint(checkpoint: StateCheckpoint): void {
+    this.restoreCardMoveCheckpoint(checkpoint);
+    this.state.status = checkpoint.status;
+    this.state.startedAt = checkpoint.startedAt;
+    this.state.endedAt = checkpoint.endedAt;
+    this.state.phaseEndsAt = checkpoint.phaseEndsAt;
+    this.state.roundResultStartedAt = checkpoint.roundResultStartedAt;
+    this.state.topicVotes = checkpoint.topicVotes
+      ? { ...checkpoint.topicVotes }
+      : undefined;
+    this.state.bannedTopics = checkpoint.bannedTopics
+      ? [...checkpoint.bannedTopics]
+      : undefined;
+    this.state.activeTopics = checkpoint.activeTopics
+      ? [...checkpoint.activeTopics]
+      : undefined;
+    this.playerClasses.clear();
+    for (const [playerId, classId] of checkpoint.playerClasses.entries()) {
+      this.playerClasses.set(playerId, classId);
+    }
+  }
+
+  hasSecondChance(playerId: string): boolean {
+    return this.secondChancePlayers.has(playerId);
+  }
+
+  /**
+   * Merge an uncommitted incremental round answer recovered from Redis
+   * (`match:answers:${matchId}`) onto the deserialized snapshot.
+   * Only applies when the active/recovered round matches `roundNo`.
+   */
+  applyRecoveredRoundAnswer(
+    roundNo: number,
+    playerId: string,
+    answer: AnswerState,
+    secondChanceConsumed: boolean,
+  ): boolean {
+    if (!this.currentRound || this.currentRound.roundNo !== roundNo) {
+      return false;
+    }
+    const existing = this.currentRound.answers.get(playerId);
+    const shouldReplace =
+      !existing ||
+      answer.submittedAt > existing.submittedAt ||
+      (secondChanceConsumed && !existing.isCorrect);
+    if (!shouldReplace) {
+      if (secondChanceConsumed && this.secondChancePlayers.delete(playerId)) {
+        this.logEvent("SECOND_CHANCE_CONSUMED", {
+          playerId,
+          roundNo: this.currentRound.roundNo,
+        });
+      }
+      return false;
+    }
+    this.currentRound.answers.set(playerId, { ...answer });
+    if (secondChanceConsumed && this.secondChancePlayers.delete(playerId)) {
+      this.logEvent("SECOND_CHANCE_CONSUMED", {
+        playerId,
+        roundNo: this.currentRound.roundNo,
+      });
+    }
+    return true;
   }
 
   // Validate Transition (Guard)
@@ -497,6 +625,7 @@ export class MatchStateMachine {
       difficulty: question.difficulty ?? "MEDIUM", // Default to MEDIUM if not provided
     };
     this.secondChancePlayers.clear();
+    this.playerDeadlineDeltas.clear();
     this.currentRound = {
       matchId: this.state.id,
       roundNo: this.state.currentRoundNo,
@@ -562,7 +691,11 @@ export class MatchStateMachine {
       throw new RoomError(ErrorCode.ROUND_NOT_ACTIVE);
     }
 
-    if (serverTimestamp > this.currentRound.endsAt) {
+    const effectiveDeadline = Math.max(
+      this.currentRound.startedAt,
+      this.currentRound.endsAt + (this.playerDeadlineDeltas.get(playerId) ?? 0),
+    );
+    if (serverTimestamp > effectiveDeadline) {
       throw new RoomError(ErrorCode.ANSWER_SUBMISSION_CLOSED);
     }
 
@@ -613,12 +746,6 @@ export class MatchStateMachine {
     };
 
     this.currentRound.answers.set(playerId, answerState);
-
-    this.logEvent("ANSWER_SUBMITTED", {
-      playerId,
-      isCorrect,
-      responseTimeMs,
-    });
 
     return answerState;
   }
@@ -678,7 +805,11 @@ export class MatchStateMachine {
           const roundScore = computeRoundScore(
             correctAnswerState.responseTimeMs,
           );
-          player.score += Math.floor(roundScore.total);
+          const scoreMult = this.pendingScoreMultipliers.get(playerId) ?? 1;
+          player.score += Math.floor(roundScore.total * scoreMult);
+          if (scoreMult !== 1) {
+            this.pendingScoreMultipliers.delete(playerId);
+          }
         }
       }
     }
@@ -791,8 +922,9 @@ export class MatchStateMachine {
   // winner is resolved, log an event, and store `null` in
   // `state.winnerId` so the wire payload and Prisma update both
   // carry the explicit "no winner" signal.
-  finishMatch(): void {
-    const winnerId = this.determineWinner();
+  finishMatch(opts?: { adminTermination?: boolean }): void {
+    const isAdminTermination = opts?.adminTermination === true;
+    const winnerId = isAdminTermination ? null : this.determineWinner();
 
     if (winnerId !== null) {
       // Set winner status
@@ -804,6 +936,7 @@ export class MatchStateMachine {
 
     this.state.winnerId = winnerId;
     this.state.endedAt = Date.now();
+    this.state.terminationReason = isAdminTermination ? "ADMIN" : "NATURAL";
 
     this.logEvent("MATCH_FINISHED", {
       winnerId,
@@ -1248,6 +1381,7 @@ export class MatchStateMachine {
     }
     const [a, b, c] = cards as [CardId, CardId, CardId];
     const offerPayload: Record<string, unknown> = {
+      matchId: this.state.id,
       roundNo,
       playerId,
       offeredCardIds: [a, b, c],
@@ -1308,6 +1442,7 @@ export class MatchStateMachine {
       }
     }
     const payload: Record<string, unknown> = {
+      matchId: this.state.id,
       roundNo: this.currentRound?.roundNo ?? 0,
       playerId: pickedByPlayerId,
       selectedCardId: cardId,
@@ -1351,6 +1486,54 @@ export class MatchStateMachine {
   // UNCONDITIONALLY for both `remainingMs` (transport metadata
   // — never trusted by the client for countdown) and for
   // TEMPORARY `expiresAtServer` derivation.
+  getPendingExtendedDeadline(now: number): number | null {
+    if (
+      this.state.status !== MatchStatus.ROUND_ACTIVE ||
+      this.currentRound?.status !== "ACTIVE"
+    ) {
+      return null;
+    }
+    let maxPending: number | null = null;
+    for (const playerId of this.state.survivingPlayerIds) {
+      const delta = this.playerDeadlineDeltas.get(playerId) ?? 0;
+      if (delta <= 0) continue;
+      const existingAnswer = this.currentRound.answers.get(playerId);
+      if (
+        existingAnswer &&
+        (existingAnswer.isCorrect || !this.secondChancePlayers.has(playerId))
+      ) {
+        continue;
+      }
+      const effectiveDeadline = this.currentRound.endsAt + delta;
+      if (
+        effectiveDeadline > now &&
+        (maxPending === null || effectiveDeadline > maxPending)
+      ) {
+        maxPending = effectiveDeadline;
+      }
+    }
+    return maxPending;
+  }
+
+  private getBlockedByShieldTargetIds(
+    playedByPlayerId: string,
+    targetPlayerIds: readonly string[],
+    roundNo: number,
+  ): string[] {
+    const blocked: string[] = [];
+    for (const targetId of new Set(targetPlayerIds)) {
+      if (targetId === playedByPlayerId) continue;
+      const shieldExpiresAtRound = this.playerShields.get(targetId);
+      if (
+        shieldExpiresAtRound !== undefined &&
+        shieldExpiresAtRound === roundNo
+      ) {
+        blocked.push(targetId);
+      }
+    }
+    return blocked;
+  }
+
   playCard(
     playedByPlayerId: string,
     cardId: CardId,
@@ -1363,6 +1546,7 @@ export class MatchStateMachine {
     seqNo: number;
     expiresAtServer: number | null;
     remainingMs: number | null;
+    blockedTargetIds: string[];
   } {
     if (
       this.state.status !== MatchStatus.ROUND_ACTIVE ||
@@ -1382,6 +1566,11 @@ export class MatchStateMachine {
       resolvedEffect.kind === "SHIELD"
         ? resolvedEffect.expiresAtRound
         : currentRoundNo;
+    const blockedTargetIds = this.getBlockedByShieldTargetIds(
+      playedByPlayerId,
+      targetPlayerIds,
+      currentRoundNo,
+    );
 
     // `logEvent` returns the allocated seqNo — we mirror it into
     // the payload here (the only call site that exposes seqNo on
@@ -1398,6 +1587,7 @@ export class MatchStateMachine {
       offerSeqNo,
       playedByPlayerId,
       targetPlayerIds: [...targetPlayerIds],
+      ...(blockedTargetIds.length > 0 ? { blockedTargetIds } : {}),
       effect: resolvedEffect,
       resolution: isTemporary ? "TEMPORARY" : "MUTATION",
       serverTimestamp: serverNow,
@@ -1431,7 +1621,127 @@ export class MatchStateMachine {
       seqNo,
       expiresAtServer: isTemporary ? expiresAtServer : null,
       remainingMs: isTemporary ? remainingMs : null,
+      blockedTargetIds,
     };
+  }
+
+  private applyResolvedEffectToTargets(params: {
+    playedByPlayerId: string;
+    resolvedEffect: CardEffect;
+    targetPlayerIds: readonly string[];
+    blockedTargetIds?: readonly string[];
+    seqNo: number;
+    expiresAtServer: number;
+    isTemporary: boolean;
+    roundNo: number;
+  }): void {
+    const {
+      playedByPlayerId,
+      resolvedEffect,
+      targetPlayerIds,
+      blockedTargetIds,
+      seqNo,
+      expiresAtServer,
+      isTemporary,
+      roundNo,
+    } = params;
+    const uniqueTargets = new Set(targetPlayerIds);
+    const recordedBlocked = blockedTargetIds ? new Set(blockedTargetIds) : null;
+    const activeTargets: string[] = [];
+
+    for (const targetId of uniqueTargets) {
+      if (targetId !== playedByPlayerId) {
+        if (recordedBlocked?.has(targetId)) {
+          this.playerShields.delete(targetId);
+          continue;
+        }
+        const shieldExpiresAtRound = this.playerShields.get(targetId);
+        if (
+          shieldExpiresAtRound !== undefined &&
+          shieldExpiresAtRound === roundNo
+        ) {
+          this.playerShields.delete(targetId);
+          continue;
+        }
+      }
+      activeTargets.push(targetId);
+    }
+
+    if (isTemporary) {
+      const persistedDurationMs = getDurationMs(resolvedEffect);
+      for (const targetId of activeTargets) {
+        const list = this.activeEffects.get(targetId) ?? [];
+        list.push({
+          sourceSeqNo: seqNo,
+          effect: resolvedEffect,
+          expiresAtServer,
+          persistedDurationMs,
+        });
+        this.activeEffects.set(targetId, list);
+      }
+    }
+
+    switch (resolvedEffect.kind) {
+      case "HAND_DESTROY": {
+        const destroyedSet = new Set(resolvedEffect.destroyedCardIds);
+        for (const targetId of activeTargets) {
+          const hand = this.playerHands.get(targetId);
+          if (hand) {
+            this.playerHands.set(
+              targetId,
+              hand.filter((id) => !destroyedSet.has(id)),
+            );
+          }
+          const picked = this.playerPickedCards.get(targetId);
+          if (picked) {
+            for (const id of destroyedSet) {
+              picked.delete(id);
+            }
+          }
+        }
+        break;
+      }
+      case "SCORE_MULT": {
+        for (const targetId of activeTargets) {
+          const prev = this.pendingScoreMultipliers.get(targetId) ?? 1;
+          this.pendingScoreMultipliers.set(
+            targetId,
+            prev * resolvedEffect.factor,
+          );
+        }
+        break;
+      }
+      case "SHIELD": {
+        for (const targetId of uniqueTargets) {
+          const prev = this.playerShields.get(targetId) ?? 0;
+          this.playerShields.set(
+            targetId,
+            Math.max(prev, resolvedEffect.expiresAtRound),
+          );
+        }
+        break;
+      }
+      case "TIMER_MODIFY": {
+        for (const targetId of activeTargets) {
+          const prev = this.playerDeadlineDeltas.get(targetId) ?? 0;
+          this.playerDeadlineDeltas.set(
+            targetId,
+            prev + resolvedEffect.deltaMs,
+          );
+        }
+        break;
+      }
+      case "QUESTION_REPLAY": {
+        for (const targetId of activeTargets) {
+          const prev = this.playerDeadlineDeltas.get(targetId) ?? 0;
+          this.playerDeadlineDeltas.set(
+            targetId,
+            prev + resolvedEffect.extraMs,
+          );
+        }
+        break;
+      }
+    }
   }
 
   private applyCardResolutionSideEffects(params: {
@@ -1454,22 +1764,15 @@ export class MatchStateMachine {
       isTemporary,
       roundNo,
     } = params;
-    if (isTemporary) {
-      const persistedDurationMs = getDurationMs(resolvedEffect);
-      for (const targetId of new Set(targetPlayerIds)) {
-        const list = this.activeEffects.get(targetId) ?? [];
-        list.push({
-          sourceSeqNo: seqNo,
-          effect: resolvedEffect,
-          // `isTemporary` above already gated on `isTemporaryEffectKind`,
-          // so `expiresAtServer` is the (serverNow + durationMs) sum —
-          // never the `0` fallback used for MUTATION effects.
-          expiresAtServer,
-          persistedDurationMs,
-        });
-        this.activeEffects.set(targetId, list);
-      }
-    }
+    this.applyResolvedEffectToTargets({
+      playedByPlayerId,
+      resolvedEffect,
+      targetPlayerIds,
+      seqNo,
+      expiresAtServer,
+      isTemporary,
+      roundNo,
+    });
 
     if (resolvedEffect.kind === "SECOND_CHANCE") {
       this.secondChancePlayers.add(playedByPlayerId);
@@ -1629,6 +1932,9 @@ export class MatchStateMachine {
     this.playerPickedCards.clear();
     this.aoeCountByRound.clear();
     this.secondChancePlayers.clear();
+    this.pendingScoreMultipliers.clear();
+    this.playerShields.clear();
+    this.playerDeadlineDeltas.clear();
     this.playerOffers.clear();
     this.cardOffersBySeqNo.clear();
     for (const e of this.eventLog) {
@@ -1645,7 +1951,23 @@ export class MatchStateMachine {
     switch (e.type) {
       case "ROUND_STARTED":
         this.secondChancePlayers.clear();
+        this.playerDeadlineDeltas.clear();
         break;
+      case "ROUND_EVALUATED": {
+        const eliminatedIds = new Set(
+          Array.isArray(payload.eliminatedIds)
+            ? (payload.eliminatedIds as string[])
+            : [],
+        );
+        for (const playerId of Array.from(
+          this.pendingScoreMultipliers.keys(),
+        )) {
+          if (!eliminatedIds.has(playerId)) {
+            this.pendingScoreMultipliers.delete(playerId);
+          }
+        }
+        break;
+      }
       case "SECOND_CHANCE_GRANTED":
         if (payload.playerId) {
           this.secondChancePlayers.add(payload.playerId as string);
@@ -1760,22 +2082,26 @@ export class MatchStateMachine {
     played.add(cardId);
     this.playerPickedCards.get(playedBy)?.delete(cardId);
     const targets = (payload.targetPlayerIds ?? []) as string[];
-    if (payload.resolution === "TEMPORARY") {
-      const effect = payload.effect as CardEffect;
-      const persistedDurationMs = getDurationMs(effect);
-      for (const targetId of new Set(targets)) {
-        const list = this.activeEffects.get(targetId) ?? [];
-        list.push({
-          sourceSeqNo: seqNo,
-          effect,
-          expiresAtServer: payload.expiresAtServer as number,
-          persistedDurationMs,
-        });
-        this.activeEffects.set(targetId, list);
-      }
+    const blockedTargetIds =
+      Array.isArray(payload.blockedTargetIds) &&
+      payload.blockedTargetIds.every((id) => typeof id === "string")
+        ? (payload.blockedTargetIds as string[])
+        : undefined;
+    const effect = payload.effect as CardEffect | undefined;
+    const roundNo = (payload.roundNo as number) ?? 0;
+    if (effect) {
+      this.applyResolvedEffectToTargets({
+        playedByPlayerId: playedBy,
+        resolvedEffect: effect,
+        targetPlayerIds: targets,
+        ...(blockedTargetIds ? { blockedTargetIds } : {}),
+        seqNo,
+        expiresAtServer: payload.expiresAtServer as number,
+        isTemporary: payload.resolution === "TEMPORARY",
+        roundNo,
+      });
     }
     if (targets.length > 1) {
-      const roundNo = payload.roundNo as number;
       const current = this.aoeCountByRound.get(roundNo) ?? 0;
       this.aoeCountByRound.set(roundNo, current + 1);
     }

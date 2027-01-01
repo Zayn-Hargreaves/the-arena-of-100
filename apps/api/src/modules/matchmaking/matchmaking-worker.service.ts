@@ -15,7 +15,6 @@ import {
   GAME_CONFIG,
   MATCHMAKING_CONFIG,
   MatchStatus,
-  RoomStatus,
   ServerEvent,
   getPlayerChannel,
   getRoomChannel,
@@ -613,6 +612,17 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           return;
         }
 
+        // 3b. Reconcile room snapshot playerCount and invalidate derived caches
+        // after direct human/bot RoomPlayer inserts so playerCount is not stuck at 1.
+        try {
+          await this.roomService.reconcileRoomCaches(room.id);
+        } catch (cacheErr) {
+          this.logger.warn(
+            `Failed to reconcile room caches for matched room ${room.id}`,
+            cacheErr,
+          );
+        }
+
         // 4. Join human player sockets to the room channel (and versioned membership channel)
         const joinResult = await this.joinPlayerSocketsToRoom(
           server,
@@ -734,6 +744,29 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async checkTicketQueueState(
+    player: MatchmakingTicket,
+  ): Promise<"QUEUED" | "ABSENT" | "UNKNOWN"> {
+    if (typeof this.queueStore.getTicket !== "function") {
+      return "ABSENT";
+    }
+    try {
+      const current = await this.queueStore.getTicket(player.userId);
+      if (!current) return "ABSENT";
+      return current.joinSeq === player.joinSeq &&
+        current.ticketId === player.ticketId &&
+        current.socketId === player.socketId
+        ? "QUEUED"
+        : "ABSENT";
+    } catch (checkErr) {
+      this.logger.warn(
+        `Failed to verify queue ticket state for user ${player.userId} after requeue error`,
+        checkErr,
+      );
+      return "UNKNOWN";
+    }
+  }
+
   private async requeueTicketsBestEffort(
     players: MatchmakingTicket[],
     isBatchLeaseHeld: () => boolean = () => true,
@@ -748,25 +781,32 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
             {
               socketId: player.socketId,
               queueAttemptId: player.ticketId ?? null,
+              userId: player.userId,
             },
           ]);
           return;
         }
         try {
-          await this.queueStore.addTicket(player);
+          const requeued = await this.queueStore.addTicketIfLatest(player);
+          if (!requeued) {
+            this.logger.log(
+              `Skipped re-enqueue for superseded ticket of user ${player.userId}`,
+            );
+          }
         } catch (reErr) {
           this.logger.warn(
             `Failed to re-enqueue ticket for user ${player.userId}`,
             reErr,
           );
-          if (
-            isMatchmakingResetError(reErr) ||
-            (await this.isResetInProgressSafe())
-          ) {
+          const ticketState = isMatchmakingResetError(reErr)
+            ? "ABSENT"
+            : await this.checkTicketQueueState(player);
+          if (ticketState === "ABSENT") {
             this.notifyQueueCanceled([
               {
                 socketId: player.socketId,
                 queueAttemptId: player.ticketId ?? null,
+                userId: player.userId,
               },
             ]);
           }
@@ -861,7 +901,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
 
     let roomClosed = false;
     try {
-      await this.roomService.updateRoomStatus(roomId, RoomStatus.FINISHED);
+      await this.roomService.disbandRoom(roomId);
       roomClosed = true;
     } catch (closeErr) {
       const code = (closeErr as { code?: unknown } | null)?.code;
@@ -1419,7 +1459,7 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
     );
     let roomClosed = false;
     try {
-      await this.roomService.updateRoomStatus(roomId, RoomStatus.FINISHED);
+      await this.roomService.disbandRoom(roomId);
       roomClosed = true;
     } catch (closeErr) {
       this.logger.warn(`Failed to close room ${roomId} ${reason}`, closeErr);
@@ -1475,28 +1515,44 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
           {
             socketId: player.socketId,
             queueAttemptId: player.ticketId ?? null,
+            userId: player.userId,
           },
         ]);
-      } else {
-        try {
-          await this.queueStore.addTicket(player);
-          requeued = true;
-        } catch (reErr) {
-          this.logger.warn(
-            `Failed to re-enqueue ticket for user ${player.userId}`,
-            reErr,
+        return;
+      }
+
+      try {
+        requeued = await this.queueStore.addTicketIfLatest(player);
+        if (!requeued) {
+          this.logger.log(
+            `Skipped re-enqueue for superseded ticket of user ${player.userId}`,
           );
-          if (
-            isMatchmakingResetError(reErr) ||
-            (await this.isResetInProgressSafe())
-          ) {
-            this.notifyQueueCanceled([
-              {
-                socketId: player.socketId,
-                queueAttemptId: player.ticketId ?? null,
-              },
-            ]);
-          }
+          return;
+        }
+      } catch (reErr) {
+        this.logger.warn(
+          `Failed to re-enqueue ticket for user ${player.userId}`,
+          reErr,
+        );
+        const ticketState = isMatchmakingResetError(reErr)
+          ? "ABSENT"
+          : await this.checkTicketQueueState(player);
+        if (ticketState === "QUEUED") {
+          requeued = true;
+        } else if (ticketState === "ABSENT") {
+          this.notifyQueueCanceled([
+            {
+              socketId: player.socketId,
+              queueAttemptId: player.ticketId ?? null,
+              userId: player.userId,
+            },
+          ]);
+        }
+        if (
+          isMatchmakingResetError(reErr) ||
+          (await this.isResetInProgressSafe())
+        ) {
+          return;
         }
       }
     } catch (cleanupErr) {
@@ -1504,6 +1560,13 @@ export class MatchmakingWorkerService implements OnModuleInit, OnModuleDestroy {
         `Failed to clean up room player state for user ${player.userId} before requeue`,
         cleanupErr,
       );
+      this.notifyQueueCanceled([
+        {
+          socketId: player.socketId,
+          queueAttemptId: player.ticketId ?? null,
+          userId: player.userId,
+        },
+      ]);
     }
 
     if (requeued) {

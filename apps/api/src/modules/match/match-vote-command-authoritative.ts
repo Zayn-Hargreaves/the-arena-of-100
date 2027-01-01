@@ -1,6 +1,6 @@
 import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
-import { MatchStateMachine, tallyTopicVotes } from "@arena/game-core";
+import { type MatchStateMachine, tallyTopicVotes } from "@arena/game-core";
 import {
   ClientEvent,
   ErrorCode,
@@ -164,7 +164,7 @@ export async function applyVoteBanTopicCommand(
     return "DUPLICATE_SUBMISSION";
   }
 
-  const serialized = stateMachine.serialize();
+  const checkpoint = stateMachine.captureStateCheckpoint();
 
   try {
     stateMachine.voteBanTopic(env.body.userId, env.body.topic, {
@@ -190,8 +190,7 @@ export async function applyVoteBanTopicCommand(
   );
   if (persistOutcome !== "APPLIED") {
     context.matchService.evictStateMachine(env.matchId);
-    const canonical = MatchStateMachine.deserialize(serialized);
-    Object.assign(stateMachine, canonical);
+    stateMachine.restoreStateCheckpoint(checkpoint);
     context.logger.warn(
       `applyVoteBanTopicAuthoritative: persistStateMachine returned ${persistOutcome} for ${env.matchId} (RETRY)`,
     );
