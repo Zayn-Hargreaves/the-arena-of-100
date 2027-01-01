@@ -67,7 +67,6 @@ let createRoomRequestSeq = 0;
 let matchmakingQueueEpoch = 0;
 let hasPendingJoinMatchmakingEpoch = false;
 let requestedSnapshotMatchId: string | null = null;
-let snapshotRequestCancelEpoch = 0;
 
 export function beginJoinRoomRequest(
   roomCode: string,
@@ -300,15 +299,6 @@ export function consumeRequestedSnapshotMatch(matchId: string): boolean {
 
 export function clearRequestedSnapshotMatch(): void {
   requestedSnapshotMatchId = null;
-}
-
-export function getSnapshotRequestCancelEpoch(): number {
-  return snapshotRequestCancelEpoch;
-}
-
-export function cancelPendingSnapshotRequests(): void {
-  requestedSnapshotMatchId = null;
-  snapshotRequestCancelEpoch += 1;
 }
 
 export function clearJoinRoomTrackingState(): void {

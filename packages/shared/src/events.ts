@@ -207,7 +207,7 @@ export interface PlayerEliminatedPayload {
 
 export interface MatchFinishedPayload {
   matchId: string;
-  winnerId: string | null;
+  winnerId: string;
   totalRounds: number;
   finishedAt: number;
 }
@@ -336,7 +336,6 @@ export type MutationEffect = {
   readonly offerSeqNo: number;
   readonly playedByPlayerId: string;
   readonly targetPlayerIds: readonly string[];
-  readonly blockedTargetIds?: readonly string[];
   readonly effect: Extract<CardEffect, { kind: MutationEffectKind }>;
   readonly resolution: "MUTATION";
   readonly serverTimestamp: number;
@@ -357,7 +356,6 @@ export type TemporaryEffect = {
   readonly offerSeqNo: number;
   readonly playedByPlayerId: string;
   readonly targetPlayerIds: readonly string[];
-  readonly blockedTargetIds?: readonly string[];
   readonly effect: Extract<CardEffect, { kind: TemporaryEffectKind }>;
   readonly resolution: "TEMPORARY";
   readonly serverTimestamp: number;

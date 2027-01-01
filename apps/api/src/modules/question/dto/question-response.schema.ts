@@ -11,8 +11,3 @@ export const questionResponseSchema = z.object({
   createdAt: z.date().or(z.string()),
   updatedAt: z.date().or(z.string()),
 });
-
-export const adminQuestionResponseSchema = questionResponseSchema.extend({
-  correctAnswer: z.string(),
-  explanation: z.string().nullable().optional(),
-});

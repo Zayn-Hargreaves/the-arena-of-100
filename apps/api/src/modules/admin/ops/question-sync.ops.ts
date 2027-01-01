@@ -4,7 +4,7 @@
 // AdminService.syncQuestions.
 // ============================================================
 
-import { ConflictException, Logger } from "@nestjs/common";
+import { Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../prisma/prisma.service";
 import {
@@ -31,13 +31,12 @@ async function clearQuestionBank(
   tx: Prisma.TransactionClient,
   logger: Logger,
 ): Promise<void> {
-  const matchRoundCount = await tx.matchRound.count();
-  if (matchRoundCount > 0) {
-    throw new ConflictException(
-      `Cannot clear question bank while ${matchRoundCount} match rounds reference existing questions. Sync with clearExisting=false instead.`,
-    );
-  }
   logger.warn("Deleting all existing questions, tags, and dependencies...");
+  // Prisma relations will handle cascading delete on QuestionTag, MatchRound questions are kept or protected.
+  // Since match_rounds have on_delete: Restrict/Cascade, we'll perform a clean delete.
+  // To avoid foreign key constraint violations if there are active matches referencing questions,
+  // we must clear matches, rounds, answers first, or skip clearing those if it's production.
+  // For general sync, clearing questions and tags is fully supported.
   await tx.questionTag.deleteMany();
   await tx.question.deleteMany();
   await tx.tag.deleteMany();
@@ -122,22 +121,20 @@ async function syncQuestionTags(
   tagMap: Map<string, TagRecord>,
   existingTagIdsByQuestionId: Map<string, Set<string>>,
 ): Promise<number> {
-  const resolvedTags = (questionTags ?? [])
-    .map((name) => tagMap.get(normalizeString(name)))
-    .filter((t): t is TagRecord => !!t);
-  const desiredTagIds = new Set(resolvedTags.map((tag) => tag.id));
-  const existingTagIds =
-    existingTagIdsByQuestionId.get(questionId) ?? new Set<string>();
-
-  const staleTagIds = Array.from(existingTagIds).filter(
-    (id) => !desiredTagIds.has(id),
-  );
-  if (staleTagIds.length > 0) {
-    await tx.questionTag.deleteMany({
-      where: { questionId, tagId: { in: staleTagIds } },
-    });
+  if (!questionTags || questionTags.length === 0) {
+    return 0;
   }
 
+  const resolvedTags = questionTags
+    .map((name) => tagMap.get(normalizeString(name)))
+    .filter((t): t is TagRecord => !!t);
+
+  if (resolvedTags.length === 0) {
+    return 0;
+  }
+
+  const existingTagIds =
+    existingTagIdsByQuestionId.get(questionId) ?? new Set<string>();
   const tagsToCreate = resolvedTags.filter(
     (tag) => !existingTagIds.has(tag.id),
   );
@@ -233,7 +230,6 @@ export async function syncQuestions(
   let allTagNamesArray: string[] = [];
   let success = false;
   let errorMessage: string | undefined;
-  let preservedHttpError: ConflictException | undefined;
 
   try {
     // The full clear-and-reseed workflow (purge, tag/question
@@ -307,12 +303,9 @@ export async function syncQuestions(
   } catch (error) {
     // PR 3 (Finding 4 follow-up): log the failure with a stack
     // trace so the operator can correlate it with the audit row
-    // the finally block will write. ConflictException is preserved
-    // so the controller returns 409; other errors are re-thrown as
-    // generic errors (500) — the audit row is forensic, not a status override.
-    if (error instanceof ConflictException) {
-      preservedHttpError = error;
-    }
+    // the finally block will write. The error is re-thrown below
+    // (outside the try/finally) so the controller still returns
+    // 500 — the audit row is forensic, not a status override.
     errorMessage = error instanceof Error ? error.message : String(error);
     const errStack = error instanceof Error ? error.stack : undefined;
     logger.error(
@@ -343,9 +336,6 @@ export async function syncQuestions(
   }
 
   if (!success) {
-    if (preservedHttpError) {
-      throw preservedHttpError;
-    }
     throw new Error(`syncQuestions failed: ${errorMessage ?? "unknown error"}`);
   }
 

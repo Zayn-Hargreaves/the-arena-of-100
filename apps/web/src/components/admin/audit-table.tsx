@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { AlertTriangle, Inbox, RefreshCw } from "lucide-react";
 import {
@@ -97,18 +97,15 @@ function PayloadCell({
   payload,
 }: Readonly<{ payload: Record<string, unknown> }>) {
   const t = useTranslations("admin.audit");
-  const formatted = useMemo(() => {
-    if (!payload || Object.keys(payload).length === 0) return null;
-    return JSON.stringify(payload, null, 2);
-  }, [payload]);
+  const hasPayload = payload && Object.keys(payload).length > 0;
 
-  if (!formatted) {
+  if (!hasPayload) {
     return <span className="text-candy-ink/40">{t("table.none")}</span>;
   }
 
   return (
     <pre className="max-w-xs max-h-32 overflow-auto rounded-lg bg-candy-cloud border-[2px] border-candy-ink/20 p-2 text-[10px] leading-relaxed text-candy-ink whitespace-pre-wrap break-words">
-      {formatted}
+      {JSON.stringify(payload, null, 2)}
     </pre>
   );
 }
@@ -158,12 +155,9 @@ export function AuditTable({
   const t = useTranslations("admin.audit");
   const locale = useLocale() as Locale;
 
-  const skeletonRows = useMemo(
-    () =>
-      isLoading && events.length === 0
-        ? Array.from({ length: Math.min(pageSize, 8) }, (_, i) => i)
-        : [],
-    [isLoading, events.length, pageSize],
+  const skeletonRows = Array.from(
+    { length: Math.min(pageSize, 8) },
+    (_, i) => i,
   );
 
   // Error takes precedence, then first-load skeleton, then empty.

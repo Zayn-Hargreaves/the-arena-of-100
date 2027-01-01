@@ -351,12 +351,10 @@ describe("DailyPage", () => {
 
     completeQuiz();
 
-    await waitFor(
-      () =>
-        expect(
-          screen.getByTestId("card-variant-unlock-modal"),
-        ).toBeInTheDocument(),
-      { timeout: 5000 },
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("card-variant-unlock-modal"),
+      ).toBeInTheDocument(),
     );
 
     const closeBtn = screen.getByRole("button", { name: "cardVariant.close" });
@@ -412,11 +410,8 @@ describe("DailyPage", () => {
     fireEvent.click(startBtn);
 
     // Nickname gate is opened
-    await waitFor(
-      () => expect(screen.getByText("gate.title")).toBeInTheDocument(),
-      {
-        timeout: 5000,
-      },
+    await waitFor(() =>
+      expect(screen.getByText("gate.title")).toBeInTheDocument(),
     );
 
     const input = screen.getByRole("textbox");
@@ -485,9 +480,8 @@ describe("DailyPage", () => {
 
     completeQuiz();
 
-    await waitFor(
-      () => expect(screen.getByText("speedBonus.none")).toBeInTheDocument(),
-      { timeout: 5000 },
+    await waitFor(() =>
+      expect(screen.getByText("speedBonus.none")).toBeInTheDocument(),
     );
   });
 

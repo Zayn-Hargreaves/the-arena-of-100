@@ -22,10 +22,7 @@ import {
   type TopicVotingState,
 } from "../socket-store.types";
 import { CLEARED_ROOM_TERMINATION_STATE } from "../socket-store.helpers";
-import {
-  applyCardResolvedState,
-  applyConsumeSecondChance,
-} from "./card.updaters";
+import { applyConsumeSecondChance } from "./card.updaters";
 
 export function shouldApplyMatchStarting(
   state: SocketState,
@@ -90,19 +87,7 @@ export function applyMatchStartedState(
     return {};
   }
 
-  const isNewMatch =
-    state.match?.id !== data.matchId &&
-    state.room?.currentMatchId !== data.matchId;
-
   return {
-    ...(isNewMatch
-      ? {
-          remainingCount: null,
-          cardState: createInitialCardState(),
-          lastAnswerResult: null,
-          pendingAnswer: null,
-        }
-      : {}),
     isEliminated: false,
     eliminationReason: null,
     room: state.room
@@ -587,10 +572,7 @@ export function applySnapshotState(
       state.room && !hasRoomMismatch
         ? {
             ...state.room,
-            status:
-              matchStatus === MatchStatus.FINISHED
-                ? RoomStatus.FINISHED
-                : RoomStatus.IN_GAME,
+            status: RoomStatus.IN_GAME,
             currentMatchId: data.matchId,
             countdownEndsAt: null,
           }
@@ -670,7 +652,6 @@ function foldReplayEvent(
   event: ReplayEvent,
   matchId: string,
   userId: SocketState["userId"],
-  eventSeqNo: number,
 ): ReplayAccumulator {
   const synthState = {
     userId,
@@ -734,24 +715,6 @@ function foldReplayEvent(
       });
       return mergeAccumulator(acc, res);
     }
-    case "CARD_RESOLVED": {
-      const payload =
-        event.payload.seqNo !== undefined
-          ? event.payload
-          : { ...event.payload, seqNo: eventSeqNo };
-      const res = applyCardResolvedState(synthState, payload, {
-        isReplay: true,
-      });
-      return mergeAccumulator(acc, res);
-    }
-    case "SECOND_CHANCE_CONSUMED": {
-      const res = applyConsumeSecondChance(
-        synthState,
-        event.payload.playerId,
-        event.payload.roundNo,
-      );
-      return mergeAccumulator(acc, res);
-    }
     default:
       return acc;
   }
@@ -773,8 +736,6 @@ const HANDLED_REPLAY_EVENT_TYPES = new Set([
   "ROUND_STARTED",
   "ROUND_EVALUATED",
   "MATCH_FINISHED",
-  "CARD_RESOLVED",
-  "SECOND_CHANCE_CONSUMED",
 ]);
 
 export function applyEventBatchState(
@@ -820,13 +781,7 @@ export function applyEventBatchState(
       continue;
     }
     cursor = rawEvent.seqNo;
-    current = foldReplayEvent(
-      current,
-      parsed.data,
-      data.matchId,
-      state.userId,
-      rawEvent.seqNo,
-    );
+    current = foldReplayEvent(current, parsed.data, data.matchId, state.userId);
   }
 
   const selfEliminated = computeIsEliminated(
@@ -872,7 +827,7 @@ export function applyAnswerResultState(
   );
 
   const consumed = isRetry
-    ? applyConsumeSecondChance(state, state.userId ?? undefined, data.roundNo)
+    ? applyConsumeSecondChance(state, state.userId ?? undefined)
     : {};
 
   return {

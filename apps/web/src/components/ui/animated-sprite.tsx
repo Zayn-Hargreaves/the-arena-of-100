@@ -20,48 +20,6 @@ const defaultRowFramesPerSheet = [6, 8, 8, 4, 5, 8, 6, 6, 6]; // Frame count per
 const BASE_WIDTH = 192;
 const BASE_HEIGHT = 208;
 
-// Module-level shared sprite clock grouped by interval speed so 40+ mounted
-// avatars/rows share a single timer instead of spawning one setInterval each.
-interface SpriteClockBucket {
-  timer: ReturnType<typeof setInterval>;
-  tick: number;
-  listeners: Set<(tick: number) => void>;
-}
-
-const spriteClockBuckets = new Map<number, SpriteClockBucket>();
-
-function subscribeSpriteTick(
-  speed: number,
-  listener: (tick: number) => void,
-): () => void {
-  const safeSpeed = Math.max(16, speed);
-  let bucket = spriteClockBuckets.get(safeSpeed);
-  if (!bucket) {
-    const newBucket: SpriteClockBucket = {
-      tick: 0,
-      listeners: new Set(),
-      timer: setInterval(() => {
-        newBucket.tick += 1;
-        for (const cb of newBucket.listeners) {
-          cb(newBucket.tick);
-        }
-      }, safeSpeed),
-    };
-    bucket = newBucket;
-    spriteClockBuckets.set(safeSpeed, newBucket);
-  }
-  bucket.listeners.add(listener);
-  return () => {
-    const current = spriteClockBuckets.get(safeSpeed);
-    if (!current) return;
-    current.listeners.delete(listener);
-    if (current.listeners.size === 0) {
-      clearInterval(current.timer);
-      spriteClockBuckets.delete(safeSpeed);
-    }
-  };
-}
-
 export const AnimatedSprite: React.FC<AnimatedSpriteProps> = ({
   src,
   row = 0,
@@ -83,9 +41,12 @@ export const AnimatedSprite: React.FC<AnimatedSpriteProps> = ({
 
   useEffect(() => {
     setFrame(0);
-    return subscribeSpriteTick(speed, () => {
+
+    const timer = setInterval(() => {
       setFrame((f) => (f + 1) % cols);
-    });
+    }, speed);
+
+    return () => clearInterval(timer);
   }, [activeRow, cols, speed, src]);
 
   // Compute background positions from provided sprite-sheet layout

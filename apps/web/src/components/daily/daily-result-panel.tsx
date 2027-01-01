@@ -25,10 +25,9 @@ export function DailyResultPanel({
 
   // Locale-aware score format (e.g. "1,234" in en, "1.234" in vi).
   const formattedScore = format.number(result.score);
-  const accuracyPct =
-    result.totalQuestions === 0
-      ? 0
-      : Math.round((result.correctCount / result.totalQuestions) * 100);
+  const accuracyPct = Math.round(
+    (result.correctCount / result.totalQuestions) * 100,
+  );
   const breakdownItems = result.results.map((r, idx) => ({
     ...r,
     id: `breakdown-${result.dateKey ?? "result"}-${idx + 1}`,

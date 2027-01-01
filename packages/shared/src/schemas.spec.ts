@@ -100,63 +100,6 @@ describe("ReplayEvent schema <-> type derivation", () => {
     expect(ReplayEventSchema.parse(sample).type).toBe("ROUND_STARTED");
   });
 
-  it("parses CARD_RESOLVED MUTATION and TEMPORARY events through ReplayEventSchema", () => {
-    const mutation = ReplayEventSchema.parse({
-      type: "CARD_RESOLVED",
-      payload: {
-        seqNo: 10,
-        matchId: "m1",
-        roundNo: 1,
-        targetRoundNo: 1,
-        cardId: "CB-1",
-        offerSeqNo: 2,
-        playedByPlayerId: "p2",
-        targetPlayerIds: ["p1"],
-        blockedTargetIds: ["p1"],
-        effect: { kind: "TIMER_MODIFY", deltaMs: -5000, targetCount: 1 },
-        resolution: "MUTATION",
-        serverTimestamp: 1000,
-        expiresAtServer: null,
-        remainingMs: null,
-      },
-    });
-    expect(mutation.type).toBe("CARD_RESOLVED");
-
-    const temporary = ReplayEventSchema.parse({
-      type: "CARD_RESOLVED",
-      payload: {
-        seqNo: 11,
-        matchId: "m1",
-        roundNo: 1,
-        cardId: "CB-2",
-        offerSeqNo: 3,
-        playedByPlayerId: "p2",
-        targetPlayerIds: ["p1"],
-        effect: {
-          kind: "OPTION_DISABLE",
-          indexes: [1],
-          count: 1,
-          availableAtResolution: 3,
-          durationMs: 5000,
-        },
-        resolution: "TEMPORARY",
-        serverTimestamp: 1100,
-        expiresAtServer: 6100,
-        remainingMs: 5000,
-      },
-    });
-    expect(temporary.type).toBe("CARD_RESOLVED");
-
-    const consumed = ReplayEventSchema.parse({
-      type: "SECOND_CHANCE_CONSUMED",
-      payload: {
-        playerId: "p1",
-        roundNo: 2,
-      },
-    });
-    expect(consumed.type).toBe("SECOND_CHANCE_CONSUMED");
-  });
-
   describe("SubmitAnswerPayloadSchema clientTimestamp validation", () => {
     const basePayload = {
       matchId: "m1",

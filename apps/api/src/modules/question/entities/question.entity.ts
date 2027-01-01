@@ -22,8 +22,6 @@ export class Question {
 
   correctAnswer!: string;
 
-  explanation?: string | null;
-
   @ApiProperty({
     example: "EASY",
     description: "The difficulty level",

@@ -84,7 +84,7 @@ export function CardOfferOverlay({
         0,
         Math.ceil((deadlineRef.current - Date.now()) / 1000),
       );
-      setTimeLeft((prev) => (prev === remaining ? prev : remaining));
+      setTimeLeft(remaining);
       if (remaining <= 0) {
         clearInterval(timer);
         if (!expiredRef.current) {

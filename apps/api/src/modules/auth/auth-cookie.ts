@@ -174,16 +174,12 @@ export function serializeCookie(
   return segments.join("; ");
 }
 
-export function clearCookie(
-  name: string,
-  secure: boolean,
-  options?: { httpOnly?: boolean },
-): string {
+export function clearCookie(name: string, secure: boolean): string {
   return serializeCookie(name, "", {
     path: "/",
     maxAge: 0,
     sameSite: getSameSiteSetting(),
-    httpOnly: options?.httpOnly ?? true,
+    httpOnly: true,
     secure,
   });
 }
@@ -214,7 +210,7 @@ export function getCookieValue(
 }
 
 export function shouldUseSecureCookies(nodeEnv: string | undefined): boolean {
-  return nodeEnv !== "development" && nodeEnv !== "test";
+  return nodeEnv === "production";
 }
 
 export function shouldUseCrossSiteCookies(): boolean {

@@ -131,8 +131,6 @@ model RoomPlayer {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([roomId, userId])
-  // Speeds up userId-leading lookups (getUserActiveRooms / findOtherActiveRoomIdsInTx).
-  @@index([userId])
   @@map("room_players")
 }
 

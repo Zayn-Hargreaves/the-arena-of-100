@@ -102,7 +102,7 @@ export class RankingsService {
   }
 
   // Single raw SQL trip: wins, matchesPlayed, totalScore, avgResponseMs, accuracy
-  // Ordered by wins DESC, then totalScore DESC, then a.avg_response_ms ASC NULLS LAST, then id ASC.
+  // Ordered by wins DESC, then totalScore DESC, then avgResponseMs ASC, then id ASC.
   // Ties are broken deterministically so the same dataset always yields the same ranks.
   //
   // Two branches: weekly (endedAt >= NOW() - 7 days) and all (no time filter).
@@ -177,7 +177,7 @@ export class RankingsService {
             JOIN player_match_agg p ON p.user_id = u.id
             LEFT JOIN win_agg     w ON w.user_id = u.id
             LEFT JOIN answer_agg  a ON a.user_id = u.id
-            ORDER BY wins DESC, total_score DESC, a.avg_response_ms ASC NULLS LAST, u.id ASC
+            ORDER BY wins DESC, total_score DESC, avg_response_ms ASC, u.id ASC
             LIMIT ${limit}::int
           `
         : await this.prisma.$queryRaw<RawLeaderboardRow[]>`
@@ -223,7 +223,7 @@ export class RankingsService {
             JOIN player_match_agg p ON p.user_id = u.id
             LEFT JOIN win_agg     w ON w.user_id = u.id
             LEFT JOIN answer_agg  a ON a.user_id = u.id
-            ORDER BY wins DESC, total_score DESC, a.avg_response_ms ASC NULLS LAST, u.id ASC
+            ORDER BY wins DESC, total_score DESC, avg_response_ms ASC, u.id ASC
             LIMIT ${limit}::int
           `;
 

@@ -337,17 +337,14 @@ export function emitCardOffer(ctx: CardOfferEmitContext): void {
 
 export function emitCardPicked(
   server: Server,
-  _roomId: string,
+  roomId: string,
   payload: {
     matchId: string;
     roundNo: number;
     playerId: string;
     selectedCardId: CardId;
     offerSeqNo: number;
-    commandId?: string;
   },
 ): void {
-  server
-    .to(getPlayerChannel(payload.playerId))
-    .emit(ServerEvent.CARD_PICKED, payload);
+  server.to(getRoomChannel(roomId)).emit(ServerEvent.CARD_PICKED, payload);
 }

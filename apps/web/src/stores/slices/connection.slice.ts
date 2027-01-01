@@ -83,7 +83,6 @@ import {
 } from "../socket-store.updaters";
 import {
   bumpMatchmakingQueueEpoch,
-  cancelPendingSnapshotRequests,
   clearCancelledQueueAttempts,
   clearCardCommandState,
   clearCompensationJoinRequestsForRoom,
@@ -144,84 +143,7 @@ function shouldReconnectAfterRefreshUserSwitch(
   );
 }
 
-const drainRetryCleanups = new WeakMap<Socket, () => void>();
-const reauthRetryTimers = new WeakMap<Socket, ReturnType<typeof setTimeout>>();
-const MAX_REAUTH_REFRESH_RETRIES = 3;
-
-function clearReauthRetryTimer(socket: Socket): void {
-  const timer = reauthRetryTimers.get(socket);
-  if (timer !== undefined) {
-    clearTimeout(timer);
-    reauthRetryTimers.delete(socket);
-  }
-}
-
-function clearDrainRetryTimerForSocket(socket: Socket): void {
-  const cleanup = drainRetryCleanups.get(socket);
-  if (cleanup) {
-    cleanup();
-    drainRetryCleanups.delete(socket);
-  }
-}
-
-function scheduleReauthRetry(
-  newSocket: Socket,
-  get: SliceGet,
-  set: SliceSet,
-  startedGeneration: number,
-  attempt: number,
-): void {
-  if (
-    get().socket !== newSocket ||
-    !newSocket.connected ||
-    get().isAuthenticated ||
-    get().getAuthGeneration() !== startedGeneration
-  ) {
-    return;
-  }
-  if (attempt >= MAX_REAUTH_REFRESH_RETRIES) {
-    // Retries exhausted on a live unauthenticated socket: tear down and mark
-    // disconnected with an auth error so UI/callers can explicitly retry.
-    const { heartbeatInterval: hb } = get();
-    if (hb) clearInterval(hb);
-    clearPendingJoinMatchmakingEpoch();
-    clearJoinRoomTrackingState();
-    clearCancelledQueueAttempts();
-    clearRequestedSnapshotMatch();
-    clearTopicVoteState();
-    clearCardCommandState();
-    set((state) => ({
-      ...applySocketDisconnectedState(state),
-      socket: null,
-      error: "Authentication required",
-    }));
-    teardownSocket(newSocket);
-    return;
-  }
-  clearReauthRetryTimer(newSocket);
-  const delayMs = 1000 * 2 ** attempt;
-  const timer = setTimeout(() => {
-    reauthRetryTimers.delete(newSocket);
-    if (
-      get().socket !== newSocket ||
-      !newSocket.connected ||
-      get().isAuthenticated ||
-      get().getAuthGeneration() !== startedGeneration
-    ) {
-      return;
-    }
-    reauthenticateOnReconnect(newSocket, get, set, attempt + 1);
-  }, delayMs);
-  reauthRetryTimers.set(newSocket, timer);
-}
-
-function reauthenticateOnReconnect(
-  newSocket: Socket,
-  get: SliceGet,
-  set: SliceSet,
-  attempt = 0,
-): void {
-  clearReauthRetryTimer(newSocket);
+function reauthenticateOnReconnect(newSocket: Socket, get: SliceGet): void {
   const stateToken = get().accessToken;
   if (stateToken) {
     newSocket.emit(ClientEvent.AUTHENTICATE, { token: stateToken });
@@ -229,20 +151,10 @@ function reauthenticateOnReconnect(
   }
 
   const prevUserId = get().userId;
-  const startedGeneration = get().getAuthGeneration();
   void get()
     .refreshAccessToken()
     .then((refreshedToken) => {
-      if (get().getAuthGeneration() !== startedGeneration) {
-        return;
-      }
-      // Definitive 401/403 is already disconnected & cleared inside auth.slice.ts.
-      // A null return here is a transient failure (5xx/network/timeout), so retry
-      // auth with bounded backoff while the socket stays connected.
-      if (!refreshedToken) {
-        scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
-        return;
-      }
+      if (!refreshedToken) return;
       if (get().socket === newSocket) {
         newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
         return;
@@ -255,12 +167,7 @@ function reauthenticateOnReconnect(
           .catch(() => undefined);
       }
     })
-    .catch(() => {
-      if (get().getAuthGeneration() !== startedGeneration) {
-        return;
-      }
-      scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
-    });
+    .catch(() => undefined);
 }
 
 function handleFailedEventError(
@@ -373,14 +280,6 @@ function applySocketDisconnectedState(
   };
 }
 
-function teardownSocket(socket: Socket): void {
-  clearReauthRetryTimer(socket);
-  clearDrainRetryTimerForSocket(socket);
-  socket.removeAllListeners();
-  socket.io?.off?.("reconnect_failed");
-  socket.disconnect();
-}
-
 function handleSocketError(
   data: ErrorPayload,
   newSocket: Socket,
@@ -402,7 +301,8 @@ function handleSocketError(
       clearCardCommandState();
       set((state) => applyUnauthorizedErrorState(data.message, state));
     }
-    teardownSocket(newSocket);
+    newSocket.removeAllListeners();
+    newSocket.disconnect();
   }
 
   console.error("❌ Error:", data.message);
@@ -417,19 +317,19 @@ async function resolveConnectToken(get: SliceGet): Promise<ConnectTokenResult> {
   const stateToken = get().accessToken;
   if (stateToken) return { status: "token", token: stateToken };
 
-  const startedGeneration = get().getAuthGeneration();
   const refreshPromise = get().refreshAccessToken();
+  const startedGeneration = get().getAuthGeneration();
   let refreshedToken: string | null;
   try {
     refreshedToken = await refreshPromise;
   } catch {
     refreshedToken = null;
   }
-  if (get().getAuthGeneration() !== startedGeneration) {
-    return { status: "stale" };
-  }
   if (refreshedToken) {
     return { status: "token", token: refreshedToken };
+  }
+  if (get().getAuthGeneration() !== startedGeneration) {
+    return { status: "stale" };
   }
   return { status: "missing" };
 }
@@ -448,7 +348,8 @@ function clearSocketAuthFailure(
       error,
     });
   }
-  teardownSocket(newSocket);
+  newSocket.removeAllListeners();
+  newSocket.disconnect();
 }
 
 function startHeartbeatInterval(
@@ -458,7 +359,8 @@ function startHeartbeatInterval(
 ): void {
   const currentState = get();
   if (currentState.socket !== newSocket) {
-    teardownSocket(newSocket);
+    newSocket.removeAllListeners();
+    newSocket.disconnect();
     return;
   }
   if (currentState.heartbeatInterval) {
@@ -476,7 +378,8 @@ function startHeartbeatInterval(
 
   if (get().socket !== newSocket) {
     clearInterval(interval);
-    teardownSocket(newSocket);
+    newSocket.removeAllListeners();
+    newSocket.disconnect();
     return;
   }
 
@@ -518,7 +421,6 @@ export const createConnectionSlice: StateCreator<
           if (state.socket) {
             // Mirror the disconnect listener cleanup before removeAllListeners()
             // suppresses it when replacing an unauthenticated live socket.
-            clearDrainRetryTimerForSocket(state.socket);
             clearPendingJoinMatchmakingEpoch();
             clearJoinRoomTrackingState();
             clearCancelledQueueAttempts();
@@ -526,61 +428,16 @@ export const createConnectionSlice: StateCreator<
             clearTopicVoteState();
             clearCardCommandState();
             set(applySocketDisconnectedState);
-            teardownSocket(state.socket);
+            state.socket.removeAllListeners();
+            state.socket.disconnect();
           }
 
           const newSocket = io(`${API_URL}/game`, {
             transports: ["websocket", "polling"],
             autoConnect: true,
-            reconnection: true,
-            reconnectionDelay: 1000,
-            reconnectionDelayMax: 10_000,
-            randomizationFactor: 0.5,
-            timeout: 20_000,
           });
 
           set({ socket: newSocket });
-
-          const MAX_DRAIN_RECONNECT_ATTEMPTS = 5;
-          let drainRetryAttempts = 0;
-          let drainRetryTimer: ReturnType<typeof setTimeout> | null = null;
-          const clearDrainRetryTimer = () => {
-            if (drainRetryTimer !== null) {
-              clearTimeout(drainRetryTimer);
-              drainRetryTimer = null;
-            }
-          };
-          drainRetryCleanups.set(newSocket, clearDrainRetryTimer);
-
-          newSocket.on("connect_error", (err: Error) => {
-            if (get().socket !== newSocket) return;
-            set({ error: err?.message || "Connection failed" });
-            const errData = (err as Error & { data?: { code?: string } })?.data;
-            const isDrainRejection =
-              err?.message === "SERVER_SHUTTING_DOWN" ||
-              errData?.code === "SERVICE_UNAVAILABLE";
-            if (
-              isDrainRejection &&
-              drainRetryAttempts < MAX_DRAIN_RECONNECT_ATTEMPTS
-            ) {
-              const attempt = drainRetryAttempts++;
-              const baseDelayMs = Math.min(1000 * 2 ** attempt, 10_000);
-              const delayMs = Math.round(
-                baseDelayMs * (0.75 + Math.random() * 0.5),
-              );
-              clearDrainRetryTimer();
-              drainRetryTimer = setTimeout(() => {
-                drainRetryTimer = null;
-                if (get().socket !== newSocket || newSocket.connected) return;
-                newSocket.connect();
-              }, delayMs);
-            }
-          });
-
-          newSocket.io?.on?.("reconnect_failed", () => {
-            if (get().socket !== newSocket) return;
-            set({ error: "Reconnection failed" });
-          });
 
           let pendingSnapshotRequest: {
             matchId: string;
@@ -711,8 +568,6 @@ export const createConnectionSlice: StateCreator<
           let isInitialConnect = true;
           newSocket.on("connect", () => {
             if (get().socket !== newSocket) return;
-            drainRetryAttempts = 0;
-            clearDrainRetryTimer();
             set({ isConnected: true, error: null });
             debugLog("🔌 Connected to game server");
 
@@ -722,13 +577,11 @@ export const createConnectionSlice: StateCreator<
             }
 
             hasCompletedExplicitRoomEntry = false;
-            reauthenticateOnReconnect(newSocket, get, set);
+            reauthenticateOnReconnect(newSocket, get);
           });
 
           newSocket.on("disconnect", () => {
             if (get().socket !== newSocket) return;
-            drainRetryAttempts = 0;
-            clearDrainRetryTimer();
             const { heartbeatInterval: hb } = get();
             if (hb) {
               clearInterval(hb);
@@ -788,7 +641,6 @@ export const createConnectionSlice: StateCreator<
               clearRequestedSnapshotMatch();
             }
             authenticatedUserId = nextAuthenticatedUserId;
-            clearReauthRetryTimer(newSocket);
             set(applyAuthenticatedState(data));
             if (!get().heartbeatInterval) {
               startHeartbeatInterval(newSocket, get, set);
@@ -841,7 +693,7 @@ export const createConnectionSlice: StateCreator<
             }
             clearTimedOutCompensationJoinRequests();
             clearRoomNeedsCompensation();
-            cancelPendingSnapshotRequests();
+            clearRequestedSnapshotMatch();
             pendingSnapshotRequest = null;
             clearPendingRestoreSnapshot();
             hasCompletedExplicitRoomEntry = true;
@@ -1016,15 +868,7 @@ export const createConnectionSlice: StateCreator<
             clearTimedOutCompensationJoinRequests();
             clearRoomNeedsCompensation();
             if (data.roomId !== currentRoomIdForRestore) {
-              if (
-                (currentRoomIdForRestore !== null ||
-                  data.requestId !== undefined) &&
-                !isRequestedSnapshotRoom
-              ) {
-                cancelPendingSnapshotRequests();
-              } else {
-                clearRequestedSnapshotMatch();
-              }
+              clearRequestedSnapshotMatch();
             } else if (data.currentMatchId) {
               consumeRequestedSnapshotMatch(data.currentMatchId);
             }
@@ -1112,7 +956,6 @@ export const createConnectionSlice: StateCreator<
                   currentState.match?.id === restoreMatchId
                     ? currentState.lastSeenSeqNo
                     : 0;
-                pendingSnapshotRequest = null;
                 currentState.requestSnapshot(restoreMatchId, cursor);
               }, 1000);
             } else {
@@ -1591,7 +1434,6 @@ export const createConnectionSlice: StateCreator<
                 pending.matchId,
                 pending.lastSeenSeqNo,
                 data,
-                { allowRoomMismatch: isExpectedCrossRoomSnapshot },
               );
             } else {
               set(reconcileSnapshot);
@@ -1810,11 +1652,7 @@ export const createConnectionSlice: StateCreator<
               clearTopicVoteState();
               clearCardCommandState();
               clearRoomNeedsCompensation();
-              if (activeMatchBelongsToOtherMatchedRoom) {
-                clearRequestedSnapshotMatch();
-              } else {
-                cancelPendingSnapshotRequests();
-              }
+              clearRequestedSnapshotMatch();
               const terminatedRoomCode =
                 currentState.room?.code ??
                 (currentState.matchmaking.matchedRoomId === data.roomId
@@ -2000,14 +1838,14 @@ export const createConnectionSlice: StateCreator<
         clearInterval(heartbeatInterval);
       }
       if (socket) {
-        clearDrainRetryTimerForSocket(socket);
         clearPendingJoinMatchmakingEpoch();
         clearJoinRoomTrackingState();
         clearCancelledQueueAttempts();
         clearRequestedSnapshotMatch();
         clearTopicVoteState();
         clearCardCommandState();
-        teardownSocket(socket);
+        socket.removeAllListeners();
+        socket.disconnect();
         set((state) => ({
           ...getMatchLeavingResetState(),
           socket: null,

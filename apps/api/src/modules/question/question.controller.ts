@@ -37,10 +37,7 @@ import { BulkImportDto, bulkImportSchema } from "./dto/bulk-import.dto";
 import { RandomQueryDto, randomQuerySchema } from "./dto/random-query.dto";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe";
 import { ZodSerialize } from "../../common/interceptors/zod-serializer.interceptor";
-import {
-  adminQuestionResponseSchema,
-  questionResponseSchema,
-} from "./dto/question-response.schema";
+import { questionResponseSchema } from "./dto/question-response.schema";
 import { QuestionResponseDto } from "./dto/question-response.dto";
 import { z } from "zod";
 
@@ -52,7 +49,7 @@ export class QuestionController {
 
   @Post()
   @Roles(Role.ADMIN)
-  @ZodSerialize(adminQuestionResponseSchema)
+  @ZodSerialize(questionResponseSchema)
   @ApiOperation({ summary: "Create a new question" })
   @ApiResponse({
     status: 201,
@@ -63,7 +60,7 @@ export class QuestionController {
   async create(
     @Body(new ZodValidationPipe(createQuestionSchema))
     createQuestionDto: CreateQuestionDto,
-  ): Promise<z.infer<typeof adminQuestionResponseSchema>> {
+  ): Promise<z.infer<typeof questionResponseSchema>> {
     return this.questionService.create(createQuestionDto);
   }
 
@@ -84,7 +81,7 @@ export class QuestionController {
 
   @Get()
   @Roles(Role.ADMIN)
-  @ZodSerialize(adminQuestionResponseSchema)
+  @ZodSerialize(questionResponseSchema)
   @ApiOperation({ summary: "Get all questions with pagination and filters" })
   @ApiResponse({
     status: 200,
@@ -142,7 +139,7 @@ export class QuestionController {
 
   @Get(":id")
   @Roles(Role.ADMIN)
-  @ZodSerialize(adminQuestionResponseSchema)
+  @ZodSerialize(questionResponseSchema)
   @ApiOperation({ summary: "Get a single question by ID" })
   @ApiResponse({
     status: 200,
@@ -152,13 +149,13 @@ export class QuestionController {
   @ApiResponse({ status: 404, description: "Question not found" })
   async findOne(
     @Param("id", ParseCuidPipe) id: string,
-  ): Promise<z.infer<typeof adminQuestionResponseSchema>> {
+  ): Promise<z.infer<typeof questionResponseSchema>> {
     return this.questionService.findOne(id);
   }
 
   @Patch(":id")
   @Roles(Role.ADMIN)
-  @ZodSerialize(adminQuestionResponseSchema)
+  @ZodSerialize(questionResponseSchema)
   @ApiOperation({ summary: "Update a question" })
   @ApiResponse({
     status: 200,
@@ -171,7 +168,7 @@ export class QuestionController {
     @Param("id", ParseCuidPipe) id: string,
     @Body(new ZodValidationPipe(updateQuestionSchema))
     updateQuestionDto: UpdateQuestionDto,
-  ): Promise<z.infer<typeof adminQuestionResponseSchema>> {
+  ): Promise<z.infer<typeof questionResponseSchema>> {
     return this.questionService.update(id, updateQuestionDto);
   }
 

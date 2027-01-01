@@ -8,7 +8,6 @@ export { MatchStateMachine } from "./match-state-machine";
 export type {
   StateTransitionHandler,
   CardMoveCheckpoint,
-  StateCheckpoint,
 } from "./match-state-machine";
 export {
   eliminationsForRound,

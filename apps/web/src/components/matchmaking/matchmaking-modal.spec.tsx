@@ -74,22 +74,17 @@ vi.mock("next-intl", async () => {
   return {
     ...actual,
     useLocale: vi.fn(() => "vi"),
-    useTranslations: vi.fn((_ns?: string) => {
-      const fn = vi.fn(
-        (key: string, params?: Record<string, string | number>): string => {
-          let msg = viMessages[key] ?? key;
-          if (params) {
-            for (const [k, v] of Object.entries(params)) {
-              msg = msg.replace(`{${k}}`, String(v));
-            }
+    useTranslations: vi.fn((_ns?: string) =>
+      vi.fn((key: string, params?: Record<string, string | number>): string => {
+        let msg = viMessages[key] ?? key;
+        if (params) {
+          for (const [k, v] of Object.entries(params)) {
+            msg = msg.replace(`{${k}}`, String(v));
           }
-          return msg;
-        },
-      );
-      return Object.assign(fn, {
-        has: vi.fn((key: string) => key in viMessages),
-      });
-    }),
+        }
+        return msg;
+      }),
+    ),
   };
 });
 

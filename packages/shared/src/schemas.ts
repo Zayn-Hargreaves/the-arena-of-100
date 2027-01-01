@@ -289,123 +289,6 @@ export const QuestionSnapshotSchema = z.object({
 });
 export type QuestionSnapshot = z.infer<typeof QuestionSnapshotSchema>;
 
-const ReplayCardIdSchema = z.enum([
-  "CB-1",
-  "CB-2",
-  "CB-3",
-  "CB-4",
-  "CB-5",
-  "CB-6",
-  "CB-7",
-  "CB-8",
-  "TN-1",
-  "TN-2",
-  "TN-3",
-  "TN-4",
-  "TN-5",
-  "TN-6",
-  "TN-7",
-  "TN-8",
-  "TN-9",
-  "TN-10",
-]);
-
-const ReplayMutationEffectSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("TIMER_MODIFY"),
-    deltaMs: z.number().finite(),
-    targetCount: z.number().int().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("DELAY_RENDER"),
-    delayMs: z.number().finite().nonnegative(),
-    targetCount: z.number().int().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("HINT_REVEAL"),
-    partial: z.string(),
-  }),
-  z.object({
-    kind: z.literal("QUESTION_REPLAY"),
-    extraMs: z.number().finite().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("SHIELD"),
-    expiresAtRound: z.number().int().positive(),
-  }),
-  z.object({
-    kind: z.literal("SCORE_MULT"),
-    factor: z.number().finite().positive(),
-  }),
-  z.object({
-    kind: z.literal("HAND_DESTROY"),
-    count: z.number().int().nonnegative(),
-    availableAtResolution: z.number().int().nonnegative(),
-    destroyedCardIds: z.array(ReplayCardIdSchema),
-  }),
-  z.object({
-    kind: z.literal("SECOND_CHANCE"),
-  }),
-]);
-
-const ReplayTemporaryEffectSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("OPTION_DISABLE"),
-    indexes: z.array(z.number().int().nonnegative()),
-    count: z.number().int().nonnegative(),
-    availableAtResolution: z.number().int().nonnegative(),
-    durationMs: z.number().finite().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("OPTION_FAKE"),
-    indexes: z.array(z.number().int().nonnegative()),
-    durationMs: z.number().finite().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("OPTION_LOCK"),
-    durationMs: z.number().finite().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("VISUAL_OVERLAY"),
-    flag: z.enum(["BRAIN_FOG", "DEEP_READ"]),
-    durationMs: z.number().finite().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal("SEMANTIC_FLIP"),
-    durationMs: z.number().finite().nonnegative(),
-  }),
-]);
-
-const ReplayCardResolvedBaseSchema = z.object({
-  seqNo: z.number().int().positive().optional(),
-  matchId: z.string().min(1),
-  roundNo: z.number().int().positive(),
-  targetRoundNo: z.number().int().positive().optional(),
-  cardId: ReplayCardIdSchema,
-  offerSeqNo: z.number().int().positive(),
-  playedByPlayerId: z.string().min(1),
-  targetPlayerIds: z.array(z.string().min(1)),
-  blockedTargetIds: z.array(z.string().min(1)).optional(),
-  serverTimestamp: z.number().int().nonnegative(),
-  eventId: z.string().min(1).optional(),
-  commandId: z.string().min(1).optional(),
-});
-
-const ReplayCardResolvedPayloadSchema = z.union([
-  ReplayCardResolvedBaseSchema.extend({
-    effect: ReplayMutationEffectSchema,
-    resolution: z.literal("MUTATION"),
-    expiresAtServer: z.null(),
-    remainingMs: z.null(),
-  }),
-  ReplayCardResolvedBaseSchema.extend({
-    effect: ReplayTemporaryEffectSchema,
-    resolution: z.literal("TEMPORARY"),
-    expiresAtServer: z.number().int().nonnegative(),
-    remainingMs: z.number().int().nonnegative(),
-  }),
-]);
-
 export const ReplayEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("STATE_TRANSITION"),
@@ -470,17 +353,6 @@ export const ReplayEventSchema = z.discriminatedUnion("type", [
       playerId: z.string().min(1),
     }),
   }),
-  z.object({
-    type: z.literal("CARD_RESOLVED"),
-    payload: ReplayCardResolvedPayloadSchema,
-  }),
-  z.object({
-    type: z.literal("SECOND_CHANCE_CONSUMED"),
-    payload: z.object({
-      playerId: z.string().min(1),
-      roundNo: z.number().int().positive(),
-    }),
-  }),
 ]);
 // `ReplayEvent` is the compile-time alias for the runtime schema so
 // every consumer (web client fold, server log sites) reads from a
@@ -509,9 +381,6 @@ export type ReplayAnswerSubmittedPayload = ReplayPayload<"ANSWER_SUBMITTED">;
 export type ReplayRoundEvaluatedPayload = ReplayPayload<"ROUND_EVALUATED">;
 export type ReplayTieBreakPayload = ReplayPayload<"TIE_BREAK">;
 export type ReplayMatchFinishedPayload = ReplayPayload<"MATCH_FINISHED">;
-export type ReplayCardResolvedPayload = ReplayPayload<"CARD_RESOLVED">;
-export type ReplaySecondChanceConsumedPayload =
-  ReplayPayload<"SECOND_CHANCE_CONSUMED">;
 export type ReplayPlayerPresencePayload = ReplayPayload<
   "PLAYER_DISCONNECTED" | "PLAYER_RECONNECTED"
 >;

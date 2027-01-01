@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import dynamic from "next/dynamic";
 import { useTranslations } from "next-intl";
 import { AppShellLayout } from "@/components/ui/app-shell-layout";
 import { useToast } from "@/hooks/use-toast";
@@ -23,14 +22,7 @@ import {
 } from "@/components/admin/admin-service-status";
 import { AdminKillSwitch } from "@/components/admin/admin-kill-switch";
 import { AdminDangerZone } from "@/components/admin/admin-danger-zone";
-
-const AdminConfirmModals = dynamic(
-  () =>
-    import("@/components/admin/admin-confirm-modals").then(
-      (m) => m.AdminConfirmModals,
-    ),
-  { ssr: false },
-);
+import { AdminConfirmModals } from "@/components/admin/admin-confirm-modals";
 
 export default function AdminPage() {
   const t = useTranslations("admin");
@@ -260,20 +252,18 @@ export default function AdminPage() {
           onResetSystem={handleResetSystem}
         />
 
-        {showResetModal || showTerminateModal ? (
-          <AdminConfirmModals
-            showResetModal={showResetModal}
-            setShowResetModal={setShowResetModal}
-            resetting={resetting}
-            onPerformReset={performResetSystem}
-            showTerminateModal={showTerminateModal}
-            setShowTerminateModal={setShowTerminateModal}
-            terminating={terminating}
-            terminateRoomId={terminateRoomId}
-            terminateMessage={terminateMessage}
-            onPerformTerminate={performTerminateRoom}
-          />
-        ) : null}
+        <AdminConfirmModals
+          showResetModal={showResetModal}
+          setShowResetModal={setShowResetModal}
+          resetting={resetting}
+          onPerformReset={performResetSystem}
+          showTerminateModal={showTerminateModal}
+          setShowTerminateModal={setShowTerminateModal}
+          terminating={terminating}
+          terminateRoomId={terminateRoomId}
+          terminateMessage={terminateMessage}
+          onPerformTerminate={performTerminateRoom}
+        />
       </div>
     </AppShellLayout>
   );

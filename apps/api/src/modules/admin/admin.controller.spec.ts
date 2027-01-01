@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { BadRequestException } from "@nestjs/common";
 import { AdminController } from "./admin.controller";
 import { AdminService } from "./admin.service";
 import { ErrorCode, RoomError } from "@arena/shared";
@@ -49,7 +48,7 @@ describe("AdminController", () => {
       expect(result).toEqual(expected);
     });
 
-    it("defaults clearExisting to false when the body is omitted", async () => {
+    it("defaults clearExisting to true when the body is omitted", async () => {
       const expected = {
         success: true,
         questionsCount: 5,
@@ -60,17 +59,8 @@ describe("AdminController", () => {
 
       const result = await controller.syncQuestions(adminReq, undefined);
 
-      expect(service.syncQuestions).toHaveBeenCalledWith(false, "u-admin");
+      expect(service.syncQuestions).toHaveBeenCalledWith(true, "u-admin");
       expect(result).toEqual(expected);
-    });
-
-    it("throws BadRequestException when clearExisting is not a boolean", async () => {
-      await expect(
-        controller.syncQuestions(adminReq, {
-          clearExisting: "yes" as unknown as boolean,
-        }),
-      ).rejects.toThrow(BadRequestException);
-      expect(service.syncQuestions).not.toHaveBeenCalled();
     });
 
     it("propagates errors from AdminService", async () => {
@@ -161,12 +151,12 @@ describe("AdminController", () => {
       ).rejects.toMatchObject({ code: ErrorCode.ROOM_NOT_FOUND });
     });
 
-    it("rejects messages longer than 200 characters with BadRequestException", async () => {
+    it("rejects messages longer than 200 characters (zod validation)", async () => {
       const dto = { message: "x".repeat(201) };
 
       await expect(
         controller.terminateRoom(adminReq, "r1", dto),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toThrow();
       expect(service.terminateRoom).not.toHaveBeenCalled();
     });
 

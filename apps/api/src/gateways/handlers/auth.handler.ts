@@ -1,4 +1,4 @@
-import { Injectable, Logger, UnauthorizedException } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import { Socket, Server } from "socket.io";
 import {
   ServerEvent,
@@ -614,11 +614,6 @@ export class AuthHandler extends BaseHandler {
   }
 
   private logTokenVerificationFailure(error: unknown) {
-    if (error instanceof UnauthorizedException) {
-      this.logger.warn(`Token verification failed: ${error.message}`);
-      return;
-    }
-
     if (error instanceof Error) {
       this.logger.error(
         `Token verification failed: ${error.message}`,

@@ -57,7 +57,6 @@ export class AdminService {
         notifyMatchmakingCanceled: (socketIds) =>
           this.matchmakingWorkerService.notifyQueueCanceled(socketIds),
         matchmakingCoordinator: this.matchmakingService,
-        gameLoopService: this.gameLoopService,
       },
       adminUserId,
     );

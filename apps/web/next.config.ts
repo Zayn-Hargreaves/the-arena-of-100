@@ -17,18 +17,6 @@ const nextConfig: NextConfig = {
   transpilePackages: ["@arena/shared"],
   reactStrictMode: true,
   poweredByHeader: false,
-  experimental: {
-    optimizePackageImports: [
-      "lucide-react",
-      "@radix-ui/react-dialog",
-      "@radix-ui/react-toast",
-      "@radix-ui/react-tooltip",
-      "@arena/shared",
-    ],
-  },
-  images: {
-    formats: ["image/avif", "image/webp"],
-  },
   async headers() {
     return [
       {

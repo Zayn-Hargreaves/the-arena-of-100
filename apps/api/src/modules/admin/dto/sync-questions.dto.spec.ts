@@ -7,9 +7,9 @@ import {
 
 describe("SyncQuestionsDto & Schema", () => {
   describe("syncQuestionsSchema", () => {
-    it("should default clearExisting to false when omitted", () => {
+    it("should default clearExisting to true when omitted", () => {
       const parsed = syncQuestionsSchema.parse({});
-      expect(parsed.clearExisting).toBe(false);
+      expect(parsed.clearExisting).toBe(true);
     });
 
     it("should accept an explicit true", () => {

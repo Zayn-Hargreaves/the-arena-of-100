@@ -260,7 +260,6 @@ export class DailyService {
     const streakAfter = allCorrect ? streakBefore + 1 : 0;
     const score = this.computeScore(
       correctCount,
-      set.questions.length,
       elapsedMs,
       allCorrect,
       streakAfter,
@@ -674,7 +673,6 @@ export class DailyService {
    */
   private computeScore(
     correctCount: number,
-    totalQuestions: number,
     elapsedMs: number | null,
     allCorrect: boolean,
     streakAfter: number,
@@ -682,18 +680,13 @@ export class DailyService {
     const answerScore = correctCount * DAILY_SCORE_BASE_CORRECT;
 
     // No correct answers means no speed reward — finishing a blank sheet fast
-    // should not out-score someone who actually answered. Scale proportionally
-    // by accuracy so e.g. 1/5 in 1s cannot out-score 5/5 in 50s.
-    const rawSpeedBonus =
-      correctCount > 0 && totalQuestions > 0 && elapsedMs !== null
+    // should not out-score someone who actually answered.
+    const speedBonus =
+      correctCount > 0 && elapsedMs !== null
         ? Math.floor(
             Math.max(0, DAILY_SPEED_BONUS_WINDOW_MS - Math.max(0, elapsedMs)) /
               DAILY_SPEED_BONUS_DIVISOR,
           )
-        : 0;
-    const speedBonus =
-      rawSpeedBonus > 0
-        ? Math.floor((rawSpeedBonus * correctCount) / totalQuestions)
         : 0;
 
     if (!allCorrect) return answerScore + speedBonus;

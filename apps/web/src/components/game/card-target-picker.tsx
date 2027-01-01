@@ -3,8 +3,7 @@
 import React from "react";
 import { useTranslations } from "next-intl";
 import { cn } from "@/lib/utils";
-import { type CardId } from "@arena/shared";
-import { getCardDefinitionSafe } from "./card-animation";
+import { type CardId, getCardDefinition } from "@arena/shared";
 import { CardGlyph, getGlyphForCardId } from "./card-glyphs";
 import { MiniGlyph } from "@/components/ui/mini-glyph";
 
@@ -47,18 +46,17 @@ export function CardTargetPicker({
   className,
 }: Readonly<CardTargetPickerProps>) {
   const t = useTranslations("Cards");
-  const def = getCardDefinitionSafe(cardId);
-  const isSelfOnly = def?.classId === "DEFENSE";
+  const def = getCardDefinition(cardId);
+  const isSelfOnly = def.classId === "DEFENSE";
   const isAoe =
-    def?.classId === "ATTACK" &&
+    def.classId === "ATTACK" &&
     (def.effectTemplate as { targetCount?: number }).targetCount !== 1 &&
     (def.effectTemplate as { targetCount?: number }).targetCount !== undefined;
-  const shouldBypassDialog =
-    !def || isSelfOnly || (isAoe && targets.length > 0);
+  const shouldBypassDialog = isSelfOnly || (isAoe && targets.length > 0);
 
   const firedRef = React.useRef<Set<number>>(new Set());
   React.useEffect(() => {
-    if (!def || firedRef.current.has(offerSeqNo)) return;
+    if (firedRef.current.has(offerSeqNo)) return;
     if (isSelfOnly) {
       firedRef.current.add(offerSeqNo);
       onPick();
@@ -68,7 +66,7 @@ export function CardTargetPicker({
     if (targets.length === 0) return;
     firedRef.current.add(offerSeqNo);
     onPick(targets[0]!.playerId);
-  }, [def, isSelfOnly, isAoe, offerSeqNo, targets, onPick]);
+  }, [isSelfOnly, isAoe, offerSeqNo, targets, onPick]);
 
   const [searchQuery, setSearchQuery] = React.useState("");
   const dialogRef = React.useRef<HTMLDialogElement>(null);
@@ -154,7 +152,7 @@ export function CardTargetPicker({
     return targets.filter((t) => t.name.toLowerCase().includes(q));
   }, [searchQuery, targets]);
 
-  if (!def || shouldBypassDialog) {
+  if (shouldBypassDialog) {
     return null;
   }
 

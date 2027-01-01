@@ -51,9 +51,6 @@ export class QuestionService {
       options: prismaQuestion.options,
       difficulty: prismaQuestion.difficulty as QuestionDifficulty,
       correctAnswer: prismaQuestion.correctAnswer,
-      ...(prismaQuestion.explanation !== undefined
-        ? { explanation: prismaQuestion.explanation }
-        : {}),
       active: prismaQuestion.active,
       category: prismaQuestion.category as QuestionCategory,
     };
@@ -231,52 +228,19 @@ export class QuestionService {
 
   async bulkImport(bulkImportDto: BulkImportDto) {
     const { questions } = bulkImportDto;
-    const seenContents = new Set<string>();
-    const uniqueQuestions: BulkImportDto["questions"] = [];
-    for (const q of questions) {
-      const normalizedContent = q.content.trim();
-      if (seenContents.has(normalizedContent)) continue;
-      seenContents.add(normalizedContent);
-      uniqueQuestions.push({ ...q, content: normalizedContent });
-    }
-
-    if (uniqueQuestions.length === 0) {
-      return {
-        count: 0,
-        message: "Successfully imported 0 questions",
-      };
-    }
+    const data = questions.map((q) => ({
+      content: q.content,
+      options: q.options,
+      correctAnswer: q.correctAnswer,
+      difficulty: q.difficulty,
+      category: q.category,
+      active: q.active ?? true,
+    }));
 
     try {
-      const result = await this.prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`
-          SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('questions:bulk-import', 0))
-        `;
-        const existingQuestions = await tx.question.findMany({
-          where: { content: { in: uniqueQuestions.map((q) => q.content) } },
-          select: { content: true },
-        });
-        const existingContents = new Set(
-          existingQuestions.map((q) => q.content),
-        );
-        const data = uniqueQuestions
-          .filter((q) => !existingContents.has(q.content))
-          .map((q) => ({
-            content: q.content,
-            options: q.options,
-            correctAnswer: q.correctAnswer,
-            difficulty: q.difficulty,
-            category: q.category,
-            active: q.active ?? true,
-          }));
-
-        if (data.length === 0) {
-          return { count: 0 };
-        }
-
-        return tx.question.createMany({
-          data,
-        });
+      const result = await this.prisma.question.createMany({
+        data,
+        skipDuplicates: true,
       });
 
       return {

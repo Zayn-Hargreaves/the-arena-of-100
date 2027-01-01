@@ -191,7 +191,6 @@ describe("MatchCommandService (B4a)", () => {
     matchService = {
       getStateMachine: vi.fn(),
       persistStateMachine: vi.fn().mockResolvedValue("APPLIED"),
-      persistIncrementalAnswer: vi.fn().mockResolvedValue("APPLIED"),
       evictStateMachine: vi.fn(),
       getRoomIdByMatchId: vi.fn().mockResolvedValue("r1"),
     };
@@ -671,7 +670,6 @@ describe("MatchCommandService (B4a)", () => {
       ({
         getState: () => ({ roomId: "r1", currentRoundNo: 1 }),
         getCurrentRound: () => ({ roundNo: 1, answers }),
-        hasSecondChance: vi.fn().mockReturnValue(false),
         submitAnswer: vi.fn().mockReturnValue({
           submissionId: "sub-1",
           isCorrect: true,
@@ -697,14 +695,7 @@ describe("MatchCommandService (B4a)", () => {
         service.applyAnswerAuthoritative(submitEnv(), owner, server),
       ).resolves.toBe("APPLIED");
 
-      expect(matchService.persistIncrementalAnswer).toHaveBeenCalledWith(
-        "m1",
-        1,
-        "p1",
-        expect.objectContaining({ submissionId: "sub-1", isCorrect: true }),
-        false,
-      );
-      expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+      expect(matchService.persistStateMachine).toHaveBeenCalledWith("m1");
       expect(redis.sadd).toHaveBeenCalledWith("match:applied:m1", "evt-1");
       expect(sideEffects.publishAnswerResult).toHaveBeenCalled();
       expect(sideEffects.checkEarlyTermination).toHaveBeenCalledWith(
@@ -716,7 +707,7 @@ describe("MatchCommandService (B4a)", () => {
 
     it("RETRY: a persist non-APPLIED evicts the unpersisted mutation and emits nothing", async () => {
       matchService.getStateMachine.mockResolvedValue(machine());
-      matchService.persistIncrementalAnswer.mockResolvedValue("RETRY");
+      matchService.persistStateMachine.mockResolvedValue("RETRY");
 
       await expect(
         service.applyAnswerAuthoritative(submitEnv(), owner, server),
@@ -1376,7 +1367,6 @@ describe("MatchCommandService (B4a)", () => {
           roundNo: 2,
           answers: new Map<string, unknown>(),
         }),
-        hasSecondChance: vi.fn().mockReturnValue(false),
         submitAnswer: vi.fn().mockReturnValue({
           submissionId: "sub-x",
           isCorrect: true,
@@ -1436,7 +1426,6 @@ describe("MatchCommandService (B4a)", () => {
           roundNo: 1,
           answers: new Map<string, unknown>(),
         }),
-        hasSecondChance: vi.fn().mockReturnValue(false),
         submitAnswer: vi.fn(() => {
           throw new Error("ROUND_NOT_ACTIVE");
         }),
@@ -2970,7 +2959,6 @@ describe("MatchCommandService (B4a)", () => {
         playerId: "p1",
         selectedCardId: "CB-1",
         offerSeqNo: 2,
-        commandId: "cmd-pick-1",
       });
     });
 
@@ -4484,7 +4472,6 @@ describe("MatchCommandService (B4a)", () => {
       async ({ cardId, sensitiveField, clearedValue, effectKind, isCong }) => {
         const { sm, offerSeqNo } = pickOfferSmForSanitize(cardId);
         matchService.getStateMachine.mockResolvedValue(sm);
-        const targetHandBefore = [...sm.getHand("p2")];
         const recorder = makeMockServer();
 
         const outcome = await applyPlayAuthoritative(
@@ -4526,9 +4513,9 @@ describe("MatchCommandService (B4a)", () => {
           options: ["A", "B", "C", "D"],
           correctAnswer: "A",
           currentRoundNo,
-          // HAND_DESTROY needs the target's hand before playCard removed the burned card.
+          // HAND_DESTROY needs the target's hand.
           ...(targetChannel === "player:p2"
-            ? { targetHand: targetHandBefore }
+            ? { targetHand: sm.getHand("p2") }
             : {}),
         });
         const targetPayload = targetFrames[0]?.[1] as Record<string, unknown>;

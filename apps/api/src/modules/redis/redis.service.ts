@@ -93,13 +93,7 @@ export class RedisService implements OnModuleDestroy {
       }
     }
     if (this.subscriber) {
-      await this.subscriber.quit().catch(() => {
-        try {
-          this.subscriber?.disconnect();
-        } catch {
-          // best-effort
-        }
-      });
+      await this.subscriber.quit().catch(() => undefined);
       this.subscriber = null;
     }
     await core.quitRedisClient(this.client, this.logger);
@@ -303,7 +297,6 @@ export class RedisService implements OnModuleDestroy {
       ttlSec: number;
       expectedRevision: number;
       nextRevision: number;
-      answerHashKey?: string;
     },
   ): Promise<"APPLIED" | "RETRY"> {
     return lease.fencedStateSet(
@@ -316,42 +309,12 @@ export class RedisService implements OnModuleDestroy {
     );
   }
 
-  getStateWithAnswers(
-    stateKey: string,
-    answerHashKey: string,
-  ): Promise<{ json: string | null; rawAnswerHash: Record<string, string> }> {
-    return lease.getStateWithAnswers(this, stateKey, answerHashKey);
-  }
-
-  fencedAnswerHset(
-    ownerKey: string,
-    fenceKey: string,
-    stateKey: string,
-    answerHashKey: string,
-    opts: {
-      leaseValue: string;
-      expectedFence: number;
-      field: string;
-      value: string;
-      ttlSec: number;
-    },
-  ): Promise<"APPLIED" | "RETRY"> {
-    return lease.fencedAnswerHset(
-      this,
-      ownerKey,
-      fenceKey,
-      stateKey,
-      answerHashKey,
-      opts,
-    );
-  }
-
   fencedStateDelete(
     ownerKey: string,
     fenceKey: string,
     stateKey: string,
     revisionKey: string,
-    opts: { leaseValue: string; expectedFence: number; answerHashKey?: string },
+    opts: { leaseValue: string; expectedFence: number },
   ): Promise<boolean> {
     return lease.fencedStateDelete(
       this,
@@ -503,12 +466,7 @@ export class RedisService implements OnModuleDestroy {
   }
 
   discardBlockingReader(reader: Redis): void {
-    streams.discardBlockingReader(
-      this.getBlockingReaderPoolRefs(),
-      reader,
-      this.client,
-      this.logger,
-    );
+    streams.discardBlockingReader(this.getBlockingReaderPoolRefs(), reader);
   }
 
   xack(stream: string, group: string, ...ids: string[]): Promise<number> {
@@ -639,13 +597,6 @@ export class RedisService implements OnModuleDestroy {
     if (!this.subscriber) {
       this.subscriber = this.client.duplicate();
       if (typeof this.subscriber.on === "function") {
-        this.subscriber.on("error", (err: unknown) => {
-          this.logger.error(
-            `Subscriber Redis error: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        });
         this.subscriber.on("ready", () => {
           for (const listener of this.subscriberReadyListeners) {
             try {

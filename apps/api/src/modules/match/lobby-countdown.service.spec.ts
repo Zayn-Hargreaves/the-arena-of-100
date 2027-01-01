@@ -357,8 +357,6 @@ describe("LobbyCountdownService", () => {
       expect(roomService.updateRoomStatus).toHaveBeenCalledWith(
         "r1",
         RoomStatus.WAITING,
-        null,
-        { expectedStatus: RoomStatus.COUNTDOWN, expectedCurrentMatchId: null },
       );
       expect(emitSpy).toHaveBeenCalledWith(
         ServerEvent.ROOM_COUNTDOWN_CANCELLED,
@@ -715,8 +713,6 @@ describe("LobbyCountdownService", () => {
       expect(vi.mocked(roomService.updateRoomStatus)).toHaveBeenCalledWith(
         "room-1",
         RoomStatus.WAITING,
-        null,
-        { expectedStatus: RoomStatus.COUNTDOWN, expectedCurrentMatchId: null },
       );
       expect(emitSpy).toHaveBeenCalledWith(
         ServerEvent.ROOM_COUNTDOWN_CANCELLED,
@@ -1921,11 +1917,6 @@ describe("LobbyCountdownService", () => {
         expect(svcRoomService.updateRoomStatus).toHaveBeenCalledWith(
           "room-leave-mid-clear",
           RoomStatus.WAITING,
-          null,
-          {
-            expectedStatus: RoomStatus.COUNTDOWN,
-            expectedCurrentMatchId: null,
-          },
         );
 
         resolveClear(true);

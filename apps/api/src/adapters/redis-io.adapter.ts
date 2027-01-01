@@ -250,20 +250,9 @@ export class RedisIoAdapter extends IoAdapter {
         "RedisIoAdapter.connectToRedis() must be called before createIOServer()",
       );
     }
-    // Disable Socket.IO per-frame zlib compression (WS permessage-deflate and
-    // HTTP polling compression) to prevent zlib CPU overhead and slab memory
-    // fragmentation on small JSON frames at high CCU.
-    const serverOptions: Partial<ServerOptions> = {
-      ...options,
-      perMessageDeflate: false,
-      httpCompression: false,
-    };
     // Binds Socket.IO to the same http.Server Fastify uses, then swaps in
     // the Redis adapter for cross-node fan-out.
-    const server: Server = super.createIOServer(
-      port,
-      serverOptions as ServerOptions,
-    );
+    const server: Server = super.createIOServer(port, options);
     server.adapter(this.adapterConstructor);
     this.serverCreated = true;
     return server;

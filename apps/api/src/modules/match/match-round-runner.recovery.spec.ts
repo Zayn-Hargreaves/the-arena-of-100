@@ -100,7 +100,6 @@ function buildRecoveryContext(events: RecoveryEvent[]) {
   const stateMachine = {
     getState: vi.fn(() => state),
     getCurrentRound: vi.fn(() => round),
-    getCorrectAnswer: vi.fn(() => round.correctAnswer),
     getEventLog: vi.fn(() => events),
     forEachEvent: vi.fn(
       (
@@ -271,26 +270,6 @@ describe("MatchRoundRunner recovery event validation", () => {
     await (runner as any).endRound("match-1", "room-1", mockServer);
 
     expect(questionService.findOne).toHaveBeenCalledWith("q1");
-    expect(emitSpy).toHaveBeenCalledWith(
-      ServerEvent.ROUND_ENDED,
-      expect.objectContaining({
-        correctAnswer: "A",
-        eliminatedPlayerIds: ["p2"],
-      }),
-    );
-  });
-
-  it("prefers stateMachine.getCorrectAnswer() when getCurrentRound() omits correctAnswer", async () => {
-    const { round, stateMachine } = buildRecoveryContext([]);
-    const clientSafeRound = { ...round };
-    delete (clientSafeRound as any).correctAnswer;
-    stateMachine.getCurrentRound.mockReturnValue(clientSafeRound as any);
-    stateMachine.getCorrectAnswer.mockReturnValue("A");
-    const { runner } = buildRunner(stateMachine, questionService, roomService);
-
-    await (runner as any).endRound("match-1", "room-1", mockServer);
-
-    expect(questionService.findOne).not.toHaveBeenCalled();
     expect(emitSpy).toHaveBeenCalledWith(
       ServerEvent.ROUND_ENDED,
       expect.objectContaining({

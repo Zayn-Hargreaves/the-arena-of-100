@@ -57,37 +57,32 @@ describe("EventLoopLagService", () => {
   });
 
   describe("onModuleInit", () => {
-    it("creates dedicated monitoring and backpressure histograms and enables both", () => {
-      const monitoringHistogram = makeHistogramStub();
-      const backpressureHistogram = makeHistogramStub();
-      vi.mocked(monitorEventLoopDelay)
-        .mockReturnValueOnce(monitoringHistogram as any)
-        .mockReturnValueOnce(backpressureHistogram as any);
+    it("creates a histogram and enables it", () => {
+      const enableSpy = vi.fn();
+      const disableSpy = vi.fn();
+      const mockHistogram = {
+        enable: enableSpy,
+        disable: disableSpy,
+      };
+      vi.mocked(monitorEventLoopDelay).mockReturnValue(mockHistogram as any);
 
       const svc = new EventLoopLagService();
 
-      // histograms must be null before init
+      // histogram must be null before init
       expect((svc as any).histogram).toBeNull();
-      expect((svc as any).backpressureHistogram).toBeNull();
 
       svc.onModuleInit();
 
-      expect((svc as any).histogram).toBe(monitoringHistogram);
-      expect((svc as any).backpressureHistogram).toBe(backpressureHistogram);
-      expect(monitorEventLoopDelay).toHaveBeenCalledTimes(2);
-      expect(monitorEventLoopDelay).toHaveBeenNthCalledWith(1, {
-        resolution: 10,
-      });
-      expect(monitorEventLoopDelay).toHaveBeenNthCalledWith(2, {
-        resolution: 10,
-      });
-      expect(monitoringHistogram.enable).toHaveBeenCalledTimes(1);
-      expect(backpressureHistogram.enable).toHaveBeenCalledTimes(1);
+      // After init the private histogram is non-null
+      const hist = (svc as any).histogram;
+      expect(hist).not.toBeNull();
+      expect(hist).toBe(mockHistogram);
+      expect(monitorEventLoopDelay).toHaveBeenCalledWith({ resolution: 10 });
+      expect(enableSpy).toHaveBeenCalledTimes(1);
 
-      // Clean up so Node stops both background samplers.
+      // Clean up so Node stops the background sampler.
       svc.onModuleDestroy();
-      expect(monitoringHistogram.disable).toHaveBeenCalledTimes(1);
-      expect(backpressureHistogram.disable).toHaveBeenCalledTimes(1);
+      expect(disableSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -179,98 +174,6 @@ describe("EventLoopLagService", () => {
 
       const second = svc.sample();
       expect(second).toBeNull();
-    });
-  });
-
-  describe("getCachedLagSnapshot()", () => {
-    it("returns null before onModuleInit or when backpressureHistogram has count === 0", () => {
-      const svc = new EventLoopLagService();
-      expect(svc.getCachedLagSnapshot()).toBeNull();
-
-      (svc as any).backpressureHistogram = makeHistogramStub({ count: 0 });
-      expect(svc.getCachedLagSnapshot()).toBeNull();
-    });
-
-    it("reads and resets only the dedicated backpressure histogram so sample() keeps full /health/monitoring deltas", () => {
-      const svc = new EventLoopLagService();
-      const monitoringStub = makeHistogramStub({
-        count: 8,
-        max: 25_000_000,
-        mean: 4_000_000,
-        p99: 20_000_000,
-      });
-      const backpressureStub = makeHistogramStub({
-        count: 5,
-        max: 300_000_000,
-        mean: 60_000_000,
-        p99: 280_000_000,
-      });
-      (svc as any).histogram = monitoringStub;
-      (svc as any).backpressureHistogram = backpressureStub;
-
-      const cached = svc.getCachedLagSnapshot();
-      expect(cached).toEqual({ maxMs: 300, meanMs: 60, p99Ms: 280 });
-      expect(backpressureStub.reset).toHaveBeenCalledTimes(1);
-      expect(monitoringStub.reset).not.toHaveBeenCalled();
-
-      // Admin monitoring sample() still gets the untouched monitoring histogram and resets only it.
-      const sampled = svc.sample();
-      expect(sampled).toEqual({ maxMs: 25, meanMs: 4, p99Ms: 20 });
-      expect(monitoringStub.reset).toHaveBeenCalledTimes(1);
-      expect(backpressureStub.reset).toHaveBeenCalledTimes(1);
-    });
-
-    it("serves cached snapshot within TTL and refreshes/resets the backpressure window once TTL elapses", () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
-
-      const svc = new EventLoopLagService();
-      const backpressureStub = makeHistogramStub({
-        count: 10,
-        max: 12_000_000,
-        mean: 2_000_000,
-        p99: 10_000_000,
-      });
-      (svc as any).backpressureHistogram = backpressureStub;
-
-      const first = svc.getCachedLagSnapshot();
-      expect(first).toEqual({ maxMs: 12, meanMs: 2, p99Ms: 10 });
-      expect(backpressureStub.percentile).toHaveBeenCalledTimes(1);
-      expect(backpressureStub.reset).toHaveBeenCalledTimes(1);
-
-      // Mutate stub inside TTL window -> cached value returned, no extra percentile calc or reset.
-      backpressureStub.percentile.mockReturnValue(300_000_000);
-      vi.advanceTimersByTime(250);
-      const withinTtl = svc.getCachedLagSnapshot();
-      expect(withinTtl).toEqual({ maxMs: 12, meanMs: 2, p99Ms: 10 });
-      expect(backpressureStub.percentile).toHaveBeenCalledTimes(1);
-      expect(backpressureStub.reset).toHaveBeenCalledTimes(1);
-
-      // Advance past 500ms TTL -> refreshed from dedicated histogram and reset for the next window.
-      vi.advanceTimersByTime(300);
-      const refreshed = svc.getCachedLagSnapshot();
-      expect(refreshed).toEqual({ maxMs: 12, meanMs: 2, p99Ms: 300 });
-      expect(backpressureStub.percentile).toHaveBeenCalledTimes(2);
-      expect(backpressureStub.reset).toHaveBeenCalledTimes(2);
-    });
-
-    it("keeps sample() independent from cached backpressure snapshots", () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
-
-      const svc = new EventLoopLagService();
-      const monitoringStub = makeHistogramStub({
-        count: 4,
-        max: 300_000_000,
-        mean: 50_000_000,
-        p99: 280_000_000,
-      });
-      const backpressureStub = makeHistogramStub({ count: 0 });
-      (svc as any).histogram = monitoringStub;
-      (svc as any).backpressureHistogram = backpressureStub;
-
-      expect(svc.sample()).toEqual({ maxMs: 300, meanMs: 50, p99Ms: 280 });
-      expect(svc.getCachedLagSnapshot()).toBeNull();
     });
   });
 });

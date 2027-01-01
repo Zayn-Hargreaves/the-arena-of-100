@@ -22,79 +22,35 @@ export interface EventLoopLagSample {
   p99Ms: number;
 }
 
-const CACHED_LAG_TTL_MS = 500;
-
 @Injectable()
 export class EventLoopLagService implements OnModuleInit, OnModuleDestroy {
   private histogram: IntervalHistogram | null = null;
-  private backpressureHistogram: IntervalHistogram | null = null;
-  private cachedSnapshot: EventLoopLagSample | null = null;
-  private cachedSnapshotAt = 0;
 
   onModuleInit() {
     this.histogram = monitorEventLoopDelay({ resolution: 10 });
     this.histogram.enable();
-    this.backpressureHistogram = monitorEventLoopDelay({ resolution: 10 });
-    this.backpressureHistogram.enable();
   }
 
   onModuleDestroy() {
     this.histogram?.disable();
-    this.backpressureHistogram?.disable();
-    this.cachedSnapshot = null;
-    this.cachedSnapshotAt = 0;
   }
 
   sample(): EventLoopLagSample | null {
-    const result = this.readHistogram(this.histogram);
-    if (!result) return null;
-
-    this.histogram?.reset();
-    return result;
-  }
-
-  /**
-   * Cached read of a dedicated rolling event-loop lag histogram for hot-path
-   * backpressure checks and Prometheus scrapes. Refreshes and resets the
-   * dedicated histogram at most once per CACHED_LAG_TTL_MS so recent lag
-   * windows drive shedding decisions without ever touching `/health/monitoring`
-   * deltas on `this.histogram`.
-   */
-  getCachedLagSnapshot(): EventLoopLagSample | null {
-    if (!this.backpressureHistogram) return null;
-
-    const now = Date.now();
-    if (
-      this.cachedSnapshot !== null &&
-      now - this.cachedSnapshotAt < CACHED_LAG_TTL_MS
-    ) {
-      return this.cachedSnapshot;
-    }
-
-    const result = this.readHistogram(this.backpressureHistogram);
-    if (result) {
-      this.backpressureHistogram.reset();
-    }
-    this.cachedSnapshot = result;
-    this.cachedSnapshotAt = result ? now : 0;
-    return result;
-  }
-
-  private readHistogram(
-    histogram: IntervalHistogram | null,
-  ): EventLoopLagSample | null {
-    if (!histogram) return null;
+    if (!this.histogram) return null;
 
     // After startup or reset, the histogram has no observations yet —
     // mean is NaN/null and max/p99 are 0, which would look like a real
     // "zero lag" sample. Report null until at least one delay is recorded.
-    if (histogram.count === 0) return null;
+    if (this.histogram.count === 0) return null;
 
     const toMs = (ns: number) => ns / 1e6;
-    return {
-      maxMs: toMs(histogram.max),
-      meanMs: toMs(histogram.mean),
-      p99Ms: toMs(histogram.percentile(99)),
+    const result: EventLoopLagSample = {
+      maxMs: toMs(this.histogram.max),
+      meanMs: toMs(this.histogram.mean),
+      p99Ms: toMs(this.histogram.percentile(99)),
     };
+
+    this.histogram.reset();
+    return result;
   }
 }

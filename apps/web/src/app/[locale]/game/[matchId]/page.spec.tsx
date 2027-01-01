@@ -16,14 +16,10 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@/stores/socket-store", () => ({
-  useSocketStore: Object.assign(
-    (selector?: (s: Record<string, unknown>) => unknown) =>
-      selector ? selector(h.state) : h.state,
-    {
-      getState: () => h.state,
-      setState: (...args: unknown[]) => h.setState(...args),
-    },
-  ),
+  useSocketStore: Object.assign(() => h.state, {
+    getState: () => h.state,
+    setState: (...args: unknown[]) => h.setState(...args),
+  }),
 }));
 
 vi.mock("@/hooks/use-toast", () => ({

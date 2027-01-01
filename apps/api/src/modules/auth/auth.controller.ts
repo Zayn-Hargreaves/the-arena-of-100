@@ -182,7 +182,6 @@ export class AuthController {
   }
 
   @Post("logout")
-  @Public()
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: "Logout player" })
   @ApiResponse({ status: 204, description: "Logout successful" })
@@ -274,7 +273,7 @@ export class AuthController {
     reply.header("Set-Cookie", [
       clearCookie(ACCESS_TOKEN_COOKIE, secure),
       clearCookie(REFRESH_TOKEN_COOKIE, secure),
-      clearCookie(CSRF_TOKEN_COOKIE, secure, { httpOnly: false }),
+      clearCookie(CSRF_TOKEN_COOKIE, secure),
     ]);
   }
 }

@@ -72,6 +72,7 @@ export function useLobbyLifecycle(roomCode: string) {
 
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [countdownNow, setCountdownNow] = useState(() => Date.now());
 
   // F8 fix: in-flight guard for the auto-join effect. The
   // previous code's effect re-ran whenever the `room` object
@@ -262,16 +263,32 @@ export function useLobbyLifecycle(roomCode: string) {
     void autoJoin();
   }, [isConnected, isCurrentRoomTerminated, roomCode, isInTargetRoom, joinRoom]);
 
+  // Drive the countdown display from the server-authoritative
+  // `countdownEndsAt` timestamp.
+  useEffect(() => {
+    if (!room?.countdownEndsAt) {
+      return;
+    }
+
+    setCountdownNow(Date.now());
+    const interval = window.setInterval(() => {
+      setCountdownNow(Date.now());
+    }, 250);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [room?.countdownEndsAt]);
+
   const roomHostId = room?.hostId ?? null;
   const isHost = Boolean(userId && roomHostId && userId === roomHostId);
   const isPrivateRoom = room?.roomType === "PRIVATE";
   const roomStatus = room?.status ?? RoomStatus.WAITING;
 
-  // Live 250ms countdown ticking is isolated inside LobbyCountdownOverlay so
-  // LobbyPage and LobbyPlayerGrid do not re-render 4x/sec during countdown.
-  const countdownRemainingSeconds = room?.countdownEndsAt
-    ? Math.ceil(Math.max(room.countdownEndsAt - Date.now(), 0) / 1000)
+  const countdownRemainingMs = room?.countdownEndsAt
+    ? Math.max(room.countdownEndsAt - countdownNow, 0)
     : 0;
+  const countdownRemainingSeconds = Math.ceil(countdownRemainingMs / 1000);
 
   const isStarting =
     roomStatus === RoomStatus.COUNTDOWN || roomStatus === RoomStatus.STARTING;

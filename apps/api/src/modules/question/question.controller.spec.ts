@@ -8,10 +8,6 @@ import {
   QuestionCategory,
 } from "./dto/get-questions.dto";
 import { Question } from "./entities/question.entity";
-import {
-  adminQuestionResponseSchema,
-  questionResponseSchema,
-} from "./dto/question-response.schema";
 import { NotFoundException, BadRequestException } from "@nestjs/common";
 import { BulkImportDto } from "./dto/bulk-import.dto";
 
@@ -358,19 +354,6 @@ describe("QuestionController", () => {
         NotFoundException,
       );
       expect(service.getStats).toHaveBeenCalledWith(questionId);
-    });
-  });
-
-  describe("response serialization schemas", () => {
-    it("strips correctAnswer and explanation in public questionResponseSchema while keeping them in adminQuestionResponseSchema", () => {
-      const payload = { ...mockQuestion, explanation: "Paris is the capital" };
-      const publicParsed = questionResponseSchema.parse(payload);
-      const adminParsed = adminQuestionResponseSchema.parse(payload);
-
-      expect(publicParsed).not.toHaveProperty("correctAnswer");
-      expect(publicParsed).not.toHaveProperty("explanation");
-      expect(adminParsed.correctAnswer).toBe("Paris");
-      expect(adminParsed.explanation).toBe("Paris is the capital");
     });
   });
 });

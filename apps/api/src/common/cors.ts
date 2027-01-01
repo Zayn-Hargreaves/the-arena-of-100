@@ -14,20 +14,16 @@ function parseCorsOriginList(value: string): string[] {
 export function resolveCorsOrigins(
   envValue: string | undefined,
 ): Array<string | RegExp> {
-  const isDevOrTest =
-    process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
-
   if (!envValue) {
-    return isDevOrTest ? DEV_ALLOWED_ORIGINS : [];
+    return DEV_ALLOWED_ORIGINS;
   }
 
   const configuredOrigins = parseCorsOriginList(envValue);
   if (configuredOrigins.length === 0) {
-    return isDevOrTest ? DEV_ALLOWED_ORIGINS : [];
+    return DEV_ALLOWED_ORIGINS;
   }
 
   if (
-    isDevOrTest &&
     configuredOrigins.length === 1 &&
     configuredOrigins[0] === "http://localhost:3000"
   ) {
