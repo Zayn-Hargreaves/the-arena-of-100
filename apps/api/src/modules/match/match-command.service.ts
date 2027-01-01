@@ -29,10 +29,12 @@ import {
   type CardPickBody,
   type CardPlayBody,
   type VoteBanTopicBody,
+  type ForceFinishMatchBody,
 } from "./dto/match-command.dto";
 import {
   applyAnswerCommand,
   applyDisconnectCommand,
+  applyForceFinishCommand,
   applyReconnectCommand,
   type AuthoritativeCommandContext,
 } from "./match-command-authoritative";
@@ -53,6 +55,7 @@ export {
   type CardPickBody,
   type CardPlayBody,
   type VoteBanTopicBody,
+  type ForceFinishMatchBody,
 } from "./dto/match-command.dto";
 
 /**
@@ -120,6 +123,12 @@ export interface CommandSideEffects {
   /** B5: player_disconnect authoritative handling. Optional until B5 wires it. */
   handlePlayerDisconnect?(
     env: CommandEnvelope,
+    owner: { fence: number; leaseValue: string },
+    server: Server,
+  ): Promise<CommandOutcome>;
+  /** Owner-side terminal finish forwarded by a non-owner presence leader. */
+  handleForceFinishMatch?(
+    env: CommandEnvelope<ForceFinishMatchBody>,
     owner: { fence: number; leaseValue: string },
     server: Server,
   ): Promise<CommandOutcome>;
@@ -220,6 +229,11 @@ export class MatchCommandService implements OnModuleDestroy {
   }
 
   private get consumer(): string {
+    return this.cluster.nodeId;
+  }
+
+  /** Node identifier stamped on forwarded command envelopes. */
+  getNodeId(): string {
     return this.cluster.nodeId;
   }
 
@@ -757,7 +771,30 @@ export class MatchCommandService implements OnModuleDestroy {
     ) {
       return this.applyDisconnectAuthoritative(env, owner, server);
     }
+    if (
+      env.body.type === "force_finish_match" &&
+      this.sideEffects?.handleForceFinishMatch
+    ) {
+      return this.applyForceFinishAuthoritative(
+        env as CommandEnvelope<ForceFinishMatchBody>,
+        owner,
+        server,
+      );
+    }
     return "RETRY";
+  }
+
+  private async applyForceFinishAuthoritative(
+    env: CommandEnvelope<ForceFinishMatchBody>,
+    owner: { fence: number; leaseValue: string },
+    server: Server,
+  ): Promise<CommandOutcome> {
+    return applyForceFinishCommand(
+      this.authoritativeContext(),
+      env,
+      owner,
+      server,
+    );
   }
 
   /**

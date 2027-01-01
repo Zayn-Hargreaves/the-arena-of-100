@@ -285,6 +285,25 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
     expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
   });
 
+  it("FINISHED (legacy blob without terminationReason and null winnerId): uses isAdminTermination=true to match disband", async () => {
+    const sm = fakeStateMachine({
+      status: MatchStatus.FINISHED,
+      winnerId: null,
+    });
+
+    await runner.resumeMatchLoop("match-1", sm, "room-1", mockServer);
+
+    expect(matchService.finishMatch).toHaveBeenCalledWith(
+      "match-1",
+      null,
+      "room-1",
+      true,
+      true,
+    );
+    expect(ownership.release).toHaveBeenCalledWith("match-1");
+    expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
+  });
+
   it("FINISHED (empty roomId): throws with lease held so recovery coordinator can retry/dead-letter", async () => {
     const sm = fakeStateMachine({
       status: MatchStatus.FINISHED,

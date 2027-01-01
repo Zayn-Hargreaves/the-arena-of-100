@@ -281,22 +281,19 @@ export function recoverOrClearCompensatedRoom(
 export function waitForAuthAck(
   socket: Socket,
   expectedUserId?: string,
+  signal?: AbortSignal,
+  options?: { shouldIgnoreError?: (data: ErrorPayload) => boolean },
 ): Promise<void> {
-  if (socket.connected) {
-    return waitForSocketAck<void, AuthenticatedPayload>({
-      socket,
-      successEvent: ServerEvent.AUTHENTICATED,
-      timeoutMs: AUTH_TIMEOUT_MS,
-      timeoutMessage: "Authentication timed out",
-      mapSuccess: () => undefined,
-      matchesSuccess: expectedUserId
-        ? (data) => data?.userId === expectedUserId
-        : undefined,
-      shouldRejectOnError: (data) =>
-        data.code === ErrorCode.INVALID_TOKEN ||
-        data.code === ErrorCode.UNAUTHORIZED,
-      getErrorMessage: (data) => data.message || "Authentication timed out",
-    });
+  const getAbortMessage = (): string => {
+    const reason: unknown = signal?.reason;
+    if (reason instanceof Error && reason.name !== "AbortError") {
+      return reason.message;
+    }
+    return "Authentication cancelled";
+  };
+
+  if (signal?.aborted) {
+    return Promise.reject(new Error(getAbortMessage()));
   }
 
   return new Promise<void>((resolve, reject) => {
@@ -314,8 +311,30 @@ export function waitForAuthAck(
         timeoutId = null;
       }
       socket.off("connect", armAuthTimeout);
+      socket.off("disconnect", onDisconnect);
+      socket.io?.off?.("reconnect_failed", onReconnectFailed);
       socket.off(ServerEvent.AUTHENTICATED, onAuthenticated);
       socket.off(ServerEvent.ERROR, onError);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(message));
+    };
+
+    const onAbort = () => {
+      fail(getAbortMessage());
+    };
+
+    const onDisconnect = () => {
+      fail("Disconnected before authentication completed");
+    };
+
+    const onReconnectFailed = () => {
+      fail("Reconnection failed");
     };
 
     const armAuthTimeout = () => {
@@ -325,19 +344,9 @@ export function waitForAuthAck(
         connectTimeoutId = null;
       }
       timeoutId = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("Authentication timed out"));
+        fail("Authentication timed out");
       }, AUTH_TIMEOUT_MS);
     };
-
-    connectTimeoutId = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error("Connection timed out"));
-    }, CONNECT_TIMEOUT_MS);
 
     const onAuthenticated = (data: AuthenticatedPayload) => {
       if (settled) return;
@@ -355,13 +364,25 @@ export function waitForAuthAck(
       ) {
         return;
       }
-      settled = true;
-      cleanup();
-      reject(new Error(data.message || "Authentication timed out"));
+      if (options?.shouldIgnoreError?.(data)) {
+        return;
+      }
+      fail(data.message || "Authentication timed out");
     };
 
-    socket.on("connect", armAuthTimeout);
+    if (socket.connected) {
+      armAuthTimeout();
+    } else {
+      connectTimeoutId = setTimeout(() => {
+        fail("Connection timed out");
+      }, CONNECT_TIMEOUT_MS);
+      socket.on("connect", armAuthTimeout);
+    }
+
+    socket.on("disconnect", onDisconnect);
+    socket.io?.on?.("reconnect_failed", onReconnectFailed);
     socket.on(ServerEvent.AUTHENTICATED, onAuthenticated);
     socket.on(ServerEvent.ERROR, onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }

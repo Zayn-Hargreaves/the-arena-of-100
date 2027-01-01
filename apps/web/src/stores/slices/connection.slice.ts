@@ -146,7 +146,39 @@ function shouldReconnectAfterRefreshUserSwitch(
 
 const drainRetryCleanups = new WeakMap<Socket, () => void>();
 const reauthRetryTimers = new WeakMap<Socket, ReturnType<typeof setTimeout>>();
+const authWaitAbortControllers = new WeakMap<Socket, AbortController>();
+const usedStateTokenForReauth = new WeakMap<Socket, number>();
+const staleTokenRefreshAttempted = new WeakSet<Socket>();
+const staleTokenRefreshInFlight = new WeakMap<Socket, number>();
+
+function isUsedStateTokenForReauth(socket: Socket, get: SliceGet): boolean {
+  const startedGen = usedStateTokenForReauth.get(socket);
+  if (startedGen === undefined) return false;
+  if (startedGen !== get().getAuthGeneration()) {
+    usedStateTokenForReauth.delete(socket);
+    return false;
+  }
+  return true;
+}
+
+function isStaleTokenRefreshInFlight(socket: Socket, get: SliceGet): boolean {
+  const startedGen = staleTokenRefreshInFlight.get(socket);
+  if (startedGen === undefined) return false;
+  if (startedGen !== get().getAuthGeneration()) {
+    staleTokenRefreshInFlight.delete(socket);
+    return false;
+  }
+  return true;
+}
 const MAX_REAUTH_REFRESH_RETRIES = 3;
+
+function abortAuthWaitForSocket(socket: Socket, reason?: Error): void {
+  const controller = authWaitAbortControllers.get(socket);
+  if (controller) {
+    authWaitAbortControllers.delete(socket);
+    controller.abort(reason);
+  }
+}
 
 function clearReauthRetryTimer(socket: Socket): void {
   const timer = reauthRetryTimers.get(socket);
@@ -224,9 +256,11 @@ function reauthenticateOnReconnect(
   clearReauthRetryTimer(newSocket);
   const stateToken = get().accessToken;
   if (stateToken) {
+    usedStateTokenForReauth.set(newSocket, get().getAuthGeneration());
     newSocket.emit(ClientEvent.AUTHENTICATE, { token: stateToken });
     return;
   }
+  usedStateTokenForReauth.delete(newSocket);
 
   const prevUserId = get().userId;
   const startedGeneration = get().getAuthGeneration();
@@ -234,6 +268,9 @@ function reauthenticateOnReconnect(
     .refreshAccessToken()
     .then((refreshedToken) => {
       if (get().getAuthGeneration() !== startedGeneration) {
+        if (staleTokenRefreshInFlight.get(newSocket) === startedGeneration) {
+          staleTokenRefreshInFlight.delete(newSocket);
+        }
         return;
       }
       // Definitive 401/403 is already disconnected & cleared inside auth.slice.ts.
@@ -244,6 +281,7 @@ function reauthenticateOnReconnect(
         return;
       }
       if (get().socket === newSocket) {
+        staleTokenRefreshInFlight.delete(newSocket);
         newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
         return;
       }
@@ -257,6 +295,9 @@ function reauthenticateOnReconnect(
     })
     .catch(() => {
       if (get().getAuthGeneration() !== startedGeneration) {
+        if (staleTokenRefreshInFlight.get(newSocket) === startedGeneration) {
+          staleTokenRefreshInFlight.delete(newSocket);
+        }
         return;
       }
       scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
@@ -373,9 +414,13 @@ function applySocketDisconnectedState(
   };
 }
 
-function teardownSocket(socket: Socket): void {
+function teardownSocket(socket: Socket, authAbortReason?: Error): void {
+  abortAuthWaitForSocket(socket, authAbortReason);
   clearReauthRetryTimer(socket);
   clearDrainRetryTimerForSocket(socket);
+  usedStateTokenForReauth.delete(socket);
+  staleTokenRefreshAttempted.delete(socket);
+  staleTokenRefreshInFlight.delete(socket);
   socket.removeAllListeners();
   socket.io?.off?.("reconnect_failed");
   socket.disconnect();
@@ -395,6 +440,20 @@ function handleSocketError(
     data.code === ErrorCode.INVALID_TOKEN ||
     data.code === ErrorCode.UNAUTHORIZED
   ) {
+    if (isStaleTokenRefreshInFlight(newSocket, get)) {
+      return;
+    }
+    if (
+      isUsedStateTokenForReauth(newSocket, get) &&
+      !staleTokenRefreshAttempted.has(newSocket)
+    ) {
+      usedStateTokenForReauth.delete(newSocket);
+      staleTokenRefreshAttempted.add(newSocket);
+      staleTokenRefreshInFlight.set(newSocket, get().getAuthGeneration());
+      set({ accessToken: null });
+      reauthenticateOnReconnect(newSocket, get, set);
+      return;
+    }
     if (get().socket === newSocket) {
       const { heartbeatInterval: hb } = get();
       if (hb) clearInterval(hb);
@@ -402,7 +461,10 @@ function handleSocketError(
       clearCardCommandState();
       set((state) => applyUnauthorizedErrorState(data.message, state));
     }
-    teardownSocket(newSocket);
+    teardownSocket(
+      newSocket,
+      new Error(data.message || "Authentication timed out"),
+    );
   }
 
   console.error("❌ Error:", data.message);
@@ -729,6 +791,10 @@ export const createConnectionSlice: StateCreator<
             if (get().socket !== newSocket) return;
             drainRetryAttempts = 0;
             clearDrainRetryTimer();
+            clearReauthRetryTimer(newSocket);
+            usedStateTokenForReauth.delete(newSocket);
+            staleTokenRefreshAttempted.delete(newSocket);
+            staleTokenRefreshInFlight.delete(newSocket);
             const { heartbeatInterval: hb } = get();
             if (hb) {
               clearInterval(hb);
@@ -789,6 +855,9 @@ export const createConnectionSlice: StateCreator<
             }
             authenticatedUserId = nextAuthenticatedUserId;
             clearReauthRetryTimer(newSocket);
+            usedStateTokenForReauth.delete(newSocket);
+            staleTokenRefreshAttempted.delete(newSocket);
+            staleTokenRefreshInFlight.delete(newSocket);
             set(applyAuthenticatedState(data));
             if (!get().heartbeatInterval) {
               startHeartbeatInterval(newSocket, get, set);
@@ -1906,9 +1975,19 @@ export const createConnectionSlice: StateCreator<
               effectiveToken = currentState.accessToken;
             }
             const authGenAtEmit = currentState.getAuthGeneration();
+            abortAuthWaitForSocket(newSocket);
+            const authWaitAbortController = new AbortController();
+            authWaitAbortControllers.set(newSocket, authWaitAbortController);
             const authPromise = waitForAuthAck(
               newSocket,
               currentState.userId ?? undefined,
+              authWaitAbortController.signal,
+              {
+                shouldIgnoreError: () =>
+                  isStaleTokenRefreshInFlight(newSocket, get) ||
+                  (isUsedStateTokenForReauth(newSocket, get) &&
+                    !staleTokenRefreshAttempted.has(newSocket)),
+              },
             );
             newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });
             try {
@@ -1950,6 +2029,13 @@ export const createConnectionSlice: StateCreator<
                   : "Authentication failed";
               clearSocketAuthFailure(newSocket, get, set, message);
               throw error;
+            } finally {
+              if (
+                authWaitAbortControllers.get(newSocket) ===
+                authWaitAbortController
+              ) {
+                authWaitAbortControllers.delete(newSocket);
+              }
             }
 
             if (

@@ -147,6 +147,7 @@ describe("GameLoopService", () => {
       setRoundRunner: vi.fn(),
       assertOwnership: vi.fn().mockResolvedValue(true),
       getOwnershipSnapshot: vi.fn().mockReturnValue(undefined),
+      currentFence: vi.fn().mockReturnValue(null),
       computeMaxSkew: vi.fn().mockResolvedValue(0),
       // B3b additions (boot/orphan recovery wiring).
       setRecoveryDeps: vi.fn(),
@@ -163,6 +164,7 @@ describe("GameLoopService", () => {
       deregisterMatch: vi.fn(),
       disposeStream: vi.fn().mockResolvedValue(undefined),
       forward: vi.fn().mockResolvedValue(undefined),
+      getNodeId: vi.fn().mockReturnValue("node-a"),
     };
   }
 
@@ -1060,6 +1062,38 @@ describe("GameLoopService", () => {
         expect(result?.totalRounds).toBe(5);
       });
 
+      it("preserves legacy FINISHED blob with non-null winnerId and undefined terminationReason as natural", async () => {
+        const { svc } = buildService();
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          getState: vi.fn().mockReturnValue({
+            status: "FINISHED",
+            winnerId: "p-legacy-win",
+            currentRoundNo: 4,
+          }),
+          canTransition: vi.fn().mockReturnValue(false),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+        });
+        matchService.finishMatch = vi.fn().mockResolvedValue({
+          winnerId: "p-legacy-win",
+          endedAt: new Date(),
+        });
+
+        const result = await svc.forceFinishMatchForDisband(
+          "m-legacy-nat",
+          "r-legacy-nat",
+        );
+
+        expect(matchService.finishMatch).toHaveBeenCalledWith(
+          "m-legacy-nat",
+          "p-legacy-win",
+          "r-legacy-nat",
+          false,
+          true,
+        );
+        expect(result?.winnerId).toBe("p-legacy-win");
+      });
+
       it("returns null and logs when finishMatch is an idempotent no-op (returns null/undefined)", async () => {
         // finishMatch returns null when another caller already finished
         // the match (update count: 0 path). We must return null so the
@@ -1240,6 +1274,375 @@ describe("GameLoopService", () => {
         );
         expect(ownership.handoffForRecovery).toHaveBeenCalledWith("m-db-fail");
         expect(ownership.release).not.toHaveBeenCalled();
+      });
+
+      it("non-owner forwards force_finish_match via MatchCommandService, waits for DB FINISHED, and returns null without local mutation", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const prisma = (svc as any).prisma;
+        ownership.isOwner.mockReturnValue(false);
+        ownership.getOwnershipSnapshot.mockReturnValue(undefined);
+        matchCommand.getNodeId.mockReturnValue("node-leader");
+        const findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "ROUND_ACTIVE" })
+          .mockResolvedValueOnce({ status: "ROUND_ACTIVE" })
+          .mockResolvedValueOnce({ status: "FINISHED" });
+        prisma.match.findUnique = findUnique;
+        matchService.getStateMachine = vi.fn();
+        matchService.persistStateMachine = vi.fn();
+        matchService.finishMatch = vi.fn();
+
+        const result = await svc.forceFinishMatchForDisband(
+          "m-remote",
+          "r-remote",
+        );
+
+        expect(result).toBeNull();
+        expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+        expect(matchCommand.forward).toHaveBeenCalledWith(
+          expect.objectContaining({
+            schemaVersion: 1,
+            matchId: "m-remote",
+            emittedByNodeId: "node-leader",
+            body: { type: "force_finish_match" },
+          }),
+        );
+        expect(findUnique).toHaveBeenCalledTimes(3);
+        expect(matchService.getStateMachine).not.toHaveBeenCalled();
+        expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+      });
+
+      it("non-owner skips forwarding and returns null when DB match is already FINISHED or missing", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const prisma = (svc as any).prisma;
+        ownership.isOwner.mockReturnValue(false);
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "FINISHED" })
+          .mockResolvedValueOnce(null);
+        matchService.getStateMachine = vi.fn();
+        matchService.persistStateMachine = vi.fn();
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-done-db", "r-1"),
+        ).resolves.toBeNull();
+        await expect(
+          svc.forceFinishMatchForDisband("m-missing-db", "r-1"),
+        ).resolves.toBeNull();
+
+        expect(matchCommand.forward).not.toHaveBeenCalled();
+        expect(matchService.getStateMachine).not.toHaveBeenCalled();
+        expect(matchService.persistStateMachine).not.toHaveBeenCalled();
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+      });
+
+      it("non-owner throws MatchDisbandDeferredError when owner does not persist FINISHED before timeout", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc } = buildService();
+          const ownership = (svc as any).matchOwnership;
+          const matchCommand = (svc as any).matchCommand;
+          const prisma = (svc as any).prisma;
+          ownership.isOwner.mockReturnValue(false);
+          prisma.match.findUnique = vi
+            .fn()
+            .mockResolvedValue({ status: "ROUND_ACTIVE" });
+
+          const task = svc.forceFinishMatchForDisband("m-timeout", "r-timeout");
+          const assertion = expect(task).rejects.toThrow(
+            MatchDisbandDeferredError,
+          );
+          await vi.advanceTimersByTimeAsync(2_100);
+          await assertion;
+
+          expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+          expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("non-owner throws MatchDisbandDeferredError when forward or DB status check fails", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const prisma = (svc as any).prisma;
+        ownership.isOwner.mockReturnValue(false);
+
+        prisma.match.findUnique = vi
+          .fn()
+          .mockRejectedValueOnce(new Error("db down"));
+        await expect(
+          svc.forceFinishMatchForDisband("m-db-err", "r-1"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+        expect(matchCommand.forward).not.toHaveBeenCalled();
+
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "ROUND_ACTIVE" });
+        matchCommand.forward.mockRejectedValueOnce(new Error("redis down"));
+        await expect(
+          svc.forceFinishMatchForDisband("m-fwd-err", "r-1"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+      });
+
+      it("handleForceFinishMatch side effect resolves roomId, finishes match, emits MATCH_FINISHED once, and returns APPLIED", async () => {
+        const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const ownership = (svc as any).matchOwnership;
+        const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
+        ownership.currentFence.mockReturnValue({
+          fence: 7,
+          leaseValue: "node-a:7",
+        });
+        const endedAt = new Date(1700000000000);
+        matchService.getRoomIdByMatchId = vi.fn().mockResolvedValue("r-owner");
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          getState: vi.fn().mockReturnValue({
+            status: "FINISHED",
+            terminationReason: "NATURAL",
+            winnerId: "p-win",
+            currentRoundNo: 4,
+          }),
+          canTransition: vi.fn().mockReturnValue(false),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+        });
+        matchService.finishMatch = vi.fn().mockResolvedValue({
+          winnerId: "p-win",
+          endedAt,
+        });
+        const emit = vi.fn();
+        const server = {
+          to: vi.fn().mockReturnValue({ emit }),
+        } as unknown as Server;
+
+        const outcome = await sideEffects.handleForceFinishMatch(
+          {
+            eventId: "evt-ff-1",
+            schemaVersion: 1,
+            matchId: "m-owner-ff",
+            emittedByNodeId: "node-b",
+            emittedAt: Date.now(),
+            body: { type: "force_finish_match" },
+          },
+          { fence: 7, leaseValue: "node-a:7" },
+          server,
+        );
+
+        expect(outcome).toBe("APPLIED");
+        expect(matchService.finishMatch).toHaveBeenCalledWith(
+          "m-owner-ff",
+          "p-win",
+          "r-owner",
+          false,
+          true,
+        );
+        expect(server.to).toHaveBeenCalledWith("room:r-owner");
+        expect(emit).toHaveBeenCalledWith(ServerEvent.MATCH_FINISHED, {
+          matchId: "m-owner-ff",
+          winnerId: "p-win",
+          totalRounds: 4,
+          finishedAt: endedAt.getTime(),
+        });
+        expect(matchCommand.deregisterMatch).toHaveBeenCalledWith("m-owner-ff");
+        expect(matchCommand.disposeStream).toHaveBeenCalledWith("m-owner-ff");
+        expect(ownership.release).toHaveBeenCalledWith("m-owner-ff");
+        // Emit MUST happen before disposeStream and release so non-owner DB
+        // polling does not race ahead of MATCH_FINISHED.
+        expect(emit.mock.invocationCallOrder[0]).toBeLessThan(
+          matchCommand.disposeStream.mock.invocationCallOrder[0],
+        );
+        expect(emit.mock.invocationCallOrder[0]).toBeLessThan(
+          ownership.release.mock.invocationCallOrder[0],
+        );
+      });
+
+      it("handleForceFinishMatch returns RETRY when in-flight natural finish resolves without committing DB FINISHED, and APPLIED when DB is FINISHED", async () => {
+        const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const runner = (svc as any).roundRunner;
+        const prisma = (svc as any).prisma;
+        const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
+        const server = {
+          to: vi.fn().mockReturnValue({ emit: vi.fn() }),
+        } as unknown as Server;
+        const env = {
+          eventId: "evt-ff-nat",
+          schemaVersion: 1 as const,
+          matchId: "m-owner-nat",
+          emittedByNodeId: "node-b",
+          emittedAt: Date.now(),
+          body: { type: "force_finish_match" as const },
+        };
+
+        matchService.getRoomIdByMatchId = vi.fn().mockResolvedValue("r-nat");
+        vi.spyOn(runner, "isMatchFinishing").mockReturnValue(true);
+        vi.spyOn(runner, "awaitFinish").mockResolvedValue(undefined);
+
+        // Natural finish aborted (e.g. lost lease on RETRY) -> DB still ROUND_ACTIVE
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "ROUND_ACTIVE" });
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            env,
+            { fence: 4, leaseValue: "node-a:4" },
+            server,
+          ),
+        ).resolves.toBe("RETRY");
+
+        // Natural finish committed -> DB is FINISHED
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "FINISHED" });
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            env,
+            { fence: 4, leaseValue: "node-a:4" },
+            server,
+          ),
+        ).resolves.toBe("APPLIED");
+      });
+
+      it("handleForceFinishMatch skips MATCH_FINISHED on claim miss, returns RETRY on non-APPLIED persist or lost lease, and returns DUPLICATE_SUBMISSION when roomId missing", async () => {
+        const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const ownership = (svc as any).matchOwnership;
+        const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
+        const emit = vi.fn();
+        const server = {
+          to: vi.fn().mockReturnValue({ emit }),
+        } as unknown as Server;
+        const env = {
+          eventId: "evt-ff-2",
+          schemaVersion: 1 as const,
+          matchId: "m-owner-ff-2",
+          emittedByNodeId: "node-b",
+          emittedAt: Date.now(),
+          body: { type: "force_finish_match" as const },
+        };
+
+        // Missing roomId -> terminal no-op (acked)
+        matchService.getRoomIdByMatchId = vi
+          .fn()
+          .mockResolvedValueOnce(undefined);
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            env,
+            { fence: 1, leaseValue: "node-a:1" },
+            server,
+          ),
+        ).resolves.toBe("DUPLICATE_SUBMISSION");
+
+        // Lost ownership while resolving roomId -> RETRY
+        matchService.getRoomIdByMatchId = vi.fn().mockResolvedValueOnce("r-2");
+        ownership.currentFence.mockReturnValueOnce(null);
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            env,
+            { fence: 1, leaseValue: "node-a:1" },
+            server,
+          ),
+        ).resolves.toBe("RETRY");
+
+        // persistStateMachine returns RETRY -> RETRY (no DB finish, no emit, no dispose)
+        matchService.getRoomIdByMatchId = vi.fn().mockResolvedValueOnce("r-2");
+        ownership.currentFence.mockReturnValueOnce({
+          fence: 2,
+          leaseValue: "node-a:2",
+        });
+        matchService.getStateMachine = vi.fn().mockResolvedValueOnce({
+          getState: vi.fn().mockReturnValue({ status: "ROUND_ACTIVE" }),
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+        });
+        matchService.persistStateMachine = vi
+          .fn()
+          .mockResolvedValueOnce("RETRY");
+        matchService.finishMatch = vi.fn();
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            env,
+            { fence: 2, leaseValue: "node-a:2" },
+            server,
+          ),
+        ).resolves.toBe("RETRY");
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(emit).not.toHaveBeenCalled();
+
+        // DB finishMatch returns null (claim miss) -> APPLIED without emit (DB confirms FINISHED)
+        matchService.getRoomIdByMatchId = vi.fn().mockResolvedValueOnce("r-2");
+        ownership.currentFence.mockReturnValueOnce({
+          fence: 2,
+          leaseValue: "node-a:2",
+        });
+        matchService.getStateMachine = vi.fn().mockResolvedValueOnce(null);
+        matchService.finishMatch = vi.fn().mockResolvedValueOnce(null);
+        (svc as any).prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "FINISHED" });
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            env,
+            { fence: 2, leaseValue: "node-a:2" },
+            server,
+          ),
+        ).resolves.toBe("APPLIED");
+        expect(emit).not.toHaveBeenCalled();
+      });
+
+      it("handleForceFinishMatch still returns APPLIED if MATCH_FINISHED emit throws after DB commit", async () => {
+        const { svc } = buildService();
+        const matchCommand = (svc as any).matchCommand;
+        const ownership = (svc as any).matchOwnership;
+        const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
+        ownership.currentFence.mockReturnValue({
+          fence: 3,
+          leaseValue: "node-a:3",
+        });
+        matchService.getRoomIdByMatchId = vi
+          .fn()
+          .mockResolvedValue("r-emit-err");
+        matchService.getStateMachine = vi.fn().mockResolvedValue(null);
+        matchService.finishMatch = vi.fn().mockResolvedValue({
+          winnerId: null,
+          endedAt: new Date(1700000000000),
+        });
+        const server = {
+          to: vi.fn().mockReturnValue({
+            emit: vi.fn(() => {
+              throw new Error("socket emit boom");
+            }),
+          }),
+        } as unknown as Server;
+
+        await expect(
+          sideEffects.handleForceFinishMatch(
+            {
+              eventId: "evt-ff-emit-err",
+              schemaVersion: 1,
+              matchId: "m-emit-err",
+              emittedByNodeId: "node-b",
+              emittedAt: Date.now(),
+              body: { type: "force_finish_match" },
+            },
+            { fence: 3, leaseValue: "node-a:3" },
+            server,
+          ),
+        ).resolves.toBe("APPLIED");
       });
     });
 

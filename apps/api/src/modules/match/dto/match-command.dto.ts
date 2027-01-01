@@ -52,6 +52,13 @@ export const voteBanTopicBodySchema = z.object({
   commandId: z.string().min(1).max(COMMAND_ID_MAX_LENGTH).optional(),
 });
 
+// Terminal match-finish request forwarded by a non-owner presence leader
+// during host-stale room disband. Carries no roomId so the owner resolves
+// the authoritative room from state/DB and cannot be directed at another room.
+export const forceFinishMatchBodySchema = z.object({
+  type: z.literal("force_finish_match"),
+});
+
 export const commandBodySchema = z.discriminatedUnion("type", [
   submitAnswerBodySchema,
   playerDisconnectBodySchema,
@@ -59,6 +66,7 @@ export const commandBodySchema = z.discriminatedUnion("type", [
   cardPickBodySchema,
   cardPlayBodySchema,
   voteBanTopicBodySchema,
+  forceFinishMatchBodySchema,
 ]);
 
 export const commandEnvelopeSchema = z.object({
@@ -78,6 +86,7 @@ export type PlayerReconnectBody = z.infer<typeof playerReconnectBodySchema>;
 export type CardPickBody = z.infer<typeof cardPickBodySchema>;
 export type CardPlayBody = z.infer<typeof cardPlayBodySchema>;
 export type VoteBanTopicBody = z.infer<typeof voteBanTopicBodySchema>;
+export type ForceFinishMatchBody = z.infer<typeof forceFinishMatchBodySchema>;
 export type OwnerCommandBody = z.infer<typeof commandBodySchema>;
 
 export interface CommandEnvelope<

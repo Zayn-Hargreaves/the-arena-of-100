@@ -35,6 +35,8 @@ export class MatchTimerRegistry {
   private readonly endingRounds = new Set<string>();
   /** B1: matchIds whose finishMatchLoop is currently in flight. */
   private readonly finishingMatches = new Set<string>();
+  /** B1: matchId -> runtime generation that owns the in-flight finish guard. */
+  private readonly finishingGenerations = new Map<string, number>();
   /**
    * B1.1: matchId -> in-flight finishMatchLoop promise. Lets concurrent
    * callers (e.g. `forceFinishMatchForDisband`) await the natural finish
@@ -185,19 +187,32 @@ export class MatchTimerRegistry {
   // ---- B1 match-finish idempotency ----------------------------
 
   /** Acquire the match-finish guard. Returns false if already in flight. */
-  beginFinish(matchId: string): boolean {
+  beginFinish(matchId: string, runtimeGen?: number): boolean {
     if (this.finishingMatches.has(matchId)) return false;
     this.finishingMatches.add(matchId);
+    const ownerGen = runtimeGen ?? this.runtimeGenerations.get(matchId);
+    if (ownerGen !== undefined) {
+      this.finishingGenerations.set(matchId, ownerGen);
+    }
     return true;
   }
 
-  endFinish(matchId: string): void {
+  endFinish(matchId: string, runtimeGen?: number): void {
+    if (
+      runtimeGen !== undefined &&
+      this.finishingGenerations.get(matchId) !== runtimeGen
+    ) {
+      return;
+    }
     this.finishingMatches.delete(matchId);
+    this.finishingGenerations.delete(matchId);
     this.finishingPromises.delete(matchId);
   }
 
-  isFinishing(matchId: string): boolean {
-    return this.finishingMatches.has(matchId);
+  isFinishing(matchId: string, runtimeGen?: number): boolean {
+    if (!this.finishingMatches.has(matchId)) return false;
+    if (runtimeGen === undefined) return true;
+    return this.finishingGenerations.get(matchId) === runtimeGen;
   }
 
   /**
