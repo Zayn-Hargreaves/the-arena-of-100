@@ -199,6 +199,13 @@ export function debugLog(...args: unknown[]) {
 }
 
 export const AUTH_TIMEOUT_MS = 5000;
+/**
+ * Upper bound for waiting on the initial socket `connect` event before
+ * arming `AUTH_TIMEOUT_MS`. Covers max drain reconnect backoff
+ * (5 retries: 1s+2s+4s+8s+10s = 25s, up to 31.25s with 1.25x jitter) plus
+ * handshake headroom so `waitForAuthAck` cannot hang indefinitely.
+ */
+export const CONNECT_TIMEOUT_MS = 45_000;
 
 export function emitCompensationJoinRoom(
   socket: Socket,
@@ -294,9 +301,14 @@ export function waitForAuthAck(
 
   return new Promise<void>((resolve, reject) => {
     let settled = false;
+    let connectTimeoutId: ReturnType<typeof setTimeout> | null = null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
+      if (connectTimeoutId !== null) {
+        clearTimeout(connectTimeoutId);
+        connectTimeoutId = null;
+      }
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
         timeoutId = null;
@@ -308,6 +320,10 @@ export function waitForAuthAck(
 
     const armAuthTimeout = () => {
       if (settled || timeoutId !== null) return;
+      if (connectTimeoutId !== null) {
+        clearTimeout(connectTimeoutId);
+        connectTimeoutId = null;
+      }
       timeoutId = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -315,6 +331,13 @@ export function waitForAuthAck(
         reject(new Error("Authentication timed out"));
       }, AUTH_TIMEOUT_MS);
     };
+
+    connectTimeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Connection timed out"));
+    }, CONNECT_TIMEOUT_MS);
 
     const onAuthenticated = (data: AuthenticatedPayload) => {
       if (settled) return;

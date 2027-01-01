@@ -2446,6 +2446,329 @@ describe("socket-store connect heartbeat ownership", () => {
       }
     });
 
+    it("cancels pending RATE_LIMITED snapshot retry when ROOM_CREATED confirms switching to a waiting room", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.setState({
+          room: {
+            id: "r-old",
+            code: "OLD123",
+            status: RoomStatus.IN_GAME,
+            hostId: "u1",
+            roomType: "PUBLIC",
+            maxPlayers: 10,
+            currentMatchId: "m-old",
+            countdownEndsAt: null,
+            joinMode: "PLAYER",
+            players: [],
+          },
+          match: {
+            id: "m-old",
+            roomId: "r-old",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          lastSeenSeqNo: 3,
+        });
+        useSocketStore.getState().requestSnapshot("m-old", 3);
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-old",
+        });
+        triggerSocketEvent(socket, ServerEvent.ROOM_CREATED, {
+          roomId: "r-new",
+          code: "NEW123",
+          roomStatus: RoomStatus.WAITING,
+          hostId: "u1",
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          joinedAs: "PLAYER",
+          players: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels pending RATE_LIMITED snapshot retry when joinRoom() confirms switching to a waiting room", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.setState({
+          room: {
+            id: "r-old-2",
+            code: "OLD456",
+            status: RoomStatus.IN_GAME,
+            hostId: "u1",
+            roomType: "PUBLIC",
+            maxPlayers: 10,
+            currentMatchId: "m-old-2",
+            countdownEndsAt: null,
+            joinMode: "PLAYER",
+            players: [],
+          },
+          match: {
+            id: "m-old-2",
+            roomId: "r-old-2",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          lastSeenSeqNo: 4,
+        });
+        useSocketStore.getState().requestSnapshot("m-old-2", 4);
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-old-2",
+        });
+
+        const joinAck = deferred<string>();
+        waitForSocketAckMock.mockReturnValueOnce(joinAck.promise);
+        const joinPromise = useSocketStore.getState().joinRoom("WAIT01");
+        const joinCall = emitSpy.mock.calls.find(
+          (call) => call[0] === ClientEvent.JOIN_ROOM,
+        );
+        const requestId = (joinCall?.[1] as { requestId: string }).requestId;
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ROOM_JOINED, {
+          requestId,
+          roomId: "r-wait",
+          code: "WAIT01",
+          roomStatus: RoomStatus.WAITING,
+          hostId: "u2",
+          roomType: "PRIVATE",
+          maxPlayers: 10,
+          currentMatchId: null,
+          countdownEndsAt: null,
+          joinedAs: "PLAYER",
+          players: [],
+        });
+        joinAck.resolve("r-wait");
+        await joinPromise;
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps retrying REQUEST_SNAPSHOT on RATE_LIMITED during initial restore when room and match are null", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        useSocketStore.setState({ room: null, match: null, lastSeenSeqNo: 0 });
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.getState().requestSnapshot("m-restore", 0);
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-restore",
+        });
+        // Server-initiated ROOM_JOINED during initial restore (no requestId)
+        triggerSocketEvent(socket, ServerEvent.ROOM_JOINED, {
+          roomId: "r-restore",
+          code: "RST001",
+          roomStatus: RoomStatus.IN_GAME,
+          hostId: "u2",
+          roomType: "PUBLIC",
+          maxPlayers: 10,
+          currentMatchId: "m-restore",
+          countdownEndsAt: null,
+          joinedAs: "PLAYER",
+          players: [],
+        });
+
+        // Advance past the first retry window (375-625ms) but before the
+        // 1000ms ROOM_JOINED restore fallback timer.
+        await vi.advanceTimersByTimeAsync(650);
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+          matchId: "m-restore",
+          lastSeenSeqNo: 0,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels pending RATE_LIMITED snapshot retry when ROOM_TERMINATED terminates the active room", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.setState({
+          room: {
+            id: "r-term",
+            code: "TERM01",
+            status: RoomStatus.IN_GAME,
+            hostId: "u1",
+            roomType: "PUBLIC",
+            maxPlayers: 10,
+            currentMatchId: "m-term",
+            countdownEndsAt: null,
+            joinMode: "PLAYER",
+            players: [],
+          },
+          match: {
+            id: "m-term",
+            roomId: "r-term",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          lastSeenSeqNo: 5,
+        });
+        useSocketStore.getState().requestSnapshot("m-term", 5);
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-term",
+        });
+        triggerSocketEvent(socket, ServerEvent.ROOM_TERMINATED, {
+          roomId: "r-term",
+          matchId: "m-term",
+          reason: "ADMIN_RESET",
+          message: "Room terminated",
+        });
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(emitSpy).not.toHaveBeenCalledWith(
+          ClientEvent.REQUEST_SNAPSHOT,
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("preserves pending RATE_LIMITED snapshot retry for matched room B when ROOM_TERMINATED terminates room A", async () => {
+      vi.useFakeTimers();
+      try {
+        await useSocketStore.getState().connect();
+        const socket = useSocketStore.getState().socket as unknown as {
+          connected: boolean;
+          emit: (...args: unknown[]) => void;
+        } & TriggerableSocket;
+        socket.connected = true;
+        const emitSpy = vi.spyOn(socket, "emit");
+
+        useSocketStore.setState((state) => ({
+          room: {
+            id: "r-a",
+            code: "ROOMA1",
+            status: RoomStatus.IN_GAME,
+            hostId: "u1",
+            roomType: "PUBLIC",
+            maxPlayers: 10,
+            currentMatchId: "m-a",
+            countdownEndsAt: null,
+            joinMode: "PLAYER",
+            players: [],
+          },
+          match: {
+            id: "m-b",
+            roomId: "r-b",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+            currentQuestion: null,
+            roundEndTime: null,
+          },
+          matchmaking: {
+            ...state.matchmaking,
+            matchedRoomId: "r-b",
+            matchedRoomCode: "ROOMB1",
+            matchedMatchId: "m-b",
+          },
+          lastSeenSeqNo: 2,
+        }));
+        useSocketStore.getState().requestSnapshot("m-b", 2, undefined, {
+          allowRoomMismatch: true,
+        });
+        emitSpy.mockClear();
+
+        triggerSocketEvent(socket, ServerEvent.ERROR, {
+          code: ErrorCode.RATE_LIMITED,
+          message: "Rate limited",
+          failedEvent: ClientEvent.REQUEST_SNAPSHOT,
+          matchId: "m-b",
+        });
+        triggerSocketEvent(socket, ServerEvent.ROOM_TERMINATED, {
+          roomId: "r-a",
+          matchId: "m-a",
+          reason: "ADMIN_RESET",
+          message: "Room A terminated",
+        });
+
+        await vi.advanceTimersByTimeAsync(650);
+        expect(emitSpy).toHaveBeenCalledWith(ClientEvent.REQUEST_SNAPSHOT, {
+          matchId: "m-b",
+          lastSeenSeqNo: 2,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("cleans up REQUEST_SNAPSHOT listeners after timeout even without fallbackSnapshot", async () => {
       vi.useFakeTimers();
       try {

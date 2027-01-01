@@ -16,8 +16,10 @@ import { createCardSlice } from "./slices/card.slice";
 import type { SocketState } from "./socket-store.types";
 import {
   AUTH_TIMEOUT_MS,
+  CONNECT_TIMEOUT_MS,
   JOIN_ROOM_TIMEOUT_MS,
   RoomTerminatedError,
+  waitForAuthAck,
 } from "./socket-store.helpers";
 import {
   beginJoinRoomRequest,
@@ -7561,6 +7563,69 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       const hb = store.getState().heartbeatInterval;
       if (hb) clearInterval(hb);
       await vi.advanceTimersByTimeAsync(JOIN_ROOM_TIMEOUT_MS);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waitForAuthAck bounds initial disconnected wait with CONNECT_TIMEOUT_MS and switches to AUTH_TIMEOUT_MS on connect", async () => {
+    vi.useFakeTimers();
+    try {
+      // Case 1: connect never fires -> rejects after CONNECT_TIMEOUT_MS (not AUTH_TIMEOUT_MS)
+      const neverConnectSocket = createFakeSocket();
+      neverConnectSocket.connected = false;
+      const neverConnectPromise = waitForAuthAck(
+        neverConnectSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+      );
+      const neverConnectRejection = expect(neverConnectPromise).rejects.toThrow(
+        "Connection timed out",
+      );
+
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 100);
+      await Promise.resolve();
+      expect(neverConnectSocket.off).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT_MS);
+      await neverConnectRejection;
+      expect(neverConnectSocket.off).toHaveBeenCalledWith(
+        "connect",
+        expect.any(Function),
+      );
+
+      // Case 2: connect fires at CONNECT_TIMEOUT_MS - AUTH_TIMEOUT_MS / 2 ->
+      // clears connect timer, stays pending past CONNECT_TIMEOUT_MS, and only
+      // rejects with "Authentication timed out" after AUTH_TIMEOUT_MS from connect.
+      const delayedConnectSocket = createFakeSocket();
+      delayedConnectSocket.connected = false;
+      let delayedSettled = false;
+      const delayedPromise = waitForAuthAck(
+        delayedConnectSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+      );
+      delayedPromise.then(
+        () => {
+          delayedSettled = true;
+        },
+        () => {
+          delayedSettled = true;
+        },
+      );
+      const delayedRejection = expect(delayedPromise).rejects.toThrow(
+        "Authentication timed out",
+      );
+
+      await vi.advanceTimersByTimeAsync(
+        CONNECT_TIMEOUT_MS - AUTH_TIMEOUT_MS / 2,
+      );
+      delayedConnectSocket.trigger("connect");
+      // Cross CONNECT_TIMEOUT_MS boundary without reaching AUTH_TIMEOUT_MS since connect.
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS / 2 + 100);
+      await Promise.resolve();
+      expect(delayedSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS / 2);
+      await delayedRejection;
     } finally {
       vi.useRealTimers();
     }

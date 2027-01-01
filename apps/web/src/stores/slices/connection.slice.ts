@@ -83,6 +83,7 @@ import {
 } from "../socket-store.updaters";
 import {
   bumpMatchmakingQueueEpoch,
+  cancelPendingSnapshotRequests,
   clearCancelledQueueAttempts,
   clearCardCommandState,
   clearCompensationJoinRequestsForRoom,
@@ -840,7 +841,7 @@ export const createConnectionSlice: StateCreator<
             }
             clearTimedOutCompensationJoinRequests();
             clearRoomNeedsCompensation();
-            clearRequestedSnapshotMatch();
+            cancelPendingSnapshotRequests();
             pendingSnapshotRequest = null;
             clearPendingRestoreSnapshot();
             hasCompletedExplicitRoomEntry = true;
@@ -1015,7 +1016,15 @@ export const createConnectionSlice: StateCreator<
             clearTimedOutCompensationJoinRequests();
             clearRoomNeedsCompensation();
             if (data.roomId !== currentRoomIdForRestore) {
-              clearRequestedSnapshotMatch();
+              if (
+                (currentRoomIdForRestore !== null ||
+                  data.requestId !== undefined) &&
+                !isRequestedSnapshotRoom
+              ) {
+                cancelPendingSnapshotRequests();
+              } else {
+                clearRequestedSnapshotMatch();
+              }
             } else if (data.currentMatchId) {
               consumeRequestedSnapshotMatch(data.currentMatchId);
             }
@@ -1801,7 +1810,11 @@ export const createConnectionSlice: StateCreator<
               clearTopicVoteState();
               clearCardCommandState();
               clearRoomNeedsCompensation();
-              clearRequestedSnapshotMatch();
+              if (activeMatchBelongsToOtherMatchedRoom) {
+                clearRequestedSnapshotMatch();
+              } else {
+                cancelPendingSnapshotRequests();
+              }
               const terminatedRoomCode =
                 currentState.room?.code ??
                 (currentState.matchmaking.matchedRoomId === data.roomId

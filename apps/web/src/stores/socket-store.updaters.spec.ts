@@ -3353,6 +3353,77 @@ describe("applyEventBatchState — Plan D mirror live updaters", () => {
       }
     });
 
+    it("applyCardResolvedState preserves live relative remainingMs for TEMPORARY and DELAY_RENDER under skewed client clock", () => {
+      vi.useFakeTimers();
+      // Browser clock is 60s ahead of server timestamps
+      vi.setSystemTime(61_000);
+      try {
+        const baseState = makeState({
+          userId: "p1",
+          lastSeenSeqNo: 0,
+          match: {
+            id: "m1",
+            status: MatchStatus.ROUND_ACTIVE,
+            currentRoundNo: 1,
+            players: [],
+          },
+          cardState: { ...INITIAL_CARD_STATE },
+        });
+
+        const liveTemp = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-2",
+          offerSeqNo: 1,
+          playedByPlayerId: "p2",
+          targetPlayerIds: ["p1"],
+          effect: {
+            kind: "OPTION_DISABLE",
+            indexes: [1],
+            count: 1,
+            availableAtResolution: 3,
+            durationMs: 5000,
+          },
+          resolution: "TEMPORARY",
+          serverTimestamp: 1000,
+          seqNo: 1,
+          expiresAtServer: 6000,
+          remainingMs: 5000,
+        } as unknown as CardEffectEvent;
+
+        const afterTemp = applyCardResolvedState(baseState, liveTemp);
+        expect(afterTemp.cardState?.activeRoundEffects?.[0]?.remainingMs).toBe(
+          5000,
+        );
+
+        const liveDelay: CardEffectEvent = {
+          matchId: "m1",
+          roundNo: 1,
+          targetRoundNo: 1,
+          cardId: "CB-5",
+          offerSeqNo: 2,
+          playedByPlayerId: "p2",
+          targetPlayerIds: ["p1"],
+          effect: { kind: "DELAY_RENDER", delayMs: 3000, targetCount: 1 },
+          resolution: "MUTATION",
+          serverTimestamp: 1000,
+          expiresAtServer: null,
+          remainingMs: null,
+        };
+
+        const afterDelay = applyCardResolvedState(baseState, liveDelay);
+        expect(
+          afterDelay.cardState?.activeRoundEffects?.[0]?.expiresAtServer,
+        ).toBe(4000);
+        expect(afterDelay.cardState?.activeRoundEffects?.[0]?.remainingMs).toBe(
+          3000,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("applyCardResolvedState normalizes DELAY_RENDER deadline on live duplicate-ID update", () => {
       vi.useFakeTimers();
       vi.setSystemTime(10_000);

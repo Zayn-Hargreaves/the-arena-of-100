@@ -323,24 +323,47 @@ export function applyCardResolvedState(
     }
   }
 
+  const effectId = getEffectId(data);
+  const existingEffect =
+    currentActive.find((e) => getEffectId(e) === effectId) ??
+    currentPending.find((e) => getEffectId(e) === effectId);
+
   if (data.resolution === "TEMPORARY" && data.expiresAtServer != null) {
+    const expiresAtServer = data.expiresAtServer;
+    const incomingRemainingMs: number | null | undefined = data.remainingMs;
     resolvedData = {
       ...data,
-      remainingMs: data.expiresAtServer - now,
+      remainingMs: options?.isReplay
+        ? expiresAtServer - now
+        : existingEffect?.remainingMs != null
+          ? existingEffect.remainingMs
+          : incomingRemainingMs != null
+            ? incomingRemainingMs
+            : Math.max(0, expiresAtServer - now),
     } as unknown as CardEffectEvent;
   } else if (
     data.effect.kind === "DELAY_RENDER" &&
     data.expiresAtServer == null
   ) {
-    const expiresAt = data.serverTimestamp + data.effect.delayMs;
+    const expiresAt =
+      !options?.isReplay && existingEffect?.expiresAtServer != null
+        ? existingEffect.expiresAtServer
+        : data.serverTimestamp + data.effect.delayMs;
+    const incomingRemainingMs: number | null | undefined = data.remainingMs;
+    const remainingMs = options?.isReplay
+      ? expiresAt - now
+      : existingEffect?.remainingMs != null
+        ? existingEffect.remainingMs
+        : incomingRemainingMs != null
+          ? incomingRemainingMs
+          : data.effect.delayMs;
     resolvedData = {
       ...data,
       expiresAtServer: expiresAt,
-      remainingMs: expiresAt - now,
+      remainingMs,
     } as unknown as CardEffectEvent;
   }
 
-  const effectId = getEffectId(resolvedData);
   const consumedIds = state.cardState.consumedEffectIds ?? [];
   if (consumedIds.includes(effectId)) {
     return {
