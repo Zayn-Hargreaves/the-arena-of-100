@@ -462,8 +462,8 @@ export class RedisService implements OnModuleDestroy {
   // unbounded (also trimmed/deleted with the match on finish).
   // ============================================================
 
-  xadd(stream: string, payload: string): Promise<string> {
-    return streams.xadd(this, stream, payload);
+  xadd(stream: string, payload: string, ttlSec?: number): Promise<string> {
+    return streams.xadd(this, stream, payload, ttlSec);
   }
 
   xreadgroup(

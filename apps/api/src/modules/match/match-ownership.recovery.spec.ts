@@ -3,6 +3,7 @@ import { Logger } from "@nestjs/common";
 import { Server } from "socket.io";
 import { MatchStateMachine } from "@arena/game-core";
 import {
+  MISSING_STATE_RETRY_COOLDOWN_MS,
   MatchOwnershipService,
   RECOVERY_MAX_RETRIES,
 } from "./match-ownership.service";
@@ -153,6 +154,210 @@ describe("MatchOwnershipService recovery (B3b)", () => {
       expect.objectContaining({ reason: "cleaned", expectedFence: 5 }),
     );
     expect(recovery.resumeMatchLoop).not.toHaveBeenCalled();
+    expect(service.isOwner("m1")).toBe(false);
+  });
+
+  it("cleaned: defers tombstone and hands off when canonical state is absent but DB is not FINISHED", async () => {
+    recovery.getStateMachine.mockResolvedValue(undefined);
+    const isMatchFinishedInDb = vi.fn().mockResolvedValue(false);
+    service.setRecoveryDeps({
+      ...recovery,
+      isMatchFinishedInDb,
+    });
+
+    await (service as any).attemptRecovery("m1", server);
+
+    expect(isMatchFinishedInDb).toHaveBeenCalledWith("m1");
+    expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+    expect(redis.releaseLease).toHaveBeenCalledWith(
+      "match:owner:m1",
+      "node-a:5",
+    );
+    expect(service.isOwner("m1")).toBe(false);
+  });
+
+  it("cleaned: applies cooldown across repeated attempts when canonical state is absent and DB is not FINISHED", async () => {
+    vi.useFakeTimers();
+    try {
+      recovery.getStateMachine.mockResolvedValue(undefined);
+      const isMatchFinishedInDb = vi.fn().mockResolvedValue(false);
+      service.setRecoveryDeps({
+        ...recovery,
+        isMatchFinishedInDb,
+      });
+
+      await (service as any).attemptRecovery("m1", server);
+      expect(redis.acquireMatchLease).toHaveBeenCalledTimes(1);
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(1);
+
+      // Repeated sweep within cooldown skips re-acquire and DB query.
+      await vi.advanceTimersByTimeAsync(MISSING_STATE_RETRY_COOLDOWN_MS - 1);
+      await (service as any).attemptRecovery("m1", server);
+      expect(redis.acquireMatchLease).toHaveBeenCalledTimes(1);
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(1);
+
+      // Once cooldown expires, recovery attempts again.
+      await vi.advanceTimersByTimeAsync(1);
+      await (service as any).attemptRecovery("m1", server);
+      expect(redis.acquireMatchLease).toHaveBeenCalledTimes(2);
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(2);
+      expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleaned: finalizes tombstone when canonical state is absent and DB is already FINISHED", async () => {
+    recovery.getStateMachine.mockResolvedValue(undefined);
+    const isMatchFinishedInDb = vi.fn().mockResolvedValue(true);
+    service.setRecoveryDeps({
+      ...recovery,
+      isMatchFinishedInDb,
+    });
+
+    await (service as any).attemptRecovery("m1", server);
+
+    expect(isMatchFinishedInDb).toHaveBeenCalledWith("m1");
+    expect(redis.finalizeMatchTombstone).toHaveBeenCalledWith(
+      "match:owner:m1",
+      "match:fence:m1",
+      "match:tombstone:m1",
+      "match:active",
+      "match:recovery:dead-letter",
+      "m1",
+      expect.objectContaining({ reason: "cleaned", expectedFence: 5 }),
+    );
+  });
+
+  it("cleaned: defers tombstone, retries when isMatchFinishedInDb throws, and finalizes once DB confirms FINISHED", async () => {
+    vi.useFakeTimers();
+    try {
+      recovery.getStateMachine.mockResolvedValue(undefined);
+      const isMatchFinishedInDb = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("db down"))
+        .mockResolvedValueOnce(true);
+      service.setRecoveryDeps({
+        ...recovery,
+        isMatchFinishedInDb,
+      });
+
+      await (service as any).attemptRecovery("m1", server);
+
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(1);
+      expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+      expect(service.isOwner("m1")).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(2);
+      expect(redis.finalizeMatchTombstone).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "match:fence:m1",
+        "match:tombstone:m1",
+        "match:active",
+        "match:recovery:dead-letter",
+        "m1",
+        expect.objectContaining({ reason: "cleaned", expectedFence: 5 }),
+      );
+      expect(service.isOwner("m1")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleaned: hands off non-terminally without dead-letter tombstone when isMatchFinishedInDb exhausts retries", async () => {
+    recovery.getStateMachine.mockResolvedValue(undefined);
+    const isMatchFinishedInDb = vi.fn().mockRejectedValue(new Error("db down"));
+    service.setRecoveryDeps({
+      ...recovery,
+      isMatchFinishedInDb,
+    });
+    (service as any).retries.set("m1", {
+      count: RECOVERY_MAX_RETRIES,
+      timer: null,
+    });
+
+    await (service as any).attemptRecovery("m1", server);
+    await Promise.resolve();
+
+    expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+    expect(redis.releaseLease).toHaveBeenCalledWith(
+      "match:owner:m1",
+      "node-a:5",
+    );
+    expect(service.isOwner("m1")).toBe(false);
+  });
+
+  it("cleaned: preserves handoff policy across mixed DB then Redis errors until canonical state is re-confirmed", async () => {
+    vi.useFakeTimers();
+    try {
+      const isMatchFinishedInDb = vi
+        .fn()
+        .mockRejectedValue(new Error("db down"));
+      service.setRecoveryDeps({
+        ...recovery,
+        isMatchFinishedInDb,
+      });
+
+      // Attempt 1: canonical state absent + DB error -> sets handoff policy.
+      recovery.getStateMachine.mockResolvedValueOnce(undefined);
+      await (service as any).attemptRecovery("m1", server);
+      expect((service as any).retries.get("m1")?.onExhausted).toBe("handoff");
+
+      // Advance retries until exhausted with Redis hydrate errors (no opts).
+      for (let i = 1; i < RECOVERY_MAX_RETRIES; i++) {
+        const delay = Math.min(1000 * Math.pow(2, i - 1), 8_000);
+        recovery.getStateMachine.mockRejectedValueOnce(
+          new Error("redis timeout"),
+        );
+        await vi.advanceTimersByTimeAsync(delay);
+        expect((service as any).retries.get("m1")?.onExhausted).toBe("handoff");
+        expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+      }
+
+      // Final retry fails with Redis hydrate error -> must hand off, NOT dead-letter.
+      recovery.getStateMachine.mockRejectedValueOnce(
+        new Error("redis timeout"),
+      );
+      await vi.advanceTimersByTimeAsync(
+        Math.min(1000 * Math.pow(2, RECOVERY_MAX_RETRIES - 1), 8_000),
+      );
+      await Promise.resolve();
+
+      expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+      expect(redis.releaseLease).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "node-a:5",
+      );
+      expect(service.isOwner("m1")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleaned: clears handoff policy once canonical state is re-confirmed", async () => {
+    (service as any).retries.set("m1", {
+      count: RECOVERY_MAX_RETRIES,
+      timer: null,
+      onExhausted: "handoff",
+    });
+    // Canonical state returns live SM, then pre-resume renew throws Redis error.
+    recovery.getStateMachine.mockResolvedValueOnce(makeSm());
+    redis.renewLease.mockRejectedValueOnce(new Error("redis blip"));
+
+    await (service as any).attemptRecovery("m1", server);
+    await vi.waitFor(() =>
+      expect(redis.finalizeMatchTombstone).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "match:fence:m1",
+        "match:tombstone:m1",
+        "match:active",
+        "match:recovery:dead-letter",
+        "m1",
+        expect.objectContaining({ reason: "dead-letter", expectedFence: 5 }),
+      ),
+    );
     expect(service.isOwner("m1")).toBe(false);
   });
 

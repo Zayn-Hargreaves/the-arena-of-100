@@ -1112,6 +1112,63 @@ describe("MatchService", () => {
       });
     });
 
+    it("bypasses a cached non-FINISHED match so results return FINISHED state from DB", async () => {
+      const staleCached = {
+        gen: "1",
+        data: {
+          id: "m-stale-res",
+          status: "ROUND_ACTIVE",
+          winnerId: null,
+          rounds: [],
+          answers: [],
+          players: [
+            {
+              userId: "u1",
+              score: 0,
+              eloBefore: null,
+              eloAfter: null,
+              eloDelta: null,
+              user: { id: "u1", username: "Alice", avatar: null },
+            },
+          ],
+        },
+      };
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify(staleCached),
+        "1",
+      ]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        id: "m-stale-res",
+        status: "FINISHED",
+        winnerId: "u1",
+        rounds: [{ id: "r1", roundNo: 1 }],
+        answers: [
+          { userId: "u1", roundId: "r1", isCorrect: true, responseTimeMs: 120 },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 100,
+            eloBefore: 1200,
+            eloAfter: 1216,
+            eloDelta: 16,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-stale-res");
+
+      expect(prisma.match.findUnique).toHaveBeenCalledTimes(1);
+      expect(results.status).toBe("FINISHED");
+      expect(results.winnerId).toBe("u1");
+      expect(results.players[0]).toMatchObject({
+        userId: "u1",
+        rank: 1,
+        placement: 1,
+      });
+    });
+
     it("ranks timeout eliminations by survival round consistently with ROUND_EVALUATED", async () => {
       vi.mocked(redis.mget).mockResolvedValue([null, null]);
       vi.mocked(prisma.match.findUnique).mockResolvedValue({
@@ -1460,6 +1517,128 @@ describe("MatchService", () => {
       expect(redis.del).toHaveBeenCalledWith("match:state:m1");
       expect(redis.del).toHaveBeenCalledWith(matchCacheKey("m1"));
       expect(redis.del).toHaveBeenCalledWith("cache:match:room:m1");
+    });
+
+    it("returns the claimed match and logs a warning when room cache invalidation rejects after commit", async () => {
+      const room = {
+        id: "r-fin-inv-fail",
+        players: [
+          { user: { id: "u1", username: "A" } },
+          { user: { id: "u2", username: "B" } },
+        ],
+      };
+      vi.mocked(prisma.room.findUnique).mockResolvedValue(room as any);
+      vi.mocked(prisma.match.create).mockResolvedValue({
+        id: "m-fin-inv-fail",
+        roomId: "r-fin-inv-fail",
+      } as any);
+      vi.mocked(prisma.matchPlayer.createMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({
+        code: "FINFAIL",
+      } as any);
+      await service.createMatch("r-fin-inv-fail");
+
+      const committedRow = {
+        id: "m-fin-inv-fail",
+        roomId: "r-fin-inv-fail",
+        status: MatchStatus.FINISHED,
+        winnerId: "u1",
+      };
+      vi.mocked(prisma.match.findUnique).mockResolvedValue(committedRow as any);
+      vi.spyOn(
+        (service as any).roomCache,
+        "invalidateRoomDetails",
+      ).mockRejectedValueOnce(new Error("cache down"));
+      const warnSpy = vi.spyOn((service as any).logger, "warn");
+
+      const result = await service.finishMatch(
+        "m-fin-inv-fail",
+        "u1",
+        "r-fin-inv-fail",
+        false,
+        true,
+      );
+
+      expect(result).toEqual(committedRow);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Failed to invalidate room cache after finishMatch for room r-fin-inv-fail (match m-fin-inv-fail)",
+        ),
+        expect.any(Error),
+      );
+      expect((service as any).stateMachines.has("m-fin-inv-fail")).toBe(false);
+    });
+
+    it("invokes onClaimCommitted before post-commit Redis/cache cleanup on winning claim", async () => {
+      const room = {
+        id: "r-fin-cb",
+        players: [
+          { user: { id: "u1", username: "A" } },
+          { user: { id: "u2", username: "B" } },
+        ],
+      };
+      vi.mocked(prisma.room.findUnique).mockResolvedValue(room as any);
+      vi.mocked(prisma.match.create).mockResolvedValue({
+        id: "m-fin-cb",
+        roomId: "r-fin-cb",
+      } as any);
+      vi.mocked(prisma.matchPlayer.createMany).mockResolvedValue({
+        count: 2,
+      } as any);
+      vi.mocked(prisma.room.update).mockResolvedValue({
+        code: "FINCB",
+      } as any);
+      await service.createMatch("r-fin-cb");
+
+      const committedRow = {
+        id: "m-fin-cb",
+        roomId: "r-fin-cb",
+        status: MatchStatus.FINISHED,
+        winnerId: "u1",
+        endedAt: new Date(1700000000000),
+      };
+      vi.mocked(prisma.match.findUnique).mockResolvedValue(committedRow as any);
+      const order: string[] = [];
+      const baseTransaction = vi
+        .mocked(prisma.$transaction)
+        .getMockImplementation();
+      vi.mocked(prisma.$transaction).mockImplementationOnce(
+        async (ops: any) => {
+          const txResult = baseTransaction
+            ? await baseTransaction(ops)
+            : await ops(prisma);
+          order.push("committed");
+          return txResult;
+        },
+      );
+      const invalidateSpy = vi
+        .spyOn(service, "invalidateMatchGeneration")
+        .mockImplementation(async () => {
+          order.push("invalidateMatchGeneration");
+        });
+      const onClaimCommitted = vi.fn(() => {
+        order.push("onClaimCommitted");
+      });
+
+      const result = await service.finishMatch(
+        "m-fin-cb",
+        "u1",
+        "r-fin-cb",
+        false,
+        true,
+        onClaimCommitted,
+      );
+
+      expect(result).toEqual(committedRow);
+      expect(onClaimCommitted).toHaveBeenCalledWith(committedRow);
+      expect(order).toEqual([
+        "committed",
+        "onClaimCommitted",
+        "invalidateMatchGeneration",
+      ]);
+      invalidateSpy.mockRestore();
     });
 
     it("records null winner for admin termination and skips score persistence", async () => {

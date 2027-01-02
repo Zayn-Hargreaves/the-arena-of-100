@@ -10,6 +10,7 @@ import type {
 } from "./match-command.service";
 import type {
   CommandEnvelope,
+  ForceFinishMatchBody,
   PlayerReconnectBody,
   SubmitAnswerBody,
 } from "./dto/match-command.dto";
@@ -56,6 +57,23 @@ export async function applyDisconnectCommand(
     }
   }
   return outcome;
+}
+
+/**
+ * Owner-side authoritative apply for `force_finish_match` envelopes.
+ * Intentionally skips writing `appliedSetKey` after execution because the
+ * owner disposes `match:cmd:<id>` + `match:applied:<id>` on terminal finish;
+ * adding a marker afterward would leak an orphaned key with no TTL.
+ * Redelivery is idempotent via the DB `finishMatch` claim gate.
+ */
+export async function applyForceFinishCommand(
+  context: AuthoritativeCommandContext,
+  env: CommandEnvelope<ForceFinishMatchBody>,
+  owner: { fence: number; leaseValue: string },
+  server: Server,
+): Promise<CommandOutcome> {
+  if (!context.sideEffects?.handleForceFinishMatch) return "RETRY";
+  return context.sideEffects.handleForceFinishMatch(env, owner, server);
 }
 
 export async function applyReconnectCommand(

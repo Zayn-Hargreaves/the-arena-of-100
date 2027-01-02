@@ -47,6 +47,7 @@ function createFakeSocket() {
   const listeners = new Map<string, Set<Listener>>();
   const socket = {
     connected: true,
+    active: undefined as boolean | undefined,
     on: vi.fn((event: string, fn: Listener) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event)!.add(fn);
@@ -75,7 +76,7 @@ vi.mock("socket.io-client", () => ({
 const loginAsGuestMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/api/auth", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api/auth")>()),
+  ...(await importOriginal<typeof import("../lib/api/auth")>()),
   loginAsGuest: loginAsGuestMock,
 }));
 
@@ -210,7 +211,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         id: "room-alice-prev",
         code: "ALICE0",
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         status: "IN_GAME",
         maxPlayers: 100,
         currentMatchId: "match-alice-prev",
@@ -256,7 +257,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-alice",
       code: "ALICE1",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -574,7 +575,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-bob",
       code: "BOB123",
       hostId: "bob",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "IN_GAME",
       maxPlayers: 100,
       currentMatchId: "match-bob",
@@ -731,7 +732,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-alice",
       code: "ALICE1",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "IN_GAME",
       maxPlayers: 100,
       currentMatchId: "match-alice",
@@ -806,7 +807,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-restore-1",
       code: "REST01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "IN_GAME",
       maxPlayers: 100,
       currentMatchId: "match-restore-1",
@@ -837,7 +838,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-restore-1",
       code: "REST01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "IN_GAME",
       maxPlayers: 100,
       currentMatchId: "match-restore-1",
@@ -887,7 +888,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "LIVE01",
         status: RoomStatus.WAITING,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: null,
         countdownEndsAt: null,
@@ -927,7 +928,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-live-1",
       code: "LIVE01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "IN_GAME",
       maxPlayers: 100,
       currentMatchId: "match-live-1",
@@ -957,7 +958,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-live-2",
       code: "LIVE02",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -974,7 +975,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-live-1",
       code: "LIVE01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -995,7 +996,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-live-1",
       code: "LIVE01",
       hostId: "bob",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -1021,7 +1022,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-live-1",
       code: "LIVE01",
       hostId: "bob",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -1081,7 +1082,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-reauth-1",
       code: "REAU01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "IN_GAME",
       maxPlayers: 100,
       currentMatchId: "match-reauth-1",
@@ -1140,7 +1141,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-active",
       code: "ACTV01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -1159,7 +1160,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-other",
       code: "OTHR01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: "WAITING",
       maxPlayers: 100,
       currentMatchId: null,
@@ -1778,7 +1779,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "TRM001",
         status: RoomStatus.WAITING,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: null,
         countdownEndsAt: null,
@@ -1855,7 +1856,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "TRM002",
         status: RoomStatus.WAITING,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: null,
         countdownEndsAt: null,
@@ -2009,7 +2010,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "TRMA01",
         status: RoomStatus.WAITING,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: null,
         countdownEndsAt: null,
@@ -2040,7 +2041,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-term-b",
       code: "TRMB01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.IN_GAME,
       maxPlayers: 100,
       currentMatchId: "match-term-b",
@@ -2092,7 +2093,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-healthy-c",
       code: "HLTC01",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.IN_GAME,
       maxPlayers: 100,
       currentMatchId: "match-healthy-c",
@@ -2145,7 +2146,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "DIR001",
         status: RoomStatus.STARTING,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: null,
         countdownEndsAt: null,
@@ -2358,7 +2359,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-healthy",
       code: "OK0002",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.WAITING,
       maxPlayers: 100,
       currentMatchId: null,
@@ -2373,7 +2374,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-promoted",
       code: "PRM001",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.WAITING,
       maxPlayers: 100,
       currentMatchId: "match-promoted-2",
@@ -2458,7 +2459,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-healthy-m",
       code: "OK0003",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.WAITING,
       maxPlayers: 100,
       currentMatchId: null,
@@ -2473,7 +2474,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-promoted-m1",
       code: "PRM101",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.WAITING,
       maxPlayers: 100,
       currentMatchId: "match-promoted-m1",
@@ -2485,7 +2486,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       roomId: "room-promoted-m2",
       code: "PRM102",
       hostId: "alice",
-      roomType: "CUSTOM",
+      roomType: "PRIVATE",
       roomStatus: RoomStatus.WAITING,
       maxPlayers: 100,
       currentMatchId: "match-promoted-m2",
@@ -2522,7 +2523,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "MAP001",
         status: RoomStatus.IN_GAME,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: "match-maps",
         countdownEndsAt: null,
@@ -2600,7 +2601,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "TRM101",
         status: RoomStatus.IN_GAME,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: "match-term-1",
         countdownEndsAt: null,
@@ -2689,7 +2690,7 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
         code: "ROOMA1",
         status: RoomStatus.WAITING,
         hostId: "alice",
-        roomType: "CUSTOM",
+        roomType: "PRIVATE",
         maxPlayers: 100,
         currentMatchId: null,
         countdownEndsAt: null,
@@ -7629,5 +7630,1313 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("waitForAuthAck rejects immediately and clears timers on abort, disconnect, and reconnect_failed while disconnected", async () => {
+    vi.useFakeTimers();
+    try {
+      // AbortSignal cancellation
+      const abortedSocket = createFakeSocket();
+      abortedSocket.connected = false;
+      const controller = new AbortController();
+      const abortPromise = waitForAuthAck(
+        abortedSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+        controller.signal,
+      );
+      controller.abort();
+      await expect(abortPromise).rejects.toThrow("Authentication cancelled");
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Disconnect event
+      const disconnectSocket = createFakeSocket();
+      disconnectSocket.connected = false;
+      const disconnectPromise = waitForAuthAck(
+        disconnectSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+      );
+      disconnectSocket.trigger("disconnect");
+      await expect(disconnectPromise).rejects.toThrow(
+        "Disconnected before authentication completed",
+      );
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Manager reconnect_failed event
+      const managerListeners = new Map<string, Set<Listener>>();
+      const reconnectSocket = {
+        ...createFakeSocket(),
+        connected: false,
+        io: {
+          on: vi.fn((event: string, fn: Listener) => {
+            if (!managerListeners.has(event)) {
+              managerListeners.set(event, new Set());
+            }
+            managerListeners.get(event)!.add(fn);
+          }),
+          off: vi.fn((event: string, fn: Listener) => {
+            managerListeners.get(event)?.delete(fn);
+          }),
+        },
+      };
+      const reconnectPromise = waitForAuthAck(
+        reconnectSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+      );
+      managerListeners.get("reconnect_failed")?.forEach((fn) => fn());
+      await expect(reconnectPromise).rejects.toThrow("Reconnection failed");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes once instead of logging out when reauthenticateOnReconnect hits INVALID_TOKEN with a stale cached accessToken", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    const refreshSpy = vi
+      .spyOn(store.getState(), "refreshAccessToken")
+      .mockImplementation(async () => {
+        store.setState({ accessToken: "fresh-token" });
+        return "fresh-token";
+      });
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    socket.emit.mockClear();
+
+    // Simulate reconnect while expired token is still cached in memory.
+    socket.trigger("connect");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "stale-token",
+    });
+
+    // Server rejects stale token -> must refresh once and re-emit, not disconnect.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    // If the freshly minted token is STILL rejected, now tear down and logout.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Still invalid",
+    });
+    expect(socket.disconnect).toHaveBeenCalled();
+    expect(store.getState().socket).toBeNull();
+    expect(store.getState().isAuthenticated).toBe(false);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("waitForAuthAck clears timer/listeners on abort and rejects on disconnect/reconnect_failed while connected", async () => {
+    vi.useFakeTimers();
+    try {
+      const abortSocket = createFakeSocket();
+      abortSocket.connected = true;
+      const controller = new AbortController();
+      const abortPromise = waitForAuthAck(
+        abortSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+        controller.signal,
+      );
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      await expect(abortPromise).rejects.toThrow("Authentication cancelled");
+      expect(vi.getTimerCount()).toBe(0);
+      expect(abortSocket.off).toHaveBeenCalledWith(
+        ServerEvent.AUTHENTICATED,
+        expect.any(Function),
+      );
+      expect(abortSocket.off).toHaveBeenCalledWith(
+        ServerEvent.ERROR,
+        expect.any(Function),
+      );
+
+      const disconnectSocket = createFakeSocket();
+      disconnectSocket.connected = true;
+      const disconnectPromise = waitForAuthAck(
+        disconnectSocket as unknown as import("socket.io-client").Socket,
+        "alice",
+      );
+      disconnectSocket.trigger("disconnect");
+      await expect(disconnectPromise).rejects.toThrow(
+        "Disconnected before authentication completed",
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps in-flight connect() alive when reconnect hits INVALID_TOKEN and refreshes stale cached token once", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    const refreshSpy = vi
+      .spyOn(store.getState(), "refreshAccessToken")
+      .mockImplementation(async () => {
+        store.setState({ accessToken: "fresh-token" });
+        return "fresh-token";
+      });
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    let connectSettled = false;
+    const connectPromise = store
+      .getState()
+      .connect()
+      .finally(() => {
+        connectSettled = true;
+      });
+    await Promise.resolve();
+    socket.trigger("connect");
+    // Simulate a transient disconnect + reconnect before initial AUTHENTICATED arrives
+    socket.trigger("disconnect", "transport close");
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(connectSettled).toBe(false);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("pauses AUTH_TIMEOUT_MS while stale token refresh is in flight and restarts it when emitting the refreshed token", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    const refreshPromise = new Promise<string | null>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+      refreshPromise,
+    );
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    let connectSettled = false;
+    const connectPromise = store
+      .getState()
+      .connect()
+      .finally(() => {
+        connectSettled = true;
+      });
+    await Promise.resolve();
+    socket.trigger("connect");
+
+    // Advance near the end of the initial AUTH_TIMEOUT_MS window.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+    socket.trigger("disconnect", "transport close");
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+
+    // While refresh is still in flight, crossing AUTH_TIMEOUT_MS must NOT tear down the socket.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 500);
+    expect(connectSettled).toBe(false);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+
+    // Refresh completes -> emits fresh token and restarts a fresh AUTH_TIMEOUT_MS window.
+    store.setState({ accessToken: "fresh-token" });
+    resolveRefresh("fresh-token");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    // Still alive just before the new AUTH_TIMEOUT_MS window elapses.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+    expect(connectSettled).toBe(false);
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("rejects connect() with Authentication timed out after AUTH_TIMEOUT_MS if refreshed token receives no AUTHENTICATED", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+      new Promise<string | null>((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    const connectRejection = expect(connectPromise).rejects.toThrow(
+      "Authentication timed out",
+    );
+    await Promise.resolve();
+    socket.trigger("connect");
+
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+    socket.trigger("disconnect", "transport close");
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+
+    // Refresh completes -> emits fresh token and restarts AUTH_TIMEOUT_MS.
+    store.setState({ accessToken: "fresh-token" });
+    resolveRefresh("fresh-token");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    // No AUTHENTICATED arrives -> must time out after AUTH_TIMEOUT_MS.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    await connectRejection;
+    expect(socket.disconnect).toHaveBeenCalled();
+    expect(store.getState().socket).toBeNull();
+  });
+
+  it("waitForAuthAck normalizes same-realm AbortError to 'Authentication cancelled' and preserves explicit Error messages", async () => {
+    const abortSocket = createFakeSocket();
+    abortSocket.connected = true;
+    const defaultAbort = new AbortController();
+    const defaultPromise = waitForAuthAck(
+      abortSocket as unknown as import("socket.io-client").Socket,
+      "alice",
+      defaultAbort.signal,
+    );
+    const sameRealmAbortError = new Error("This operation was aborted");
+    sameRealmAbortError.name = "AbortError";
+    defaultAbort.abort(sameRealmAbortError);
+    await expect(defaultPromise).rejects.toThrow("Authentication cancelled");
+
+    const customAbortSocket = createFakeSocket();
+    customAbortSocket.connected = true;
+    const customAbort = new AbortController();
+    const customPromise = waitForAuthAck(
+      customAbortSocket as unknown as import("socket.io-client").Socket,
+      "alice",
+      customAbort.signal,
+    );
+    customAbort.abort(new Error("Custom abort reason"));
+    await expect(customPromise).rejects.toThrow("Custom abort reason");
+  });
+
+  it("ignores a second INVALID_TOKEN from the old token while stale token refresh is still in flight", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    const refreshPromise = new Promise<string | null>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const refreshSpy = vi
+      .spyOn(store.getState(), "refreshAccessToken")
+      .mockReturnValue(refreshPromise);
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger("connect");
+    socket.trigger("connect");
+
+    // Two INVALID_TOKEN replies for the stale token while refresh is still pending
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired (1)",
+    });
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired (2)",
+    });
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+
+    store.setState({ accessToken: "fresh-token" });
+    resolveRefresh("fresh-token");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("does not ignore INVALID_TOKEN for a newer updateAuth() generation reusing the same socket during an old stale-token refresh", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    const refreshPromise = new Promise<string | null>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+      refreshPromise,
+    );
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    socket.emit.mockClear();
+
+    // Reconnect with stale token starts refresh in gen N.
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+
+    // Same-user updateAuth() bumps authGeneration to N+1 and reuses the same socket.
+    const updatePromise = store.getState().updateAuth({
+      accessToken: "new-bad-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+    });
+
+    // Late resolution of old refresh must not keep stale guard active or emit stale token.
+    resolveRefresh("late-old-token");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Reject the new updateAuth token -> handleSocketError must tear down and clear auth state.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "New token rejected",
+    });
+
+    await expect(updatePromise).rejects.toThrow("New token rejected");
+    expect(socket.emit).not.toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "late-old-token",
+    });
+    expect(socket.disconnect).toHaveBeenCalled();
+    expect(store.getState().socket).toBeNull();
+    expect(store.getState().isAuthenticated).toBe(false);
+    expect(store.getState().error).toBe("New token rejected");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("does not ignore INVALID_TOKEN for a newer updateAuth() generation while an old stale-token refresh is still pending", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    const refreshPromise = new Promise<string | null>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+      refreshPromise,
+    );
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    socket.emit.mockClear();
+
+    // Reconnect with stale token starts refresh in gen N (still pending).
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+
+    // Same-user updateAuth() bumps authGeneration to N+1 and reuses the same socket.
+    const updatePromise = store.getState().updateAuth({
+      accessToken: "new-bad-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+    });
+
+    // Reject the new token BEFORE the old refresh settles -> must tear down immediately.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "New token rejected",
+    });
+
+    await expect(updatePromise).rejects.toThrow("New token rejected");
+    expect(socket.disconnect).toHaveBeenCalled();
+    expect(store.getState().socket).toBeNull();
+    expect(store.getState().isAuthenticated).toBe(false);
+    expect(store.getState().error).toBe("New token rejected");
+
+    // Late resolution of old refresh must not emit the stale token.
+    resolveRefresh("late-old-token");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(socket.emit).not.toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "late-old-token",
+    });
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("does not intercept INVALID_TOKEN for a newer updateAuth() generation reusing the same socket before the old token fails", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    const refreshSpy = vi
+      .spyOn(store.getState(), "refreshAccessToken")
+      .mockResolvedValue("unexpected-cookie-token");
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    socket.emit.mockClear();
+
+    // Reconnect emits stale token in gen N (sets usedStateTokenForReauth),
+    // but no INVALID_TOKEN reply has arrived yet.
+    socket.trigger("connect");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "stale-token",
+    });
+
+    // Same-user updateAuth() bumps authGeneration to N+1 and reuses the socket.
+    const updatePromise = store.getState().updateAuth({
+      accessToken: "new-bad-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+    });
+
+    // Reject the new token -> must tear down immediately, NOT trigger cookie refresh.
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "New token rejected",
+    });
+
+    await expect(updatePromise).rejects.toThrow("New token rejected");
+    expect(refreshSpy).not.toHaveBeenCalled();
+    expect(socket.disconnect).toHaveBeenCalled();
+    expect(store.getState().socket).toBeNull();
+    expect(store.getState().isAuthenticated).toBe(false);
+    expect(store.getState().error).toBe("New token rejected");
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("waitForAuthAck arms CONNECT_TIMEOUT_MS on transient disconnect even while paused and restarts timeout when reconnecting with a cached token", async () => {
+    vi.useFakeTimers();
+    try {
+      const sock = createFakeSocket();
+      sock.connected = true;
+      sock.active = true;
+      let ctrl: { pause: () => void; restart: () => void } | undefined;
+      const promise = waitForAuthAck(
+        sock as unknown as import("socket.io-client").Socket,
+        "alice",
+        undefined,
+        {
+          registerTimeoutControl: (c) => {
+            ctrl = c;
+          },
+        },
+      );
+      const rejection = expect(promise).rejects.toThrow("Connection timed out");
+
+      ctrl!.pause();
+      // Transient transport disconnect while paused must still be bounded.
+      sock.connected = false;
+      sock.trigger("disconnect", "transport close");
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      await rejection;
+
+      // Also verify restart() unpauses waitForAuthAck in reauthenticateOnReconnect's cached-token branch
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+      vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+        new Promise<string | null>(() => undefined),
+      );
+      store.setState({
+        accessToken: "stale-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      const connectRejection = expect(connectPromise).rejects.toThrow(
+        "Authentication timed out",
+      );
+      await Promise.resolve();
+      socket.connected = true;
+      socket.trigger("connect");
+      // First connect emits AUTHENTICATE, then simulate reconnect with stale token -> INVALID_TOKEN pauses timeout.
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Stale token",
+      });
+      // Cache gets populated before the hanging refresh settles, then reconnect runs cached-token branch.
+      store.setState({ accessToken: "cached-fresh-token" });
+      socket.trigger("connect");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await connectRejection;
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waitForAuthAck clears connect timer when socket reconnects while paused without arming auth timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const sock = createFakeSocket();
+      sock.connected = true;
+      sock.active = true;
+      let ctrl: { pause: () => void; restart: () => void } | undefined;
+      let settled = false;
+      const promise = waitForAuthAck(
+        sock as unknown as import("socket.io-client").Socket,
+        "alice",
+        undefined,
+        {
+          registerTimeoutControl: (c) => {
+            ctrl = c;
+          },
+        },
+      ).finally(() => {
+        settled = true;
+      });
+
+      ctrl!.pause();
+      sock.connected = false;
+      sock.trigger("disconnect", "transport close");
+
+      // Reconnect before CONNECT_TIMEOUT_MS while refresh is still paused.
+      await vi.advanceTimersByTimeAsync(5_000);
+      sock.connected = true;
+      sock.trigger("connect");
+
+      // Neither CONNECT_TIMEOUT_MS nor AUTH_TIMEOUT_MS should fire while paused & connected.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(settled).toBe(false);
+
+      sock.trigger(ServerEvent.AUTHENTICATED, { userId: "alice" });
+      await expect(promise).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("creates a fallback waitForAuthAck when reconnect token refresh completes after connect() already deleted authTimeoutControls", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+      vi.spyOn(store.getState(), "refreshAccessToken").mockResolvedValue(
+        "refreshed-after-connect",
+      );
+      store.setState({
+        accessToken: "initial-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.connected = true;
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+        role: "GUEST",
+      });
+      await connectPromise;
+
+      // Simulate later reconnect where connect()'s finally already deleted authTimeoutControls.
+      store.setState({ isAuthenticated: false });
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired token",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Refreshed token was sent, and without an ACK the fallback waitForAuthAck times out at AUTH_TIMEOUT_MS.
+      expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "refreshed-after-connect",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.getState().isAuthenticated).toBe(false);
+      expect(store.getState().socket).toBeNull();
+      expect(store.getState().error).toBe("Authentication timed out");
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores stale token errors on fallback waitForAuthAck during recovery refresh and keeps timeout after emitting refreshed token", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      let resolveRecoveryRefresh!: (token: string) => void;
+      const refreshSpy = vi
+        .spyOn(store.getState(), "refreshAccessToken")
+        .mockImplementationOnce(async () => {
+          store.setState({ accessToken: "first-refreshed-token" });
+          return "first-refreshed-token";
+        })
+        .mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              resolveRecoveryRefresh = (token) => {
+                store.setState({ accessToken: token });
+                resolve(token);
+              };
+            }),
+        );
+
+      store.setState({
+        accessToken: "initial-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.connected = true;
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+        role: "GUEST",
+      });
+      await connectPromise;
+
+      // Reconnect after connect() deleted authTimeoutControls -> registers fallback waitForAuthAck.
+      store.setState({ isAuthenticated: false });
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired initial token",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "first-refreshed-token",
+      });
+
+      // Transient disconnect + reconnect while fallback waitForAuthAck is still pending:
+      // reauthenticateOnReconnect uses the cached token and arms usedStateTokenForReauth.
+      socket.active = true;
+      socket.connected = false;
+      socket.trigger("disconnect", "transport close");
+      socket.connected = true;
+      socket.trigger("connect");
+
+      // Server rejects the cached token -> handleSocketError starts recovery refresh
+      // and pauses the fallback waiter. A second INVALID_TOKEN arrives while refresh is in flight.
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired cached token",
+      });
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Duplicate expired token error",
+      });
+      await Promise.resolve();
+
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+      expect(store.getState().socket).toBe(socket);
+      expect(socket.disconnect).toHaveBeenCalledTimes(0);
+
+      // Wait longer than AUTH_TIMEOUT_MS while refresh is paused -> socket must remain open.
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 1_000);
+      expect(store.getState().socket).toBe(socket);
+      expect(socket.disconnect).toHaveBeenCalledTimes(0);
+
+      // Complete recovery refresh -> emits new token and restarts AUTH_TIMEOUT_MS.
+      resolveRecoveryRefresh("second-refreshed-token");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "second-refreshed-token",
+      });
+
+      // Without an ACK, the restarted fallback timeout closes the socket at AUTH_TIMEOUT_MS.
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 1);
+      expect(store.getState().socket).toBe(socket);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(store.getState().socket).toBeNull();
+      expect(store.getState().isAuthenticated).toBe(false);
+      expect(store.getState().error).toBe("Authentication timed out");
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects connect() with 'Authentication required' when reconnect recovery refresh exhausts retries while paused", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      const refreshSpy = vi
+        .spyOn(store.getState(), "refreshAccessToken")
+        .mockResolvedValue(null);
+
+      store.setState({
+        accessToken: "stale-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const connectPromise = store.getState().connect();
+      const connectAssertion = expect(connectPromise).rejects.toThrow(
+        "Authentication required",
+      );
+      await Promise.resolve();
+      const socket = ioState.nextSocket!;
+      socket.connected = true;
+      socket.trigger("connect");
+
+      // Reconnect emits stale token -> INVALID_TOKEN pauses waitForAuthAck and retries refresh.
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired stale token",
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000 + 2_000 + 4_000 + 100);
+      await connectAssertion;
+
+      expect(refreshSpy).toHaveBeenCalledTimes(4);
+      expect(store.getState().socket).toBeNull();
+      expect(store.getState().error).toBe("Authentication required");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps updateAuth() socket alive across transient reconnect INVALID_TOKEN while stale-token refresh recovers", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+
+      // First establish a connected socket in the store.
+      store.setState({
+        accessToken: "initial-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: true,
+        heartbeatInterval: null,
+        error: null,
+      });
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      const socket = ioState.nextSocket!;
+      socket.connected = true;
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+        role: "GUEST",
+      });
+      await connectPromise;
+
+      let resolveRefresh!: (token: string | null) => void;
+      const refreshSpy = vi
+        .spyOn(store.getState(), "refreshAccessToken")
+        .mockImplementationOnce(
+          () =>
+            new Promise<string | null>((resolve) => {
+              resolveRefresh = resolve;
+            }),
+        );
+
+      const updatePromise = store.getState().updateAuth({
+        accessToken: "cached-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+      });
+
+      // Transient reconnect emits cached-token -> INVALID_TOKEN starts recovery refresh.
+      socket.trigger("disconnect", "transport close");
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired cached token",
+      });
+
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(socket.disconnect).not.toHaveBeenCalled();
+
+      resolveRefresh("fresh-token");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+        role: "GUEST",
+      });
+      await updatePromise;
+
+      expect(store.getState().socket).toBe(socket);
+      expect(store.getState().isAuthenticated).toBe(true);
+      expect(socket.disconnect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not restart the new generation's auth timeout when a superseded stale refresh settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+      store.setState({
+        accessToken: "stale-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      const socket = ioState.nextSocket!;
+      socket.connected = true;
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+        role: "GUEST",
+      });
+      await connectPromise;
+
+      let resolveRefresh!: (token: string | null) => void;
+      vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+
+      // Reconnect emits stale token -> INVALID_TOKEN sets staleTokenRefreshInFlight in gen N.
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired token",
+      });
+
+      // Same-user updateAuth bumps to gen N+1 on the same socket and arms a fresh waitForAuthAck.
+      const updatePromise = store.getState().updateAuth({
+        accessToken: "new-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+      });
+      const updateRejected = expect(updatePromise).rejects.toThrow(
+        "Authentication timed out",
+      );
+
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+
+      // Old gen N refresh settles late -> must NOT reset gen N+1's remaining 100ms timeout.
+      resolveRefresh("old-gen-fresh-token");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await vi.advanceTimersByTimeAsync(100);
+      await updateRejected;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["resolve", "reject"] as const)(
+    "restarts the paused waiter timeout when a stale refresh %ss after a newer generation failed before replacing the waiter",
+    async (settlement) => {
+      vi.useFakeTimers();
+      try {
+        const store = create<SocketState>((...a) => ({
+          ...createConnectionSlice(...a),
+          ...createAuthSlice(...a),
+          ...createRoomSlice(...a),
+          ...createMatchSlice(...a),
+          ...createCardSlice(...a),
+        }));
+        store.setState({
+          accessToken: "stale-token",
+          userId: "alice",
+          username: "Alice",
+          userRole: "GUEST",
+          isAuthenticated: false,
+          heartbeatInterval: null,
+          error: null,
+        });
+
+        const connectPromise = store.getState().connect();
+        const connectRejected =
+          expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
+        await Promise.resolve();
+        const socket = ioState.nextSocket!;
+        socket.connected = true;
+
+        let resolveRefresh!: (token: string | null) => void;
+        let rejectRefresh!: (err: unknown) => void;
+        vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+          () =>
+            new Promise<string | null>((resolve, reject) => {
+              resolveRefresh = resolve;
+              rejectRefresh = reject;
+            }),
+        );
+
+        // First connect arms waitForAuthAck; reconnect sets usedStateTokenForReauth ->
+        // INVALID_TOKEN pauses waitForAuthAck and starts refresh.
+        socket.trigger("connect");
+        socket.trigger("connect");
+        socket.trigger(ServerEvent.ERROR, {
+          code: ErrorCode.INVALID_TOKEN,
+          message: "Expired token",
+        });
+
+        // A newer authenticate() bumps generation and fails HTTP before replacing the waiter.
+        loginAsGuestMock.mockRejectedValueOnce(new Error("HTTP 500"));
+        await expect(store.getState().authenticate("Alice")).rejects.toThrow(
+          "HTTP 500",
+        );
+
+        // Stale refresh settles late -> must restart the still-current paused waiter.
+        if (settlement === "resolve") {
+          resolveRefresh("old-gen-fresh-token");
+        } else {
+          rejectRefresh(new Error("refresh boom"));
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+
+        await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+        await connectRejected;
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("coordinates ACK wait when updateAuth() runs after connect() connects but before the first AUTHENTICATED", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+    store.setState({
+      accessToken: "initial-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const connectPromise = store.getState().connect();
+    await Promise.resolve();
+    const socket = ioState.nextSocket!;
+    socket.connected = true;
+    socket.trigger("connect");
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "initial-token",
+    });
+    socket.emit.mockClear();
+
+    // Same-user updateAuth() takes over while connect() is still waiting for the first ACK.
+    const updatePromise = store.getState().updateAuth({
+      accessToken: "newer-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // connect() must join updateAuth()'s wait instead of aborting it or disconnecting.
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.emit).toHaveBeenCalledTimes(1);
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "newer-token",
+    });
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+      role: "GUEST",
+    });
+
+    await expect(Promise.all([connectPromise, updatePromise])).resolves.toEqual(
+      [undefined, undefined],
+    );
+    expect(store.getState().isAuthenticated).toBe(true);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
   });
 });

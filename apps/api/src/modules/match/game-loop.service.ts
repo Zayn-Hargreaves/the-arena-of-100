@@ -11,8 +11,9 @@ import {
   RoomStatus,
   RoomError,
   ErrorCode,
+  ServerEvent,
 } from "@arena/shared";
-import { MatchService } from "./match.service";
+import { MatchService, stateKey } from "./match.service";
 import { QuestionService } from "../question/question.service";
 import { RoomService } from "../room/room.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -21,7 +22,10 @@ import { RoomCacheStore } from "../room/room-cache.store";
 import { MatchRoundRunner } from "./match-round-runner";
 import { LobbyCountdownService } from "./lobby-countdown.service";
 import { MatchOwnershipService } from "./match-ownership.service";
-import { MatchCommandService } from "./match-command.service";
+import {
+  MatchCommandService,
+  makeCommandEnvelope,
+} from "./match-command.service";
 import {
   ROOM_STOP_RUNTIME_CHANNEL,
   type RoomStopRuntimePayload,
@@ -31,6 +35,7 @@ import {
   emitRoomStatusUpdated,
   emitRoomTerminated,
   emitWaitingRoomState,
+  resolveFinishedMatchOutcome,
 } from "./game-loop.helpers";
 import { emitAnswerResult } from "./game-loop.events";
 
@@ -63,13 +68,16 @@ export type FinishResult = {
  * settles rather than treating the outcome as a completed finish.
  */
 export class MatchDisbandDeferredError extends Error {
-  constructor(matchId: string) {
+  constructor(matchId: string, reason = "persistStateMachine returned RETRY") {
     super(
-      `forceFinishMatchForDisband deferred for match ${matchId}: persistStateMachine returned RETRY`,
+      `forceFinishMatchForDisband deferred for match ${matchId}: ${reason}`,
     );
     this.name = "MatchDisbandDeferredError";
   }
 }
+
+const DISBAND_FINISH_WAIT_TIMEOUT_MS = 2_000;
+const DISBAND_FINISH_POLL_INTERVAL_MS = 50;
 
 const ROOM_STOP_SUBSCRIBE_RETRY_MS = 5_000;
 const ROOM_STOP_RECONCILE_INTERVAL_MS = 60_000;
@@ -174,6 +182,134 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           return "RETRY";
         }
       },
+      // Terminal finish forwarded from a non-owner presence leader during
+      // host-stale disband. Resolves roomId from authoritative state/DB,
+      // executes the fenced owner finish path, and emits MATCH_FINISHED only
+      // when this node won the DB claim gate (finishResult !== null).
+      handleForceFinishMatch: async (env, _owner, server) => {
+        if (env.body.type !== "force_finish_match") {
+          return "DUPLICATE_SUBMISSION";
+        }
+        const { expectedHostId, expiresAt } = env.body;
+        try {
+          if (Date.now() > expiresAt) {
+            this.logger.log(
+              `handleForceFinishMatch: command ${env.eventId} for match ${env.matchId} expired (expiresAt=${expiresAt}); acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          const roomId = await this.matchService.getRoomIdByMatchId(
+            env.matchId,
+          );
+          if (!roomId) {
+            this.logger.warn(
+              `handleForceFinishMatch: roomId not found for match ${env.matchId}; acking as terminal no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          let currentRoom: Awaited<ReturnType<RoomService["getRoom"]>>;
+          try {
+            currentRoom = await this.roomService.getRoom(roomId, {
+              skipCache: true,
+            });
+          } catch (roomErr) {
+            if (
+              roomErr instanceof RoomError &&
+              roomErr.code === ErrorCode.ROOM_NOT_FOUND
+            ) {
+              this.logger.warn(
+                `handleForceFinishMatch: room ${roomId} not found for match ${env.matchId}; acking as terminal no-op`,
+              );
+              return "DUPLICATE_SUBMISSION";
+            }
+            throw roomErr;
+          }
+          if (currentRoom.hostId !== expectedHostId) {
+            this.logger.log(
+              `handleForceFinishMatch: host changed for room ${roomId} (expected=${expectedHostId}, actual=${currentRoom.hostId}); acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          let presence: Map<string, boolean>;
+          try {
+            presence = await this.roomService.checkPresenceBatch(roomId, [
+              expectedHostId,
+            ]);
+          } catch (presenceErr) {
+            this.logger.warn(
+              `handleForceFinishMatch: presence check failed for match ${env.matchId} / host ${expectedHostId} (RETRY): ${
+                presenceErr instanceof Error
+                  ? presenceErr.message
+                  : String(presenceErr)
+              }`,
+            );
+            return "RETRY";
+          }
+          if (presence.get(expectedHostId) === true) {
+            this.logger.log(
+              `handleForceFinishMatch: host ${expectedHostId} is online in room ${roomId} for match ${env.matchId}; acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          if (Date.now() > expiresAt) {
+            this.logger.log(
+              `handleForceFinishMatch: command ${env.eventId} for match ${env.matchId} expired after host/presence check; acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          const currentOwner = this.matchOwnership.currentFence(env.matchId);
+          if (
+            !this.roundRunner.isMatchFinishing(env.matchId) &&
+            currentOwner == null
+          ) {
+            this.logger.warn(
+              `handleForceFinishMatch: lost ownership while resolving roomId for ${env.matchId} (RETRY)`,
+            );
+            return "RETRY";
+          }
+          const finishResult = await this.executeForceFinishOnOwner(
+            env.matchId,
+            roomId,
+            (committed) => {
+              // Emit MATCH_FINISHED immediately after DB commit and BEFORE
+              // disposeStream/release so a non-owner polling DB FINISHED
+              // cannot race ahead with disbandRoom events before this emit.
+              try {
+                server.to(`room:${roomId}`).emit(ServerEvent.MATCH_FINISHED, {
+                  matchId: committed.matchId,
+                  winnerId: committed.winnerId,
+                  totalRounds: committed.totalRounds,
+                  finishedAt: committed.finishedAt.getTime(),
+                });
+              } catch (emitErr) {
+                this.logger.warn(
+                  `handleForceFinishMatch: MATCH_FINISHED emit failed for ${env.matchId} after DB commit: ${
+                    emitErr instanceof Error ? emitErr.message : String(emitErr)
+                  }`,
+                );
+              }
+            },
+            currentOwner ?? undefined,
+          );
+          if (
+            finishResult === null &&
+            !(await this.isMatchAlreadyFinishedInDb(env.matchId))
+          ) {
+            this.logger.warn(
+              `handleForceFinishMatch: match ${env.matchId} is not FINISHED in DB after executeForceFinishOnOwner returned null (e.g. natural finish aborted without committing); returning RETRY`,
+            );
+            return "RETRY";
+          }
+          return "APPLIED";
+        } catch (err) {
+          this.logger.warn(
+            `handleForceFinishMatch failed for ${env.matchId} (RETRY): ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+          return "RETRY";
+        }
+      },
     });
     // B2c: let the ownership heartbeat cancel a match's timers when this node
     // loses the lease (relinquish path). One-directional: the runner is not DI.
@@ -184,6 +320,8 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     this.matchOwnership.setRecoveryDeps({
       getStateMachine: (matchId) => matchService.getStateMachine(matchId),
       getRoomIdByMatchId: (matchId) => matchService.getRoomIdByMatchId(matchId),
+      isMatchFinishedInDb: (matchId) =>
+        this.isMatchAlreadyFinishedInDb(matchId),
       resumeMatchLoop: async (matchId, hydratedSm, roomId, server) => {
         // B4b: register the owner command consumer on takeover so forwarded
         // answers (incl. any XAUTOCLAIM'd during the failover gap) are drained.
@@ -910,81 +1048,378 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   async forceFinishMatchForDisband(
     matchId: string,
     roomId: string,
+    expectedHostId?: string,
   ): Promise<FinishResult | null> {
     if (this.roundRunner.isMatchFinishing(matchId)) {
+      return this.awaitInFlightNaturalFinish(matchId);
+    }
+
+    if (!this.matchOwnership.isOwner(matchId)) {
+      return this.forwardForceFinishToOwner(matchId, roomId, expectedHostId);
+    }
+
+    const ownerSnapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
+    return this.executeForceFinishOnOwner(
+      matchId,
+      roomId,
+      undefined,
+      ownerSnapshot,
+    );
+  }
+
+  private async isMatchAlreadyFinishedInDb(matchId: string): Promise<boolean> {
+    const match = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      select: { status: true },
+    });
+    return !match || match.status === MatchStatus.FINISHED;
+  }
+
+  private async waitForMatchFinishedInDb(
+    matchId: string,
+    timeoutMs = DISBAND_FINISH_WAIT_TIMEOUT_MS,
+    pollIntervalMs = DISBAND_FINISH_POLL_INTERVAL_MS,
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      if (await this.isMatchAlreadyFinishedInDb(matchId)) {
+        return true;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return false;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(pollIntervalMs, remaining));
+        timer.unref?.();
+      });
+    }
+  }
+
+  private async forwardForceFinishToOwner(
+    matchId: string,
+    roomId: string,
+    expectedHostId?: string,
+  ): Promise<FinishResult | null> {
+    let alreadyFinished: boolean;
+    try {
+      alreadyFinished = await this.isMatchAlreadyFinishedInDb(matchId);
+    } catch (err) {
       this.logger.warn(
-        `forceFinishMatchForDisband: match ${matchId} already finishing; skipping SM/DB finish`,
+        `forceFinishMatchForDisband: DB status check failed for non-owner match ${matchId}; deferring disband: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
       );
-      // B1.1: wait for the in-flight natural finish to complete before
-      // returning, so the caller (e.g. PresenceService.sweep) does not
-      // race ahead and disband the room while the finish transaction is
-      // still persisting. Keep the loop and lease intact until it settles
-      // so we do not revoke ownership out from under the natural finish.
-      // Return null: the in-flight natural finish already broadcast its
-      // own MATCH_FINISHED, so the caller MUST NOT re-emit.
-      const ownerBeforeWait = this.matchOwnership.getOwnershipSnapshot(matchId);
-      const resolvePostAwaitCleanup = ():
-        | "FULL"
-        | "DEREGISTER_ONLY"
-        | "NONE" => {
-        const current = this.matchOwnership.getOwnershipSnapshot(matchId);
-        if (current === undefined) {
-          // Lease is already gone (natural finish or relinquish dropped it).
-          // Never release or dispose the stream, but remove the local consumer.
-          return "DEREGISTER_ONLY";
-        }
-        if (
-          ownerBeforeWait !== undefined &&
-          current.fence === ownerBeforeWait.fence &&
-          current.leaseValue === ownerBeforeWait.leaseValue
-        ) {
-          return "FULL";
-        }
-        // A different lease (re-acquired or newly acquired) is active now.
-        return "NONE";
-      };
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "failed to verify canonical match status in DB",
+      );
+    }
+    if (alreadyFinished) {
+      this.logger.log(
+        `forceFinishMatchForDisband: match ${matchId} is already FINISHED in DB on non-owner; skipping forward`,
+      );
+      return null;
+    }
+
+    let resolvedExpectedHostId = expectedHostId;
+    if (!resolvedExpectedHostId) {
       try {
-        await this.roundRunner.awaitFinish(matchId);
+        const currentRoom = await this.roomService.getRoom(roomId, {
+          skipCache: true,
+        });
+        resolvedExpectedHostId = currentRoom.hostId;
       } catch (err) {
-        const action = resolvePostAwaitCleanup();
-        if (action === "FULL") {
-          // Clean up in-memory runtime bookkeeping (question IDs, expected
-          // answers, runtime generation) after natural finish fails. Keep
-          // disposeStream out of the error path so the stream stays available
-          // for recovery.
-          this.roundRunner.cancelMatchLoop(matchId);
-          // Stop the local consumer and hand off ownership WITHOUT removing
-          // match:active so another node can adopt and recover if natural
-          // finish failed during DB persistence (preserve the stream too).
-          this.matchCommand.deregisterMatch(matchId);
-          await this.matchOwnership.handoffForRecovery(matchId);
-        } else if (action === "DEREGISTER_ONLY") {
-          this.roundRunner.cancelMatchLoop(matchId);
-          this.matchCommand.deregisterMatch(matchId);
+        if (err instanceof RoomError && err.code === ErrorCode.ROOM_NOT_FOUND) {
+          this.logger.log(
+            `forceFinishMatchForDisband: room ${roomId} not found while resolving expectedHostId for match ${matchId}; skipping forward`,
+          );
+          return null;
+        }
+        this.logger.warn(
+          `forceFinishMatchForDisband: failed to resolve expectedHostId for room ${roomId} match ${matchId}; deferring disband: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "failed to resolve expected host before forwarding force_finish_match",
+        );
+      }
+    }
+
+    const env = makeCommandEnvelope({
+      matchId,
+      emittedByNodeId: this.matchCommand.getNodeId(),
+      body: {
+        type: "force_finish_match",
+        expectedHostId: resolvedExpectedHostId,
+        expiresAt: Date.now() + DISBAND_FINISH_WAIT_TIMEOUT_MS,
+      },
+    });
+    try {
+      await this.matchCommand.forward(env);
+    } catch (err) {
+      this.logger.warn(
+        `forceFinishMatchForDisband: failed to forward force_finish_match for ${matchId}; deferring disband: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "failed to forward force_finish_match to owner",
+      );
+    }
+
+    let confirmed = false;
+    try {
+      confirmed = await this.waitForMatchFinishedInDb(matchId);
+    } catch (err) {
+      this.logger.warn(
+        `forceFinishMatchForDisband: DB wait failed for match ${matchId}; deferring disband: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "failed while waiting for canonical FINISHED status",
+      );
+    }
+    if (!confirmed) {
+      let stateJson: string | null;
+      try {
+        stateJson = await this.redis.get(stateKey(matchId));
+      } catch (err) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: canonical state check failed after forward timeout for ${matchId}; deferring disband: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "timed out waiting for owner and failed to check canonical state",
+        );
+      }
+      if (stateJson === null) {
+        const orphanLease = await this.matchOwnership.acquireForOrphanDisband(
+          matchId,
+          roomId,
+        );
+        if (orphanLease === "acquired") {
+          // Evict any stale T0 read-cache SM (e.g. from snapshot requests) so
+          // orphan disband reads canonical Redis state instead of reviving it.
+          this.matchService.evictStateMachine(matchId);
+          this.logger.warn(
+            `forceFinishMatchForDisband: acquired fenced lease for orphaned match ${matchId} with absent canonical state; executing force-finish`,
+          );
+          try {
+            return await this.executeForceFinishOnOwner(matchId, roomId);
+          } catch (err) {
+            if (err instanceof MatchDisbandDeferredError) {
+              throw err;
+            }
+            const reason = err instanceof Error ? err.message : String(err);
+            this.logger.warn(
+              `forceFinishMatchForDisband: orphan force-finish failed for ${matchId}; deferring disband: ${reason}`,
+            );
+            throw new MatchDisbandDeferredError(
+              matchId,
+              `orphan force-finish failed: ${reason}`,
+            );
+          }
+        }
+        if (orphanLease === "abort") {
+          this.logger.error(
+            `[ALERT][DISBAND_TOMBSTONED] forceFinishMatchForDisband: orphaned match ${matchId} (room ${roomId}) is tombstoned in Redis while DB is not FINISHED; deferring disband until ops requeues/terminates`,
+          );
         } else {
           this.logger.warn(
-            `forceFinishMatchForDisband: ownership changed while awaiting failed finish for ${matchId}; skipping cleanup to protect new runtime`,
+            `forceFinishMatchForDisband: orphaned match ${matchId} lease acquire returned ${orphanLease}; deferring disband`,
           );
         }
-        throw err;
       }
-      this.logger.log(
-        `forceFinishMatchForDisband: match ${matchId} awaited in-flight finish`,
+      this.logger.warn(
+        `forceFinishMatchForDisband: timed out waiting for owner to finish match ${matchId} (eventId=${env.eventId}); deferring disband`,
       );
-      // Defence-in-depth: natural finish should have cleaned the lease and
-      // stream; if it aborted early (lease lost) release/drop residuals here.
-      // If lease is already gone, only deregister the local consumer; if a new
-      // lease is held, skip cleanup completely.
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "timed out waiting for owner to persist FINISHED",
+      );
+    }
+
+    return null;
+  }
+
+  private async awaitInFlightNaturalFinish(matchId: string): Promise<null> {
+    this.logger.warn(
+      `forceFinishMatchForDisband: match ${matchId} already finishing; skipping SM/DB finish`,
+    );
+    // B1.1: wait for the in-flight natural finish to complete before
+    // returning, so the caller (e.g. PresenceService.sweep) does not
+    // race ahead and disband the room while the finish transaction is
+    // still persisting. Keep the loop and lease intact until it settles
+    // so we do not revoke ownership out from under the natural finish.
+    // Return null: the in-flight natural finish already broadcast its
+    // own MATCH_FINISHED, so the caller MUST NOT re-emit.
+    const ownerBeforeWait = this.matchOwnership.getOwnershipSnapshot(matchId);
+    const resolvePostAwaitCleanup = (): "FULL" | "DEREGISTER_ONLY" | "NONE" => {
+      const current = this.matchOwnership.getOwnershipSnapshot(matchId);
+      if (current === undefined) {
+        // Lease is already gone (natural finish or relinquish dropped it).
+        // Never release or dispose the stream, but remove the local consumer.
+        return "DEREGISTER_ONLY";
+      }
+      if (
+        ownerBeforeWait !== undefined &&
+        current.fence === ownerBeforeWait.fence &&
+        current.leaseValue === ownerBeforeWait.leaseValue
+      ) {
+        return "FULL";
+      }
+      // A different lease (re-acquired or newly acquired) is active now.
+      return "NONE";
+    };
+    try {
+      await this.roundRunner.awaitFinish(matchId);
+    } catch (err) {
       const action = resolvePostAwaitCleanup();
       if (action === "FULL") {
+        // Clean up in-memory runtime bookkeeping (question IDs, expected
+        // answers, runtime generation) after natural finish fails. Keep
+        // disposeStream out of the error path so the stream stays available
+        // for recovery.
         this.roundRunner.cancelMatchLoop(matchId);
-        await this.matchOwnership.release(matchId);
+        // Stop the local consumer and hand off ownership WITHOUT removing
+        // match:active so another node can adopt and recover if natural
+        // finish failed during DB persistence (preserve the stream too).
         this.matchCommand.deregisterMatch(matchId);
-        await this.matchCommand.disposeStream(matchId);
+        await this.matchOwnership.handoffForRecovery(matchId);
       } else if (action === "DEREGISTER_ONLY") {
+        this.roundRunner.cancelMatchLoop(matchId);
         this.matchCommand.deregisterMatch(matchId);
+      } else {
+        this.logger.warn(
+          `forceFinishMatchForDisband: ownership changed while awaiting failed finish for ${matchId}; skipping cleanup to protect new runtime`,
+        );
+      }
+      throw err;
+    }
+    this.logger.log(
+      `forceFinishMatchForDisband: match ${matchId} awaited in-flight finish`,
+    );
+    // Defence-in-depth: natural finish should have cleaned the lease and
+    // stream; if it aborted early (lease lost) release/drop residuals here.
+    // If lease is already gone, only deregister the local consumer; if a new
+    // lease is held, skip cleanup completely.
+    const initialAction = resolvePostAwaitCleanup();
+    if (initialAction === "DEREGISTER_ONLY") {
+      this.roundRunner.cancelMatchLoop(matchId);
+      this.matchCommand.deregisterMatch(matchId);
+    }
+
+    // Confirm DB reached terminal state for ALL post-await outcomes before
+    // returning null to callers (e.g. PresenceService.disbandRoom) so a
+    // natural finish that aborted on lease loss/handover cannot let disband
+    // safety-net terminalize a live match owned by another node.
+    let dbFinished: boolean;
+    try {
+      dbFinished = await this.isMatchAlreadyFinishedInDb(matchId);
+    } catch (err) {
+      if (initialAction === "FULL") {
+        const postErrAction = resolvePostAwaitCleanup();
+        if (postErrAction === "DEREGISTER_ONLY") {
+          this.roundRunner.cancelMatchLoop(matchId);
+          this.matchCommand.deregisterMatch(matchId);
+        }
+      }
+      this.logger.warn(
+        `forceFinishMatchForDisband: DB status check failed after awaitFinish for match ${matchId}; deferring disband: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "failed to verify canonical match status in DB after awaitFinish",
+      );
+    }
+
+    if (initialAction !== "FULL") {
+      if (!dbFinished) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: match ${matchId} is not FINISHED in DB after awaitFinish (action=${initialAction}); deferring disband`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "in-flight natural finish settled without persisting FINISHED",
+        );
       }
       return null;
+    }
+
+    const postDbAction = resolvePostAwaitCleanup();
+    if (postDbAction === "DEREGISTER_ONLY") {
+      this.roundRunner.cancelMatchLoop(matchId);
+      this.matchCommand.deregisterMatch(matchId);
+      if (!dbFinished) {
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "in-flight natural finish settled without persisting FINISHED",
+        );
+      }
+      return null;
+    }
+    if (postDbAction !== "FULL") {
+      this.logger.warn(
+        `forceFinishMatchForDisband: ownership changed while confirming DB status after awaitFinish for ${matchId}; skipping cleanup to protect new runtime`,
+      );
+      if (!dbFinished) {
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "in-flight natural finish settled without persisting FINISHED",
+        );
+      }
+      return null;
+    }
+    if (!dbFinished) {
+      this.logger.warn(
+        `forceFinishMatchForDisband: match ${matchId} is not FINISHED in DB after awaitFinish with same lease still held; handing off for recovery`,
+      );
+      this.roundRunner.cancelMatchLoop(matchId);
+      this.matchCommand.deregisterMatch(matchId);
+      await this.matchOwnership.handoffForRecovery(matchId);
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "in-flight natural finish settled without persisting FINISHED",
+      );
+    }
+
+    this.roundRunner.cancelMatchLoop(matchId);
+    await this.matchOwnership.release(matchId);
+    this.matchCommand.deregisterMatch(matchId);
+    await this.matchCommand.disposeStream(matchId);
+    return null;
+  }
+
+  private async executeForceFinishOnOwner(
+    matchId: string,
+    roomId: string,
+    onDbFinishCommitted?: (result: FinishResult) => void,
+    initialOwner?: { fence: number; leaseValue: string },
+  ): Promise<FinishResult | null> {
+    if (this.roundRunner.isMatchFinishing(matchId)) {
+      return this.awaitInFlightNaturalFinish(matchId);
+    }
+
+    const ownerBeforeGetSm =
+      initialOwner ?? this.matchOwnership.getOwnershipSnapshot(matchId);
+    if (ownerBeforeGetSm === undefined) {
+      this.logger.warn(
+        `forceFinishMatchForDisband: ownership lost before force-finish for ${matchId}; deferring disband`,
+      );
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "lost ownership before force-finish",
+      );
     }
 
     this.roundRunner.cancelMatchLoop(matchId);
@@ -998,6 +1433,61 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     let isAdminTermination = true;
     let handedOff = false;
     let dbFinished = false;
+    let didFencedPersist = false;
+    const hasOwnershipChanged = (): boolean => {
+      const current = this.matchOwnership.getOwnershipSnapshot(matchId);
+      return (
+        current === undefined ||
+        current.fence !== ownerBeforeGetSm.fence ||
+        current.leaseValue !== ownerBeforeGetSm.leaseValue
+      );
+    };
+    const cleanupUnfinishedOwner = async (context: string): Promise<void> => {
+      if (hasOwnershipChanged()) {
+        if (this.matchOwnership.getOwnershipSnapshot(matchId) === undefined) {
+          this.matchService.evictStateMachine(matchId);
+          try {
+            this.matchCommand.deregisterMatch(matchId);
+          } catch (deregisterErr) {
+            this.logger.warn(
+              `forceFinishMatchForDisband: deregisterMatch failed during ${context} for ${matchId}: ${
+                deregisterErr instanceof Error
+                  ? deregisterErr.message
+                  : String(deregisterErr)
+              }`,
+            );
+          }
+          return;
+        }
+        this.logger.warn(
+          `forceFinishMatchForDisband: ownership changed during ${context} for ${matchId}; skipping cleanup to protect new runtime`,
+        );
+        return;
+      }
+      this.matchService.evictStateMachine(matchId);
+      try {
+        this.matchCommand.deregisterMatch(matchId);
+      } catch (deregisterErr) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: deregisterMatch failed during ${context} for ${matchId}: ${
+            deregisterErr instanceof Error
+              ? deregisterErr.message
+              : String(deregisterErr)
+          }`,
+        );
+      }
+      try {
+        await this.matchOwnership.handoffForRecovery(matchId);
+      } catch (handoffErr) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: handoffForRecovery failed during ${context} for ${matchId}: ${
+            handoffErr instanceof Error
+              ? handoffErr.message
+              : String(handoffErr)
+          }`,
+        );
+      }
+    };
     try {
       try {
         const stateMachine = await this.matchService.getStateMachine(matchId);
@@ -1005,12 +1495,12 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           const smState = stateMachine.getState();
           const status = smState.status;
           if (status === MatchStatus.FINISHED) {
-            // Preserve an already-persisted natural finish so direct disband
-            // and subsequent recovery retries agree on winner + scoring mode.
-            if (smState.terminationReason === "NATURAL") {
-              isAdminTermination = false;
-              finishWinnerId = smState.winnerId ?? null;
-            }
+            // Preserve an already-persisted natural finish (or legacy blob with
+            // a non-null winnerId) so direct disband and recovery retries agree
+            // on winner + scoring mode.
+            const resolved = resolveFinishedMatchOutcome(smState);
+            isAdminTermination = resolved.isAdminTermination;
+            finishWinnerId = resolved.winnerId;
           } else {
             if (stateMachine.canTransition(MatchStatus.FINISHED)) {
               stateMachine.transition(MatchStatus.FINISHED);
@@ -1021,33 +1511,12 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
             if (outcome !== "APPLIED") {
               handedOff = true;
               this.logger.warn(
-                `forceFinishMatchForDisband: persistStateMachine returned ${outcome} for match ${matchId}; evicting T0 SM and handing off for recovery without DB finish/stream disposal`,
+                `forceFinishMatchForDisband: persistStateMachine returned ${outcome} for match ${matchId}; handling unfinished cleanup without DB finish/stream disposal`,
               );
-              this.matchService.evictStateMachine(matchId);
-              try {
-                this.matchCommand.deregisterMatch(matchId);
-              } catch (deregisterErr) {
-                this.logger.warn(
-                  `forceFinishMatchForDisband: deregisterMatch failed during ${outcome} handoff for ${matchId}: ${
-                    deregisterErr instanceof Error
-                      ? deregisterErr.message
-                      : String(deregisterErr)
-                  }`,
-                );
-              }
-              try {
-                await this.matchOwnership.handoffForRecovery(matchId);
-              } catch (handoffErr) {
-                this.logger.warn(
-                  `forceFinishMatchForDisband: handoffForRecovery failed during ${outcome} handoff for ${matchId}: ${
-                    handoffErr instanceof Error
-                      ? handoffErr.message
-                      : String(handoffErr)
-                  }`,
-                );
-              }
+              await cleanupUnfinishedOwner(`${outcome} handoff`);
               throw new MatchDisbandDeferredError(matchId);
             }
+            didFencedPersist = true;
           }
           totalRounds = stateMachine.getState().currentRoundNo;
         }
@@ -1063,6 +1532,48 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         throw error;
       }
 
+      // Re-check cancel/phase and lease identity after await getStateMachine()
+      // (especially when it returned undefined or FINISHED and skipped
+      // persistStateMachine) so a stale node never writes DB or disposes the
+      // new owner's stream.
+      if (this.roundRunner.isMatchFinishing(matchId)) {
+        handedOff = true;
+        return await this.awaitInFlightNaturalFinish(matchId);
+      }
+      if (hasOwnershipChanged()) {
+        handedOff = true;
+        if (this.matchOwnership.getOwnershipSnapshot(matchId) === undefined) {
+          this.matchCommand.deregisterMatch(matchId);
+        }
+        this.logger.warn(
+          `forceFinishMatchForDisband: ownership changed while awaiting state machine for ${matchId}; aborting DB finish and stream disposal`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "lost ownership before finishMatch",
+        );
+      }
+      if (!didFencedPersist) {
+        const stillOwned = await this.matchOwnership.assertOwnership(matchId);
+        if (!stillOwned || hasOwnershipChanged()) {
+          handedOff = true;
+          if (this.matchOwnership.getOwnershipSnapshot(matchId) === undefined) {
+            this.matchCommand.deregisterMatch(matchId);
+          }
+          this.logger.warn(
+            `forceFinishMatchForDisband: lease no longer held before finishMatch for ${matchId}; aborting DB finish and stream disposal`,
+          );
+          throw new MatchDisbandDeferredError(
+            matchId,
+            "lost ownership before finishMatch",
+          );
+        }
+        if (this.roundRunner.isMatchFinishing(matchId)) {
+          handedOff = true;
+          return await this.awaitInFlightNaturalFinish(matchId);
+        }
+      }
+
       try {
         // Admin-termination flag: no score recompute; winnerId null unless a
         // natural finish was already persisted before disband ran.
@@ -1074,8 +1585,32 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           roomId,
           isAdminTermination,
           true,
+          ...(onDbFinishCommitted
+            ? [
+                (committedMatch: {
+                  id: string;
+                  winnerId: string | null;
+                  endedAt: Date | null;
+                }) => {
+                  onDbFinishCommitted({
+                    matchId,
+                    winnerId: committedMatch.winnerId ?? null,
+                    totalRounds,
+                    finishedAt: committedMatch.endedAt ?? new Date(),
+                  });
+                },
+              ]
+            : []),
         );
         dbFinished = true;
+        const finishResult: FinishResult | null = match
+          ? {
+              matchId,
+              winnerId: match.winnerId ?? null,
+              totalRounds,
+              finishedAt: match.endedAt ?? new Date(),
+            }
+          : null;
         // B4b: stop the command consumer + drop match:cmd / match:applied. Disband
         // does not go through stopRoomRuntime, so this path must clean them itself.
         this.matchCommand.deregisterMatch(matchId);
@@ -1083,18 +1618,13 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         // Idempotent no-op (count: 0 in finishMatch): a prior finish
         // already won the race. Return null so the caller skips its
         // emission — the prior caller already broadcast MATCH_FINISHED.
-        if (!match) {
+        if (!finishResult) {
           this.logger.warn(
             `forceFinishMatchForDisband: match ${matchId} finishMatch returned null (idempotent no-op); caller will skip MATCH_FINISHED emission`,
           );
           return null;
         }
-        return {
-          matchId,
-          winnerId: match.winnerId ?? null,
-          totalRounds,
-          finishedAt: match.endedAt ?? new Date(),
-        };
+        return finishResult;
       } catch (error) {
         this.logger.warn(
           `forceFinishMatchForDisband: finishMatch failed for match ${matchId}: ${
@@ -1118,29 +1648,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
             );
           }
         } else {
-          this.matchService.evictStateMachine(matchId);
-          try {
-            this.matchCommand.deregisterMatch(matchId);
-          } catch (deregisterErr) {
-            this.logger.warn(
-              `forceFinishMatchForDisband: deregisterMatch failed during error handoff for ${matchId}: ${
-                deregisterErr instanceof Error
-                  ? deregisterErr.message
-                  : String(deregisterErr)
-              }`,
-            );
-          }
-          try {
-            await this.matchOwnership.handoffForRecovery(matchId);
-          } catch (handoffErr) {
-            this.logger.warn(
-              `forceFinishMatchForDisband: handoffForRecovery failed during error handoff for ${matchId}: ${
-                handoffErr instanceof Error
-                  ? handoffErr.message
-                  : String(handoffErr)
-              }`,
-            );
-          }
+          await cleanupUnfinishedOwner("error handoff");
         }
       }
     }

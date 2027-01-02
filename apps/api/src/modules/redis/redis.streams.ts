@@ -247,15 +247,53 @@ function parseEntries(
 // --- Facade-friendly wrappers --------------------------------------------
 // Each function takes a RedisService so the facade can re-export them.
 
-/** Append an entry, return its id. Approximate-trims the stream to bound it. */
+/** Append an entry, return its id. Approximate-trims the stream to bound it.
+ * When `ttlSec > 0`, pipelines `EXPIRE` in the same round-trip (best-effort). */
 export async function xadd(
   redis: RedisService,
   stream: string,
   payload: string,
+  ttlSec?: number,
 ): Promise<string> {
-  const id = await redis
-    .getClient()
-    .xadd(stream, "MAXLEN", "~", STREAM_MAXLEN, "*", STREAM_FIELD, payload);
+  const client = redis.getClient();
+  if (
+    ttlSec !== undefined &&
+    ttlSec > 0 &&
+    typeof client.pipeline === "function"
+  ) {
+    const pipe = client.pipeline();
+    pipe.xadd(stream, "MAXLEN", "~", STREAM_MAXLEN, "*", STREAM_FIELD, payload);
+    pipe.expire(stream, ttlSec);
+    const results = await pipe.exec();
+    if (!results || !results[0]) {
+      throw new Error(`xadd pipeline failed for ${stream}`);
+    }
+    const [xaddErr, id] = results[0];
+    if (xaddErr) throw xaddErr;
+    if (id == null) {
+      throw new Error(`xadd pipeline returned empty id for ${stream}`);
+    }
+    const expireErr = results[1]?.[0];
+    if (expireErr) {
+      redis
+        .getLogger()
+        .warn(
+          `xadd: failed to set TTL (${ttlSec}s) on ${stream}: ${
+            expireErr instanceof Error ? expireErr.message : String(expireErr)
+          }`,
+        );
+    }
+    return String(id);
+  }
+  const id = await client.xadd(
+    stream,
+    "MAXLEN",
+    "~",
+    STREAM_MAXLEN,
+    "*",
+    STREAM_FIELD,
+    payload,
+  );
   return String(id);
 }
 

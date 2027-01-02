@@ -17,7 +17,11 @@ import { MatchOwnershipService } from "./match-ownership.service";
 import { QuestionService } from "../question/question.service";
 import { RoomService } from "./../room/room.service";
 import { MatchTimerRegistry } from "./match-timer.registry";
-import { emitMatchStarted, emitRoomStatusUpdated } from "./game-loop.helpers";
+import {
+  emitMatchStarted,
+  emitRoomStatusUpdated,
+  resolveFinishedMatchOutcome,
+} from "./game-loop.helpers";
 import {
   emitAnswerResult,
   emitMatchFinished,
@@ -352,6 +356,24 @@ export class MatchRoundRunner {
    * Defence-in-depth (M5): re-check the state machine still exists — the
    * match may have been torn down between the timer firing and this line.
    */
+  private async checkOwnershipForRetry(
+    matchId: string,
+    label: string,
+  ): Promise<boolean> {
+    try {
+      return await this.ownership.assertOwnership(matchId);
+    } catch (ownershipErr) {
+      this.logger.warn(
+        `${label}: assertOwnership failed for match ${matchId}: ${
+          ownershipErr instanceof Error
+            ? ownershipErr.message
+            : String(ownershipErr)
+        }`,
+      );
+      return false;
+    }
+  }
+
   private schedulePhaseRetry(
     matchId: string,
     runtimeGen: number,
@@ -360,6 +382,12 @@ export class MatchRoundRunner {
     attempt: number,
   ): void {
     if (this.timers.getRuntimeGeneration(matchId) !== runtimeGen) {
+      return;
+    }
+    if (this.timers.isFinishing(matchId, runtimeGen)) {
+      this.logger.warn(
+        `${label}: skipping retry/handoff for match ${matchId} because finish is in flight`,
+      );
       return;
     }
     const MAX_PHASE_RETRIES = 3;
@@ -405,6 +433,10 @@ export class MatchRoundRunner {
       try {
         const sm = await this.matchService.getStateMachine(matchId);
         if (!sm) {
+          if (this.timers.isPendingFinalize(matchId, runtimeGen)) {
+            await this.finishMatchLoop(matchId, roomId, server);
+            return;
+          }
           this.logger.log(
             `executeCountdown callback: state machine gone for match ${matchId}, skipping executeRound`,
           );
@@ -432,7 +464,10 @@ export class MatchRoundRunner {
           error,
         );
         if (
-          (await this.ownership.assertOwnership(matchId)) &&
+          (await this.checkOwnershipForRetry(
+            matchId,
+            "countdownTimerCallback",
+          )) &&
           this.timers.getRuntimeGeneration(matchId) === runtimeGen
         ) {
           this.schedulePhaseRetry(
@@ -497,7 +532,10 @@ export class MatchRoundRunner {
           error,
         );
         if (
-          (await this.ownership.assertOwnership(matchId)) &&
+          (await this.checkOwnershipForRetry(
+            matchId,
+            "roundEndTimerCallback",
+          )) &&
           this.timers.getRuntimeGeneration(matchId) === runtimeGen
         ) {
           this.schedulePhaseRetry(
@@ -542,7 +580,10 @@ export class MatchRoundRunner {
           error,
         );
         if (
-          (await this.ownership.assertOwnership(matchId)) &&
+          (await this.checkOwnershipForRetry(
+            matchId,
+            "matchEndCheckCallback",
+          )) &&
           this.timers.getRuntimeGeneration(matchId) === runtimeGen
         ) {
           this.schedulePhaseRetry(
@@ -687,18 +728,17 @@ export class MatchRoundRunner {
           );
         }
         {
-          const isAdminTermination = state.terminationReason === "ADMIN";
-          const winnerId = isAdminTermination ? null : (state.winnerId ?? null);
-          const finishedMatch = await this.matchService.finishMatch(
+          const { isAdminTermination, winnerId } =
+            resolveFinishedMatchOutcome(state);
+          await this.finishMatchAndEmit(
             matchId,
             winnerId,
             roomId,
             isAdminTermination,
-            true,
+            server,
+            state,
+            "resumeMatchLoop",
           );
-          if (finishedMatch !== null) {
-            emitMatchFinished(server, roomId, matchId, state, winnerId);
-          }
         }
         this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
         await this.ownership.release(matchId);
@@ -1933,7 +1973,13 @@ export class MatchRoundRunner {
     }
 
     const stateMachine = await this.matchService.getStateMachine(matchId);
-    if (!stateMachine) return;
+    if (!stateMachine) {
+      const runtimeGen = this.timers.getRuntimeGeneration(matchId);
+      if (this.timers.isPendingFinalize(matchId, runtimeGen)) {
+        await this.finishMatchLoop(matchId, roomId, server);
+      }
+      return;
+    }
     const status = stateMachine.getState().status;
     if (status === MatchStatus.FINISHED) {
       const runtimeGen = this.timers.getRuntimeGeneration(matchId);
@@ -1977,7 +2023,8 @@ export class MatchRoundRunner {
     // kill-switch (`AdminService.terminateRoom` → `matchService.finishMatch`).
     // The second concurrent caller must be a no-op. Explicit try/finally
     // so a thrown error still releases the guard.
-    if (!this.timers.beginFinish(matchId)) {
+    const runtimeGen = this.timers.getRuntimeGeneration(matchId);
+    if (!this.timers.beginFinish(matchId, runtimeGen)) {
       this.logger.warn(
         `finishMatchLoop already in progress for match ${matchId}; second caller is a no-op`,
       );
@@ -1990,7 +2037,12 @@ export class MatchRoundRunner {
     // is registered AFTER `beginFinish` succeeds; resolved/rejected
     // inside the existing try/finally so the map entry is released
     // alongside the boolean guard.
-    const finishPromise = this.runFinishTracked(matchId, roomId, server);
+    const finishPromise = this.runFinishTracked(
+      matchId,
+      roomId,
+      server,
+      runtimeGen,
+    );
     this.timers.registerFinishPromise(matchId, finishPromise);
     await finishPromise;
   }
@@ -1999,11 +2051,12 @@ export class MatchRoundRunner {
     matchId: string,
     roomId: string,
     server: Server,
+    runtimeGen?: number,
   ): Promise<void> {
     try {
       await this.finishMatchLoopInner(matchId, roomId, server);
     } finally {
-      this.timers.endFinish(matchId);
+      this.timers.endFinish(matchId, runtimeGen);
     }
   }
 
@@ -2112,6 +2165,46 @@ export class MatchRoundRunner {
     );
   }
 
+  private async finishMatchAndEmit(
+    matchId: string,
+    winnerId: string | null,
+    roomId: string,
+    isAdminTermination: boolean,
+    server: Server,
+    state: ReturnType<MatchStateMachine["getState"]>,
+    callerLabel: string,
+  ): Promise<boolean> {
+    let emitted = false;
+    const emitOnce = () => {
+      if (emitted) return;
+      emitted = true;
+      try {
+        emitMatchFinished(server, roomId, matchId, state, winnerId);
+      } catch (emitErr) {
+        this.logger.warn(
+          `${callerLabel}: MATCH_FINISHED emit failed for ${matchId} after DB commit: ${
+            emitErr instanceof Error ? emitErr.message : String(emitErr)
+          }`,
+        );
+      }
+    };
+    // Emit immediately after DB commit (before Redis invalidations/cleanup) so
+    // a non-owner polling DB FINISHED cannot broadcast disband events first.
+    const finishedMatch = await this.matchService.finishMatch(
+      matchId,
+      winnerId,
+      roomId,
+      isAdminTermination,
+      true,
+      emitOnce,
+    );
+    if (finishedMatch !== null) {
+      emitOnce();
+      return true;
+    }
+    return false;
+  }
+
   private async finalizePersistedMatch(
     matchId: string,
     roomId: string,
@@ -2120,11 +2213,24 @@ export class MatchRoundRunner {
     winnerId: string | null,
     runtimeGen: number,
   ): Promise<void> {
-    // 3. Persist match result to DB (updates room status, cleans memory + Redis).
-    await this.matchService.finishMatch(matchId, winnerId, roomId, false);
+    // 3. Persist match result to DB (updates room status, cleans memory + Redis)
+    // and broadcast MATCH_FINISHED immediately on DB claim commit.
+    // returnNullOnClaimMiss=true prevents duplicate emission on concurrent finish.
+    const claimed = await this.finishMatchAndEmit(
+      matchId,
+      winnerId,
+      roomId,
+      false,
+      server,
+      state,
+      "finalizePersistedMatch",
+    );
 
-    // 4. Broadcast MATCH_FINISHED
-    emitMatchFinished(server, roomId, matchId, state, winnerId);
+    if (!claimed) {
+      this.logger.warn(
+        `finalizePersistedMatch: match ${matchId} finishMatch returned null (already finalized); skipping duplicate MATCH_FINISHED emission`,
+      );
+    }
 
     // 5. Cleanup (clear pending-finalize after emit so a later failure cannot double-emit).
     this.timers.clearPendingFinalize(matchId);

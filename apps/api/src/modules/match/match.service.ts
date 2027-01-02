@@ -1193,10 +1193,17 @@ export class MatchService implements OnModuleDestroy {
   }
 
   // Get match by ID (with short-lived Redis cache to prevent DB connection spikes)
-  async getMatch(matchId: string): Promise<MatchWithDetails> {
+  async getMatch(
+    matchId: string,
+    options?: { bypassCacheIfNotFinished?: boolean },
+  ): Promise<MatchWithDetails> {
     const { data: cachedMatch, capturedGen } =
       await this.tryGetCachedMatch(matchId);
-    if (cachedMatch) {
+    if (
+      cachedMatch &&
+      (!options?.bypassCacheIfNotFinished ||
+        cachedMatch.status === MatchStatus.FINISHED)
+    ) {
       return cachedMatch;
     }
 
@@ -1241,7 +1248,9 @@ export class MatchService implements OnModuleDestroy {
    * computing deterministic 1-based placement/rank when the match is finished.
    */
   async getMatchResults(matchId: string): Promise<MatchResultDto> {
-    const match = await this.getMatch(matchId);
+    const match = await this.getMatch(matchId, {
+      bypassCacheIfNotFinished: true,
+    });
     const rounds = (match.rounds ?? []).map((round) => ({
       id: round.id,
       roundNo: round.roundNo,
@@ -1474,6 +1483,11 @@ export class MatchService implements OnModuleDestroy {
     roomId: string,
     isAdminTermination = false,
     returnNullOnClaimMiss = false,
+    onClaimCommitted?: (match: {
+      id: string;
+      winnerId: string | null;
+      endedAt: Date | null;
+    }) => void,
   ) {
     let stateMachine: MatchStateMachine | null = null;
     let playerScores: ReturnType<MatchStateMachine["getPlayerScores"]> = [];
@@ -1535,6 +1549,20 @@ export class MatchService implements OnModuleDestroy {
       return returnNullOnClaimMiss ? null : match;
     }
 
+    // Fire post-commit notification before Redis/cache cleanup so callers
+    // broadcasting MATCH_FINISHED do not race behind non-owner DB polling.
+    if (match && onClaimCommitted) {
+      try {
+        onClaimCommitted(match);
+      } catch (err) {
+        this.logger.warn(
+          `finishMatch: onClaimCommitted callback failed for match ${matchId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
     // Increment cache generation immediately after the DB transaction
     // completes, before and independently of Redis state cleanup,
     // so cleanup failures cannot leave the generation unchanged.
@@ -1553,14 +1581,21 @@ export class MatchService implements OnModuleDestroy {
     await releaseRoomBotReservationsBestEffort(this.redis, roomId, this.logger);
 
     // Invalidate room details + public rooms caches after commit (bounded so a
-    // hung Redis eval cannot stall finishMatch cleanup).
+    // hung Redis eval cannot stall finishMatch cleanup). Best-effort: never
+    // throw after the DB transaction committed, or callers/retries would skip
+    // emitting MATCH_FINISHED on claim miss.
     let roomCacheTimeout: NodeJS.Timeout | undefined;
     try {
+      const invalidation = Promise.all([
+        this.roomCache.invalidateRoomDetails(roomId, roomCode),
+        this.roomCache.invalidatePublicRooms(),
+      ]);
+      invalidation.catch(() => {
+        // Logged by the catch block below if it settles before the timeout;
+        // prevents unhandledRejection when the timeout wins the race.
+      });
       await Promise.race([
-        Promise.all([
-          this.roomCache.invalidateRoomDetails(roomId, roomCode),
-          this.roomCache.invalidatePublicRooms(),
-        ]),
+        invalidation,
         new Promise<void>((resolve) => {
           roomCacheTimeout = setTimeout(
             resolve,
@@ -1569,6 +1604,11 @@ export class MatchService implements OnModuleDestroy {
           roomCacheTimeout.unref?.();
         }),
       ]);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to invalidate room cache after finishMatch for room ${roomId} (match ${matchId})`,
+        error,
+      );
     } finally {
       if (roomCacheTimeout) {
         clearTimeout(roomCacheTimeout);

@@ -631,6 +631,7 @@ describe("PresenceService", () => {
       expect(gameLoopService.forceFinishMatchForDisband).toHaveBeenCalledWith(
         "m-live",
         "rPrivMatch",
+        "host1",
       );
       expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
         expectedHostId: "host1",
@@ -680,6 +681,7 @@ describe("PresenceService", () => {
       expect(gameLoopService.forceFinishMatchForDisband).toHaveBeenCalledWith(
         "m-live",
         "rPrivMatch",
+        "host1",
       );
       expect(roomService.disbandRoom).toHaveBeenCalledWith("rPrivMatch", {
         expectedHostId: "host1",
@@ -843,6 +845,7 @@ describe("PresenceService", () => {
       expect(gameLoopService.forceFinishMatchForDisband).toHaveBeenCalledWith(
         "m-live",
         "rPrivMatch",
+        "host1",
       );
       // The race surface: disbandRoom must NOT have been called yet
       // because the deferred finish is still pending.
@@ -960,6 +963,7 @@ describe("PresenceService", () => {
       expect(gameLoopService.forceFinishMatchForDisband).toHaveBeenCalledWith(
         "m-live",
         "rPrivMatch",
+        "host1",
       );
       // Disband is preserved after force-finish failure so the safety-net
       // can still terminalize the match and clear membership.
@@ -1011,6 +1015,7 @@ describe("PresenceService", () => {
       expect(gameLoopService.forceFinishMatchForDisband).toHaveBeenCalledWith(
         "m-defer",
         "rPrivDefer",
+        "host1",
       );
       expect(roomService.disbandRoom).not.toHaveBeenCalled();
       expect(mockServer.emissions).toEqual([]);

@@ -207,12 +207,13 @@ describe("MatchCommandService (B4a)", () => {
     service.onModuleDestroy();
   });
 
-  it("forward XADDs the JSON envelope to match:cmd:<id>", async () => {
+  it("forward XADDs the JSON envelope to match:cmd:<id> with safety TTL", async () => {
     const env = submitEnv();
     await service.forward(env);
     expect(redis.xadd).toHaveBeenCalledWith(
       "match:cmd:m1",
       JSON.stringify(env),
+      86_400,
     );
   });
 
@@ -269,6 +270,99 @@ describe("MatchCommandService (B4a)", () => {
     );
 
     expect(redis.xack).not.toHaveBeenCalled();
+  });
+
+  it("processEntry XACKs a force_finish_match entry on APPLIED without writing match:applied", async () => {
+    const handleForceFinishMatch = vi.fn().mockResolvedValue("APPLIED");
+    service.setSideEffects({
+      publishAnswerResult: vi.fn(),
+      checkEarlyTermination: vi.fn().mockResolvedValue(undefined),
+      handleForceFinishMatch,
+    });
+
+    const env = makeCommandEnvelope({
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      body: {
+        type: "force_finish_match",
+        expectedHostId: "host-1",
+        expiresAt: Date.now() + 2_000,
+      },
+    });
+
+    const outcome = await service.processEntry(
+      "m1",
+      { id: "10-0", data: JSON.stringify(env) },
+      server,
+    );
+
+    expect(outcome).toBe("APPLIED");
+    expect(handleForceFinishMatch).toHaveBeenCalledWith(
+      env,
+      { fence: 5, leaseValue: "node-a:5" },
+      server,
+    );
+    expect(redis.xack).toHaveBeenCalledWith(
+      "match:cmd:m1",
+      OWNER_GROUP,
+      "10-0",
+    );
+    // Must not recreate match:applied after disposeStream removes it.
+    expect(redis.sadd).not.toHaveBeenCalled();
+  });
+
+  it("processEntry leaves force_finish_match pending (no XACK) on RETRY or unwired side effect", async () => {
+    const env = makeCommandEnvelope({
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      body: {
+        type: "force_finish_match",
+        expectedHostId: "host-1",
+        expiresAt: Date.now() + 2_000,
+      },
+    });
+
+    // Side effect not wired -> RETRY
+    await expect(
+      service.processEntry(
+        "m1",
+        { id: "11-0", data: JSON.stringify(env) },
+        server,
+      ),
+    ).resolves.toBe("RETRY");
+    expect(redis.xack).not.toHaveBeenCalled();
+
+    // Side effect returns RETRY -> RETRY
+    service.setSideEffects({
+      publishAnswerResult: vi.fn(),
+      checkEarlyTermination: vi.fn().mockResolvedValue(undefined),
+      handleForceFinishMatch: vi.fn().mockResolvedValue("RETRY"),
+    });
+    await expect(
+      service.processEntry(
+        "m1",
+        { id: "12-0", data: JSON.stringify(env) },
+        server,
+      ),
+    ).resolves.toBe("RETRY");
+    expect(redis.xack).not.toHaveBeenCalled();
+  });
+
+  it("parseAndValidate accepts force_finish_match envelopes", () => {
+    const env = makeCommandEnvelope({
+      matchId: "m1",
+      emittedByNodeId: "node-b",
+      body: {
+        type: "force_finish_match",
+        expectedHostId: "host-1",
+        expiresAt: Date.now() + 2_000,
+      },
+    });
+    expect(service.parseAndValidate(JSON.stringify(env), "m1")).toEqual(env);
+  });
+
+  it("getNodeId exposes the cluster node identifier", () => {
+    expect(service.getNodeId()).toBe("node-a");
   });
 
   it("processEntry XACKs a player_disconnect entry when the side effect returns APPLIED", async () => {

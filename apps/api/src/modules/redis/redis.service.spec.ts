@@ -1056,6 +1056,53 @@ describe("RedisService", () => {
       expect(args).toContain("data");
     });
 
+    it("xadd pipelines XADD + EXPIRE when ttlSec is provided and ignores best-effort EXPIRE errors", async () => {
+      const pipe = {
+        xadd: vi.fn().mockReturnThis(),
+        expire: vi.fn().mockReturnThis(),
+        exec: vi
+          .fn()
+          .mockResolvedValueOnce([
+            [null, "7-0"],
+            [null, 1],
+          ])
+          .mockResolvedValueOnce([
+            [null, "8-0"],
+            [new Error("expire failed"), null],
+          ]),
+      };
+      (client as unknown as { pipeline: ReturnType<typeof vi.fn> }).pipeline =
+        vi.fn().mockReturnValue(pipe);
+
+      await expect(service.xadd("match:cmd:m1", "{}", 86_400)).resolves.toBe(
+        "7-0",
+      );
+      expect(pipe.xadd).toHaveBeenCalledWith(
+        "match:cmd:m1",
+        "MAXLEN",
+        "~",
+        expect.any(Number),
+        "*",
+        "data",
+        "{}",
+      );
+      expect(pipe.expire).toHaveBeenCalledWith("match:cmd:m1", 86_400);
+
+      // EXPIRE failure must still resolve with the persisted stream entry id.
+      await expect(service.xadd("match:cmd:m1", "{}", 86_400)).resolves.toBe(
+        "8-0",
+      );
+
+      // Missing/null XADD id in pipeline reply must throw instead of returning "null".
+      pipe.exec.mockResolvedValueOnce([
+        [null, null],
+        [null, 1],
+      ]);
+      await expect(service.xadd("match:cmd:m1", "{}", 86_400)).rejects.toThrow(
+        "xadd pipeline returned empty id",
+      );
+    });
+
     it("xreadgroup uses a dedicated duplicate() connection, not the shared client", async () => {
       subscriber.xreadgroup.mockResolvedValueOnce([
         [

@@ -629,6 +629,8 @@ describe("MatchRoundRunner", () => {
       winnerId,
       "room-1",
       false,
+      true,
+      expect.any(Function),
     );
 
     // Check that state was persisted
@@ -1806,6 +1808,8 @@ describe("MatchRoundRunner", () => {
         null,
         "room-1",
         false,
+        true,
+        expect.any(Function),
       );
 
       // MATCH_FINISHED wire payload carries the explicit null
@@ -5041,6 +5045,7 @@ describe("MatchRoundRunner", () => {
         "room-1",
         false,
         true,
+        expect.any(Function),
       );
       expect(emit).toHaveBeenCalledWith(
         ServerEvent.MATCH_FINISHED,
@@ -5061,6 +5066,218 @@ describe("MatchRoundRunner", () => {
         ServerEvent.MATCH_FINISHED,
         expect.anything(),
       );
+    });
+
+    it("finalizePersistedMatch skips duplicate MATCH_FINISHED when finishMatch returns null (claim miss)", async () => {
+      const emit = vi.fn();
+      const server = { to: vi.fn(() => ({ emit })) } as unknown as Server;
+
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+      stateMachine.transition(MatchStatus.ROUND_RESULT);
+      vi.mocked(matchService.getStateMachine).mockResolvedValue(stateMachine);
+      vi.mocked(matchService.persistStateMachine).mockResolvedValue("APPLIED");
+      vi.mocked(matchService.finishMatch).mockResolvedValueOnce(null as never);
+
+      await (runner as any).finishMatchLoop("match-1", "room-1", server);
+
+      expect(matchService.finishMatch).toHaveBeenCalledWith(
+        "match-1",
+        expect.anything(),
+        "room-1",
+        false,
+        true,
+        expect.any(Function),
+      );
+      expect(emit).not.toHaveBeenCalledWith(
+        ServerEvent.MATCH_FINISHED,
+        expect.anything(),
+      );
+    });
+
+    it("finalizePersistedMatch emits MATCH_FINISHED once inside onClaimCommitted before finishMatch cleanup settles", async () => {
+      const order: string[] = [];
+      const emit = vi.fn((event: string) => {
+        if (event === ServerEvent.MATCH_FINISHED) {
+          order.push("emit");
+        }
+      });
+      const server = { to: vi.fn(() => ({ emit })) } as unknown as Server;
+
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+      stateMachine.transition(MatchStatus.ROUND_RESULT);
+      vi.mocked(matchService.getStateMachine).mockResolvedValue(stateMachine);
+      vi.mocked(matchService.persistStateMachine).mockResolvedValue("APPLIED");
+      let resolveFinish!: () => void;
+      vi.mocked(matchService.finishMatch).mockImplementationOnce(
+        async (
+          id,
+          winnerId,
+          _roomId,
+          _isAdmin,
+          _returnNull,
+          onClaimCommitted,
+        ) => {
+          onClaimCommitted?.({
+            id,
+            winnerId,
+            endedAt: new Date(1700000000000),
+          });
+          await new Promise<void>((resolve) => {
+            resolveFinish = () => {
+              order.push("finishResolved");
+              resolve();
+            };
+          });
+          return { id, winnerId, endedAt: new Date(1700000000000) } as never;
+        },
+      );
+
+      const finishTask = (runner as any).finishMatchLoop(
+        "match-1",
+        "room-1",
+        server,
+      );
+      await vi.waitFor(() => expect(order).toEqual(["emit"]));
+      resolveFinish();
+      await finishTask;
+
+      expect(order).toEqual(["emit", "finishResolved"]);
+      expect(emit).toHaveBeenCalledTimes(1);
+    });
+
+    it("schedulePhaseRetry skips eviction and handoff on retry exhaustion when finish is in flight", () => {
+      const runtimeGen = (runner as any).timers.beginRuntime("match-1");
+      (runner as any).timers.beginFinish("match-1");
+      try {
+        const handoffSpy = vi.spyOn(
+          (runner as any).ownership,
+          "handoffForRecovery",
+        );
+        const evictSpy = vi.spyOn(matchService, "evictStateMachine");
+
+        (runner as any).schedulePhaseRetry(
+          "match-1",
+          runtimeGen,
+          "countdownTimerCallback",
+          () => async () => undefined,
+          3,
+        );
+
+        expect(handoffSpy).not.toHaveBeenCalled();
+        expect(evictSpy).not.toHaveBeenCalled();
+        expect((runner as any).timers.getRuntimeGeneration("match-1")).toBe(
+          runtimeGen,
+        );
+      } finally {
+        (runner as any).timers.endFinish("match-1");
+      }
+    });
+
+    it("schedulePhaseRetry skips arming retry timer for attempts below max when finish is in flight", () => {
+      const runtimeGen = (runner as any).timers.beginRuntime("match-1");
+      (runner as any).timers.beginFinish("match-1");
+      try {
+        const armSpy = vi.spyOn(runner as any, "armPhaseTimer");
+
+        (runner as any).schedulePhaseRetry(
+          "match-1",
+          runtimeGen,
+          "roundEndTimerCallback",
+          () => async () => undefined,
+          0,
+        );
+
+        expect(armSpy).not.toHaveBeenCalled();
+      } finally {
+        (runner as any).timers.endFinish("match-1");
+      }
+    });
+
+    it("phase timer catch swallows assertOwnership errors instead of throwing unhandled rejections", async () => {
+      const runtimeGen = (runner as any).timers.beginRuntime("match-1");
+      vi.mocked(matchService.getStateMachine).mockRejectedValueOnce(
+        new Error("DB blip"),
+      );
+      vi.spyOn(
+        (runner as any).ownership,
+        "assertOwnership",
+      ).mockRejectedValueOnce(new Error("Redis down"));
+      const scheduleSpy = vi.spyOn(runner as any, "schedulePhaseRetry");
+
+      const cb = (runner as any).countdownTimerCallback(
+        "match-1",
+        "room-1",
+        mockServer,
+        0,
+        runtimeGen,
+      );
+
+      await expect(cb()).resolves.toBeUndefined();
+      expect(scheduleSpy).not.toHaveBeenCalled();
+    });
+
+    it("schedulePhaseRetry still retries for a newer runtime generation when an older runtime finish is still in flight", () => {
+      const genA = (runner as any).timers.beginRuntime("match-1");
+      (runner as any).timers.beginFinish("match-1", genA);
+      const genB = (runner as any).timers.beginRuntime("match-1");
+      try {
+        const armSpy = vi.spyOn(runner as any, "armPhaseTimer");
+
+        (runner as any).schedulePhaseRetry(
+          "match-1",
+          genB,
+          "roundEndTimerCallback",
+          () => async () => undefined,
+          0,
+        );
+
+        expect(armSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        (runner as any).timers.endFinish("match-1", genA);
+      }
+    });
+
+    it("checkMatchEnd and countdownTimerCallback still invoke finishMatchLoop handoff when stateMachine is missing while pending finalize", async () => {
+      const genA = (runner as any).timers.beginRuntime("match-1");
+      const deregisterSpy = vi.fn();
+      (runner as any).deregisterCommandConsumer = deregisterSpy;
+      const handoffSpy = vi
+        .spyOn((runner as any).ownership, "handoffForRecovery")
+        .mockResolvedValue(undefined);
+      vi.mocked(matchService.getStateMachine).mockResolvedValue(undefined);
+
+      // Case 1: checkMatchEnd
+      (runner as any).timers.markPendingFinalize("match-1", genA);
+      await (runner as any).checkMatchEnd("match-1", "room-1", mockServer);
+
+      expect((runner as any).timers.isPendingFinalize("match-1", genA)).toBe(
+        false,
+      );
+      expect(deregisterSpy).toHaveBeenCalledTimes(1);
+      expect(handoffSpy).toHaveBeenCalledTimes(1);
+      expect(handoffSpy).toHaveBeenCalledWith("match-1");
+
+      // Case 2: countdownTimerCallback
+      const genB = (runner as any).timers.beginRuntime("match-1");
+      (runner as any).timers.markPendingFinalize("match-1", genB);
+      const cb = (runner as any).countdownTimerCallback(
+        "match-1",
+        "room-1",
+        mockServer,
+        0,
+        genB,
+      );
+      await cb();
+
+      expect((runner as any).timers.isPendingFinalize("match-1", genB)).toBe(
+        false,
+      );
+      expect(deregisterSpy).toHaveBeenCalledTimes(2);
+      expect(handoffSpy).toHaveBeenCalledTimes(2);
     });
   });
 });

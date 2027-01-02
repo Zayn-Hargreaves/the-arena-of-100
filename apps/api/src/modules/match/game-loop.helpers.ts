@@ -87,6 +87,19 @@ export function emitMatchStarted(
   });
 }
 
+export function resolveFinishedMatchOutcome(state: {
+  winnerId?: string | null;
+  terminationReason?: "ADMIN" | "NATURAL";
+}): { isAdminTermination: boolean; winnerId: string | null } {
+  const isAdminTermination =
+    state.terminationReason === "ADMIN" ||
+    (state.terminationReason === undefined && state.winnerId == null);
+  return {
+    isAdminTermination,
+    winnerId: isAdminTermination ? null : (state.winnerId ?? null),
+  };
+}
+
 export function emitRoomTerminated(
   server: Server,
   roomId: string,

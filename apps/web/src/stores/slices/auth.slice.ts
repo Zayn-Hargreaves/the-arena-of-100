@@ -7,12 +7,19 @@ import {
   type SocketState,
 } from "../socket-store.types";
 import {
+  abortAuthWaitForSocket,
+  activeManagedAuthWaits,
+  authTimeoutControls,
+  authWaitAbortControllers,
   clearCancelledQueueAttempts,
   clearCardCommandState,
   clearJoinRoomTrackingState,
   clearPendingJoinMatchmakingEpoch,
   clearRequestedSnapshotMatch,
   clearTopicVoteState,
+  shouldIgnoreAuthWaitError,
+  type ActiveAuthWait,
+  type AuthWaitTimeoutControl,
 } from "../socket-store.state-maps";
 import {
   CLEARED_ROOM_TERMINATION_STATE,
@@ -92,6 +99,45 @@ function persistGuestIdentity(userId: string, username?: string): void {
   } catch {
     // ignore storage error
   }
+}
+
+function startManagedAuthAck(
+  socket: NonNullable<SocketState["socket"]>,
+  expectedUserId: string,
+  get: () => SocketState,
+): { ack: Promise<void>; cleanup: () => void } {
+  abortAuthWaitForSocket(socket);
+  const generation = get().getAuthGeneration();
+  const authWaitAbortController = new AbortController();
+  authWaitAbortControllers.set(socket, authWaitAbortController);
+  let registeredCtrl: AuthWaitTimeoutControl | null = null;
+  const ack = waitForAuthAck(
+    socket,
+    expectedUserId,
+    authWaitAbortController.signal,
+    {
+      shouldIgnoreError: () =>
+        shouldIgnoreAuthWaitError(socket, () => get().getAuthGeneration()),
+      registerTimeoutControl: (ctrl) => {
+        registeredCtrl = ctrl;
+        authTimeoutControls.set(socket, ctrl);
+      },
+    },
+  );
+  const activeWait: ActiveAuthWait = { generation, promise: ack };
+  activeManagedAuthWaits.set(socket, activeWait);
+  const cleanup = () => {
+    if (registeredCtrl && authTimeoutControls.get(socket) === registeredCtrl) {
+      authTimeoutControls.delete(socket);
+    }
+    if (authWaitAbortControllers.get(socket) === authWaitAbortController) {
+      authWaitAbortControllers.delete(socket);
+    }
+    if (activeManagedAuthWaits.get(socket) === activeWait) {
+      activeManagedAuthWaits.delete(socket);
+    }
+  };
+  return { ack, cleanup };
 }
 
 export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
@@ -217,7 +263,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
 
       const socket = get().socket;
       if (!isUserSwitch && socket?.connected) {
-        const ack = waitForAuthAck(socket, auth.userId);
+        const { ack, cleanup } = startManagedAuthAck(socket, auth.userId, get);
 
         socket.emit(ClientEvent.AUTHENTICATE, { token: auth.accessToken });
         try {
@@ -239,6 +285,8 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
             socket.disconnect();
           }
           throw err;
+        } finally {
+          cleanup();
         }
       } else {
         try {
@@ -327,7 +375,7 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
 
       const socket = requireSocket(get().socket);
 
-      const ack = waitForAuthAck(socket, userId);
+      const { ack, cleanup } = startManagedAuthAck(socket, userId, get);
 
       emitIfConnected(socket, ClientEvent.AUTHENTICATE, {
         token,
@@ -352,6 +400,8 @@ export const createAuthSlice: StateCreator<SocketState, [], [], AuthSlice> = (
           socket.disconnect();
         }
         throw err;
+      } finally {
+        cleanup();
       }
     },
   };

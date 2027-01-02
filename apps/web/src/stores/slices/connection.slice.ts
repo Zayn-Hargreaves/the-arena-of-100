@@ -82,6 +82,10 @@ import {
   shouldApplyMatchStarting,
 } from "../socket-store.updaters";
 import {
+  abortAuthWaitForSocket,
+  activeManagedAuthWaits,
+  authTimeoutControls,
+  authWaitAbortControllers,
   bumpMatchmakingQueueEpoch,
   cancelPendingSnapshotRequests,
   clearCancelledQueueAttempts,
@@ -91,6 +95,7 @@ import {
   clearPendingJoinMatchmakingEpoch,
   clearRequestedSnapshotMatch,
   clearRoomNeedsCompensation,
+  clearSocketAuthWaitTracking,
   clearTimedOutCompensationJoinRequests,
   clearTopicVoteState,
   consumeCompensationJoinRequest,
@@ -106,10 +111,17 @@ import {
   hasPendingTopicVoteCommands,
   isQueueAttemptCancelled,
   isRequestedSnapshotMatch,
+  isStaleTokenRefreshInFlight,
+  isUsedStateTokenForReauth,
   markRoomNeedsCompensation,
   pendingCardCommands,
   resolvePendingCardCommand,
   setConfirmedTopicVoteBaseline,
+  shouldIgnoreAuthWaitError,
+  staleTokenRefreshAttempted,
+  staleTokenRefreshInFlight,
+  usedStateTokenForReauth,
+  type AuthWaitTimeoutControl,
 } from "../socket-store.state-maps";
 
 export interface ConnectionSlice {
@@ -164,12 +176,25 @@ function clearDrainRetryTimerForSocket(socket: Socket): void {
   }
 }
 
+function restartPausedAuthTimeoutIfCurrent(
+  socket: Socket,
+  pausedTimeoutControl?: AuthWaitTimeoutControl,
+): void {
+  if (
+    pausedTimeoutControl &&
+    authTimeoutControls.get(socket) === pausedTimeoutControl
+  ) {
+    pausedTimeoutControl.restart();
+  }
+}
+
 function scheduleReauthRetry(
   newSocket: Socket,
   get: SliceGet,
   set: SliceSet,
   startedGeneration: number,
   attempt: number,
+  pausedTimeoutControl?: AuthWaitTimeoutControl,
 ): void {
   if (
     get().socket !== newSocket ||
@@ -195,7 +220,7 @@ function scheduleReauthRetry(
       socket: null,
       error: "Authentication required",
     }));
-    teardownSocket(newSocket);
+    teardownSocket(newSocket, new Error("Authentication required"));
     return;
   }
   clearReauthRetryTimer(newSocket);
@@ -210,7 +235,13 @@ function scheduleReauthRetry(
     ) {
       return;
     }
-    reauthenticateOnReconnect(newSocket, get, set, attempt + 1);
+    reauthenticateOnReconnect(
+      newSocket,
+      get,
+      set,
+      attempt + 1,
+      pausedTimeoutControl,
+    );
   }, delayMs);
   reauthRetryTimers.set(newSocket, timer);
 }
@@ -220,13 +251,17 @@ function reauthenticateOnReconnect(
   get: SliceGet,
   set: SliceSet,
   attempt = 0,
+  pausedTimeoutControl?: AuthWaitTimeoutControl,
 ): void {
   clearReauthRetryTimer(newSocket);
   const stateToken = get().accessToken;
   if (stateToken) {
+    authTimeoutControls.get(newSocket)?.restart();
+    usedStateTokenForReauth.set(newSocket, get().getAuthGeneration());
     newSocket.emit(ClientEvent.AUTHENTICATE, { token: stateToken });
     return;
   }
+  usedStateTokenForReauth.delete(newSocket);
 
   const prevUserId = get().userId;
   const startedGeneration = get().getAuthGeneration();
@@ -234,16 +269,81 @@ function reauthenticateOnReconnect(
     .refreshAccessToken()
     .then((refreshedToken) => {
       if (get().getAuthGeneration() !== startedGeneration) {
+        if (staleTokenRefreshInFlight.get(newSocket) === startedGeneration) {
+          staleTokenRefreshInFlight.delete(newSocket);
+        }
+        restartPausedAuthTimeoutIfCurrent(newSocket, pausedTimeoutControl);
         return;
       }
       // Definitive 401/403 is already disconnected & cleared inside auth.slice.ts.
       // A null return here is a transient failure (5xx/network/timeout), so retry
       // auth with bounded backoff while the socket stays connected.
       if (!refreshedToken) {
-        scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
+        scheduleReauthRetry(
+          newSocket,
+          get,
+          set,
+          startedGeneration,
+          attempt,
+          pausedTimeoutControl,
+        );
         return;
       }
       if (get().socket === newSocket) {
+        staleTokenRefreshInFlight.delete(newSocket);
+        const existingCtrl = authTimeoutControls.get(newSocket);
+        if (existingCtrl) {
+          existingCtrl.restart();
+        } else {
+          const authGenAtEmit = get().getAuthGeneration();
+          abortAuthWaitForSocket(newSocket);
+          const authWaitAbortController = new AbortController();
+          authWaitAbortControllers.set(newSocket, authWaitAbortController);
+          let registeredCtrl: AuthWaitTimeoutControl | null = null;
+          void waitForAuthAck(
+            newSocket,
+            get().userId ?? undefined,
+            authWaitAbortController.signal,
+            {
+              shouldIgnoreError: () =>
+                shouldIgnoreAuthWaitError(newSocket, () =>
+                  get().getAuthGeneration(),
+                ),
+              registerTimeoutControl: (ctrl) => {
+                registeredCtrl = ctrl;
+                authTimeoutControls.set(newSocket, ctrl);
+              },
+            },
+          )
+            .catch((error) => {
+              if (
+                get().socket !== newSocket ||
+                get().getAuthGeneration() !== authGenAtEmit ||
+                get().isAuthenticated
+              ) {
+                return;
+              }
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : "Authentication timed out";
+              clearSocketAuthFailure(newSocket, get, set, message);
+            })
+            .finally(() => {
+              if (
+                registeredCtrl &&
+                authTimeoutControls.get(newSocket) === registeredCtrl
+              ) {
+                authTimeoutControls.delete(newSocket);
+              }
+              if (
+                authWaitAbortControllers.get(newSocket) ===
+                authWaitAbortController
+              ) {
+                authWaitAbortControllers.delete(newSocket);
+              }
+            });
+        }
         newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
         return;
       }
@@ -257,9 +357,20 @@ function reauthenticateOnReconnect(
     })
     .catch(() => {
       if (get().getAuthGeneration() !== startedGeneration) {
+        if (staleTokenRefreshInFlight.get(newSocket) === startedGeneration) {
+          staleTokenRefreshInFlight.delete(newSocket);
+        }
+        restartPausedAuthTimeoutIfCurrent(newSocket, pausedTimeoutControl);
         return;
       }
-      scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
+      scheduleReauthRetry(
+        newSocket,
+        get,
+        set,
+        startedGeneration,
+        attempt,
+        pausedTimeoutControl,
+      );
     });
 }
 
@@ -373,9 +484,11 @@ function applySocketDisconnectedState(
   };
 }
 
-function teardownSocket(socket: Socket): void {
+function teardownSocket(socket: Socket, authAbortReason?: Error): void {
+  abortAuthWaitForSocket(socket, authAbortReason);
   clearReauthRetryTimer(socket);
   clearDrainRetryTimerForSocket(socket);
+  clearSocketAuthWaitTracking(socket);
   socket.removeAllListeners();
   socket.io?.off?.("reconnect_failed");
   socket.disconnect();
@@ -395,6 +508,24 @@ function handleSocketError(
     data.code === ErrorCode.INVALID_TOKEN ||
     data.code === ErrorCode.UNAUTHORIZED
   ) {
+    if (
+      isStaleTokenRefreshInFlight(newSocket, () => get().getAuthGeneration())
+    ) {
+      return;
+    }
+    if (
+      isUsedStateTokenForReauth(newSocket, () => get().getAuthGeneration()) &&
+      !staleTokenRefreshAttempted.has(newSocket)
+    ) {
+      usedStateTokenForReauth.delete(newSocket);
+      staleTokenRefreshAttempted.add(newSocket);
+      staleTokenRefreshInFlight.set(newSocket, get().getAuthGeneration());
+      const pausedTimeoutControl = authTimeoutControls.get(newSocket);
+      pausedTimeoutControl?.pause();
+      set({ accessToken: null });
+      reauthenticateOnReconnect(newSocket, get, set, 0, pausedTimeoutControl);
+      return;
+    }
     if (get().socket === newSocket) {
       const { heartbeatInterval: hb } = get();
       if (hb) clearInterval(hb);
@@ -402,7 +533,10 @@ function handleSocketError(
       clearCardCommandState();
       set((state) => applyUnauthorizedErrorState(data.message, state));
     }
-    teardownSocket(newSocket);
+    teardownSocket(
+      newSocket,
+      new Error(data.message || "Authentication timed out"),
+    );
   }
 
   console.error("❌ Error:", data.message);
@@ -729,6 +863,8 @@ export const createConnectionSlice: StateCreator<
             if (get().socket !== newSocket) return;
             drainRetryAttempts = 0;
             clearDrainRetryTimer();
+            clearReauthRetryTimer(newSocket);
+            clearSocketAuthWaitTracking(newSocket);
             const { heartbeatInterval: hb } = get();
             if (hb) {
               clearInterval(hb);
@@ -789,6 +925,7 @@ export const createConnectionSlice: StateCreator<
             }
             authenticatedUserId = nextAuthenticatedUserId;
             clearReauthRetryTimer(newSocket);
+            clearSocketAuthWaitTracking(newSocket);
             set(applyAuthenticatedState(data));
             if (!get().heartbeatInterval) {
               startHeartbeatInterval(newSocket, get, set);
@@ -1906,11 +2043,38 @@ export const createConnectionSlice: StateCreator<
               effectiveToken = currentState.accessToken;
             }
             const authGenAtEmit = currentState.getAuthGeneration();
-            const authPromise = waitForAuthAck(
-              newSocket,
-              currentState.userId ?? undefined,
-            );
-            newSocket.emit(ClientEvent.AUTHENTICATE, { token: effectiveToken });
+            const activeManaged = activeManagedAuthWaits.get(newSocket);
+            let authWaitAbortController: AbortController | null = null;
+            let registeredTimeoutControl: AuthWaitTimeoutControl | null = null;
+            let authPromise: Promise<void>;
+            if (activeManaged?.generation === authGenAtEmit) {
+              // updateAuth()/authenticate() already took ownership of auth ACK
+              // for this generation; wait on its promise instead of aborting it.
+              authPromise = activeManaged.promise;
+            } else {
+              abortAuthWaitForSocket(newSocket);
+              const controller = new AbortController();
+              authWaitAbortController = controller;
+              authWaitAbortControllers.set(newSocket, controller);
+              authPromise = waitForAuthAck(
+                newSocket,
+                currentState.userId ?? undefined,
+                controller.signal,
+                {
+                  shouldIgnoreError: () =>
+                    shouldIgnoreAuthWaitError(newSocket, () =>
+                      get().getAuthGeneration(),
+                    ),
+                  registerTimeoutControl: (ctrl) => {
+                    registeredTimeoutControl = ctrl;
+                    authTimeoutControls.set(newSocket, ctrl);
+                  },
+                },
+              );
+              newSocket.emit(ClientEvent.AUTHENTICATE, {
+                token: effectiveToken,
+              });
+            }
             try {
               await authPromise;
             } catch (error) {
@@ -1950,6 +2114,19 @@ export const createConnectionSlice: StateCreator<
                   : "Authentication failed";
               clearSocketAuthFailure(newSocket, get, set, message);
               throw error;
+            } finally {
+              if (
+                registeredTimeoutControl &&
+                authTimeoutControls.get(newSocket) === registeredTimeoutControl
+              ) {
+                authTimeoutControls.delete(newSocket);
+              }
+              if (
+                authWaitAbortControllers.get(newSocket) ===
+                authWaitAbortController
+              ) {
+                authWaitAbortControllers.delete(newSocket);
+              }
             }
 
             if (
