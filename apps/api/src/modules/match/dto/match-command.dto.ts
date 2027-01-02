@@ -57,6 +57,8 @@ export const voteBanTopicBodySchema = z.object({
 // the authoritative room from state/DB and cannot be directed at another room.
 export const forceFinishMatchBodySchema = z.object({
   type: z.literal("force_finish_match"),
+  expectedHostId: z.string().min(1),
+  expiresAt: z.number().finite(),
 });
 
 export const commandBodySchema = z.discriminatedUnion("type", [

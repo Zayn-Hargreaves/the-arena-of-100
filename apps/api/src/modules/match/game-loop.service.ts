@@ -187,13 +187,73 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       // executes the fenced owner finish path, and emits MATCH_FINISHED only
       // when this node won the DB claim gate (finishResult !== null).
       handleForceFinishMatch: async (env, _owner, server) => {
+        if (env.body.type !== "force_finish_match") {
+          return "DUPLICATE_SUBMISSION";
+        }
+        const { expectedHostId, expiresAt } = env.body;
         try {
+          if (Date.now() > expiresAt) {
+            this.logger.log(
+              `handleForceFinishMatch: command ${env.eventId} for match ${env.matchId} expired (expiresAt=${expiresAt}); acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
           const roomId = await this.matchService.getRoomIdByMatchId(
             env.matchId,
           );
           if (!roomId) {
             this.logger.warn(
               `handleForceFinishMatch: roomId not found for match ${env.matchId}; acking as terminal no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          let currentRoom: Awaited<ReturnType<RoomService["getRoom"]>>;
+          try {
+            currentRoom = await this.roomService.getRoom(roomId, {
+              skipCache: true,
+            });
+          } catch (roomErr) {
+            if (
+              roomErr instanceof RoomError &&
+              roomErr.code === ErrorCode.ROOM_NOT_FOUND
+            ) {
+              this.logger.warn(
+                `handleForceFinishMatch: room ${roomId} not found for match ${env.matchId}; acking as terminal no-op`,
+              );
+              return "DUPLICATE_SUBMISSION";
+            }
+            throw roomErr;
+          }
+          if (currentRoom.hostId !== expectedHostId) {
+            this.logger.log(
+              `handleForceFinishMatch: host changed for room ${roomId} (expected=${expectedHostId}, actual=${currentRoom.hostId}); acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          let presence: Map<string, boolean>;
+          try {
+            presence = await this.roomService.checkPresenceBatch(roomId, [
+              expectedHostId,
+            ]);
+          } catch (presenceErr) {
+            this.logger.warn(
+              `handleForceFinishMatch: presence check failed for match ${env.matchId} / host ${expectedHostId} (RETRY): ${
+                presenceErr instanceof Error
+                  ? presenceErr.message
+                  : String(presenceErr)
+              }`,
+            );
+            return "RETRY";
+          }
+          if (presence.get(expectedHostId) === true) {
+            this.logger.log(
+              `handleForceFinishMatch: host ${expectedHostId} is online in room ${roomId} for match ${env.matchId}; acking as no-op`,
+            );
+            return "DUPLICATE_SUBMISSION";
+          }
+          if (Date.now() > expiresAt) {
+            this.logger.log(
+              `handleForceFinishMatch: command ${env.eventId} for match ${env.matchId} expired after host/presence check; acking as no-op`,
             );
             return "DUPLICATE_SUBMISSION";
           }
@@ -988,13 +1048,14 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   async forceFinishMatchForDisband(
     matchId: string,
     roomId: string,
+    expectedHostId?: string,
   ): Promise<FinishResult | null> {
     if (this.roundRunner.isMatchFinishing(matchId)) {
       return this.awaitInFlightNaturalFinish(matchId);
     }
 
     if (!this.matchOwnership.isOwner(matchId)) {
-      return this.forwardForceFinishToOwner(matchId, roomId);
+      return this.forwardForceFinishToOwner(matchId, roomId, expectedHostId);
     }
 
     const ownerSnapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
@@ -1038,6 +1099,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
   private async forwardForceFinishToOwner(
     matchId: string,
     roomId: string,
+    expectedHostId?: string,
   ): Promise<FinishResult | null> {
     let alreadyFinished: boolean;
     try {
@@ -1060,10 +1122,40 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       return null;
     }
 
+    let resolvedExpectedHostId = expectedHostId;
+    if (!resolvedExpectedHostId) {
+      try {
+        const currentRoom = await this.roomService.getRoom(roomId, {
+          skipCache: true,
+        });
+        resolvedExpectedHostId = currentRoom.hostId;
+      } catch (err) {
+        if (err instanceof RoomError && err.code === ErrorCode.ROOM_NOT_FOUND) {
+          this.logger.log(
+            `forceFinishMatchForDisband: room ${roomId} not found while resolving expectedHostId for match ${matchId}; skipping forward`,
+          );
+          return null;
+        }
+        this.logger.warn(
+          `forceFinishMatchForDisband: failed to resolve expectedHostId for room ${roomId} match ${matchId}; deferring disband: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "failed to resolve expected host before forwarding force_finish_match",
+        );
+      }
+    }
+
     const env = makeCommandEnvelope({
       matchId,
       emittedByNodeId: this.matchCommand.getNodeId(),
-      body: { type: "force_finish_match" },
+      body: {
+        type: "force_finish_match",
+        expectedHostId: resolvedExpectedHostId,
+        expiresAt: Date.now() + DISBAND_FINISH_WAIT_TIMEOUT_MS,
+      },
     });
     try {
       await this.matchCommand.forward(env);

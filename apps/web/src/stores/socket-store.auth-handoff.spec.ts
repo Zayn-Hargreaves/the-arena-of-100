@@ -8808,6 +8808,77 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
     }
   });
 
+  it.each(["resolve", "reject"] as const)(
+    "restarts the paused waiter timeout when a stale refresh %ss after a newer generation failed before replacing the waiter",
+    async (settlement) => {
+      vi.useFakeTimers();
+      try {
+        const store = create<SocketState>((...a) => ({
+          ...createConnectionSlice(...a),
+          ...createAuthSlice(...a),
+          ...createRoomSlice(...a),
+          ...createMatchSlice(...a),
+          ...createCardSlice(...a),
+        }));
+        store.setState({
+          accessToken: "stale-token",
+          userId: "alice",
+          username: "Alice",
+          userRole: "GUEST",
+          isAuthenticated: false,
+          heartbeatInterval: null,
+          error: null,
+        });
+
+        const connectPromise = store.getState().connect();
+        const connectRejected =
+          expect(connectPromise).rejects.toBeInstanceOf(AuthSupersededError);
+        await Promise.resolve();
+        const socket = ioState.nextSocket!;
+        socket.connected = true;
+
+        let resolveRefresh!: (token: string | null) => void;
+        let rejectRefresh!: (err: unknown) => void;
+        vi.spyOn(store.getState(), "refreshAccessToken").mockImplementationOnce(
+          () =>
+            new Promise<string | null>((resolve, reject) => {
+              resolveRefresh = resolve;
+              rejectRefresh = reject;
+            }),
+        );
+
+        // First connect arms waitForAuthAck; reconnect sets usedStateTokenForReauth ->
+        // INVALID_TOKEN pauses waitForAuthAck and starts refresh.
+        socket.trigger("connect");
+        socket.trigger("connect");
+        socket.trigger(ServerEvent.ERROR, {
+          code: ErrorCode.INVALID_TOKEN,
+          message: "Expired token",
+        });
+
+        // A newer authenticate() bumps generation and fails HTTP before replacing the waiter.
+        loginAsGuestMock.mockRejectedValueOnce(new Error("HTTP 500"));
+        await expect(store.getState().authenticate("Alice")).rejects.toThrow(
+          "HTTP 500",
+        );
+
+        // Stale refresh settles late -> must restart the still-current paused waiter.
+        if (settlement === "resolve") {
+          resolveRefresh("old-gen-fresh-token");
+        } else {
+          rejectRefresh(new Error("refresh boom"));
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+
+        await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+        await connectRejected;
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("coordinates ACK wait when updateAuth() runs after connect() connects but before the first AUTHENTICATED", async () => {
     const store = create<SocketState>((...a) => ({
       ...createConnectionSlice(...a),

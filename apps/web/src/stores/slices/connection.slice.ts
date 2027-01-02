@@ -176,12 +176,25 @@ function clearDrainRetryTimerForSocket(socket: Socket): void {
   }
 }
 
+function restartPausedAuthTimeoutIfCurrent(
+  socket: Socket,
+  pausedTimeoutControl?: AuthWaitTimeoutControl,
+): void {
+  if (
+    pausedTimeoutControl &&
+    authTimeoutControls.get(socket) === pausedTimeoutControl
+  ) {
+    pausedTimeoutControl.restart();
+  }
+}
+
 function scheduleReauthRetry(
   newSocket: Socket,
   get: SliceGet,
   set: SliceSet,
   startedGeneration: number,
   attempt: number,
+  pausedTimeoutControl?: AuthWaitTimeoutControl,
 ): void {
   if (
     get().socket !== newSocket ||
@@ -222,7 +235,13 @@ function scheduleReauthRetry(
     ) {
       return;
     }
-    reauthenticateOnReconnect(newSocket, get, set, attempt + 1);
+    reauthenticateOnReconnect(
+      newSocket,
+      get,
+      set,
+      attempt + 1,
+      pausedTimeoutControl,
+    );
   }, delayMs);
   reauthRetryTimers.set(newSocket, timer);
 }
@@ -232,6 +251,7 @@ function reauthenticateOnReconnect(
   get: SliceGet,
   set: SliceSet,
   attempt = 0,
+  pausedTimeoutControl?: AuthWaitTimeoutControl,
 ): void {
   clearReauthRetryTimer(newSocket);
   const stateToken = get().accessToken;
@@ -252,13 +272,21 @@ function reauthenticateOnReconnect(
         if (staleTokenRefreshInFlight.get(newSocket) === startedGeneration) {
           staleTokenRefreshInFlight.delete(newSocket);
         }
+        restartPausedAuthTimeoutIfCurrent(newSocket, pausedTimeoutControl);
         return;
       }
       // Definitive 401/403 is already disconnected & cleared inside auth.slice.ts.
       // A null return here is a transient failure (5xx/network/timeout), so retry
       // auth with bounded backoff while the socket stays connected.
       if (!refreshedToken) {
-        scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
+        scheduleReauthRetry(
+          newSocket,
+          get,
+          set,
+          startedGeneration,
+          attempt,
+          pausedTimeoutControl,
+        );
         return;
       }
       if (get().socket === newSocket) {
@@ -332,9 +360,17 @@ function reauthenticateOnReconnect(
         if (staleTokenRefreshInFlight.get(newSocket) === startedGeneration) {
           staleTokenRefreshInFlight.delete(newSocket);
         }
+        restartPausedAuthTimeoutIfCurrent(newSocket, pausedTimeoutControl);
         return;
       }
-      scheduleReauthRetry(newSocket, get, set, startedGeneration, attempt);
+      scheduleReauthRetry(
+        newSocket,
+        get,
+        set,
+        startedGeneration,
+        attempt,
+        pausedTimeoutControl,
+      );
     });
 }
 
@@ -484,9 +520,10 @@ function handleSocketError(
       usedStateTokenForReauth.delete(newSocket);
       staleTokenRefreshAttempted.add(newSocket);
       staleTokenRefreshInFlight.set(newSocket, get().getAuthGeneration());
-      authTimeoutControls.get(newSocket)?.pause();
+      const pausedTimeoutControl = authTimeoutControls.get(newSocket);
+      pausedTimeoutControl?.pause();
       set({ accessToken: null });
-      reauthenticateOnReconnect(newSocket, get, set);
+      reauthenticateOnReconnect(newSocket, get, set, 0, pausedTimeoutControl);
       return;
     }
     if (get().socket === newSocket) {

@@ -1533,6 +1533,7 @@ describe("GameLoopService", () => {
         const result = await svc.forceFinishMatchForDisband(
           "m-remote",
           "r-remote",
+          "host-remote",
         );
 
         expect(result).toBeNull();
@@ -1542,7 +1543,11 @@ describe("GameLoopService", () => {
             schemaVersion: 1,
             matchId: "m-remote",
             emittedByNodeId: "node-leader",
-            body: { type: "force_finish_match" },
+            body: expect.objectContaining({
+              type: "force_finish_match",
+              expectedHostId: "host-remote",
+              expiresAt: expect.any(Number),
+            }),
           }),
         );
         expect(findUnique).toHaveBeenCalledTimes(3);
@@ -1594,7 +1599,11 @@ describe("GameLoopService", () => {
             .fn()
             .mockResolvedValue({ status: "ROUND_ACTIVE" });
 
-          const task = svc.forceFinishMatchForDisband("m-timeout", "r-timeout");
+          const task = svc.forceFinishMatchForDisband(
+            "m-timeout",
+            "r-timeout",
+            "host-timeout",
+          );
           const assertion = expect(task).rejects.toThrow(
             MatchDisbandDeferredError,
           );
@@ -1874,6 +1883,13 @@ describe("GameLoopService", () => {
           leaseValue: "node-a:7",
         });
         const endedAt = new Date(1700000000000);
+        roomService.getRoom = vi.fn().mockResolvedValue({
+          id: "r-owner",
+          hostId: "host-1",
+        });
+        roomService.checkPresenceBatch = vi
+          .fn()
+          .mockResolvedValue(new Map([["host-1", false]]));
         matchService.getRoomIdByMatchId = vi.fn().mockResolvedValue("r-owner");
         matchService.getStateMachine = vi.fn().mockResolvedValue({
           getState: vi.fn().mockReturnValue({
@@ -1918,7 +1934,11 @@ describe("GameLoopService", () => {
             matchId: "m-owner-ff",
             emittedByNodeId: "node-b",
             emittedAt: Date.now(),
-            body: { type: "force_finish_match" },
+            body: {
+              type: "force_finish_match",
+              expectedHostId: "host-1",
+              expiresAt: Date.now() + 2_000,
+            },
           },
           { fence: 7, leaseValue: "node-a:7" },
           server,
@@ -1968,9 +1988,20 @@ describe("GameLoopService", () => {
           matchId: "m-owner-nat",
           emittedByNodeId: "node-b",
           emittedAt: Date.now(),
-          body: { type: "force_finish_match" as const },
+          body: {
+            type: "force_finish_match" as const,
+            expectedHostId: "host-1",
+            expiresAt: Date.now() + 2_000,
+          },
         };
 
+        roomService.getRoom = vi.fn().mockResolvedValue({
+          id: "r-nat",
+          hostId: "host-1",
+        });
+        roomService.checkPresenceBatch = vi
+          .fn()
+          .mockResolvedValue(new Map([["host-1", false]]));
         matchService.getRoomIdByMatchId = vi.fn().mockResolvedValue("r-nat");
         vi.spyOn(runner, "isMatchFinishing").mockReturnValue(true);
         vi.spyOn(runner, "awaitFinish").mockResolvedValue(undefined);
@@ -2015,8 +2046,19 @@ describe("GameLoopService", () => {
           matchId: "m-owner-ff-2",
           emittedByNodeId: "node-b",
           emittedAt: Date.now(),
-          body: { type: "force_finish_match" as const },
+          body: {
+            type: "force_finish_match" as const,
+            expectedHostId: "host-1",
+            expiresAt: Date.now() + 2_000,
+          },
         };
+        roomService.getRoom = vi.fn().mockResolvedValue({
+          id: "r-2",
+          hostId: "host-1",
+        });
+        roomService.checkPresenceBatch = vi
+          .fn()
+          .mockResolvedValue(new Map([["host-1", false]]));
 
         // Missing roomId -> terminal no-op (acked)
         matchService.getRoomIdByMatchId = vi
@@ -2110,6 +2152,13 @@ describe("GameLoopService", () => {
           fence: 3,
           leaseValue: "node-a:3",
         });
+        roomService.getRoom = vi.fn().mockResolvedValue({
+          id: "r-emit-err",
+          hostId: "host-1",
+        });
+        roomService.checkPresenceBatch = vi
+          .fn()
+          .mockResolvedValue(new Map([["host-1", false]]));
         matchService.getRoomIdByMatchId = vi
           .fn()
           .mockResolvedValue("r-emit-err");
@@ -2154,12 +2203,130 @@ describe("GameLoopService", () => {
               matchId: "m-emit-err",
               emittedByNodeId: "node-b",
               emittedAt: Date.now(),
-              body: { type: "force_finish_match" },
+              body: {
+                type: "force_finish_match",
+                expectedHostId: "host-1",
+                expiresAt: Date.now() + 2_000,
+              },
             },
             { fence: 3, leaseValue: "node-a:3" },
             server,
           ),
         ).resolves.toBe("APPLIED");
+      });
+
+      it("after forward timeout, owner acks stale/reconnected-host/host-changed force_finish_match as no-op and retries on presence read error without calling finishMatch", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc } = buildService();
+          const matchCommand = (svc as any).matchCommand;
+          const ownership = (svc as any).matchOwnership;
+          const prisma = (svc as any).prisma;
+          const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
+          const emit = vi.fn();
+          const server = {
+            to: vi.fn().mockReturnValue({ emit }),
+          } as unknown as Server;
+
+          // Step 1: non-owner forwards command and times out after 2s -> deferred.
+          ownership.isOwner.mockReturnValue(false);
+          prisma.match.findUnique = vi
+            .fn()
+            .mockResolvedValue({ status: "ROUND_ACTIVE" });
+          (svc as any).redis.get = vi
+            .fn()
+            .mockResolvedValue('{"status":"ROUND_ACTIVE"}');
+          const task = svc.forceFinishMatchForDisband(
+            "m-deferred",
+            "r-deferred",
+            "host-1",
+          );
+          const assertion = expect(task).rejects.toThrow(
+            MatchDisbandDeferredError,
+          );
+          await vi.advanceTimersByTimeAsync(2_100);
+          await assertion;
+          const forwardedEnv = matchCommand.forward.mock.calls[0][0];
+
+          // Step 2: host reconnects and owner reads the expired command.
+          ownership.isOwner.mockReturnValue(true);
+          ownership.currentFence.mockReturnValue({
+            fence: 9,
+            leaseValue: "node-owner:9",
+          });
+          matchService.getRoomIdByMatchId = vi
+            .fn()
+            .mockResolvedValue("r-deferred");
+          matchService.finishMatch = vi.fn();
+          roomService.getRoom = vi.fn().mockResolvedValue({
+            id: "r-deferred",
+            hostId: "host-1",
+          });
+          roomService.checkPresenceBatch = vi
+            .fn()
+            .mockResolvedValue(new Map([["host-1", true]]));
+
+          await expect(
+            sideEffects.handleForceFinishMatch(
+              forwardedEnv,
+              { fence: 9, leaseValue: "node-owner:9" },
+              server,
+            ),
+          ).resolves.toBe("DUPLICATE_SUBMISSION");
+          expect(matchService.finishMatch).not.toHaveBeenCalled();
+          expect(emit).not.toHaveBeenCalled();
+
+          // Non-expired command with host online -> no-op ACK.
+          const freshEnv = {
+            ...forwardedEnv,
+            body: {
+              ...forwardedEnv.body,
+              expiresAt: Date.now() + 2_000,
+            },
+          };
+          await expect(
+            sideEffects.handleForceFinishMatch(
+              freshEnv,
+              { fence: 9, leaseValue: "node-owner:9" },
+              server,
+            ),
+          ).resolves.toBe("DUPLICATE_SUBMISSION");
+          expect(matchService.finishMatch).not.toHaveBeenCalled();
+
+          // Host transferred -> no-op ACK.
+          roomService.getRoom = vi.fn().mockResolvedValue({
+            id: "r-deferred",
+            hostId: "host-2",
+          });
+          await expect(
+            sideEffects.handleForceFinishMatch(
+              freshEnv,
+              { fence: 9, leaseValue: "node-owner:9" },
+              server,
+            ),
+          ).resolves.toBe("DUPLICATE_SUBMISSION");
+          expect(matchService.finishMatch).not.toHaveBeenCalled();
+
+          // Presence read fails -> RETRY without finishing match.
+          roomService.getRoom = vi.fn().mockResolvedValue({
+            id: "r-deferred",
+            hostId: "host-1",
+          });
+          roomService.checkPresenceBatch = vi
+            .fn()
+            .mockRejectedValue(new Error("redis timeout"));
+          await expect(
+            sideEffects.handleForceFinishMatch(
+              freshEnv,
+              { fence: 9, leaseValue: "node-owner:9" },
+              server,
+            ),
+          ).resolves.toBe("RETRY");
+          expect(matchService.finishMatch).not.toHaveBeenCalled();
+          expect(emit).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
       });
     });
 

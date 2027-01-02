@@ -319,6 +319,7 @@ export class PresenceService implements OnModuleInit, OnModuleDestroy {
         finishResult = await this.gameLoopService.forceFinishMatchForDisband(
           room.currentMatchId,
           room.id,
+          room.hostId,
         );
       } catch (error) {
         if (error instanceof MatchDisbandDeferredError) {

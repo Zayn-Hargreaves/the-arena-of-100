@@ -283,7 +283,11 @@ describe("MatchCommandService (B4a)", () => {
     const env = makeCommandEnvelope({
       matchId: "m1",
       emittedByNodeId: "node-b",
-      body: { type: "force_finish_match" },
+      body: {
+        type: "force_finish_match",
+        expectedHostId: "host-1",
+        expiresAt: Date.now() + 2_000,
+      },
     });
 
     const outcome = await service.processEntry(
@@ -311,7 +315,11 @@ describe("MatchCommandService (B4a)", () => {
     const env = makeCommandEnvelope({
       matchId: "m1",
       emittedByNodeId: "node-b",
-      body: { type: "force_finish_match" },
+      body: {
+        type: "force_finish_match",
+        expectedHostId: "host-1",
+        expiresAt: Date.now() + 2_000,
+      },
     });
 
     // Side effect not wired -> RETRY
@@ -344,7 +352,11 @@ describe("MatchCommandService (B4a)", () => {
     const env = makeCommandEnvelope({
       matchId: "m1",
       emittedByNodeId: "node-b",
-      body: { type: "force_finish_match" },
+      body: {
+        type: "force_finish_match",
+        expectedHostId: "host-1",
+        expiresAt: Date.now() + 2_000,
+      },
     });
     expect(service.parseAndValidate(JSON.stringify(env), "m1")).toEqual(env);
   });
