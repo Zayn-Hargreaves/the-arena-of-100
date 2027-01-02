@@ -787,6 +787,9 @@ describe("GameLoopService", () => {
         // NOT emit a duplicate MATCH_FINISHED. Without the B1.1 guard
         // both callers would persist + broadcast, producing two events.
         const { svc } = buildService();
+        (svc as any).prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValue({ status: "FINISHED" });
         matchService.finishMatch = vi.fn();
         matchService.getStateMachine = vi.fn();
 
@@ -857,6 +860,9 @@ describe("GameLoopService", () => {
       it("deregisters local consumer without releasing lease or disposing stream when snapshot is undefined after awaitFinish", async () => {
         const { svc } = buildService();
         const ownership = (svc as any).matchOwnership;
+        (svc as any).prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValue({ status: "FINISHED" });
         ownership.getOwnershipSnapshot
           .mockReturnValueOnce({ fence: 1, leaseValue: "lease-lost" })
           .mockReturnValueOnce(undefined);
@@ -905,6 +911,9 @@ describe("GameLoopService", () => {
       it("skips cleanup when ownership lease changed while awaiting finish (resolve & reject)", async () => {
         const { svc } = buildService();
         const ownership = (svc as any).matchOwnership;
+        (svc as any).prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValue({ status: "FINISHED" });
         ownership.getOwnershipSnapshot
           .mockReturnValueOnce({ fence: 1, leaseValue: "lease-old" })
           .mockReturnValueOnce({ fence: 2, leaseValue: "lease-new" });
@@ -951,6 +960,10 @@ describe("GameLoopService", () => {
       it("cancels runtime bookkeeping when awaitFinish resolves with the same lease still held", async () => {
         const { svc } = buildService();
         const ownership = (svc as any).matchOwnership;
+        const prisma = (svc as any).prisma;
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValue({ status: "FINISHED" });
         ownership.getOwnershipSnapshot.mockReturnValue({
           fence: 5,
           leaseValue: "lease-still-held",
@@ -975,6 +988,137 @@ describe("GameLoopService", () => {
         expect((svc as any).matchCommand.disposeStream).toHaveBeenCalledWith(
           "m-still-held",
         );
+      });
+
+      it("hands off for recovery and defers disband when awaitFinish resolves with same lease held but DB is still ROUND_ACTIVE", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const prisma = (svc as any).prisma;
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValue({ status: "ROUND_ACTIVE" });
+        ownership.getOwnershipSnapshot.mockReturnValue({
+          fence: 7,
+          leaseValue: "lease-non-terminal",
+        });
+        const order: string[] = [];
+        matchCommand.deregisterMatch.mockImplementation(() => {
+          order.push("deregisterMatch");
+        });
+        ownership.handoffForRecovery.mockImplementation(async () => {
+          order.push("handoffForRecovery");
+        });
+
+        let resolveFinish!: () => void;
+        const finishPromise = new Promise<void>((r) => {
+          resolveFinish = r;
+        });
+        const runner = (svc as any).roundRunner;
+        runner.timers.beginFinish("m-not-finished");
+        runner.timers.registerFinishPromise("m-not-finished", finishPromise);
+        runner.timers.beginRuntime("m-not-finished");
+
+        const task = svc.forceFinishMatchForDisband("m-not-finished", "r-1");
+        resolveFinish();
+        await expect(task).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(prisma.match.findUnique).toHaveBeenCalledWith({
+          where: { id: "m-not-finished" },
+          select: { status: true },
+        });
+        expect(runner.timers.getRuntimeGeneration("m-not-finished")).toBe(0);
+        expect(order).toEqual(["deregisterMatch", "handoffForRecovery"]);
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+      });
+
+      it("defers disband and cancels local loop when awaitFinish resolves with DEREGISTER_ONLY or NONE and DB is still ROUND_ACTIVE", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const prisma = (svc as any).prisma;
+        const runner = (svc as any).roundRunner;
+
+        // Case 1: DEREGISTER_ONLY (lease gone) while DB is still ROUND_ACTIVE
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "ROUND_ACTIVE" });
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 1, leaseValue: "lease-gone" })
+          .mockReturnValueOnce(undefined);
+        let resolveLost!: () => void;
+        runner.timers.beginFinish("m-lost-active");
+        runner.timers.registerFinishPromise(
+          "m-lost-active",
+          new Promise<void>((r) => {
+            resolveLost = r;
+          }),
+        );
+        runner.timers.beginRuntime("m-lost-active");
+        const lostTask = svc.forceFinishMatchForDisband("m-lost-active", "r-1");
+        resolveLost();
+        await expect(lostTask).rejects.toThrow(MatchDisbandDeferredError);
+        expect(runner.timers.getRuntimeGeneration("m-lost-active")).toBe(0);
+        expect(matchCommand.deregisterMatch).toHaveBeenCalledWith(
+          "m-lost-active",
+        );
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+
+        // Case 2: NONE (new lease held by another runtime) while DB is still ROUND_ACTIVE
+        prisma.match.findUnique = vi
+          .fn()
+          .mockResolvedValueOnce({ status: "ROUND_ACTIVE" });
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 2, leaseValue: "lease-old" })
+          .mockReturnValueOnce({ fence: 3, leaseValue: "lease-new" });
+        let resolveReacq!: () => void;
+        runner.timers.beginFinish("m-reacq-active");
+        runner.timers.registerFinishPromise(
+          "m-reacq-active",
+          new Promise<void>((r) => {
+            resolveReacq = r;
+          }),
+        );
+        const reacqGen = runner.timers.beginRuntime("m-reacq-active");
+        const reacqTask = svc.forceFinishMatchForDisband(
+          "m-reacq-active",
+          "r-1",
+        );
+        resolveReacq();
+        await expect(reacqTask).rejects.toThrow(MatchDisbandDeferredError);
+        expect(runner.timers.getRuntimeGeneration("m-reacq-active")).toBe(
+          reacqGen,
+        );
+        expect(matchCommand.deregisterMatch).not.toHaveBeenCalledWith(
+          "m-reacq-active",
+        );
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+
+        // Case 3: DB check error after awaitFinish defers disband instead of throwing raw error
+        prisma.match.findUnique = vi
+          .fn()
+          .mockRejectedValueOnce(new Error("db hiccup"));
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 4, leaseValue: "lease-4" })
+          .mockReturnValueOnce(undefined);
+        let resolveDbErr!: () => void;
+        runner.timers.beginFinish("m-db-err-active");
+        runner.timers.registerFinishPromise(
+          "m-db-err-active",
+          new Promise<void>((r) => {
+            resolveDbErr = r;
+          }),
+        );
+        const dbErrTask = svc.forceFinishMatchForDisband(
+          "m-db-err-active",
+          "r-1",
+        );
+        resolveDbErr();
+        await expect(dbErrTask).rejects.toThrow(MatchDisbandDeferredError);
       });
 
       it("skips canTransition + transition when state machine is already FINISHED", async () => {
@@ -1418,10 +1562,26 @@ describe("GameLoopService", () => {
           transition: vi.fn(),
           finishMatch: vi.fn(),
         });
-        matchService.finishMatch = vi.fn().mockResolvedValue({
-          winnerId: "p-win",
-          endedAt,
-        });
+        matchService.finishMatch = vi
+          .fn()
+          .mockImplementation(
+            async (
+              id: string,
+              _winnerId: string | null,
+              _roomId: string,
+              _isAdmin?: boolean,
+              _returnNull?: boolean,
+              onClaimCommitted?: (m: {
+                id: string;
+                winnerId: string | null;
+                endedAt: Date | null;
+              }) => void,
+            ) => {
+              const row = { id, winnerId: "p-win", endedAt };
+              onClaimCommitted?.(row);
+              return row;
+            },
+          );
         const emit = vi.fn();
         const server = {
           to: vi.fn().mockReturnValue({ emit }),
@@ -1447,6 +1607,7 @@ describe("GameLoopService", () => {
           "r-owner",
           false,
           true,
+          expect.any(Function),
         );
         expect(server.to).toHaveBeenCalledWith("room:r-owner");
         expect(emit).toHaveBeenCalledWith(ServerEvent.MATCH_FINISHED, {
@@ -1617,10 +1778,30 @@ describe("GameLoopService", () => {
           .fn()
           .mockResolvedValue("r-emit-err");
         matchService.getStateMachine = vi.fn().mockResolvedValue(null);
-        matchService.finishMatch = vi.fn().mockResolvedValue({
-          winnerId: null,
-          endedAt: new Date(1700000000000),
-        });
+        matchService.finishMatch = vi
+          .fn()
+          .mockImplementation(
+            async (
+              id: string,
+              _winnerId: string | null,
+              _roomId: string,
+              _isAdmin?: boolean,
+              _returnNull?: boolean,
+              onClaimCommitted?: (m: {
+                id: string;
+                winnerId: string | null;
+                endedAt: Date | null;
+              }) => void,
+            ) => {
+              const row = {
+                id,
+                winnerId: null,
+                endedAt: new Date(1700000000000),
+              };
+              onClaimCommitted?.(row);
+              return row;
+            },
+          );
         const server = {
           to: vi.fn().mockReturnValue({
             emit: vi.fn(() => {

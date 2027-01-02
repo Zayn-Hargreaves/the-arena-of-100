@@ -47,6 +47,7 @@ function createFakeSocket() {
   const listeners = new Map<string, Set<Listener>>();
   const socket = {
     connected: true,
+    active: undefined as boolean | undefined,
     on: vi.fn((event: string, fn: Listener) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event)!.add(fn);
@@ -7835,7 +7836,8 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       });
     await Promise.resolve();
     socket.trigger("connect");
-    // Simulate a second connect event before initial AUTHENTICATED arrives
+    // Simulate a transient disconnect + reconnect before initial AUTHENTICATED arrives
+    socket.trigger("disconnect", "transport close");
     socket.trigger("connect");
     socket.trigger(ServerEvent.ERROR, {
       code: ErrorCode.INVALID_TOKEN,
@@ -7861,6 +7863,141 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
+  });
+
+  it("pauses AUTH_TIMEOUT_MS while stale token refresh is in flight and restarts it when emitting the refreshed token", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    const refreshPromise = new Promise<string | null>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+      refreshPromise,
+    );
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    let connectSettled = false;
+    const connectPromise = store
+      .getState()
+      .connect()
+      .finally(() => {
+        connectSettled = true;
+      });
+    await Promise.resolve();
+    socket.trigger("connect");
+
+    // Advance near the end of the initial AUTH_TIMEOUT_MS window.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+    socket.trigger("disconnect", "transport close");
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+
+    // While refresh is still in flight, crossing AUTH_TIMEOUT_MS must NOT tear down the socket.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 500);
+    expect(connectSettled).toBe(false);
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(store.getState().socket).toBe(socket);
+
+    // Refresh completes -> emits fresh token and restarts a fresh AUTH_TIMEOUT_MS window.
+    store.setState({ accessToken: "fresh-token" });
+    resolveRefresh("fresh-token");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    // Still alive just before the new AUTH_TIMEOUT_MS window elapses.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+    expect(connectSettled).toBe(false);
+
+    socket.trigger(ServerEvent.AUTHENTICATED, {
+      userId: "alice",
+      username: "Alice",
+    });
+    await connectPromise;
+    expect(store.getState().isAuthenticated).toBe(true);
+
+    const hb = store.getState().heartbeatInterval;
+    if (hb) clearInterval(hb);
+  });
+
+  it("rejects connect() with Authentication timed out after AUTH_TIMEOUT_MS if refreshed token receives no AUTHENTICATED", async () => {
+    const store = create<SocketState>((...a) => ({
+      ...createConnectionSlice(...a),
+      ...createAuthSlice(...a),
+      ...createRoomSlice(...a),
+      ...createMatchSlice(...a),
+      ...createCardSlice(...a),
+    }));
+
+    let resolveRefresh!: (token: string | null) => void;
+    vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+      new Promise<string | null>((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+
+    store.setState({
+      accessToken: "stale-token",
+      userId: "alice",
+      username: "Alice",
+      userRole: "GUEST",
+      isAuthenticated: false,
+      heartbeatInterval: null,
+      error: null,
+    });
+
+    const socket = ioState.nextSocket!;
+    const connectPromise = store.getState().connect();
+    const connectRejection = expect(connectPromise).rejects.toThrow(
+      "Authentication timed out",
+    );
+    await Promise.resolve();
+    socket.trigger("connect");
+
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 100);
+    socket.trigger("disconnect", "transport close");
+    socket.trigger("connect");
+    socket.trigger(ServerEvent.ERROR, {
+      code: ErrorCode.INVALID_TOKEN,
+      message: "Token expired",
+    });
+
+    // Refresh completes -> emits fresh token and restarts AUTH_TIMEOUT_MS.
+    store.setState({ accessToken: "fresh-token" });
+    resolveRefresh("fresh-token");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+      token: "fresh-token",
+    });
+
+    // No AUTHENTICATED arrives -> must time out after AUTH_TIMEOUT_MS.
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    await connectRejection;
+    expect(socket.disconnect).toHaveBeenCalled();
+    expect(store.getState().socket).toBeNull();
   });
 
   it("waitForAuthAck normalizes same-realm AbortError to 'Authentication cancelled' and preserves explicit Error messages", async () => {
@@ -8175,5 +8312,78 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
 
     const hb = store.getState().heartbeatInterval;
     if (hb) clearInterval(hb);
+  });
+
+  it("waitForAuthAck arms CONNECT_TIMEOUT_MS on transient disconnect even while paused and restarts timeout when reconnecting with a cached token", async () => {
+    vi.useFakeTimers();
+    try {
+      const sock = createFakeSocket();
+      sock.connected = true;
+      sock.active = true;
+      let ctrl: { pause: () => void; restart: () => void } | undefined;
+      const promise = waitForAuthAck(
+        sock as unknown as import("socket.io-client").Socket,
+        "alice",
+        undefined,
+        {
+          registerTimeoutControl: (c) => {
+            ctrl = c;
+          },
+        },
+      );
+      const rejection = expect(promise).rejects.toThrow("Connection timed out");
+
+      ctrl!.pause();
+      // Transient transport disconnect while paused must still be bounded.
+      sock.connected = false;
+      sock.trigger("disconnect", "transport close");
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      await rejection;
+
+      // Also verify restart() unpauses waitForAuthAck in reauthenticateOnReconnect's cached-token branch
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+      vi.spyOn(store.getState(), "refreshAccessToken").mockReturnValue(
+        new Promise<string | null>(() => undefined),
+      );
+      store.setState({
+        accessToken: "stale-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      const connectRejection = expect(connectPromise).rejects.toThrow(
+        "Authentication timed out",
+      );
+      await Promise.resolve();
+      socket.connected = true;
+      socket.trigger("connect");
+      // First connect emits AUTHENTICATE, then simulate reconnect with stale token -> INVALID_TOKEN pauses timeout.
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Stale token",
+      });
+      // Cache gets populated before the hanging refresh settles, then reconnect runs cached-token branch.
+      store.setState({ accessToken: "cached-fresh-token" });
+      socket.trigger("connect");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await connectRejection;
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1154,15 +1154,92 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     // stream; if it aborted early (lease lost) release/drop residuals here.
     // If lease is already gone, only deregister the local consumer; if a new
     // lease is held, skip cleanup completely.
-    const action = resolvePostAwaitCleanup();
-    if (action === "FULL") {
+    const initialAction = resolvePostAwaitCleanup();
+    if (initialAction === "DEREGISTER_ONLY") {
       this.roundRunner.cancelMatchLoop(matchId);
-      await this.matchOwnership.release(matchId);
-      this.matchCommand.deregisterMatch(matchId);
-      await this.matchCommand.disposeStream(matchId);
-    } else if (action === "DEREGISTER_ONLY") {
       this.matchCommand.deregisterMatch(matchId);
     }
+
+    // Confirm DB reached terminal state for ALL post-await outcomes before
+    // returning null to callers (e.g. PresenceService.disbandRoom) so a
+    // natural finish that aborted on lease loss/handover cannot let disband
+    // safety-net terminalize a live match owned by another node.
+    let dbFinished: boolean;
+    try {
+      dbFinished = await this.isMatchAlreadyFinishedInDb(matchId);
+    } catch (err) {
+      if (initialAction === "FULL") {
+        const postErrAction = resolvePostAwaitCleanup();
+        if (postErrAction === "DEREGISTER_ONLY") {
+          this.roundRunner.cancelMatchLoop(matchId);
+          this.matchCommand.deregisterMatch(matchId);
+        }
+      }
+      this.logger.warn(
+        `forceFinishMatchForDisband: DB status check failed after awaitFinish for match ${matchId}; deferring disband: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "failed to verify canonical match status in DB after awaitFinish",
+      );
+    }
+
+    if (initialAction !== "FULL") {
+      if (!dbFinished) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: match ${matchId} is not FINISHED in DB after awaitFinish (action=${initialAction}); deferring disband`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "in-flight natural finish settled without persisting FINISHED",
+        );
+      }
+      return null;
+    }
+
+    const postDbAction = resolvePostAwaitCleanup();
+    if (postDbAction === "DEREGISTER_ONLY") {
+      this.roundRunner.cancelMatchLoop(matchId);
+      this.matchCommand.deregisterMatch(matchId);
+      if (!dbFinished) {
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "in-flight natural finish settled without persisting FINISHED",
+        );
+      }
+      return null;
+    }
+    if (postDbAction !== "FULL") {
+      this.logger.warn(
+        `forceFinishMatchForDisband: ownership changed while confirming DB status after awaitFinish for ${matchId}; skipping cleanup to protect new runtime`,
+      );
+      if (!dbFinished) {
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "in-flight natural finish settled without persisting FINISHED",
+        );
+      }
+      return null;
+    }
+    if (!dbFinished) {
+      this.logger.warn(
+        `forceFinishMatchForDisband: match ${matchId} is not FINISHED in DB after awaitFinish with same lease still held; handing off for recovery`,
+      );
+      this.roundRunner.cancelMatchLoop(matchId);
+      this.matchCommand.deregisterMatch(matchId);
+      await this.matchOwnership.handoffForRecovery(matchId);
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "in-flight natural finish settled without persisting FINISHED",
+      );
+    }
+
+    this.roundRunner.cancelMatchLoop(matchId);
+    await this.matchOwnership.release(matchId);
+    this.matchCommand.deregisterMatch(matchId);
+    await this.matchCommand.disposeStream(matchId);
     return null;
   }
 
@@ -1262,6 +1339,22 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           roomId,
           isAdminTermination,
           true,
+          ...(onDbFinishCommitted
+            ? [
+                (committedMatch: {
+                  id: string;
+                  winnerId: string | null;
+                  endedAt: Date | null;
+                }) => {
+                  onDbFinishCommitted({
+                    matchId,
+                    winnerId: committedMatch.winnerId ?? null,
+                    totalRounds,
+                    finishedAt: committedMatch.endedAt ?? new Date(),
+                  });
+                },
+              ]
+            : []),
         );
         dbFinished = true;
         const finishResult: FinishResult | null = match
@@ -1272,9 +1365,6 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
               finishedAt: match.endedAt ?? new Date(),
             }
           : null;
-        if (finishResult) {
-          onDbFinishCommitted?.(finishResult);
-        }
         // B4b: stop the command consumer + drop match:cmd / match:applied. Disband
         // does not go through stopRoomRuntime, so this path must clean them itself.
         this.matchCommand.deregisterMatch(matchId);

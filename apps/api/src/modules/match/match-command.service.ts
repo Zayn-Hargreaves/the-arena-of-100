@@ -245,9 +245,15 @@ export class MatchCommandService implements OnModuleDestroy {
   /**
    * Sender (ANY node): durable append. Returns once the XADD is persisted — the
    * envelope is the durable record, written before any apply/broadcast.
+   * Best-effort EXPIRE ensures a late XADD that lands after terminal
+   * disposeStream cannot leave an unconsumed stream behind forever.
    */
   async forward(env: CommandEnvelope): Promise<void> {
-    await this.redis.xadd(this.streamKey(env.matchId), JSON.stringify(env));
+    await this.redis.xadd(
+      this.streamKey(env.matchId),
+      JSON.stringify(env),
+      CMD_STREAM_TTL_SEC,
+    );
   }
 
   /**
@@ -1025,5 +1031,6 @@ export class MatchCommandService implements OnModuleDestroy {
 export const CMD_DEAD_LETTER_SET = "match:cmd:dead-letter";
 const CMD_DEAD_LETTER_PREFIX = "match:cmd:dead-letter:";
 const CMD_DEAD_LETTER_TTL_SEC = 604_800; // 7d, matches other dead-letter retention
+const CMD_STREAM_TTL_SEC = 86_400; // 24h safety TTL for late XADD after disposeStream
 export const CMD_DEAD_LETTER_MAX_MATCHES = 1_000;
 const CMD_DEAD_LETTER_SWEEP_INTERVAL_MS = 60 * 60 * 1000; // 1h

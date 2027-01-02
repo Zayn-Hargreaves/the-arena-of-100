@@ -278,11 +278,19 @@ export function recoverOrClearCompensatedRoom(
   set(clearState);
 }
 
+export interface AuthWaitTimeoutControl {
+  pause: () => void;
+  restart: () => void;
+}
+
 export function waitForAuthAck(
   socket: Socket,
   expectedUserId?: string,
   signal?: AbortSignal,
-  options?: { shouldIgnoreError?: (data: ErrorPayload) => boolean },
+  options?: {
+    shouldIgnoreError?: (data: ErrorPayload) => boolean;
+    registerTimeoutControl?: (control: AuthWaitTimeoutControl) => void;
+  },
 ): Promise<void> {
   const getAbortMessage = (): string => {
     const reason: unknown = signal?.reason;
@@ -298,6 +306,7 @@ export function waitForAuthAck(
 
   return new Promise<void>((resolve, reject) => {
     let settled = false;
+    let paused = false;
     let connectTimeoutId: ReturnType<typeof setTimeout> | null = null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
@@ -329,8 +338,32 @@ export function waitForAuthAck(
       fail(getAbortMessage());
     };
 
-    const onDisconnect = () => {
-      fail("Disconnected before authentication completed");
+    const onDisconnect = (reason?: string) => {
+      const isTerminalReason =
+        reason === "io client disconnect" || reason === "io server disconnect";
+      const canReconnect =
+        !isTerminalReason &&
+        socket.io?.opts?.reconnection !== false &&
+        (socket.active === true ||
+          reason === "transport close" ||
+          reason === "transport error" ||
+          reason === "ping timeout");
+      if (!canReconnect) {
+        fail("Disconnected before authentication completed");
+        return;
+      }
+      // Transient transport disconnect: switch back to the bounded connect
+      // timeout so the pending auth wait survives until reconnect + AUTHENTICATED
+      // (and never hangs indefinitely while offline even if paused).
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (connectTimeoutId === null) {
+        connectTimeoutId = setTimeout(() => {
+          fail("Connection timed out");
+        }, CONNECT_TIMEOUT_MS);
+      }
     };
 
     const onReconnectFailed = () => {
@@ -338,7 +371,7 @@ export function waitForAuthAck(
     };
 
     const armAuthTimeout = () => {
-      if (settled || timeoutId !== null) return;
+      if (settled || paused || timeoutId !== null) return;
       if (connectTimeoutId !== null) {
         clearTimeout(connectTimeoutId);
         connectTimeoutId = null;
@@ -347,6 +380,41 @@ export function waitForAuthAck(
         fail("Authentication timed out");
       }, AUTH_TIMEOUT_MS);
     };
+
+    const timeoutControl: AuthWaitTimeoutControl = {
+      pause: () => {
+        if (settled) return;
+        paused = true;
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (connectTimeoutId !== null) {
+          clearTimeout(connectTimeoutId);
+          connectTimeoutId = null;
+        }
+      },
+      restart: () => {
+        if (settled) return;
+        paused = false;
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (connectTimeoutId !== null) {
+          clearTimeout(connectTimeoutId);
+          connectTimeoutId = null;
+        }
+        if (socket.connected) {
+          armAuthTimeout();
+        } else {
+          connectTimeoutId = setTimeout(() => {
+            fail("Connection timed out");
+          }, CONNECT_TIMEOUT_MS);
+        }
+      },
+    };
+    options?.registerTimeoutControl?.(timeoutControl);
 
     const onAuthenticated = (data: AuthenticatedPayload) => {
       if (settled) return;
@@ -376,9 +444,9 @@ export function waitForAuthAck(
       connectTimeoutId = setTimeout(() => {
         fail("Connection timed out");
       }, CONNECT_TIMEOUT_MS);
-      socket.on("connect", armAuthTimeout);
     }
 
+    socket.on("connect", armAuthTimeout);
     socket.on("disconnect", onDisconnect);
     socket.io?.on?.("reconnect_failed", onReconnectFailed);
     socket.on(ServerEvent.AUTHENTICATED, onAuthenticated);

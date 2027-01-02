@@ -207,12 +207,13 @@ describe("MatchCommandService (B4a)", () => {
     service.onModuleDestroy();
   });
 
-  it("forward XADDs the JSON envelope to match:cmd:<id>", async () => {
+  it("forward XADDs the JSON envelope to match:cmd:<id> with safety TTL", async () => {
     const env = submitEnv();
     await service.forward(env);
     expect(redis.xadd).toHaveBeenCalledWith(
       "match:cmd:m1",
       JSON.stringify(env),
+      86_400,
     );
   });
 
