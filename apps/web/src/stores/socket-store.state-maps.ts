@@ -1,5 +1,79 @@
 import type { CardId } from "@arena/shared";
+import type { Socket } from "socket.io-client";
 import type { CardOfferState, CardState } from "./socket-store.types";
+
+export interface AuthWaitTimeoutControl {
+  pause: () => void;
+  restart: () => void;
+}
+
+export interface ActiveAuthWait {
+  generation: number;
+  promise: Promise<void>;
+}
+
+export const authWaitAbortControllers = new WeakMap<object, AbortController>();
+export const authTimeoutControls = new WeakMap<
+  object,
+  AuthWaitTimeoutControl
+>();
+export const activeManagedAuthWaits = new WeakMap<object, ActiveAuthWait>();
+export const usedStateTokenForReauth = new WeakMap<object, number>();
+export const staleTokenRefreshAttempted = new WeakSet<object>();
+export const staleTokenRefreshInFlight = new WeakMap<object, number>();
+
+export function isUsedStateTokenForReauth(
+  socket: Socket,
+  getAuthGeneration: () => number,
+): boolean {
+  const startedGen = usedStateTokenForReauth.get(socket);
+  if (startedGen === undefined) return false;
+  if (startedGen !== getAuthGeneration()) {
+    usedStateTokenForReauth.delete(socket);
+    return false;
+  }
+  return true;
+}
+
+export function isStaleTokenRefreshInFlight(
+  socket: Socket,
+  getAuthGeneration: () => number,
+): boolean {
+  const startedGen = staleTokenRefreshInFlight.get(socket);
+  if (startedGen === undefined) return false;
+  if (startedGen !== getAuthGeneration()) {
+    staleTokenRefreshInFlight.delete(socket);
+    return false;
+  }
+  return true;
+}
+
+export function shouldIgnoreAuthWaitError(
+  socket: Socket,
+  getAuthGeneration: () => number,
+): boolean {
+  return (
+    isStaleTokenRefreshInFlight(socket, getAuthGeneration) ||
+    (isUsedStateTokenForReauth(socket, getAuthGeneration) &&
+      !staleTokenRefreshAttempted.has(socket))
+  );
+}
+
+export function clearSocketAuthWaitTracking(socket: Socket): void {
+  usedStateTokenForReauth.delete(socket);
+  staleTokenRefreshAttempted.delete(socket);
+  staleTokenRefreshInFlight.delete(socket);
+}
+
+export function abortAuthWaitForSocket(socket: Socket, reason?: Error): void {
+  authTimeoutControls.delete(socket);
+  activeManagedAuthWaits.delete(socket);
+  const controller = authWaitAbortControllers.get(socket);
+  if (controller) {
+    authWaitAbortControllers.delete(socket);
+    controller.abort(reason);
+  }
+}
 
 export interface PendingTopicVoteCommand {
   commandId: string;

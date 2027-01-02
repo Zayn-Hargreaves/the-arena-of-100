@@ -730,16 +730,15 @@ export class MatchRoundRunner {
         {
           const { isAdminTermination, winnerId } =
             resolveFinishedMatchOutcome(state);
-          const finishedMatch = await this.matchService.finishMatch(
+          await this.finishMatchAndEmit(
             matchId,
             winnerId,
             roomId,
             isAdminTermination,
-            true,
+            server,
+            state,
+            "resumeMatchLoop",
           );
-          if (finishedMatch !== null) {
-            emitMatchFinished(server, roomId, matchId, state, winnerId);
-          }
         }
         this.timers.disposeMatchIfRuntime(matchId, runtimeGen);
         await this.ownership.release(matchId);
@@ -2166,6 +2165,46 @@ export class MatchRoundRunner {
     );
   }
 
+  private async finishMatchAndEmit(
+    matchId: string,
+    winnerId: string | null,
+    roomId: string,
+    isAdminTermination: boolean,
+    server: Server,
+    state: ReturnType<MatchStateMachine["getState"]>,
+    callerLabel: string,
+  ): Promise<boolean> {
+    let emitted = false;
+    const emitOnce = () => {
+      if (emitted) return;
+      emitted = true;
+      try {
+        emitMatchFinished(server, roomId, matchId, state, winnerId);
+      } catch (emitErr) {
+        this.logger.warn(
+          `${callerLabel}: MATCH_FINISHED emit failed for ${matchId} after DB commit: ${
+            emitErr instanceof Error ? emitErr.message : String(emitErr)
+          }`,
+        );
+      }
+    };
+    // Emit immediately after DB commit (before Redis invalidations/cleanup) so
+    // a non-owner polling DB FINISHED cannot broadcast disband events first.
+    const finishedMatch = await this.matchService.finishMatch(
+      matchId,
+      winnerId,
+      roomId,
+      isAdminTermination,
+      true,
+      emitOnce,
+    );
+    if (finishedMatch !== null) {
+      emitOnce();
+      return true;
+    }
+    return false;
+  }
+
   private async finalizePersistedMatch(
     matchId: string,
     roomId: string,
@@ -2174,22 +2213,20 @@ export class MatchRoundRunner {
     winnerId: string | null,
     runtimeGen: number,
   ): Promise<void> {
-    // 3. Persist match result to DB (updates room status, cleans memory + Redis).
-    // Pass returnNullOnClaimMiss=true so a concurrent finish (e.g. disband or
-    // recovery retry) that already committed FINISHED prevents duplicate
-    // MATCH_FINISHED emission.
-    const finishedMatch = await this.matchService.finishMatch(
+    // 3. Persist match result to DB (updates room status, cleans memory + Redis)
+    // and broadcast MATCH_FINISHED immediately on DB claim commit.
+    // returnNullOnClaimMiss=true prevents duplicate emission on concurrent finish.
+    const claimed = await this.finishMatchAndEmit(
       matchId,
       winnerId,
       roomId,
       false,
-      true,
+      server,
+      state,
+      "finalizePersistedMatch",
     );
 
-    // 4. Broadcast MATCH_FINISHED only when this caller won the DB claim.
-    if (finishedMatch !== null) {
-      emitMatchFinished(server, roomId, matchId, state, winnerId);
-    } else {
+    if (!claimed) {
       this.logger.warn(
         `finalizePersistedMatch: match ${matchId} finishMatch returned null (already finalized); skipping duplicate MATCH_FINISHED emission`,
       );

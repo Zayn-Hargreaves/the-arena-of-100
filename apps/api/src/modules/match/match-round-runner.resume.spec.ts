@@ -233,6 +233,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       "room-1",
       false,
       true,
+      expect.any(Function),
     );
     expect(callOrder).toEqual([
       "finishMatch",
@@ -280,6 +281,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       "room-1",
       true,
       true,
+      expect.any(Function),
     );
     expect(ownership.release).toHaveBeenCalledWith("match-1");
     expect(disposeCommandStream).toHaveBeenCalledWith("match-1");
@@ -299,6 +301,7 @@ describe("MatchRoundRunner.resumeMatchLoop (B3a)", () => {
       "room-1",
       true,
       true,
+      expect.any(Function),
     );
     expect(ownership.release).toHaveBeenCalledWith("match-1");
     expect(disposeCommandStream).toHaveBeenCalledWith("match-1");

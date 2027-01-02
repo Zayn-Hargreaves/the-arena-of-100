@@ -197,9 +197,10 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
             );
             return "DUPLICATE_SUBMISSION";
           }
+          const currentOwner = this.matchOwnership.currentFence(env.matchId);
           if (
             !this.roundRunner.isMatchFinishing(env.matchId) &&
-            this.matchOwnership.currentFence(env.matchId) == null
+            currentOwner == null
           ) {
             this.logger.warn(
               `handleForceFinishMatch: lost ownership while resolving roomId for ${env.matchId} (RETRY)`,
@@ -228,6 +229,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
                 );
               }
             },
+            currentOwner ?? undefined,
           );
           if (
             finishResult === null &&
@@ -995,7 +997,13 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       return this.forwardForceFinishToOwner(matchId, roomId);
     }
 
-    return this.executeForceFinishOnOwner(matchId, roomId);
+    const ownerSnapshot = this.matchOwnership.getOwnershipSnapshot(matchId);
+    return this.executeForceFinishOnOwner(
+      matchId,
+      roomId,
+      undefined,
+      ownerSnapshot,
+    );
   }
 
   private async isMatchAlreadyFinishedInDb(matchId: string): Promise<boolean> {
@@ -1106,14 +1114,37 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           roomId,
         );
         if (orphanLease === "acquired") {
+          // Evict any stale T0 read-cache SM (e.g. from snapshot requests) so
+          // orphan disband reads canonical Redis state instead of reviving it.
+          this.matchService.evictStateMachine(matchId);
           this.logger.warn(
             `forceFinishMatchForDisband: acquired fenced lease for orphaned match ${matchId} with absent canonical state; executing force-finish`,
           );
-          return this.executeForceFinishOnOwner(matchId, roomId);
+          try {
+            return await this.executeForceFinishOnOwner(matchId, roomId);
+          } catch (err) {
+            if (err instanceof MatchDisbandDeferredError) {
+              throw err;
+            }
+            const reason = err instanceof Error ? err.message : String(err);
+            this.logger.warn(
+              `forceFinishMatchForDisband: orphan force-finish failed for ${matchId}; deferring disband: ${reason}`,
+            );
+            throw new MatchDisbandDeferredError(
+              matchId,
+              `orphan force-finish failed: ${reason}`,
+            );
+          }
         }
-        this.logger.warn(
-          `forceFinishMatchForDisband: orphaned match ${matchId} lease acquire returned ${orphanLease}; deferring disband`,
-        );
+        if (orphanLease === "abort") {
+          this.logger.error(
+            `[ALERT][DISBAND_TOMBSTONED] forceFinishMatchForDisband: orphaned match ${matchId} (room ${roomId}) is tombstoned in Redis while DB is not FINISHED; deferring disband until ops requeues/terminates`,
+          );
+        } else {
+          this.logger.warn(
+            `forceFinishMatchForDisband: orphaned match ${matchId} lease acquire returned ${orphanLease}; deferring disband`,
+          );
+        }
       }
       this.logger.warn(
         `forceFinishMatchForDisband: timed out waiting for owner to finish match ${matchId} (eventId=${env.eventId}); deferring disband`,
@@ -1281,9 +1312,22 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     matchId: string,
     roomId: string,
     onDbFinishCommitted?: (result: FinishResult) => void,
+    initialOwner?: { fence: number; leaseValue: string },
   ): Promise<FinishResult | null> {
     if (this.roundRunner.isMatchFinishing(matchId)) {
       return this.awaitInFlightNaturalFinish(matchId);
+    }
+
+    const ownerBeforeGetSm =
+      initialOwner ?? this.matchOwnership.getOwnershipSnapshot(matchId);
+    if (ownerBeforeGetSm === undefined) {
+      this.logger.warn(
+        `forceFinishMatchForDisband: ownership lost before force-finish for ${matchId}; deferring disband`,
+      );
+      throw new MatchDisbandDeferredError(
+        matchId,
+        "lost ownership before force-finish",
+      );
     }
 
     this.roundRunner.cancelMatchLoop(matchId);
@@ -1298,15 +1342,59 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     let handedOff = false;
     let dbFinished = false;
     let didFencedPersist = false;
-    const ownerBeforeGetSm = this.matchOwnership.getOwnershipSnapshot(matchId);
     const hasOwnershipChanged = (): boolean => {
-      if (ownerBeforeGetSm === undefined) return false;
       const current = this.matchOwnership.getOwnershipSnapshot(matchId);
       return (
         current === undefined ||
         current.fence !== ownerBeforeGetSm.fence ||
         current.leaseValue !== ownerBeforeGetSm.leaseValue
       );
+    };
+    const cleanupUnfinishedOwner = async (context: string): Promise<void> => {
+      if (hasOwnershipChanged()) {
+        if (this.matchOwnership.getOwnershipSnapshot(matchId) === undefined) {
+          this.matchService.evictStateMachine(matchId);
+          try {
+            this.matchCommand.deregisterMatch(matchId);
+          } catch (deregisterErr) {
+            this.logger.warn(
+              `forceFinishMatchForDisband: deregisterMatch failed during ${context} for ${matchId}: ${
+                deregisterErr instanceof Error
+                  ? deregisterErr.message
+                  : String(deregisterErr)
+              }`,
+            );
+          }
+          return;
+        }
+        this.logger.warn(
+          `forceFinishMatchForDisband: ownership changed during ${context} for ${matchId}; skipping cleanup to protect new runtime`,
+        );
+        return;
+      }
+      this.matchService.evictStateMachine(matchId);
+      try {
+        this.matchCommand.deregisterMatch(matchId);
+      } catch (deregisterErr) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: deregisterMatch failed during ${context} for ${matchId}: ${
+            deregisterErr instanceof Error
+              ? deregisterErr.message
+              : String(deregisterErr)
+          }`,
+        );
+      }
+      try {
+        await this.matchOwnership.handoffForRecovery(matchId);
+      } catch (handoffErr) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: handoffForRecovery failed during ${context} for ${matchId}: ${
+            handoffErr instanceof Error
+              ? handoffErr.message
+              : String(handoffErr)
+          }`,
+        );
+      }
     };
     try {
       try {
@@ -1331,31 +1419,9 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
             if (outcome !== "APPLIED") {
               handedOff = true;
               this.logger.warn(
-                `forceFinishMatchForDisband: persistStateMachine returned ${outcome} for match ${matchId}; evicting T0 SM and handing off for recovery without DB finish/stream disposal`,
+                `forceFinishMatchForDisband: persistStateMachine returned ${outcome} for match ${matchId}; handling unfinished cleanup without DB finish/stream disposal`,
               );
-              this.matchService.evictStateMachine(matchId);
-              try {
-                this.matchCommand.deregisterMatch(matchId);
-              } catch (deregisterErr) {
-                this.logger.warn(
-                  `forceFinishMatchForDisband: deregisterMatch failed during ${outcome} handoff for ${matchId}: ${
-                    deregisterErr instanceof Error
-                      ? deregisterErr.message
-                      : String(deregisterErr)
-                  }`,
-                );
-              }
-              try {
-                await this.matchOwnership.handoffForRecovery(matchId);
-              } catch (handoffErr) {
-                this.logger.warn(
-                  `forceFinishMatchForDisband: handoffForRecovery failed during ${outcome} handoff for ${matchId}: ${
-                    handoffErr instanceof Error
-                      ? handoffErr.message
-                      : String(handoffErr)
-                  }`,
-                );
-              }
+              await cleanupUnfinishedOwner(`${outcome} handoff`);
               throw new MatchDisbandDeferredError(matchId);
             }
             didFencedPersist = true;
@@ -1384,6 +1450,9 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       }
       if (hasOwnershipChanged()) {
         handedOff = true;
+        if (this.matchOwnership.getOwnershipSnapshot(matchId) === undefined) {
+          this.matchCommand.deregisterMatch(matchId);
+        }
         this.logger.warn(
           `forceFinishMatchForDisband: ownership changed while awaiting state machine for ${matchId}; aborting DB finish and stream disposal`,
         );
@@ -1396,6 +1465,9 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
         const stillOwned = await this.matchOwnership.assertOwnership(matchId);
         if (!stillOwned || hasOwnershipChanged()) {
           handedOff = true;
+          if (this.matchOwnership.getOwnershipSnapshot(matchId) === undefined) {
+            this.matchCommand.deregisterMatch(matchId);
+          }
           this.logger.warn(
             `forceFinishMatchForDisband: lease no longer held before finishMatch for ${matchId}; aborting DB finish and stream disposal`,
           );
@@ -1484,29 +1556,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
             );
           }
         } else {
-          this.matchService.evictStateMachine(matchId);
-          try {
-            this.matchCommand.deregisterMatch(matchId);
-          } catch (deregisterErr) {
-            this.logger.warn(
-              `forceFinishMatchForDisband: deregisterMatch failed during error handoff for ${matchId}: ${
-                deregisterErr instanceof Error
-                  ? deregisterErr.message
-                  : String(deregisterErr)
-              }`,
-            );
-          }
-          try {
-            await this.matchOwnership.handoffForRecovery(matchId);
-          } catch (handoffErr) {
-            this.logger.warn(
-              `forceFinishMatchForDisband: handoffForRecovery failed during error handoff for ${matchId}: ${
-                handoffErr instanceof Error
-                  ? handoffErr.message
-                  : String(handoffErr)
-              }`,
-            );
-          }
+          await cleanupUnfinishedOwner("error handoff");
         }
       }
     }

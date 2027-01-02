@@ -43,6 +43,8 @@ export const HEARTBEAT_MS = 5000;
 export const ORPHAN_SWEEP_MS = 5000;
 /** Max resume/hydrate retries before a match is dead-lettered (B3b). */
 export const RECOVERY_MAX_RETRIES = 5;
+/** Cooldown between orphan-sweep attempts when Redis state is absent while DB is not FINISHED. */
+export const MISSING_STATE_RETRY_COOLDOWN_MS = 60_000;
 /** Bounded renew attempts at a mutating boundary (assertOwnership) before an
  *  UNAVAILABLE renewal is treated as unrecoverable and the match is relinquished
  *  for failover. */
@@ -84,6 +86,7 @@ interface RecoveryDeps {
 interface RetryContext {
   count: number;
   timer: ReturnType<typeof setTimeout> | null;
+  onExhausted?: "dead-letter" | "handoff";
 }
 
 @Injectable()
@@ -105,6 +108,8 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
   private readonly recovering = new Set<string>();
   // Per-match exponential-backoff retry state.
   private readonly retries = new Map<string, RetryContext>();
+  // Cooldown deadlines for matches whose Redis state is absent while DB is not FINISHED.
+  private readonly missingStateCooldownUntil = new Map<string, number>();
 
   constructor(
     private readonly redis: RedisService,
@@ -135,6 +140,7 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
       if (ctx.timer) clearTimeout(ctx.timer);
     }
     this.retries.clear();
+    this.missingStateCooldownUntil.clear();
   }
 
   /** Wire the runner GameLoopService owns so the heartbeat can cancel a
@@ -661,6 +667,12 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     this.isSweeping = true;
     const server = this.server;
     try {
+      const now = Date.now();
+      for (const [id, until] of this.missingStateCooldownUntil) {
+        if (now >= until) {
+          this.missingStateCooldownUntil.delete(id);
+        }
+      }
       const matchIds = await listActiveMatchIds(this.redis);
       await Promise.all(
         matchIds
@@ -690,6 +702,11 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     server: Server,
   ): Promise<void> {
     if (this.recovering.has(matchId) || !this.recovery) return;
+    const cooldownUntil = this.missingStateCooldownUntil.get(matchId);
+    if (cooldownUntil !== undefined) {
+      if (Date.now() < cooldownUntil) return;
+      this.missingStateCooldownUntil.delete(matchId);
+    }
     this.recovering.add(matchId);
     try {
       const leaseResult = await this.ensureRecoveryLease(matchId, server);
@@ -715,8 +732,12 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
             return;
           }
           if (!dbFinished) {
+            this.missingStateCooldownUntil.set(
+              matchId,
+              Date.now() + MISSING_STATE_RETRY_COOLDOWN_MS,
+            );
             this.logger.warn(
-              `attemptRecovery: match ${matchId} has no canonical Redis state while DB is not FINISHED; deferring tombstone and preserving match:active`,
+              `attemptRecovery: match ${matchId} has no canonical Redis state while DB is not FINISHED; deferring tombstone and preserving match:active (cooldown ${MISSING_STATE_RETRY_COOLDOWN_MS}ms)`,
             );
             this.clearRecoveryRetry(matchId);
             await this.handoffForRecovery(matchId);
@@ -809,7 +830,13 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     // Hydrate the canonical state. A recoverable Redis/hydrate failure keeps
     // the lease (heartbeat renews it) and retries; it must NOT clean the index.
     try {
-      return await this.recovery!.getStateMachine(matchId);
+      const sm = await this.recovery!.getStateMachine(matchId);
+      if (sm) {
+        this.missingStateCooldownUntil.delete(matchId);
+        const ctx = this.retries.get(matchId);
+        if (ctx) delete ctx.onExhausted;
+      }
+      return sm;
     } catch (err) {
       this.logger.warn(
         `attemptRecovery: hydrate failed for ${matchId} (retrying, match:active preserved): ${
@@ -1013,6 +1040,7 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     }
     this.owned.delete(matchId);
     this.clearRecoveryRetry(matchId);
+    this.missingStateCooldownUntil.delete(matchId);
   }
 
   /**
@@ -1026,9 +1054,16 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     opts?: { onExhausted?: "dead-letter" | "handoff" },
   ): void {
     const ctx = this.retries.get(matchId) ?? { count: 0, timer: null };
-    if (ctx.timer) return; // already scheduled
+    if (opts?.onExhausted) {
+      ctx.onExhausted = opts.onExhausted;
+    }
+    if (ctx.timer) {
+      this.retries.set(matchId, ctx);
+      return; // already scheduled
+    }
+    const onExhausted = opts?.onExhausted ?? ctx.onExhausted;
     if (ctx.count >= RECOVERY_MAX_RETRIES) {
-      if (opts?.onExhausted === "handoff") {
+      if (onExhausted === "handoff") {
         this.logger.warn(
           `attemptRecovery: DB terminal check exhausted ${RECOVERY_MAX_RETRIES} retries for ${matchId}; handing off non-terminally without tombstone (match:active preserved)`,
         );

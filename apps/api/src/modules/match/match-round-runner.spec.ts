@@ -630,6 +630,7 @@ describe("MatchRoundRunner", () => {
       "room-1",
       false,
       true,
+      expect.any(Function),
     );
 
     // Check that state was persisted
@@ -1808,6 +1809,7 @@ describe("MatchRoundRunner", () => {
         "room-1",
         false,
         true,
+        expect.any(Function),
       );
 
       // MATCH_FINISHED wire payload carries the explicit null
@@ -5043,6 +5045,7 @@ describe("MatchRoundRunner", () => {
         "room-1",
         false,
         true,
+        expect.any(Function),
       );
       expect(emit).toHaveBeenCalledWith(
         ServerEvent.MATCH_FINISHED,
@@ -5085,11 +5088,65 @@ describe("MatchRoundRunner", () => {
         "room-1",
         false,
         true,
+        expect.any(Function),
       );
       expect(emit).not.toHaveBeenCalledWith(
         ServerEvent.MATCH_FINISHED,
         expect.anything(),
       );
+    });
+
+    it("finalizePersistedMatch emits MATCH_FINISHED once inside onClaimCommitted before finishMatch cleanup settles", async () => {
+      const order: string[] = [];
+      const emit = vi.fn((event: string) => {
+        if (event === ServerEvent.MATCH_FINISHED) {
+          order.push("emit");
+        }
+      });
+      const server = { to: vi.fn(() => ({ emit })) } as unknown as Server;
+
+      stateMachine.transition(MatchStatus.COUNTDOWN);
+      stateMachine.transition(MatchStatus.ROUND_ACTIVE);
+      stateMachine.transition(MatchStatus.ROUND_EVALUATING);
+      stateMachine.transition(MatchStatus.ROUND_RESULT);
+      vi.mocked(matchService.getStateMachine).mockResolvedValue(stateMachine);
+      vi.mocked(matchService.persistStateMachine).mockResolvedValue("APPLIED");
+      let resolveFinish!: () => void;
+      vi.mocked(matchService.finishMatch).mockImplementationOnce(
+        async (
+          id,
+          winnerId,
+          _roomId,
+          _isAdmin,
+          _returnNull,
+          onClaimCommitted,
+        ) => {
+          onClaimCommitted?.({
+            id,
+            winnerId,
+            endedAt: new Date(1700000000000),
+          });
+          await new Promise<void>((resolve) => {
+            resolveFinish = () => {
+              order.push("finishResolved");
+              resolve();
+            };
+          });
+          return { id, winnerId, endedAt: new Date(1700000000000) } as never;
+        },
+      );
+
+      const finishTask = (runner as any).finishMatchLoop(
+        "match-1",
+        "room-1",
+        server,
+      );
+      await vi.waitFor(() => expect(order).toEqual(["emit"]));
+      resolveFinish();
+      await finishTask;
+
+      expect(order).toEqual(["emit", "finishResolved"]);
+      expect(emit).toHaveBeenCalledTimes(1);
     });
 
     it("schedulePhaseRetry skips eviction and handoff on retry exhaustion when finish is in flight", () => {

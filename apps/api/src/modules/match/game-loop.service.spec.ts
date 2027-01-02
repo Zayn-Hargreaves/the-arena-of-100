@@ -147,7 +147,9 @@ describe("GameLoopService", () => {
       // B2c additions.
       setRoundRunner: vi.fn(),
       assertOwnership: vi.fn().mockResolvedValue(true),
-      getOwnershipSnapshot: vi.fn().mockReturnValue(undefined),
+      getOwnershipSnapshot: vi
+        .fn()
+        .mockReturnValue({ fence: 1, leaseValue: "node-a:1" }),
       currentFence: vi.fn().mockReturnValue(null),
       computeMaxSkew: vi.fn().mockResolvedValue(0),
       // B3b additions (boot/orphan recovery wiring).
@@ -1421,6 +1423,95 @@ describe("GameLoopService", () => {
         expect(ownership.release).not.toHaveBeenCalled();
       });
 
+      it("skips evict/deregister/handoff when ownership moved to a new lease during persistStateMachine RETRY", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
+          .mockReturnValue({ fence: 6, leaseValue: "node-b:6" });
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+          getState: vi
+            .fn()
+            .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
+        });
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("RETRY");
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-retry-reacq", "r-1"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(matchService.evictStateMachine).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+      });
+
+      it("evicts T0 SM and deregisters without handoff when lease is gone during persistStateMachine RETRY", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
+          .mockReturnValue(undefined);
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+          getState: vi
+            .fn()
+            .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
+        });
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("RETRY");
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-retry-lost", "r-1"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+          "m-retry-lost",
+        );
+        expect(matchCommand.deregisterMatch).toHaveBeenCalledWith(
+          "m-retry-lost",
+        );
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+      });
+
+      it("skips evict/deregister/handoff when ownership moved to a new lease during failing finishMatch", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        let currentOwner = { fence: 5, leaseValue: "node-a:5" };
+        ownership.getOwnershipSnapshot.mockImplementation(() => currentOwner);
+        matchService.getStateMachine = vi.fn().mockResolvedValue({
+          canTransition: vi.fn().mockReturnValue(true),
+          transition: vi.fn(),
+          finishMatch: vi.fn(),
+          getState: vi
+            .fn()
+            .mockReturnValue({ status: "ROUND_ACTIVE", currentRoundNo: 2 }),
+        });
+        matchService.persistStateMachine = vi.fn().mockResolvedValue("APPLIED");
+        matchService.finishMatch = vi.fn().mockImplementationOnce(async () => {
+          currentOwner = { fence: 6, leaseValue: "node-b:6" };
+          throw new Error("DB write failed");
+        });
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-db-fail-reacq", "r-1"),
+        ).rejects.toThrow("DB write failed");
+
+        expect(matchService.evictStateMachine).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        expect(ownership.release).not.toHaveBeenCalled();
+      });
+
       it("non-owner forwards force_finish_match via MatchCommandService, waits for DB FINISHED, and returns null without local mutation", async () => {
         const { svc } = buildService();
         const ownership = (svc as any).matchOwnership;
@@ -1521,6 +1612,60 @@ describe("GameLoopService", () => {
         }
       });
 
+      it("defers disband without cancelling loop or mutating DB when ownership snapshot is already missing on entry", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        const runner = (svc as any).roundRunner;
+        const cancelSpy = vi.spyOn(runner, "cancelMatchLoop");
+        ownership.isOwner.mockReturnValue(true);
+        ownership.getOwnershipSnapshot.mockReturnValue(undefined);
+        matchService.getStateMachine = vi.fn();
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-no-snap", "r-no-snap"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(cancelSpy).not.toHaveBeenCalled();
+        expect(matchService.getStateMachine).not.toHaveBeenCalled();
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+      });
+
+      it("non-owner logs alert and defers disband when orphaned match is tombstoned (abort)", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc } = buildService();
+          const ownership = (svc as any).matchOwnership;
+          const prisma = (svc as any).prisma;
+          const errorSpy = vi
+            .spyOn((svc as any).logger, "error")
+            .mockImplementation(() => undefined);
+          ownership.isOwner.mockReturnValue(false);
+          ownership.acquireForOrphanDisband.mockResolvedValueOnce("abort");
+          prisma.match.findUnique = vi
+            .fn()
+            .mockResolvedValue({ status: "ROUND_ACTIVE" });
+
+          const task = svc.forceFinishMatchForDisband(
+            "m-tombstoned",
+            "r-tombstoned",
+          );
+          const assertion = expect(task).rejects.toThrow(
+            MatchDisbandDeferredError,
+          );
+          await vi.advanceTimersByTimeAsync(2_100);
+          await assertion;
+
+          expect(errorSpy).toHaveBeenCalledWith(
+            expect.stringContaining("[ALERT][DISBAND_TOMBSTONED]"),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("non-owner acquires fenced lease and force-finishes orphaned match when canonical state and lease are absent", async () => {
         vi.useFakeTimers();
         try {
@@ -1552,6 +1697,15 @@ describe("GameLoopService", () => {
             "m-orphan",
             "r-orphan",
           );
+          expect(matchService.evictStateMachine).toHaveBeenCalledWith(
+            "m-orphan",
+          );
+          expect(
+            vi.mocked(matchService.evictStateMachine).mock
+              .invocationCallOrder[0],
+          ).toBeLessThan(
+            vi.mocked(matchService.getStateMachine).mock.invocationCallOrder[0],
+          );
           expect(ownership.assertOwnership).toHaveBeenCalledWith("m-orphan");
           expect(matchService.finishMatch).toHaveBeenCalledWith(
             "m-orphan",
@@ -1572,6 +1726,40 @@ describe("GameLoopService", () => {
         }
       });
 
+      it("non-owner wraps transient orphan force-finish errors as MatchDisbandDeferredError", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc, redis } = buildService();
+          const ownership = (svc as any).matchOwnership;
+          const prisma = (svc as any).prisma;
+          ownership.isOwner.mockReturnValue(false);
+          ownership.acquireForOrphanDisband.mockResolvedValueOnce("acquired");
+          prisma.match.findUnique = vi
+            .fn()
+            .mockResolvedValue({ status: "ROUND_ACTIVE" });
+          vi.spyOn(redis, "get").mockResolvedValueOnce(null);
+          matchService.getStateMachine = vi
+            .fn()
+            .mockRejectedValueOnce(new Error("redis hydrate timeout"));
+          matchService.finishMatch = vi.fn();
+
+          const task = svc.forceFinishMatchForDisband(
+            "m-orphan-err",
+            "r-orphan-err",
+          );
+          const assertion = expect(task).rejects.toThrow(
+            MatchDisbandDeferredError,
+          );
+          await vi.advanceTimersByTimeAsync(2_100);
+          await assertion;
+
+          expect(matchService.finishMatch).not.toHaveBeenCalled();
+          expect(ownership.release).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("aborts finishMatch and stream disposal when lease is lost while awaiting getStateMachine() returning undefined", async () => {
         const { svc } = buildService();
         const ownership = (svc as any).matchOwnership;
@@ -1579,7 +1767,8 @@ describe("GameLoopService", () => {
         ownership.isOwner.mockReturnValue(true);
         ownership.getOwnershipSnapshot
           .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
-          .mockReturnValue({ fence: 5, leaseValue: "node-a:5" });
+          .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
+          .mockReturnValue(undefined);
         ownership.assertOwnership.mockResolvedValueOnce(false);
         matchService.getStateMachine = vi.fn().mockResolvedValue(undefined);
         matchService.finishMatch = vi.fn();
@@ -1591,7 +1780,7 @@ describe("GameLoopService", () => {
         expect(ownership.assertOwnership).toHaveBeenCalledWith("m-lost-sm");
         expect(matchService.finishMatch).not.toHaveBeenCalled();
         expect(matchCommand.disposeStream).not.toHaveBeenCalled();
-        expect(matchCommand.deregisterMatch).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).toHaveBeenCalledWith("m-lost-sm");
         expect(ownership.release).not.toHaveBeenCalled();
         expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
       });
@@ -1603,7 +1792,7 @@ describe("GameLoopService", () => {
         ownership.isOwner.mockReturnValue(true);
         ownership.getOwnershipSnapshot
           .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
-          .mockReturnValueOnce({ fence: 6, leaseValue: "node-b:6" });
+          .mockReturnValue({ fence: 6, leaseValue: "node-b:6" });
         matchService.getStateMachine = vi.fn().mockResolvedValue(undefined);
         matchService.finishMatch = vi.fn();
 
@@ -1613,6 +1802,7 @@ describe("GameLoopService", () => {
 
         expect(matchService.finishMatch).not.toHaveBeenCalled();
         expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).not.toHaveBeenCalled();
         expect(ownership.release).not.toHaveBeenCalled();
         expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
       });
@@ -1676,6 +1866,10 @@ describe("GameLoopService", () => {
         const ownership = (svc as any).matchOwnership;
         const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
         ownership.currentFence.mockReturnValue({
+          fence: 7,
+          leaseValue: "node-a:7",
+        });
+        ownership.getOwnershipSnapshot.mockReturnValue({
           fence: 7,
           leaseValue: "node-a:7",
         });
@@ -1853,6 +2047,10 @@ describe("GameLoopService", () => {
           fence: 2,
           leaseValue: "node-a:2",
         });
+        ownership.getOwnershipSnapshot.mockReturnValue({
+          fence: 2,
+          leaseValue: "node-a:2",
+        });
         matchService.getStateMachine = vi.fn().mockResolvedValueOnce({
           getState: vi.fn().mockReturnValue({ status: "ROUND_ACTIVE" }),
           canTransition: vi.fn().mockReturnValue(true),
@@ -1880,6 +2078,10 @@ describe("GameLoopService", () => {
           fence: 2,
           leaseValue: "node-a:2",
         });
+        ownership.getOwnershipSnapshot.mockReturnValue({
+          fence: 2,
+          leaseValue: "node-a:2",
+        });
         matchService.getStateMachine = vi.fn().mockResolvedValueOnce(null);
         matchService.finishMatch = vi.fn().mockResolvedValueOnce(null);
         (svc as any).prisma.match.findUnique = vi
@@ -1901,6 +2103,10 @@ describe("GameLoopService", () => {
         const ownership = (svc as any).matchOwnership;
         const sideEffects = matchCommand.setSideEffects.mock.calls[0][0];
         ownership.currentFence.mockReturnValue({
+          fence: 3,
+          leaseValue: "node-a:3",
+        });
+        ownership.getOwnershipSnapshot.mockReturnValue({
           fence: 3,
           leaseValue: "node-a:3",
         });

@@ -1092,6 +1092,15 @@ describe("RedisService", () => {
       await expect(service.xadd("match:cmd:m1", "{}", 86_400)).resolves.toBe(
         "8-0",
       );
+
+      // Missing/null XADD id in pipeline reply must throw instead of returning "null".
+      pipe.exec.mockResolvedValueOnce([
+        [null, null],
+        [null, 1],
+      ]);
+      await expect(service.xadd("match:cmd:m1", "{}", 86_400)).rejects.toThrow(
+        "xadd pipeline returned empty id",
+      );
     });
 
     it("xreadgroup uses a dedicated duplicate() connection, not the shared client", async () => {

@@ -20,7 +20,10 @@ import {
   markCompensationJoinRequestTimedOut,
   markRoomNeedsCompensation,
   trackCompensationJoinRequest,
+  type AuthWaitTimeoutControl,
 } from "./socket-store.state-maps";
+
+export type { AuthWaitTimeoutControl };
 
 export const SOCKET_NOT_CONNECTED_MESSAGE = "Socket not connected";
 export const JOIN_ROOM_TIMEOUT_MS = 8000;
@@ -276,11 +279,6 @@ export function recoverOrClearCompensatedRoom(
   clearTopicVoteState();
   clearCardCommandState();
   set(clearState);
-}
-
-export interface AuthWaitTimeoutControl {
-  pause: () => void;
-  restart: () => void;
 }
 
 export function waitForAuthAck(

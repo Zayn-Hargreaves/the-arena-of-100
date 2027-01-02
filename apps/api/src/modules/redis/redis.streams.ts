@@ -270,6 +270,9 @@ export async function xadd(
     }
     const [xaddErr, id] = results[0];
     if (xaddErr) throw xaddErr;
+    if (id == null) {
+      throw new Error(`xadd pipeline returned empty id for ${stream}`);
+    }
     const expireErr = results[1]?.[0];
     if (expireErr) {
       redis
