@@ -5191,7 +5191,7 @@ describe("MatchRoundRunner", () => {
       const handoffSpy = vi
         .spyOn((runner as any).ownership, "handoffForRecovery")
         .mockResolvedValue(undefined);
-      vi.mocked(matchService.getStateMachine).mockResolvedValue(null);
+      vi.mocked(matchService.getStateMachine).mockResolvedValue(undefined);
 
       // Case 1: checkMatchEnd
       (runner as any).timers.markPendingFinalize("match-1", genA);

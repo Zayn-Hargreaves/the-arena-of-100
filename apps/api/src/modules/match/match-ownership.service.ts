@@ -71,6 +71,7 @@ interface RelinquishTarget {
 interface RecoveryDeps {
   getStateMachine(matchId: string): Promise<MatchStateMachine | undefined>;
   getRoomIdByMatchId(matchId: string): Promise<string | undefined>;
+  isMatchFinishedInDb?(matchId: string): Promise<boolean>;
   resumeMatchLoop(
     matchId: string,
     hydratedSm: MatchStateMachine,
@@ -698,6 +699,30 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
       const smResult = await this.hydrateRecoveryState(matchId, server);
       if (smResult === "RETRY") return;
       if (!smResult) {
+        if (this.recovery.isMatchFinishedInDb) {
+          let dbFinished: boolean;
+          try {
+            dbFinished = await this.recovery.isMatchFinishedInDb(matchId);
+          } catch (err) {
+            this.logger.warn(
+              `attemptRecovery: DB terminal check failed for ${matchId} (scheduling retry, tombstone deferred): ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            this.scheduleRecoveryRetry(matchId, server, {
+              onExhausted: "handoff",
+            });
+            return;
+          }
+          if (!dbFinished) {
+            this.logger.warn(
+              `attemptRecovery: match ${matchId} has no canonical Redis state while DB is not FINISHED; deferring tombstone and preserving match:active`,
+            );
+            this.clearRecoveryRetry(matchId);
+            await this.handoffForRecovery(matchId);
+            return;
+          }
+        }
         await this.finalizeTerminal(matchId, "cleaned");
         return;
       }
@@ -858,6 +883,25 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Attempt a fenced, tombstone-aware lease acquisition so a non-owner handling
+   * host-stale disband can terminalize an orphaned match whose canonical state
+   * is confirmed absent. Records `roomId` on local ownership when acquired.
+   */
+  async acquireForOrphanDisband(
+    matchId: string,
+    roomId: string,
+  ): Promise<"acquired" | "held" | "abort"> {
+    const outcome = await this.acquireForRecovery(matchId);
+    if (outcome === "acquired") {
+      const entry = this.owned.get(matchId);
+      if (entry) {
+        this.owned.set(matchId, { ...entry, roomId });
+      }
+    }
+    return outcome;
+  }
+
+  /**
    * Acquire the lease for recovery via the tombstone-aware primitive. Records
    * ownership (roomId filled in later) on success. Returns:
    *   - "acquired": lease held (this.owned updated);
@@ -971,11 +1015,27 @@ export class MatchOwnershipService implements OnModuleInit, OnModuleDestroy {
     this.clearRecoveryRetry(matchId);
   }
 
-  /** Schedule a backoff retry, or dead-letter the match once retries exhaust. */
-  private scheduleRecoveryRetry(matchId: string, server: Server): void {
+  /**
+   * Schedule a backoff retry. By default, exhausting retries dead-letters the
+   * match; callers whose terminal DB status is still unknown pass
+   * `onExhausted: "handoff"` to release ownership without tombstoning.
+   */
+  private scheduleRecoveryRetry(
+    matchId: string,
+    server: Server,
+    opts?: { onExhausted?: "dead-letter" | "handoff" },
+  ): void {
     const ctx = this.retries.get(matchId) ?? { count: 0, timer: null };
     if (ctx.timer) return; // already scheduled
     if (ctx.count >= RECOVERY_MAX_RETRIES) {
+      if (opts?.onExhausted === "handoff") {
+        this.logger.warn(
+          `attemptRecovery: DB terminal check exhausted ${RECOVERY_MAX_RETRIES} retries for ${matchId}; handing off non-terminally without tombstone (match:active preserved)`,
+        );
+        this.clearRecoveryRetry(matchId);
+        void this.handoffForRecovery(matchId);
+        return;
+      }
       this.logger.error(
         `[ALERT][RECOVERY_ABORTED] match ${matchId} failed recovery after ${RECOVERY_MAX_RETRIES} retries; dead-lettering`,
       );

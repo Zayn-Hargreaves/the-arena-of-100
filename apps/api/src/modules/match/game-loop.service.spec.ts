@@ -138,6 +138,7 @@ describe("GameLoopService", () => {
   function createMockMatchOwnership() {
     return {
       acquireOnLaunch: vi.fn().mockResolvedValue(true),
+      acquireForOrphanDisband: vi.fn().mockResolvedValue("held"),
       release: vi.fn().mockResolvedValue(undefined),
       handoffForRecovery: vi.fn().mockResolvedValue(undefined),
       getOwnedMatchIds: vi.fn().mockReturnValue([]),
@@ -1510,7 +1511,136 @@ describe("GameLoopService", () => {
           await assertion;
 
           expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+          expect(ownership.acquireForOrphanDisband).toHaveBeenCalledWith(
+            "m-timeout",
+            "r-timeout",
+          );
           expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("non-owner acquires fenced lease and force-finishes orphaned match when canonical state and lease are absent", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc, redis } = buildService();
+          const ownership = (svc as any).matchOwnership;
+          const matchCommand = (svc as any).matchCommand;
+          const prisma = (svc as any).prisma;
+          const endedAt = new Date(1700000000000);
+          ownership.isOwner.mockReturnValue(false);
+          ownership.acquireForOrphanDisband.mockResolvedValueOnce("acquired");
+          prisma.match.findUnique = vi
+            .fn()
+            .mockResolvedValue({ status: "ROUND_ACTIVE" });
+          vi.spyOn(redis, "get").mockResolvedValueOnce(null);
+          matchService.getStateMachine = vi.fn().mockResolvedValue(undefined);
+          matchService.finishMatch = vi.fn().mockResolvedValue({
+            id: "m-orphan",
+            winnerId: null,
+            endedAt,
+          });
+
+          const task = svc.forceFinishMatchForDisband("m-orphan", "r-orphan");
+          await vi.advanceTimersByTimeAsync(2_100);
+          const result = await task;
+
+          expect(matchCommand.forward).toHaveBeenCalledTimes(1);
+          expect(redis.get).toHaveBeenCalledWith("match:state:m-orphan");
+          expect(ownership.acquireForOrphanDisband).toHaveBeenCalledWith(
+            "m-orphan",
+            "r-orphan",
+          );
+          expect(ownership.assertOwnership).toHaveBeenCalledWith("m-orphan");
+          expect(matchService.finishMatch).toHaveBeenCalledWith(
+            "m-orphan",
+            null,
+            "r-orphan",
+            true,
+            true,
+          );
+          expect(ownership.release).toHaveBeenCalledWith("m-orphan");
+          expect(result).toEqual({
+            matchId: "m-orphan",
+            winnerId: null,
+            totalRounds: 0,
+            finishedAt: endedAt,
+          });
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("aborts finishMatch and stream disposal when lease is lost while awaiting getStateMachine() returning undefined", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        ownership.isOwner.mockReturnValue(true);
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
+          .mockReturnValue({ fence: 5, leaseValue: "node-a:5" });
+        ownership.assertOwnership.mockResolvedValueOnce(false);
+        matchService.getStateMachine = vi.fn().mockResolvedValue(undefined);
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-lost-sm", "r-lost-sm"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(ownership.assertOwnership).toHaveBeenCalledWith("m-lost-sm");
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(matchCommand.deregisterMatch).not.toHaveBeenCalled();
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+      });
+
+      it("aborts finishMatch and stream disposal when ownership snapshot changes while awaiting getStateMachine() returning undefined", async () => {
+        const { svc } = buildService();
+        const ownership = (svc as any).matchOwnership;
+        const matchCommand = (svc as any).matchCommand;
+        ownership.isOwner.mockReturnValue(true);
+        ownership.getOwnershipSnapshot
+          .mockReturnValueOnce({ fence: 5, leaseValue: "node-a:5" })
+          .mockReturnValueOnce({ fence: 6, leaseValue: "node-b:6" });
+        matchService.getStateMachine = vi.fn().mockResolvedValue(undefined);
+        matchService.finishMatch = vi.fn();
+
+        await expect(
+          svc.forceFinishMatchForDisband("m-fence-sm", "r-fence-sm"),
+        ).rejects.toThrow(MatchDisbandDeferredError);
+
+        expect(matchService.finishMatch).not.toHaveBeenCalled();
+        expect(matchCommand.disposeStream).not.toHaveBeenCalled();
+        expect(ownership.release).not.toHaveBeenCalled();
+        expect(ownership.handoffForRecovery).not.toHaveBeenCalled();
+      });
+
+      it("non-owner does not acquire orphan lease when canonical state still exists after timeout", async () => {
+        vi.useFakeTimers();
+        try {
+          const { svc, redis } = buildService();
+          const ownership = (svc as any).matchOwnership;
+          const prisma = (svc as any).prisma;
+          ownership.isOwner.mockReturnValue(false);
+          prisma.match.findUnique = vi
+            .fn()
+            .mockResolvedValue({ status: "ROUND_ACTIVE" });
+          vi.spyOn(redis, "get").mockResolvedValueOnce(
+            '{"status":"ROUND_ACTIVE"}',
+          );
+          matchService.finishMatch = vi.fn();
+
+          const task = svc.forceFinishMatchForDisband("m-live-orphan", "r-1");
+          const assertion = expect(task).rejects.toThrow(
+            MatchDisbandDeferredError,
+          );
+          await vi.advanceTimersByTimeAsync(2_100);
+          await assertion;
+
+          expect(ownership.acquireForOrphanDisband).not.toHaveBeenCalled();
+          expect(matchService.finishMatch).not.toHaveBeenCalled();
         } finally {
           vi.useRealTimers();
         }

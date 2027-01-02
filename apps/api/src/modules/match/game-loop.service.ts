@@ -13,7 +13,7 @@ import {
   ErrorCode,
   ServerEvent,
 } from "@arena/shared";
-import { MatchService } from "./match.service";
+import { MatchService, stateKey } from "./match.service";
 import { QuestionService } from "../question/question.service";
 import { RoomService } from "../room/room.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -258,6 +258,8 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     this.matchOwnership.setRecoveryDeps({
       getStateMachine: (matchId) => matchService.getStateMachine(matchId),
       getRoomIdByMatchId: (matchId) => matchService.getRoomIdByMatchId(matchId),
+      isMatchFinishedInDb: (matchId) =>
+        this.isMatchAlreadyFinishedInDb(matchId),
       resumeMatchLoop: async (matchId, hydratedSm, roomId, server) => {
         // B4b: register the owner command consumer on takeover so forwarded
         // answers (incl. any XAUTOCLAIM'd during the failover gap) are drained.
@@ -990,7 +992,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (!this.matchOwnership.isOwner(matchId)) {
-      return this.forwardForceFinishToOwner(matchId);
+      return this.forwardForceFinishToOwner(matchId, roomId);
     }
 
     return this.executeForceFinishOnOwner(matchId, roomId);
@@ -1025,7 +1027,10 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async forwardForceFinishToOwner(matchId: string): Promise<null> {
+  private async forwardForceFinishToOwner(
+    matchId: string,
+    roomId: string,
+  ): Promise<FinishResult | null> {
     let alreadyFinished: boolean;
     try {
       alreadyFinished = await this.isMatchAlreadyFinishedInDb(matchId);
@@ -1081,6 +1086,35 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
       );
     }
     if (!confirmed) {
+      let stateJson: string | null;
+      try {
+        stateJson = await this.redis.get(stateKey(matchId));
+      } catch (err) {
+        this.logger.warn(
+          `forceFinishMatchForDisband: canonical state check failed after forward timeout for ${matchId}; deferring disband: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "timed out waiting for owner and failed to check canonical state",
+        );
+      }
+      if (stateJson === null) {
+        const orphanLease = await this.matchOwnership.acquireForOrphanDisband(
+          matchId,
+          roomId,
+        );
+        if (orphanLease === "acquired") {
+          this.logger.warn(
+            `forceFinishMatchForDisband: acquired fenced lease for orphaned match ${matchId} with absent canonical state; executing force-finish`,
+          );
+          return this.executeForceFinishOnOwner(matchId, roomId);
+        }
+        this.logger.warn(
+          `forceFinishMatchForDisband: orphaned match ${matchId} lease acquire returned ${orphanLease}; deferring disband`,
+        );
+      }
       this.logger.warn(
         `forceFinishMatchForDisband: timed out waiting for owner to finish match ${matchId} (eventId=${env.eventId}); deferring disband`,
       );
@@ -1263,6 +1297,17 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
     let isAdminTermination = true;
     let handedOff = false;
     let dbFinished = false;
+    let didFencedPersist = false;
+    const ownerBeforeGetSm = this.matchOwnership.getOwnershipSnapshot(matchId);
+    const hasOwnershipChanged = (): boolean => {
+      if (ownerBeforeGetSm === undefined) return false;
+      const current = this.matchOwnership.getOwnershipSnapshot(matchId);
+      return (
+        current === undefined ||
+        current.fence !== ownerBeforeGetSm.fence ||
+        current.leaseValue !== ownerBeforeGetSm.leaseValue
+      );
+    };
     try {
       try {
         const stateMachine = await this.matchService.getStateMachine(matchId);
@@ -1313,6 +1358,7 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
               }
               throw new MatchDisbandDeferredError(matchId);
             }
+            didFencedPersist = true;
           }
           totalRounds = stateMachine.getState().currentRoundNo;
         }
@@ -1326,6 +1372,42 @@ export class GameLoopService implements OnModuleInit, OnModuleDestroy {
           }`,
         );
         throw error;
+      }
+
+      // Re-check cancel/phase and lease identity after await getStateMachine()
+      // (especially when it returned undefined or FINISHED and skipped
+      // persistStateMachine) so a stale node never writes DB or disposes the
+      // new owner's stream.
+      if (this.roundRunner.isMatchFinishing(matchId)) {
+        handedOff = true;
+        return await this.awaitInFlightNaturalFinish(matchId);
+      }
+      if (hasOwnershipChanged()) {
+        handedOff = true;
+        this.logger.warn(
+          `forceFinishMatchForDisband: ownership changed while awaiting state machine for ${matchId}; aborting DB finish and stream disposal`,
+        );
+        throw new MatchDisbandDeferredError(
+          matchId,
+          "lost ownership before finishMatch",
+        );
+      }
+      if (!didFencedPersist) {
+        const stillOwned = await this.matchOwnership.assertOwnership(matchId);
+        if (!stillOwned || hasOwnershipChanged()) {
+          handedOff = true;
+          this.logger.warn(
+            `forceFinishMatchForDisband: lease no longer held before finishMatch for ${matchId}; aborting DB finish and stream disposal`,
+          );
+          throw new MatchDisbandDeferredError(
+            matchId,
+            "lost ownership before finishMatch",
+          );
+        }
+        if (this.roundRunner.isMatchFinishing(matchId)) {
+          handedOff = true;
+          return await this.awaitInFlightNaturalFinish(matchId);
+        }
       }
 
       try {

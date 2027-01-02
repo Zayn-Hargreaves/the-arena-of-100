@@ -371,11 +371,12 @@ export function waitForAuthAck(
     };
 
     const armAuthTimeout = () => {
-      if (settled || paused || timeoutId !== null) return;
+      if (settled) return;
       if (connectTimeoutId !== null) {
         clearTimeout(connectTimeoutId);
         connectTimeoutId = null;
       }
+      if (paused || timeoutId !== null) return;
       timeoutId = setTimeout(() => {
         fail("Authentication timed out");
       }, AUTH_TIMEOUT_MS);

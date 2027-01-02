@@ -1193,10 +1193,17 @@ export class MatchService implements OnModuleDestroy {
   }
 
   // Get match by ID (with short-lived Redis cache to prevent DB connection spikes)
-  async getMatch(matchId: string): Promise<MatchWithDetails> {
+  async getMatch(
+    matchId: string,
+    options?: { bypassCacheIfNotFinished?: boolean },
+  ): Promise<MatchWithDetails> {
     const { data: cachedMatch, capturedGen } =
       await this.tryGetCachedMatch(matchId);
-    if (cachedMatch) {
+    if (
+      cachedMatch &&
+      (!options?.bypassCacheIfNotFinished ||
+        cachedMatch.status === MatchStatus.FINISHED)
+    ) {
       return cachedMatch;
     }
 
@@ -1241,7 +1248,9 @@ export class MatchService implements OnModuleDestroy {
    * computing deterministic 1-based placement/rank when the match is finished.
    */
   async getMatchResults(matchId: string): Promise<MatchResultDto> {
-    const match = await this.getMatch(matchId);
+    const match = await this.getMatch(matchId, {
+      bypassCacheIfNotFinished: true,
+    });
     const rounds = (match.rounds ?? []).map((round) => ({
       id: round.id,
       roundNo: round.roundNo,

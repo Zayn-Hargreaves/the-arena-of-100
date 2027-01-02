@@ -156,6 +156,107 @@ describe("MatchOwnershipService recovery (B3b)", () => {
     expect(service.isOwner("m1")).toBe(false);
   });
 
+  it("cleaned: defers tombstone and hands off when canonical state is absent but DB is not FINISHED", async () => {
+    recovery.getStateMachine.mockResolvedValue(undefined);
+    const isMatchFinishedInDb = vi.fn().mockResolvedValue(false);
+    service.setRecoveryDeps({
+      ...recovery,
+      isMatchFinishedInDb,
+    });
+
+    await (service as any).attemptRecovery("m1", server);
+
+    expect(isMatchFinishedInDb).toHaveBeenCalledWith("m1");
+    expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+    expect(redis.releaseLease).toHaveBeenCalledWith(
+      "match:owner:m1",
+      "node-a:5",
+    );
+    expect(service.isOwner("m1")).toBe(false);
+  });
+
+  it("cleaned: finalizes tombstone when canonical state is absent and DB is already FINISHED", async () => {
+    recovery.getStateMachine.mockResolvedValue(undefined);
+    const isMatchFinishedInDb = vi.fn().mockResolvedValue(true);
+    service.setRecoveryDeps({
+      ...recovery,
+      isMatchFinishedInDb,
+    });
+
+    await (service as any).attemptRecovery("m1", server);
+
+    expect(isMatchFinishedInDb).toHaveBeenCalledWith("m1");
+    expect(redis.finalizeMatchTombstone).toHaveBeenCalledWith(
+      "match:owner:m1",
+      "match:fence:m1",
+      "match:tombstone:m1",
+      "match:active",
+      "match:recovery:dead-letter",
+      "m1",
+      expect.objectContaining({ reason: "cleaned", expectedFence: 5 }),
+    );
+  });
+
+  it("cleaned: defers tombstone, retries when isMatchFinishedInDb throws, and finalizes once DB confirms FINISHED", async () => {
+    vi.useFakeTimers();
+    try {
+      recovery.getStateMachine.mockResolvedValue(undefined);
+      const isMatchFinishedInDb = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("db down"))
+        .mockResolvedValueOnce(true);
+      service.setRecoveryDeps({
+        ...recovery,
+        isMatchFinishedInDb,
+      });
+
+      await (service as any).attemptRecovery("m1", server);
+
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(1);
+      expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+      expect(service.isOwner("m1")).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(isMatchFinishedInDb).toHaveBeenCalledTimes(2);
+      expect(redis.finalizeMatchTombstone).toHaveBeenCalledWith(
+        "match:owner:m1",
+        "match:fence:m1",
+        "match:tombstone:m1",
+        "match:active",
+        "match:recovery:dead-letter",
+        "m1",
+        expect.objectContaining({ reason: "cleaned", expectedFence: 5 }),
+      );
+      expect(service.isOwner("m1")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleaned: hands off non-terminally without dead-letter tombstone when isMatchFinishedInDb exhausts retries", async () => {
+    recovery.getStateMachine.mockResolvedValue(undefined);
+    const isMatchFinishedInDb = vi.fn().mockRejectedValue(new Error("db down"));
+    service.setRecoveryDeps({
+      ...recovery,
+      isMatchFinishedInDb,
+    });
+    (service as any).retries.set("m1", {
+      count: RECOVERY_MAX_RETRIES,
+      timer: null,
+    });
+
+    await (service as any).attemptRecovery("m1", server);
+    await Promise.resolve();
+
+    expect(redis.finalizeMatchTombstone).not.toHaveBeenCalled();
+    expect(redis.releaseLease).toHaveBeenCalledWith(
+      "match:owner:m1",
+      "node-a:5",
+    );
+    expect(service.isOwner("m1")).toBe(false);
+  });
+
   it("recoverable hydrate failure: keeps the lease, schedules a retry, does NOT clean the index", async () => {
     recovery.getStateMachine.mockRejectedValue(new Error("redis timeout"));
 

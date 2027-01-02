@@ -1112,6 +1112,63 @@ describe("MatchService", () => {
       });
     });
 
+    it("bypasses a cached non-FINISHED match so results return FINISHED state from DB", async () => {
+      const staleCached = {
+        gen: "1",
+        data: {
+          id: "m-stale-res",
+          status: "ROUND_ACTIVE",
+          winnerId: null,
+          rounds: [],
+          answers: [],
+          players: [
+            {
+              userId: "u1",
+              score: 0,
+              eloBefore: null,
+              eloAfter: null,
+              eloDelta: null,
+              user: { id: "u1", username: "Alice", avatar: null },
+            },
+          ],
+        },
+      };
+      vi.mocked(redis.mget).mockResolvedValueOnce([
+        JSON.stringify(staleCached),
+        "1",
+      ]);
+      vi.mocked(prisma.match.findUnique).mockResolvedValueOnce({
+        id: "m-stale-res",
+        status: "FINISHED",
+        winnerId: "u1",
+        rounds: [{ id: "r1", roundNo: 1 }],
+        answers: [
+          { userId: "u1", roundId: "r1", isCorrect: true, responseTimeMs: 120 },
+        ],
+        players: [
+          {
+            userId: "u1",
+            score: 100,
+            eloBefore: 1200,
+            eloAfter: 1216,
+            eloDelta: 16,
+            user: { id: "u1", username: "Alice", avatar: null },
+          },
+        ],
+      } as any);
+
+      const results = await service.getMatchResults("m-stale-res");
+
+      expect(prisma.match.findUnique).toHaveBeenCalledTimes(1);
+      expect(results.status).toBe("FINISHED");
+      expect(results.winnerId).toBe("u1");
+      expect(results.players[0]).toMatchObject({
+        userId: "u1",
+        rank: 1,
+        placement: 1,
+      });
+    });
+
     it("ranks timeout eliminations by survival round consistently with ROUND_EVALUATED", async () => {
       vi.mocked(redis.mget).mockResolvedValue([null, null]);
       vi.mocked(prisma.match.findUnique).mockResolvedValue({
@@ -1544,6 +1601,18 @@ describe("MatchService", () => {
       };
       vi.mocked(prisma.match.findUnique).mockResolvedValue(committedRow as any);
       const order: string[] = [];
+      const baseTransaction = vi
+        .mocked(prisma.$transaction)
+        .getMockImplementation();
+      vi.mocked(prisma.$transaction).mockImplementationOnce(
+        async (ops: any) => {
+          const txResult = baseTransaction
+            ? await baseTransaction(ops)
+            : await ops(prisma);
+          order.push("committed");
+          return txResult;
+        },
+      );
       const invalidateSpy = vi
         .spyOn(service, "invalidateMatchGeneration")
         .mockImplementation(async () => {
@@ -1564,7 +1633,11 @@ describe("MatchService", () => {
 
       expect(result).toEqual(committedRow);
       expect(onClaimCommitted).toHaveBeenCalledWith(committedRow);
-      expect(order).toEqual(["onClaimCommitted", "invalidateMatchGeneration"]);
+      expect(order).toEqual([
+        "committed",
+        "onClaimCommitted",
+        "invalidateMatchGeneration",
+      ]);
       invalidateSpy.mockRestore();
     });
 

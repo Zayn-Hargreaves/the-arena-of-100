@@ -8386,4 +8386,106 @@ describe("connect() and updateAuth() real combined slices handoff", () => {
       vi.useRealTimers();
     }
   });
+
+  it("waitForAuthAck clears connect timer when socket reconnects while paused without arming auth timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const sock = createFakeSocket();
+      sock.connected = true;
+      sock.active = true;
+      let ctrl: { pause: () => void; restart: () => void } | undefined;
+      let settled = false;
+      const promise = waitForAuthAck(
+        sock as unknown as import("socket.io-client").Socket,
+        "alice",
+        undefined,
+        {
+          registerTimeoutControl: (c) => {
+            ctrl = c;
+          },
+        },
+      ).finally(() => {
+        settled = true;
+      });
+
+      ctrl!.pause();
+      sock.connected = false;
+      sock.trigger("disconnect", "transport close");
+
+      // Reconnect before CONNECT_TIMEOUT_MS while refresh is still paused.
+      await vi.advanceTimersByTimeAsync(5_000);
+      sock.connected = true;
+      sock.trigger("connect");
+
+      // Neither CONNECT_TIMEOUT_MS nor AUTH_TIMEOUT_MS should fire while paused & connected.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(settled).toBe(false);
+
+      sock.trigger(ServerEvent.AUTHENTICATED, { userId: "alice" });
+      await expect(promise).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("creates a fallback waitForAuthAck when reconnect token refresh completes after connect() already deleted authTimeoutControls", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = create<SocketState>((...a) => ({
+        ...createConnectionSlice(...a),
+        ...createAuthSlice(...a),
+        ...createRoomSlice(...a),
+        ...createMatchSlice(...a),
+        ...createCardSlice(...a),
+      }));
+      vi.spyOn(store.getState(), "refreshAccessToken").mockResolvedValue(
+        "refreshed-after-connect",
+      );
+      store.setState({
+        accessToken: "initial-token",
+        userId: "alice",
+        username: "Alice",
+        userRole: "GUEST",
+        isAuthenticated: false,
+        heartbeatInterval: null,
+        error: null,
+      });
+
+      const socket = ioState.nextSocket!;
+      const connectPromise = store.getState().connect();
+      await Promise.resolve();
+      socket.connected = true;
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.AUTHENTICATED, {
+        userId: "alice",
+        username: "Alice",
+        role: "GUEST",
+      });
+      await connectPromise;
+
+      // Simulate later reconnect where connect()'s finally already deleted authTimeoutControls.
+      store.setState({ isAuthenticated: false });
+      socket.trigger("connect");
+      socket.trigger(ServerEvent.ERROR, {
+        code: ErrorCode.INVALID_TOKEN,
+        message: "Expired token",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Refreshed token was sent, and without an ACK the fallback waitForAuthAck times out at AUTH_TIMEOUT_MS.
+      expect(socket.emit).toHaveBeenCalledWith(ClientEvent.AUTHENTICATE, {
+        token: "refreshed-after-connect",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.getState().isAuthenticated).toBe(false);
+      expect(store.getState().socket).toBeNull();
+      expect(store.getState().error).toBe("Authentication timed out");
+
+      const hb = store.getState().heartbeatInterval;
+      if (hb) clearInterval(hb);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

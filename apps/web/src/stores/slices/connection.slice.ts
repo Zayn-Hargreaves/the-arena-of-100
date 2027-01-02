@@ -289,7 +289,55 @@ function reauthenticateOnReconnect(
       }
       if (get().socket === newSocket) {
         staleTokenRefreshInFlight.delete(newSocket);
-        authTimeoutControls.get(newSocket)?.restart();
+        const existingCtrl = authTimeoutControls.get(newSocket);
+        if (existingCtrl) {
+          existingCtrl.restart();
+        } else {
+          const authGenAtEmit = get().getAuthGeneration();
+          abortAuthWaitForSocket(newSocket);
+          const authWaitAbortController = new AbortController();
+          authWaitAbortControllers.set(newSocket, authWaitAbortController);
+          let registeredCtrl: AuthWaitTimeoutControl | null = null;
+          void waitForAuthAck(
+            newSocket,
+            get().userId ?? undefined,
+            authWaitAbortController.signal,
+            {
+              registerTimeoutControl: (ctrl) => {
+                registeredCtrl = ctrl;
+                authTimeoutControls.set(newSocket, ctrl);
+              },
+            },
+          )
+            .catch((error) => {
+              if (
+                get().socket !== newSocket ||
+                get().getAuthGeneration() !== authGenAtEmit ||
+                get().isAuthenticated
+              ) {
+                return;
+              }
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : "Authentication timed out";
+              clearSocketAuthFailure(newSocket, get, set, message);
+            })
+            .finally(() => {
+              if (
+                registeredCtrl &&
+                authTimeoutControls.get(newSocket) === registeredCtrl
+              ) {
+                authTimeoutControls.delete(newSocket);
+              }
+              if (
+                authWaitAbortControllers.get(newSocket) ===
+                authWaitAbortController
+              ) {
+                authWaitAbortControllers.delete(newSocket);
+              }
+            });
+        }
         newSocket.emit(ClientEvent.AUTHENTICATE, { token: refreshedToken });
         return;
       }

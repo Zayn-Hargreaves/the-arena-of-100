@@ -42,6 +42,7 @@ export function createMockRedisClient() {
 export function createMockRedisService() {
   const client = createMockRedisClient();
   return {
+    get: vi.fn().mockResolvedValue(null),
     getClient: vi.fn(() => client),
     subscribe: vi.fn().mockResolvedValue(undefined),
     unsubscribe: vi.fn().mockResolvedValue(undefined),
